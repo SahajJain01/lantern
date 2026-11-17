@@ -97,8 +97,9 @@ public final class Journal {
      * {@code enabled_input_methods} is restored without it (deleted when nothing else is left), a
      * changed list that still holds it loses only that entry, and an IME original that is the
      * Lantern keyboard becomes the first other enabled keyboard, or is deleted when there is none
-     * ({@link ImeSetup#cleanImeOrig}). When {@code default_input_method} was deleted, {@code ime
-     * reset} runs after the last entry so Android selects a keyboard now (never the Lantern one).
+     * ({@link ImeSetup#cleanImeOrig}). When {@code default_input_method} was deleted, a keyboard is
+     * selected after the last entry (the first other enabled one, else {@code ime reset}), never
+     * the Lantern one ({@link #resetIme}).
      */
     public void restore(SettingsBackend s, Consumer<String> log) {
         RuntimeException first = null;
@@ -157,12 +158,22 @@ public final class Journal {
 
     /**
      * After the restore deleted {@code default_input_method} (Lantern was the only keyboard, or
-     * none was selected before): {@code ime reset}, once every entry is back, so Android selects a
-     * keyboard now instead of at the next boot. Should it pick the Lantern keyboard, that pick is
-     * deleted again. Best effort: a failure is logged, the restore itself stands.
+     * none was selected before), once every entry is back, so Android has a keyboard now instead
+     * of at the next boot. If another keyboard is enabled (e.g. one the user enabled mid-session),
+     * it is selected: {@code ime reset} would also reset the enabled list to the system defaults
+     * and drop it. Only when the enabled list holds nothing but the Lantern keyboard (or is absent)
+     * does {@code ime reset} run; should it pick the Lantern keyboard, that pick is deleted again.
+     * Best effort: a failure is logged, the restore itself stands.
      */
     private static void resetIme(SettingsBackend s, Consumer<String> log) {
         try {
+            String list = s.get(IME_NS, ENABLED_KEY);
+            if (ImeSetup.withoutEnabled(list, ImeSetup.ID) != null) {
+                String pick = ImeSetup.cleanImeOrig(null, list);
+                s.selectIme(pick);
+                log.accept("journal: no keyboard to restore; selected " + pick + " (enabled)");
+                return;
+            }
             s.resetIme();
             String now = s.get(IME_NS, IME_KEY);
             if (ImeSetup.ID.equals(now)) {
@@ -172,7 +183,7 @@ public final class Journal {
                 log.accept("journal: ime reset; keyboard now " + (now == null ? "<none>" : now));
             }
         } catch (RuntimeException ex) {
-            log.accept("journal: ime reset failed: " + ex);
+            log.accept("journal: selecting a keyboard after the restore failed: " + ex);
         }
     }
 

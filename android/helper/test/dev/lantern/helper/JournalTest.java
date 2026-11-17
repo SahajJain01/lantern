@@ -211,7 +211,7 @@ public final class JournalTest {
         List<String> log = new ArrayList<>();
         new Journal(Arrays.asList(e("secure", "default_input_method", null, ID))).restore(s, log::add);
         eq(Arrays.asList("delete secure/default_input_method", "resetIme"), s.writes, "writes");
-        check(log.toString().contains("journal: ime reset failed: java.lang.IllegalStateException: ime reset exited 255"),
+        check(log.toString().contains("journal: selecting a keyboard after the restore failed: java.lang.IllegalStateException: ime reset exited 255"),
             "log: " + log);
     }
 
@@ -223,6 +223,36 @@ public final class JournalTest {
         new Journal(Arrays.asList(e("global", "k", null, "7"),
             e("secure", "default_input_method", "l/.Latin", ID))).restore(s, msg -> { });
         eq(Arrays.asList("selectIme l/.Latin", "delete global/k"), s.writes, "no resetIme");
+    }
+
+    /**
+     * The user enabled another keyboard mid-session without selecting it: the IME entry is deleted
+     * (absent original) and that keyboard is selected; no `ime reset`, which would reset the
+     * enabled list to the system defaults and drop his keyboard.
+     */
+    static void keyboardEnabledMidSessionSurvives() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", ID + ":g/.G");
+        s.values.put("secure/default_input_method", ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", null, ID),
+            e("secure", "default_input_method", null, ID))).restore(s, log::add);
+        check(!s.writes.contains("resetIme"), "no ime reset: " + s.writes);
+        eq(Arrays.asList("delete secure/default_input_method", "put secure/enabled_input_methods=g/.G",
+            "selectIme g/.G"), s.writes, "his keyboard kept and selected");
+        eq("g/.G", s.values.get("secure/enabled_input_methods"), "enabled list survives");
+        eq("g/.G", s.values.get("secure/default_input_method"), "selected");
+        check(log.toString().contains("journal: no keyboard to restore; selected g/.G (enabled)"), "log: " + log);
+    }
+
+    /** An old journal with an absent IME original while other keyboards are enabled: select the first. */
+    static void oldAbsentImeOrigSelectsAnEnabledKeyboard() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", "l/.Latin;123:" + ID + ":g/.G");
+        s.values.put("secure/default_input_method", ID);
+        new Journal(Arrays.asList(e("secure", "default_input_method", null, ID))).restore(s, msg -> { });
+        eq(Arrays.asList("delete secure/default_input_method", "selectIme l/.Latin"), s.writes, "no ime reset");
+        eq("l/.Latin;123:" + ID + ":g/.G", s.values.get("secure/enabled_input_methods"), "list untouched");
     }
 
     private static void check(boolean ok, String what) {
@@ -260,6 +290,8 @@ public final class JournalTest {
             {"imeResetNeverLeavesLanternSelected", (Case) JournalTest::imeResetNeverLeavesLanternSelected},
             {"imeResetFailureIsLoggedOnly", (Case) JournalTest::imeResetFailureIsLoggedOnly},
             {"noImeResetWhenAKeyboardIsRestored", (Case) JournalTest::noImeResetWhenAKeyboardIsRestored},
+            {"keyboardEnabledMidSessionSurvives", (Case) JournalTest::keyboardEnabledMidSessionSurvives},
+            {"oldAbsentImeOrigSelectsAnEnabledKeyboard", (Case) JournalTest::oldAbsentImeOrigSelectsAnEnabledKeyboard},
         };
         int failed = 0;
         for (Object[] c : cases) {
