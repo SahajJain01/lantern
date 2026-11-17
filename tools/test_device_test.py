@@ -478,6 +478,98 @@ class DeviceTestSelfTests(unittest.TestCase):
         self.assertTrue(synced, "the temp file was not fsynced")
         self.assertEqual([p.name for p in path.parent.iterdir() if "tmp" in p.name], [])
 
+    def test_settled_waits_for_the_adb_list(self):
+        S = "S"
+        self.assertFalse(dt.lanternd_settled({}, S, "device", None))
+        self.assertFalse(dt.lanternd_settled({"phones": []}, S, "device", None))
+        st = {"phones": [{"serial": S, "state": "unplugged", "plugged": False}]}
+        self.assertFalse(dt.lanternd_settled(st, S, "device", None))
+        st = {"phones": [{"serial": S, "state": "waiting", "plugged": True}]}
+        self.assertTrue(dt.lanternd_settled(st, S, "device", None))
+
+    def test_settled_waits_out_a_start(self):
+        S = "S"
+
+        def st(state):
+            return {"phones": [{"serial": "X", "state": "ready", "plugged": True},
+                               {"serial": S, "state": state, "plugged": True}]}
+        self.assertFalse(dt.lanternd_settled(st("starting"), S, "device", S))
+        for state in ("ready", "retrying", "off"):
+            self.assertTrue(dt.lanternd_settled(st(state), S, "device", S), state)
+
+    def test_settled_for_idle_phones(self):
+        S = "S"
+        for st in ({}, {"phones": [{"serial": S, "state": "starting", "plugged": True}]}):
+            self.assertTrue(dt.lanternd_settled(st, S, "device", "OTHER"))
+        for state in ("unplugged", "waiting"):
+            st = {"phones": [{"serial": S, "state": state, "plugged": False}]}
+            self.assertTrue(dt.lanternd_settled(st, S, None, None), state)
+        st = {"phones": [{"serial": S, "state": "starting", "plugged": False}]}
+        self.assertFalse(dt.lanternd_settled(st, S, "offline", None))
+
+    def test_settle_returns_when_lanternd_is_stopped(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return "inactive\n"
+
+        def status():
+            raise AssertionError("settle read the status of a stopped lanternd")
+        with patched(dt, systemctl=systemctl, status=status):
+            self.assertEqual(dt.settle("S"), {})
+        self.assertEqual(calls, [("is-active", dt.UNIT)])
+
+    def test_settle_polls_until_settled(self):
+        sts = iter([{}, {"phones": [{"serial": "S", "state": "starting", "plugged": True}]},
+                    {"phones": [{"serial": "S", "state": "ready", "plugged": True}]}])
+        with patched(dt, systemctl=lambda *a, check_rc=True: "active\n",
+                     wait_daemon=lambda timeout=10: {}, status=lambda: next(sts),
+                     adb_state=lambda serial=None: "device", systemd_env=lambda: {}), \
+                mock.patch.object(dt.time, "sleep", lambda s: None):
+            self.assertEqual(dt.settle("S")["phones"][0]["state"], "ready")
+        stuck = {"phones": [{"serial": "S", "state": "starting", "plugged": True}]}
+        with patched(dt, systemctl=lambda *a, check_rc=True: "active\n",
+                     wait_daemon=lambda timeout=10: {}, status=lambda: stuck,
+                     adb_state=lambda serial=None: "device", systemd_env=lambda: {}), \
+                mock.patch.object(dt.time, "sleep", lambda s: None):
+            with self.assertRaises(dt.Fail) as e:
+                dt.settle("S", timeout=0)
+        self.assertIn("lanternd did not settle on S within 0 s", str(e.exception))
+        self.assertIn("starting", str(e.exception))
+
+    def test_read_baseline_settles_before_serves(self):
+        calls = []
+
+        def settle(serial=None, timeout=45):
+            calls.append(("settle", serial))
+            return {}
+
+        def serves(serial):
+            calls.append(("serves", serial))
+            return False
+
+        def systemctl(*args, check_rc=True):
+            calls.append(("systemctl",) + args)
+            return ""
+
+        def wait_phone(what, timeout, want, serial=None):
+            calls.append(("wait_phone", serial))
+            return released_state(stay_on="0", ime="x/.Ime", imes="x/.Ime"), 0.0
+        dt.BASELINES.pop("S", None)
+        try:
+            with patched(dt, settle=settle, serves=serves, systemctl=systemctl,
+                         wait_phone=wait_phone), contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(dt.read_baseline("S"))
+        finally:
+            dt.BASELINES.pop("S", None)
+        self.assertEqual(calls[:2], [("settle", "S"), ("serves", "S")])
+
+    def test_item_31_checks_the_grace(self):
+        import inspect
+        src = inspect.getsource(dt.Suite.unplug_one_keeps_other)
+        self.assertIn("unplugged_pattern(", src)
+
     def run_main(self, argv, sh=_no_subprocess):
         err = io.StringIO()
         with patched(dt, sh=sh, OTHER=None), mock.patch.object(sys, "argv", argv), \

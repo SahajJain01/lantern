@@ -281,6 +281,47 @@ def serves(serial):
     return st.get("serial") == serial and st.get("state") in ("starting", "ready")
 
 
+def lanternd_settled(st, serial, adb_state, configured):
+    """True when lanternd's status `st` no longer moves on its own for phone `serial` (adb says
+    `adb_state`; lanternd is pinned to `configured`, its LANTERN_SERIAL, or None): it ignores the
+    phone, or the phone is off adb and not starting, or it is on adb, listed as plugged and not
+    starting. Right after a restart lanternd lists an attached phone only after its first adb
+    poll and may then start a session on it: a baseline read before that races the start."""
+    if configured and configured != serial:
+        return True
+    entry = next((p for p in st.get("phones", []) if p.get("serial") == serial), None)
+    if adb_state != "device":
+        return not (entry and entry.get("state") == "starting")
+    return bool(entry and entry.get("plugged") is True and entry.get("state") != "starting")
+
+
+def settle(serial=None, timeout=45):
+    """After a lanternd (re)start, waits until it is settled on `serial` (`lanternd_settled`,
+    polled every 0.5 s); returns the last status. Returns {} at once when lanternd is not
+    active (an item stopped it on purpose)."""
+    serial = serial or SERIAL
+    if systemctl("is-active", UNIT, check_rc=False).strip() != "active":
+        return {}
+    wait_daemon(15)
+    t0 = time.monotonic()
+    st = {}
+    while True:
+        try:
+            st = status()
+        except Fail:
+            st = {}
+        else:
+            if lanternd_settled(st, serial, adb_state(serial),
+                                systemd_env().get("LANTERN_SERIAL")):
+                return st
+        if time.monotonic() - t0 >= timeout:
+            entry = next((p for p in st.get("phones", []) if p.get("serial") == serial), None)
+            last = (f"state {entry.get('state')}, plugged {entry.get('plugged')}" if entry
+                    else "not listed")
+            raise Fail(f"lanternd did not settle on {serial} within {timeout} s: {last}")
+        time.sleep(0.5)
+
+
 def wait_journal(pattern, since, timeout):
     """Polls lanternd's journal since `since` (a `journalctl --since` time) for the regex
     `pattern`; returns (the matched text, seconds). Only the match is returned or printed: a
@@ -799,6 +840,7 @@ def read_baseline(serial=None):
     with no session on that phone: stops lanternd only when it serves `serial` (and leaves it
     stopped; returns True then), and requires the phone released."""
     serial = serial or SERIAL
+    settle(serial)
     stopped = serves(serial)
     if stopped:
         systemctl("stop", UNIT)
@@ -2999,6 +3041,7 @@ class Suite:
                 _, secs = wait_until(f"{SERIAL} off adb (cable pulled)", MANUAL_WAIT,
                                      lambda: adb_state(SERIAL) != "device", interval=0.2)
                 note(f"{SERIAL} off adb after {secs:.1f} s")
+                pulled = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 # 3. For 15 s: O ready, same helper, window alive.
                 end = time.monotonic() + 15
                 while time.monotonic() < end:
@@ -3010,6 +3053,12 @@ class Suite:
                 # 4. S back; connected by hand (autoconnect is off in the harness).
                 ask(f"Plug {SERIAL} back in (waiting up to {MANUAL_WAIT} s).")
                 wait_back_on_adb(SERIAL)
+                # A replug inside lanternd's unplug grace never ends S's session: not this test.
+                try:
+                    wait_journal(unplugged_pattern(SERIAL), since=pulled, timeout=5)
+                except Fail:
+                    raise Fail("plugged back within the unplug grace; redo with the cable out "
+                               ">= 15 s") from None
                 wait_until(f"lanternd sees {SERIAL}", 20,
                            lambda: phone_status(SERIAL).get("plugged"), interval=0.5)
                 note(f"lantern connect {SERIAL}: {lantern_cmd('connect', SERIAL)}")
