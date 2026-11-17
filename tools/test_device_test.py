@@ -602,5 +602,31 @@ class DeviceTestSelfTests(unittest.TestCase):
         self.assertNotIn("Traceback", err)
 
 
+class AdbWithoutPathTests(unittest.TestCase):
+    """Item 35's pure helpers (no adb, systemctl or journalctl)."""
+
+    def test_item_35_is_last_and_automatic(self):
+        self.assertEqual(dt.ITEMS[34], "adb_found_without_path")
+        self.assertNotIn("adb_found_without_path", dt.MANUAL)
+        self.assertNotIn("adb_found_without_path", dt.PAIR)
+        self.assertTrue(callable(getattr(dt.Suite, "adb_found_without_path", None)))
+
+    def test_preconditions(self):
+        home = "/h"
+        local = "/h/.local/bin/adb"
+        self.assertIsNone(dt.adb_without_path_problem(lambda p: p == local, home))
+        for system in ("/usr/bin/adb", "/bin/adb"):
+            problem = dt.adb_without_path_problem(lambda p, s=system: p in (s, local), home)
+            self.assertIn(system, problem)
+        self.assertIn(local, dt.adb_without_path_problem(lambda p: False, home))
+
+    def test_start_failure_in_journal(self):
+        self.assertTrue(dt.adb_start_failed(
+            "\x1b[31mERROR\x1b[0m lantern::adb: failed to start adb track-devices "
+            "error=No such file or directory (os error 2)\n"))
+        self.assertFalse(dt.adb_start_failed(
+            "INFO lantern::adb_locate: adb found path=/home/a/.local/bin/adb source=Fallback\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

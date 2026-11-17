@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-35
     python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
@@ -10,7 +10,7 @@
     python3 tools/device_test.py --pair                              # Plan 4c: two phones (28-30)
     python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
 
-Items (34; 21 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only with --pair,
+Items (35; 22 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only with --pair,
 31 and 32 also with --manual):
      1 session_starts_on_plug              11 title_is_label
      2 open_settings_creates_one_display   12 ime_unicode_text
@@ -36,7 +36,8 @@ Items (34; 21 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only 
                                            32 lock_one_keeps_other (--pair --manual, O = Motorola, PIN)
                                            33 replug_keeps_requested_app (manual, replug, Sahaj clicks)
                                            34 notices_close_on_quit (restarts lanternd, real session bus)
-A full automatic run prints `21/21 PASS` when everything passes.
+                                           35 adb_found_without_path (restarts lanternd, PATH=/usr/bin:/bin)
+A full automatic run prints `22/22 PASS` when everything passes.
 
 Manual items never read stdin. Before any item runs, the suite prints every selected manual
 item's steps for Sahaj (he answers through chat, often minutes later, so he gets the whole
@@ -405,6 +406,23 @@ class manager_env:
         steps.append(("restart lanternd", lambda: systemctl("restart", UNIT)))
         cleanup(exc[0] is None, *steps)
         return False
+
+
+def adb_without_path_problem(exists, home):
+    """Why item 35 can't run on this PC (None if it can): with PATH=/usr/bin:/bin, lanternd must
+    find adb only through the `~/.local/bin` fallback. `exists(path)` checks a path."""
+    for path in ("/usr/bin/adb", "/bin/adb"):
+        if exists(path):
+            return f"{path} exists, so PATH=/usr/bin:/bin finds adb without the fallback"
+    local = f"{home}/.local/bin/adb"
+    if not exists(local):
+        return f"{local} is missing"
+    return None
+
+
+def adb_start_failed(journal_text):
+    """True when lanternd's journal text has a failed `adb track-devices` start."""
+    return "failed to start adb track-devices" in ANSI.sub("", journal_text)
 
 
 def attached(devices_text):
@@ -3313,6 +3331,24 @@ class Suite:
             cleanup(ok, ("lantern connect", lambda: lantern_connect_when_up()),
                     ("lanternd ready", lambda: wait_ready(20)))
 
+    def adb_found_without_path(self):
+        """Item 35 (automatic, SERIAL): lanternd started with the early boot PATH (no
+        `~/.local/bin`) still finds `~/.local/bin/adb`, logs where, and never fails to start
+        `adb track-devices`. lanternd's PATH is put back (or unset) and it restarts at the end."""
+        problem = adb_without_path_problem(os.path.exists, str(Path.home()))
+        check(problem is None, f"can't test: {problem}")
+        t0 = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with manager_env(set={"PATH": "/usr/bin:/bin"}):
+            st, secs = wait_ready(30)
+            note(f"lanternd ready on {st['serial']} {secs:.1f} s after the restart")
+            line, secs = wait_journal(r"adb found.*\.local/bin/adb", t0, 10)
+            note(f"journal: {line}")
+            text = sh("journalctl", "--user", "-u", UNIT, "--since", t0, "--no-pager", "-o",
+                      "cat", timeout=30)
+            check(not adb_start_failed(text),
+                  "journal since the restart has 'failed to start adb track-devices'")
+        wait_ready(30)
+
 
 ITEMS = [
     "session_starts_on_plug",
@@ -3349,6 +3385,7 @@ ITEMS = [
     "lock_one_keeps_other",
     "replug_keeps_requested_app",
     "notices_close_on_quit",
+    "adb_found_without_path",
 ]
 # Need a person: pull the cable (8, 14, 24, 25, 31, 33), type the phone's PIN (21, 27, 32) or
 # click Connect (26, 33).

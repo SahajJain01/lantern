@@ -102,6 +102,18 @@ printf '000bdev\tdevice\n'
 exit 0
 "#;
 
+/// An adb that hangs: records its pid, then becomes `sleep` (so killing it leaves nothing).
+const HANG_SCRIPT: &str = r#"#!/bin/sh
+echo $$ > "$(dirname "$0")/hang.pid"
+exec sleep 30
+"#;
+
+/// `adb devices` answering one phone.
+const DEVICES_SCRIPT: &str = r#"#!/bin/sh
+[ "$1" = devices ] || exit 1
+printf 'List of devices attached\nS1\tdevice\n'
+"#;
+
 /// The shared script directory, created (scripts written, closed and renamed into place) on
 /// first use. Every test calls this before spawning anything, and `get_or_init` blocks the
 /// others until it is done, so no fork in this process can inherit a script's write fd.
@@ -112,11 +124,16 @@ fn scripts() -> &'static Path {
         use std::os::unix::fs::PermissionsExt;
         // Keyed by content, so runs share one directory and nothing accumulates in $TMPDIR.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (ADB_SCRIPT, FLAP_SCRIPT).hash(&mut hasher);
+        (ADB_SCRIPT, FLAP_SCRIPT, HANG_SCRIPT, DEVICES_SCRIPT).hash(&mut hasher);
         let dir =
             std::env::temp_dir().join(format!("lantern-fake-adb-bin-{:016x}", hasher.finish()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, body) in [("adb", ADB_SCRIPT), ("adb-flap", FLAP_SCRIPT)] {
+        for (name, body) in [
+            ("adb", ADB_SCRIPT),
+            ("adb-flap", FLAP_SCRIPT),
+            ("adb-hang", HANG_SCRIPT),
+            ("adb-devices", DEVICES_SCRIPT),
+        ] {
             let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
             std::fs::write(&tmp, body).unwrap();
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -434,6 +451,69 @@ async fn track_devices_marks_each_list() {
         first,
         [DeviceEvent::Online("dev".into()), DeviceEvent::Listed]
     );
+}
+
+/// lanternd started before adb was reachable: the first spawn fails, and the next one asks for
+/// the program again (here: the fake), so the phone still comes online.
+#[tokio::test]
+async fn track_devices_reresolves_after_a_failed_spawn() {
+    use futures_util::StreamExt;
+    use lantern::adb::{track_devices_from, DeviceEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let fake = FakeAdb::with_script("reresolve", "adb-flap", "0");
+    let missing = fake.dir.join("no-adb");
+    let program = fake.program.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    let events = track_devices_from(move || {
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            missing.clone().into_os_string()
+        } else {
+            program.clone().into_os_string()
+        }
+    });
+    tokio::pin!(events);
+    let online = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(DeviceEvent::Online(serial)) = events.next().await {
+                break serial;
+            }
+        }
+    })
+    .await
+    .expect("the fake's Online within 3 s");
+    assert_eq!(online, "dev");
+    assert!(asked.load(Ordering::SeqCst) >= 2);
+}
+
+/// undo-setup's `adb devices` is bounded: a hung adb is killed and reaped.
+#[test]
+fn devices_text_times_out() {
+    let fake = FakeAdb::with_script("hang", "adb-hang", "0");
+    let started = std::time::Instant::now();
+    let result = lantern::adb::devices_text_with(&fake.program, Duration::from_secs(1));
+    let elapsed = started.elapsed();
+    assert!(result.is_err(), "{result:?}");
+    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    let pid: u32 = std::fs::read_to_string(fake.dir.join("hang.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Gone entirely: killed and reaped (a zombie still has a /proc entry).
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "adb devices child {pid} left behind"
+    );
+}
+
+#[test]
+fn devices_text_returns_adbs_output() {
+    let fake = FakeAdb::with_script("devices", "adb-devices", "0");
+    let text = lantern::adb::devices_text_with(&fake.program, Duration::from_secs(5)).unwrap();
+    assert_eq!(text, "List of devices attached\nS1\tdevice\n");
 }
 
 fn position(calls: &[String], pred: impl Fn(&str) -> bool) -> Option<usize> {

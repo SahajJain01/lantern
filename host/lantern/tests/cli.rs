@@ -1,12 +1,24 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// Every `lantern` a test runs, with `LANTERN_ADB` pinned to a path that never exists, so no
+/// test can resolve the desktop's real adb (`~/.local/bin/adb` is on the agent's PATH and is
+/// also a fallback) and reach a phone. A test with a stub adb sets `LANTERN_ADB` to it again
+/// (the later `env` wins).
+fn lantern() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lantern"));
+    command.env("LANTERN_ADB", no_adb());
+    command
+}
+
+/// A scratch path that is never created.
+fn no_adb() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("lantern-cli-{}-no-adb", std::process::id()))
+}
+
 #[test]
 fn unknown_subcommand_is_a_clear_error() {
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
-        .arg("unknown")
-        .output()
-        .unwrap();
+    let output = lantern().arg("unknown").output().unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("unknown subcommand"), "stderr: {stderr}");
@@ -15,10 +27,7 @@ fn unknown_subcommand_is_a_clear_error() {
 
 #[test]
 fn usage_error_exits_2() {
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
-        .args(["open"])
-        .output()
-        .unwrap();
+    let output = lantern().args(["open"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
 }
 
@@ -36,9 +45,7 @@ fn open_without_a_daemon_exits_1() {
 
 #[test]
 fn missing_subcommand_prints_usage() {
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
-        .output()
-        .unwrap();
+    let output = lantern().output().unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("usage: lantern daemon"), "stderr: {stderr}");
@@ -104,8 +111,12 @@ fn scratch(tag: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("lantern-cli-{tag}-{}-{nanos}", std::process::id()));
+    // Short: the daemon's socket goes under it, and a Unix socket path must fit in 108 bytes.
+    let dir = std::env::temp_dir().join(format!(
+        "lantern-cli-{tag}-{}-{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -113,7 +124,7 @@ fn scratch(tag: &str) -> std::path::PathBuf {
 #[test]
 fn status_without_a_daemon_exits_1() {
     let dir = scratch("status-none");
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let output = lantern()
         .arg("status")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
@@ -131,10 +142,7 @@ fn status_without_a_daemon_exits_1() {
 
 #[test]
 fn status_with_arguments_is_a_usage_error() {
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
-        .args(["status", "extra"])
-        .output()
-        .unwrap();
+    let output = lantern().args(["status", "extra"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
 }
 
@@ -142,7 +150,7 @@ fn status_with_arguments_is_a_usage_error() {
 fn connect_and_disconnect_without_a_daemon_exit_1() {
     for cmd in ["connect", "disconnect"] {
         let dir = scratch("cmd-none");
-        let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+        let output = lantern()
             .arg(cmd)
             .env("XDG_RUNTIME_DIR", &dir)
             .envs(scratch_xdg(&dir))
@@ -166,7 +174,7 @@ fn connect_takes_one_optional_serial() {
     for cmd in ["connect", "disconnect"] {
         let dir = scratch("cmd-serial");
         let run = |args: &[&str]| {
-            Command::new(env!("CARGO_BIN_EXE_lantern"))
+            lantern()
                 .args(args)
                 .env("XDG_RUNTIME_DIR", &dir)
                 .envs(scratch_xdg(&dir))
@@ -195,7 +203,7 @@ fn connect_takes_one_optional_serial() {
 fn daemon_runtime_failure_exits_1() {
     // No XDG_RUNTIME_DIR: the daemon cannot place its socket. That is a runtime failure, not
     // a usage error (2) and not a protocol mismatch (3).
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let output = lantern()
         .arg("daemon")
         .env_remove("XDG_RUNTIME_DIR")
         .envs(scratch_xdg(&scratch("no-runtime")))
@@ -222,13 +230,14 @@ fn status_prints_the_running_daemons_state_as_json() {
     std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
     stub_desktop_tools(&bin);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let mut daemon = lantern()
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
         // No tray on the real session bus from a test: the daemon logs "no tray" and runs on.
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
+        .env("LANTERN_ADB", &adb)
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -241,14 +250,14 @@ fn status_prints_the_running_daemons_state_as_json() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let output = lantern()
         .arg("status")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
         .output()
         .unwrap();
     // `lantern disconnect` with no phone plugged in: lanternd's error, exit 1.
-    let disconnect = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let disconnect = lantern()
         .arg("disconnect")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
@@ -289,7 +298,7 @@ fn open_user_usage_errors_exit_2() {
         &["open", "--bogus", "com.example"],
     ] {
         let dir = scratch("open-user-usage");
-        let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+        let output = lantern()
             .args(args)
             .env("XDG_RUNTIME_DIR", &dir)
             .envs(scratch_xdg(&dir))
@@ -338,7 +347,7 @@ fn open_without_daemon(tag: &str, args: &[&str]) -> (std::process::Output, Strin
     .unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let output = lantern()
         .args(args)
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
@@ -397,7 +406,7 @@ fn open_rejects_bad_packages_and_user_forms() {
         &["open", "--user=00", "com.example"],
     ] {
         let dir = scratch("open-bad-pkg");
-        let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+        let output = lantern()
             .args(args)
             .env("XDG_RUNTIME_DIR", &dir)
             .envs(scratch_xdg(&dir))
@@ -495,7 +504,7 @@ fn failed_open_prints_the_error_once_and_exits_1() {
         drop(c);
         Ok(String::from_utf8(payload).unwrap())
     });
-    let child = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let child = lantern()
         // Named: without a phone the window first asks for `lantern status`, which this fake
         // daemon doesn't answer.
         .args(["open", "--phone", "dev", "com.example"])
@@ -548,13 +557,14 @@ fn undo_setup_refuses_live_session() {
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
     std::fs::write(&settings, "autoconnect = true\n").unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let daemon = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let daemon = lantern()
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
         // No tray on the real session bus from a test: the daemon logs "no tray" and runs on.
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
+        .env("LANTERN_ADB", &adb)
         .env_remove("LANTERN_SERIAL")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -564,7 +574,7 @@ fn undo_setup_refuses_live_session() {
     let mut daemon = StopOnDrop(daemon);
     let deadline = Instant::now() + Duration::from_secs(5);
     let starting = loop {
-        let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+        let output = lantern()
             .arg("status")
             .env("XDG_RUNTIME_DIR", &dir)
             .envs(scratch_xdg(&dir))
@@ -579,11 +589,12 @@ fn undo_setup_refuses_live_session() {
     };
     assert!(starting.contains("\"serial\":\"dev\""), "{starting}");
     let calls_before = std::fs::read_to_string(&log).unwrap_or_default();
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let output = lantern()
         .args(["undo-setup", "--serial", "dev"])
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
         .env("PATH", &path)
+        .env("LANTERN_ADB", &adb)
         .output()
         .unwrap();
     let calls_after = std::fs::read_to_string(&log).unwrap_or_default();
@@ -625,20 +636,21 @@ fn undo_setup_refuses_idle_daemon() {
     std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
     stub_desktop_tools(&bin);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let mut daemon = lantern()
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
         // No tray on the real session bus from a test: the daemon logs "no tray" and runs on.
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
+        .env("LANTERN_ADB", &adb)
         .env_remove("LANTERN_SERIAL")
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+        let output = lantern()
             .arg("status")
             .env("XDG_RUNTIME_DIR", &dir)
             .envs(scratch_xdg(&dir))
@@ -652,11 +664,12 @@ fn undo_setup_refuses_idle_daemon() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let calls_before = std::fs::read_to_string(&log).unwrap_or_default();
-    let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let output = lantern()
         .args(["undo-setup", "--serial", "dev"])
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
         .env("PATH", &path)
+        .env("LANTERN_ADB", &adb)
         .output()
         .unwrap();
     let calls_after = std::fs::read_to_string(&log).unwrap_or_default();
@@ -707,19 +720,20 @@ fn daemon_migrates_the_menu_before_it_answers() {
     }
     let rebuilt = stub_desktop_tools(&bin);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_lantern"))
+    let mut daemon = lantern()
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
+        .env("LANTERN_ADB", &adb)
         .env_remove("LANTERN_SERIAL")
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
+        let output = lantern()
             .arg("status")
             .env("XDG_RUNTIME_DIR", &dir)
             .envs(scratch_xdg(&dir))
@@ -762,10 +776,116 @@ fn undo_setup_usage_errors_exit_2() {
         &["undo-setup", "extra"],
         &["undo-setup", "--serial", ""],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_lantern"))
-            .args(args)
-            .output()
-            .unwrap();
+        let output = lantern().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
+}
+
+/// Writes an executable `adb` stub at `path`: every call appends its arguments to `marker`, and
+/// `track-devices` reports an empty device list (`0000`), then idles.
+fn marker_adb(path: &std::path::Path, marker: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *track-devices*) printf 0000; exec /bin/sleep 30;; esac\nexit 1\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Starts `lantern daemon` in scratch dirs under `dir` with `PATH`/`HOME` as given and stderr
+/// in `dir/daemon.err`; the caller sets `LANTERN_ADB` (or removes it) through `adjust`.
+fn spawn_daemon(
+    dir: &std::path::Path,
+    path: &str,
+    home: &std::path::Path,
+    adjust: impl FnOnce(&mut Command),
+) -> StopOnDrop {
+    let err = std::fs::File::create(dir.join("daemon.err")).unwrap();
+    let mut command = lantern();
+    command
+        .arg("daemon")
+        .env("XDG_RUNTIME_DIR", dir)
+        .envs(scratch_xdg(dir))
+        .env("DBUS_SESSION_BUS_ADDRESS", no_bus(dir))
+        .env("PATH", path)
+        .env("HOME", home)
+        .env_remove("ANDROID_HOME")
+        .env_remove("ANDROID_SDK_ROOT")
+        .env_remove("LANTERN_SERIAL")
+        .stdout(std::process::Stdio::null())
+        .stderr(err);
+    adjust(&mut command);
+    StopOnDrop(command.spawn().unwrap())
+}
+
+/// lanternd started at boot, before the session PATH has `~/.local/bin`: it still finds
+/// `~/.local/bin/adb` and says where.
+#[test]
+fn daemon_finds_adb_in_home_local_bin_without_path() {
+    let dir = scratch("adbh");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    stub_desktop_tools(&bin);
+    let home = dir.join("home");
+    let adb = home.join(".local/bin/adb");
+    let marker = dir.join("adb.ran");
+    marker_adb(&adb, &marker);
+    let mut daemon = spawn_daemon(&dir, &bin.display().to_string(), &home, |c| {
+        c.env_remove("LANTERN_ADB");
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+    daemon.stop();
+    let stderr = std::fs::read_to_string(dir.join("daemon.err")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ran.contains("track-devices"), "adb never ran: {stderr}");
+    let found = format!("{}", adb.display());
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.contains("adb found") && l.contains(&found)),
+        "stderr: {stderr}"
+    );
+}
+
+/// `LANTERN_ADB` names the only adb lanternd may run: a missing one is reported once, and the
+/// adb first on PATH is never tried.
+#[test]
+fn explicit_lantern_adb_is_authoritative() {
+    let dir = scratch("adbx");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    stub_desktop_tools(&bin);
+    let marker = dir.join("adb.ran");
+    marker_adb(&bin.join("adb"), &marker);
+    let home = dir.join("home");
+    marker_adb(&home.join(".local/bin/adb"), &marker);
+    let missing = dir.join("no-adb");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let mut daemon = spawn_daemon(&dir, &path, &home, |c| {
+        c.env("LANTERN_ADB", &missing);
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    let ran = marker.exists();
+    daemon.stop();
+    let stderr = std::fs::read_to_string(dir.join("daemon.err")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ran, "an adb other than LANTERN_ADB ran: {stderr}");
+    let want = format!(
+        "LANTERN_ADB={} is not an executable file",
+        missing.display()
+    );
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains(&want)).count(),
+        1,
+        "stderr: {stderr}"
+    );
 }
