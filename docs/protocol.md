@@ -324,6 +324,21 @@ Keyboard on the link:
   while it still holds Lantern's value. Without the companion only `stay_on_while_plugged_in`
   changes. `ime_prev.id` is the journal's original `default_input_method`, or `""` when it was
   absent or is Lantern's own.
+- The Lantern keyboard is never a restore target. Originals are cleaned before they are
+  journaled: the `enabled_input_methods` original loses every `dev.lantern.companion/.LanternIme`
+  entry (recorded absent when nothing is left, so the restore deletes the key), and a
+  `default_input_method` original that is absent or Lantern's own becomes the first keyboard of
+  the cleaned list (left as read when there is none). The restore applies the same cleaning to a
+  journal an older helper wrote. One exception to "only while it still holds Lantern's value":
+  an `enabled_input_methods` someone changed during the session that still lists the Lantern
+  keyboard loses only that entry; everything else they changed is kept. When the restore deletes
+  `default_input_method` (Lantern was the only keyboard), it runs `ime reset` (5 s bound) after
+  the last entry so Android selects a keyboard at once; a reset that picks the Lantern keyboard
+  is deleted again, and a failed reset is only logged.
+- During a session the helper reads `default_input_method` on its own thread, at most once per
+  10 s and only when an `ime` frame arrives, and logs `keyboard: default_input_method is <id>,
+  not the Lantern keyboard` once per distinct value (then `keyboard: the Lantern keyboard is
+  selected again`). It only logs; it never re-selects.
 - The keyboard is optional: if the session start with the keyboard changes fails (e.g. `ime set`
   refused) and its own rollback succeeded (every setting back, that attempt's Cleanup disarmed),
   the helper starts the session again with `stay_on_while_plugged_in` only, under a fresh Cleanup,
