@@ -328,13 +328,16 @@ Keyboard on the link:
   journaled: the `enabled_input_methods` original loses every `dev.lantern.companion/.LanternIme`
   entry (recorded absent when nothing is left, so the restore deletes the key), and a
   `default_input_method` original that is absent or Lantern's own becomes the first keyboard of
-  the cleaned list (left as read when there is none). The restore applies the same cleaning to a
+  the cleaned list, or is recorded absent when there is no other keyboard. The restore applies the same cleaning to a
   journal an older helper wrote. One exception to "only while it still holds Lantern's value":
   an `enabled_input_methods` someone changed during the session that still lists the Lantern
   keyboard loses only that entry; everything else they changed is kept. When the restore deletes
-  `default_input_method` (Lantern was the only keyboard), it runs `ime reset` (5 s bound) after
-  the last entry so Android selects a keyboard at once; a reset that picks the Lantern keyboard
-  is deleted again, and a failed reset is only logged.
+  `default_input_method` (its original was absent or Lantern's own), then after the last entry
+  it selects the first other keyboard in the restored `enabled_input_methods` (e.g. one enabled
+  during the session). Only when that list holds no other keyboard (absent, or Lantern's alone)
+  does it run `ime reset` (5 s bound), which also resets the enabled list to the system
+  defaults; a reset that picks the Lantern keyboard is deleted again, and a failed selection or
+  reset is only logged.
 - During a session the helper reads `default_input_method` on its own thread, at most once per
   10 s and only when an `ime` frame arrives, and logs `keyboard: default_input_method is <id>,
   not the Lantern keyboard` once per distinct value (then `keyboard: the Lantern keyboard is

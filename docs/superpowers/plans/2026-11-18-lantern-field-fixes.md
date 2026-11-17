@@ -94,10 +94,15 @@ every Known minor issue not listed below.
 9. **Scan codes:** every keycode `host/lantern/src/window/keymap.rs` can send gets its Linux evdev
    code (`KEY_*` in `linux/input-event-codes.h`). Any other keycode gets 0. `deviceId` stays
    `VIRTUAL_KEYBOARD`, and the unlock path (`DisplayKeys`) is unchanged.
-10. **Keep-or-revert rule for Task 5** (acceptance):
-    - If the probe shows the `scan` variant works where `lantern-now` fails, Task 5 stays.
-    - If no variant works, or only `scan-dev0` does, Task 5's commit is reverted before the merge
-      and the result goes into HANDOFF "Next".
+10. **Keep-or-partially-revert rule for Task 5** (acceptance; amended by ledger ruling R11):
+    - If the probe shows the `scan` (v1) variant works, Task 5 stays.
+    - Otherwise only the scan-code argument is reverted before the merge: `keyEventArgs` index 5
+      back to `0`, and its two tests (`keyEventArgsCarryTheScanCode`,
+      `scanCodeDoesNotChangeKeycodeOrMeta`) removed. The fail-closed drop of unbound input and the
+      scan-code table stay; the whole commit is never reverted.
+    - Only `lantern-now` (v0) works: the partial revert alone. Only `input-cmd` (v3) or only
+      `scan-dev0` (v2) works: the partial revert plus a HANDOFF "Next" item for that encoding.
+      None works: the partial revert plus a "Next" probe idea (a real keyboard source).
 11. **Suite settle:** a phone counts as settled when lanternd is not told to ignore it
     (`LANTERN_SERIAL`), is not starting it, and reports it `plugged` exactly when adb lists it as
     `device`. `settle` waits up to 45 s.
@@ -658,7 +663,7 @@ Test commands:
 - [ ] **Step 6: Ctrl probe** (Motorola served, Windows App window open, remote Notepad focused):
   `python3 tools/key_probe.py --serial ZD222LMDFV`, then `python3 tools/key_probe.py --readout
   "<his line>"`.
-  - Apply Decision 10. If Task 5 is reverted, rebuild, reinstall and re-run Pass A items 12 and
+  - Apply Decision 10. If Task 5 is partially reverted, rebuild, reinstall and re-run Pass A items 12 and
     13.
   - Record the verdict and his Ctrl+A/C/V hand check in HANDOFF field finding 3.
 - [ ] **Step 7: Item 26** (Motorola unplugged, Xiaomi only):

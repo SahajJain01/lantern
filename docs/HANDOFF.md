@@ -74,23 +74,24 @@ Start here in a new session. Read this file, then `README.md`, then the spec
   Plan 4c acceptance and field findings 2 and 3): **implemented, device acceptance pending**, on
   branch `plan5-field-fixes` (worktree `.worktrees/plan5`, base `main` `ff6605f`). Device steps
   were deferred by Sahaj's instruction to one acceptance run at the end (see "Plan 5 device
-  acceptance (pending)"). Tasks 1–4 passed review (Tasks 3 and 4 after one fix round); Task 5's
-  review was running when these docs were written. Reviewer follow-ups R5, R9 and R10 were folded
-  into Task 6 before acceptance. What changed:
+  acceptance (pending)"). Tasks 1–5 passed review (Tasks 3 and 4 after one fix round). Reviewer
+  follow-ups R5, R9 and R10 were folded into Task 6 before acceptance, and the final review's
+  findings into one fix wave. What changed:
   - lanternd finds adb without the login PATH (`LANTERN_ADB`, `PATH`, `~/.local/bin`, SDK dirs;
     README "How lanternd finds adb"); a bare `LANTERN_ADB=adb` is pinned to `./adb`; a missing
     adb logs one error and one `failed to start adb track-devices` per stretch, not per retry.
     `forward tcp:0` takes the last numeric line; undo-setup's `adb devices` is bounded.
   - Keyboard journal: originals are cleaned of the Lantern keyboard before journaling and on
     restore (old journals included); a list changed mid-session loses only the Lantern entry;
-    when the restore deletes `default_input_method`, `ime reset` lets Android pick a keyboard at
-    once (never Lantern's). A keyboard changed mid-session is logged (`keyboard: …`), not undone.
+    when the restore deletes `default_input_method`, it selects the first other enabled keyboard,
+    or runs `ime reset` when none is left (never Lantern's). No device item reaches the `ime reset`
+    branch (it needs a phone whose only keyboard is Lantern's); it is covered by host tests only. A keyboard changed mid-session is logged (`keyboard: …`), not undone.
   - Suite: waits for lanternd to settle after a restart before reading a baseline; item 31 checks
     the unplug grace; new automatic items 35–37.
   - Ctrl shortcuts: `KeyProbe` in the helper jar plus `tools/key_probe.py` (four encodings typed
     into the remote Notepad); injected keys carry Linux scan codes and ordinary input is dropped
-    when it can't be bound to its display (Task 5, commit `bafd203`, kept or reverted at
-    acceptance by Decision 10).
+    when it can't be bound to its display (Task 5, commit `bafd203`; at acceptance Decision 10
+    keeps the scan codes or reverts only them, R11).
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-18-lantern-field-fixes/` (copy it to the main checkout before
     removing the worktree).
@@ -108,36 +109,61 @@ category in the launcher, named after the phone.
 Not run yet; it needs Sahaj at the desk with both phones plugged in and the desktop unlocked
 (plan Task 6 Steps 2–8). Before installing: back up the launcher files, menus, Lantern state and
 settings to scratch, record `systemctl --user is-enabled lanternd`, and record both phones'
-`enabled_input_methods` (don't clear a Motorola leftover: Pass B must heal it). Then:
+`enabled_input_methods` (don't clear a Motorola leftover: step 2 must heal it). Then:
 
-1. **Pass A** (both phones attached, the preflight pins `LANTERN_SERIAL=20e9318`):
-   `python3 tools/build.py install && python3 tools/device_test.py`. Expect every automatic item
-   to pass (1–7, 9–13, 15–20, 22, 23, 34–37); item 35 shows `adb found … ~/.local/bin/adb` with
-   PATH `/usr/bin:/bin`, 36 a cleaned journal over a pre-enabled Lantern keyboard, 37 the
-   `keyboard: …` log lines.
-2. **undo-setup with the adb server stopped, once** (Task 2 concern, R5): with both phones
-   plugged in, `systemctl --user stop lanternd`, `adb kill-server`, then `lantern undo-setup` with
-   no `--serial` and `LANTERN_SERIAL` unset. Its bounded `adb devices` starts the server; expect
-   `several phones connected (…); pass --serial <serial>` within a few seconds and nothing undone
-   (two phones make it stop before any phone step). A 10 s wait ending in "output not closed"
-   means the started server held the pipe: a bug. Then `systemctl --user start lanternd`.
-3. **Pass B** (two phones): `python3 tools/device_test.py --pair --manual --only 28 29 30 31`.
-   Expect 4/4 with no `ime disable` by hand; if the Motorola held the leftover, its first
-   session's journal shows a cleaned `orig` and afterwards `enabled_input_methods` has no
-   `LanternIme`. Item 31 needs the cable out at least 15 s (one pull per message).
-4. **Ctrl probe** (Motorola served, Windows App window open, remote Notepad focused with `start`
+1. **Install:** `python3 tools/build.py install` (lanternd restarts and starts a session).
+2. **Motorola leftover heal evidence** (before Pass A/B): if
+   `adb -s ZD222LMDFV shell settings get secure enabled_input_methods` lists
+   `dev.lantern.companion/.LanternIme`, run `lantern connect ZD222LMDFV`, wait until `lantern
+   status` shows it ready, and record `adb -s ZD222LMDFV shell cat
+   /data/local/tmp/lantern-session.json`. Expect the `secure/enabled_input_methods` entry's
+   `orig` without `LanternIme` and the `secure/default_input_method` entry's `orig` = his own
+   keyboard (Gboard), never `LanternIme`. Then `lantern disconnect ZD222LMDFV`, and check that
+   `enabled_input_methods` has no `LanternIme` and `default_input_method` is Gboard. If there is no
+   leftover, record that and skip.
+3. **Pass A** (both phones attached, the preflight pins `LANTERN_SERIAL=20e9318`):
+   `python3 tools/device_test.py`. Expect every automatic item to pass (1–7, 9–13, 15–20, 22,
+   23, 34–37); item 35 shows `adb found … ~/.local/bin/adb` with PATH `/usr/bin:/bin`, 36 a
+   cleaned journal over a pre-enabled Lantern keyboard, 37 the `keyboard: …` log lines.
+4. **undo-setup's bounded `adb devices` against a killed adb server, once** (Task 2 concern,
+   R5). Keep lanternd **running**: it is the guard. With both phones plugged in and
+   `LANTERN_SERIAL` unset in the shell, run `adb kill-server && lantern undo-setup` (no
+   `--serial`). In `main.rs` the serial is resolved first, with the bounded (10 s) `adb devices`,
+   and only then does `undo::run` call `check_daemon`, which refuses while lanternd answers on its
+   socket, before any phone step. Expected: exit 1 within a few seconds, possibly after an INFO
+   `adb found …` line, with `several phones connected (…); pass --serial <serial>` (with one phone
+   it would print `stop lanternd first (systemctl --user stop lanternd), or use "Remove Lantern
+   from a phone…" in Lantern's tray menu` instead); no `helper --forget:` or `companion:` line,
+   nothing undone. A 10 s wait ending in an `adb devices` error means the started server held the
+   pipe: a bug. Note: `adb kill-server` drops both live sessions (their Cleanup restores the
+   phones) and lanternd's own `track-devices` may restart the server first; either way the
+   bounded call must return at once. Wait for `lantern status` to settle before the next step.
+5. **Pass B** (two phones): `python3 tools/device_test.py --pair --manual --only 28 29 30 31`.
+   Expect 4/4 with no `ime disable` by hand; afterwards the Motorola's `enabled_input_methods`
+   has no `LanternIme`. Item 31 needs the cable out at least 15 s (one pull per message).
+6. **Ctrl probe** (Motorola served, Windows App window open, remote Notepad focused with `start`
    typed): `python3 tools/key_probe.py --serial ZD222LMDFV`, then
    `python3 tools/key_probe.py --readout "<his line>"` (add the `--variants` the probe printed).
    Then Sahaj tries Ctrl+A, Ctrl+C and Ctrl+V in that Notepad by hand.
-   **Keep or revert Task 5 (Decision 10):** if `scan` works where `lantern-now` fails, keep
-   `bafd203`; if no variant works or only `scan-dev0` does, revert `bafd203` before the merge,
-   rebuild, reinstall, re-run Pass A items 12 and 13, and put the result in "Next". Record the
-   verdict and the hand check in field finding 3.
-5. **Item 26** (Motorola unplugged, Xiaomi only): `python3 tools/device_test.py --manual --only
+   **Keep or partially revert Task 5 (Decision 10, R11).** A *partial revert* means: in
+   `Input.Policy.keyEventArgs` the scan-code argument (index 5) goes back to `0`, and the two
+   tests of it (`InputTest.keyEventArgsCarryTheScanCode`,
+   `scanCodeDoesNotChangeKeycodeOrMeta`) are removed; the fail-closed drop of unbound input and
+   the scan-code table (`KeyProbe` uses it) stay. Never revert the whole of `bafd203`.
+   - v1 `scan` works → keep `bafd203` as is.
+   - Only v0 `lantern-now` works → partial revert (scan codes don't help and aren't needed).
+   - Only v3 `input-cmd` works → partial revert, and a "Next" item: send what Android's `input
+     keycombination` sends (its deviceId/source/flags) in a later plan.
+   - Only v2 `scan-dev0` works → partial revert, and a "Next" item for scan codes with deviceId 0.
+   - None works → partial revert, and a "Next" probe idea: a real keyboard source (a UHID
+     keyboard or a physical keyboard's deviceId), or Windows App's own keyboard-mode settings.
+   After a partial revert: rebuild, reinstall, re-run Pass A items 12 and 13. Record the verdict
+   and the hand check in field finding 3.
+7. **Item 26** (Motorola unplugged, Xiaomi only): `python3 tools/device_test.py --manual --only
    26`; Sahaj clicks Connect on "Connect your Xiaomi 11T Pro" at once and leaves the cable alone.
    Read `Connect clicked … open=` in the journal before calling a result a Lantern bug.
-6. **Items 35–37** are part of Pass A; re-run any that fails alone with `--only`.
-7. **Restore:** Start at login as recorded, `LANTERN_SERIAL` unset, both phones' stay-awake,
+8. **Items 35–37** are part of Pass A; re-run any that fails alone with `--only`.
+9. **Restore:** Start at login as recorded, `LANTERN_SERIAL` unset, both phones' stay-awake,
    keyboard and enabled list back to their originals; say which phone is connected.
 
 ### Plan 4c device acceptance (2026-11-16/18, desktop unlocked) — 33/34
@@ -690,12 +716,14 @@ The plan's numbering (details in `docs/superpowers/plans/2026-11-18-lantern-fiel
 5. **Cleaned originals:** the enabled-list original loses the Lantern IME (absent when nothing is
    left); an absent or Lantern IME original becomes the first keyboard of the cleaned list.
 6. **No restore leaves the Lantern IME enabled:** a list changed mid-session loses only its
-   Lantern entry. A deleted `default_input_method` is followed by `ime reset` (R9).
+   Lantern entry. A deleted `default_input_method` is followed by selecting the first other
+   enabled keyboard, or `ime reset` when none is left (R9).
 7. **Field finding 2 is a probe, not a fix:** the helper logs a keyboard changed mid-session.
 8. **The key probe ships in the helper jar** (`KeyProbe`, run with `app_process`).
 9. **Scan codes:** every keycode `keymap.rs` sends gets its Linux evdev code, others 0;
    `deviceId` stays `VIRTUAL_KEYBOARD`; the unlock path is unchanged.
-10. **Keep or revert Task 5** on the probe's evidence (see "Plan 5 device acceptance").
+10. **Keep or partially revert Task 5** on the probe's evidence (R11: only the scan-code
+    argument and its two tests; the fail-closed drop stays; see "Plan 5 device acceptance").
 11. **Suite settle:** a phone is settled when lanternd isn't told to ignore it, isn't starting
     it, and reports it plugged exactly when adb lists it; up to 45 s.
 12. **New suite items** 35 `adb_found_without_path`, 36 `poisoned_ime_original_heals`, 37
@@ -704,10 +732,11 @@ The plan's numbering (details in `docs/superpowers/plans/2026-11-18-lantern-fiel
 ## Next
 
 1. **Plan 5 device acceptance** with Sahaj (see "Plan 5 device acceptance (pending)"): Pass A,
-   undo-setup once with the adb server stopped, Pass B, the Ctrl probe and the Task 5 keep/revert
-   decision, item 26 re-run (click Connect promptly). Then the final review and the merge.
-2. If the probe shows no encoding works in Windows App: try `deviceId` or a real-keyboard
-   source in a later plan (out of Plan 5's scope).
+   the Motorola heal evidence, undo-setup once after `adb kill-server` (lanternd running), Pass B,
+   the Ctrl probe and the Task 5 keep/partial-revert decision, item 26 re-run (click Connect promptly). Then the final review and the merge.
+2. If the probe shows `scan` doesn't work in Windows App: the "Next" item that step 6's outcome
+   names (`input keycombination`'s encoding, deviceId 0, or a real-keyboard source) in a later
+   plan (out of Plan 5's scope).
 
 Still open from earlier lists (later plans):
 
@@ -1010,11 +1039,11 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
   - undo-setup prints an INFO line (`adb found …`) among its step lines (cosmetic).
   - Helper keyboard: `KeyboardCheck`'s "check failed" is logged per stretch; item 36 doesn't
     cover the IME-original path; `hungReadNeverBlocksOnIme`'s < 100 ms includes thread start
-    (flake risk under load); a new session's absent IME original ignores a keyboard enabled
-    mid-session.
+    (flake risk under load).
   - Key probe: Backspace isn't released after a mid-injection failure; the message for a
     variant-0-only failure could be clearer.
-  - Task 5: pointer state is updated even when a motion event is dropped (a dropped DOWN then a
+  - Task 5 (kept by a partial revert too, R11): pointer state is updated even when a motion
+    event is dropped (a dropped DOWN then a
     bound UP sends a stray UP); ordinary input checks `setDisplayId`'s result but doesn't read
     the display id back as the PIN path does.
   - Tests: `fake_adb::concurrent_starts_use_distinct_host_jar_paths` flaked in 1 of 3 loaded runs;

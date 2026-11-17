@@ -80,7 +80,9 @@ If your adb is elsewhere, point lanternd at it with a drop-in,
 Environment=LANTERN_ADB=/path/to/adb
 ```
 
-then `systemctl --user daemon-reload && systemctl --user restart lanternd`.
+systemd doesn't expand `~` or `$HOME` there; for an adb under your home directory use `%h`, e.g.
+`Environment=LANTERN_ADB=%h/Android/Sdk/platform-tools/adb`. Then `systemctl --user daemon-reload
+&& systemctl --user restart lanternd`.
 
 ### Prebuilt binary
 
