@@ -126,6 +126,9 @@ public final class KeyProbeTest {
         eq(null, KeyProbe.display(new String[] {"variants=1"}), "no display");
         eq(null, KeyProbe.display(new String[] {"display=x"}), "bad display");
         eq(null, KeyProbe.display(new String[] {"display=-2"}), "negative display");
+        eq(null, KeyProbe.display(new String[] {"display=0"}), "display 0 (the phone's own screen)");
+        eq(null, KeyProbe.display(new String[] {"display=00"}), "display 00");
+        eq(1, KeyProbe.display(new String[] {"display=1"}), "display 1");
         eq(Arrays.asList(0, 1, 2), KeyProbe.variants(new String[] {"display=19"}), "default variants");
         eq(Arrays.asList(2, 0), KeyProbe.variants(new String[] {"display=19", "variants=2,0"}), "variants");
         eq(null, KeyProbe.variants(new String[] {"variants=0,7"}), "out-of-range variant");
@@ -136,6 +139,24 @@ public final class KeyProbeTest {
         eq("lantern-now", KeyProbe.NAMES[0], "name 0");
         eq("scan", KeyProbe.NAMES[1], "name 1");
         eq("scan-dev0", KeyProbe.NAMES[2], "name 2");
+    }
+
+    /** After a failed injection, the Ctrl up to send is the one for a Ctrl down left pressed. */
+    static void releaseAfterAFailedInjection() {
+        for (int v = 0; v < 3; v++) {
+            List<KeyProbe.Key> p = KeyProbe.plan(v);
+            for (int sent = 0; sent <= p.size(); sent++) {
+                KeyProbe.Key r = KeyProbe.release(p, sent);
+                boolean held = sent > MARKER && sent < MARKER + 4;
+                if (!held) {
+                    eq(null, r == null ? null : show(r), "v" + v + " sent " + sent);
+                    continue;
+                }
+                // Exactly the plan's own Ctrl up: same keycode, device and scan code, meta 0.
+                eq(show(p.get(MARKER + 3)), r == null ? null : show(r), "v" + v + " sent " + sent);
+            }
+        }
+        eq(null, KeyProbe.release(KeyProbe.end(), KeyProbe.end().size()), "end");
     }
 
     private static void eq(Object want, Object got, String what) {
@@ -156,6 +177,7 @@ public final class KeyProbeTest {
             {"endTypesEnd", (Case) KeyProbeTest::endTypesEnd},
             {"unknownVariantIsRefused", (Case) KeyProbeTest::unknownVariantIsRefused},
             {"parsesArguments", (Case) KeyProbeTest::parsesArguments},
+            {"releaseAfterAFailedInjection", (Case) KeyProbeTest::releaseAfterAFailedInjection},
         };
         int failed = 0;
         for (Object[] c : cases) {

@@ -99,13 +99,34 @@ final class KeyProbe {
         }
     }
 
-    /** {@code display=<N>} (N >= 0), or null if absent or malformed. */
+    /**
+     * {@code display=<N>} with N >= 1 (a Lantern display), or null if absent, malformed or 0: the
+     * probe never types on the phone's own screen.
+     */
     static Integer display(String[] args) {
         String v = value(args, "display=");
         if (v == null || v.isEmpty() || v.length() > 9 || !v.chars().allMatch(Character::isDigit)) {
             return null;
         }
-        return Integer.parseInt(v);
+        int n = Integer.parseInt(v);
+        return n >= 1 ? n : null;
+    }
+
+    /**
+     * The Ctrl up to send if injection stopped after the first {@code sent} keys of {@code keys}
+     * with a Ctrl down still pressed (the plan's own Ctrl up, meta 0), else null.
+     */
+    static Key release(List<Key> keys, int sent) {
+        int down = Input.Policy.keyAction(Proto.KEY_DOWN);
+        Key held = null;
+        for (int i = 0; i < sent && i < keys.size(); i++) {
+            Key k = keys.get(i);
+            if (k.keycode == KEYCODE_CTRL_LEFT) {
+                held = k.action == down ? k : null;
+            }
+        }
+        return held == null ? null
+            : new Key(Input.Policy.keyAction(Proto.KEY_UP), held.keycode, 0, held.deviceId, held.scanCode);
     }
 
     /** {@code variants=<k>,<k>...} (each a known variant), default all; null if malformed. */
@@ -150,7 +171,8 @@ final class KeyProbe {
         Integer display = display(args);
         List<Integer> variants = variants(args);
         if (display == null || variants == null) {
-            System.out.println("probe: usage: KeyProbe display=<N> [variants=0,1,2 | end]");
+            System.out.println("probe: usage: KeyProbe display=<N> [variants=0,1,2 | end]"
+                + " (N >= 1: a Lantern display, never the phone's own display 0)");
             System.exit(2);
             return;
         }
@@ -191,20 +213,44 @@ final class KeyProbe {
             return 0;
         }
 
+        /**
+         * Injects {@code keys} bound to {@code display}. If one fails with a Ctrl down still
+         * pressed, sends a best-effort Ctrl up (bound too, or not at all) so the display's app
+         * isn't left with Ctrl held.
+         */
         private static void send(InputManager im, int display, List<Key> keys) {
-            for (Key k : keys) {
-                long now = SystemClock.uptimeMillis();
-                KeyEvent ev = new KeyEvent(now, now, k.action, k.keycode, 0, k.meta, k.deviceId, k.scanCode, 0,
-                    Input.Policy.SOURCE_KEYBOARD);
-                boolean set = InputManager.setDisplayId(ev, display);
-                try {
-                    Input.Policy.requireBound(set, displayIdOf(ev), display, "key");
-                } catch (IllegalStateException e) {
-                    throw new Unbound();
+            int sent = 0;
+            boolean ok = false;
+            try {
+                for (Key k : keys) {
+                    inject(im, display, k);
+                    sent++;
                 }
-                if (!im.injectInputEvent(ev, InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH)) {
-                    throw new IllegalStateException("inject failed");
+                ok = true;
+            } finally {
+                Key up = ok ? null : release(keys, sent);
+                if (up != null) {
+                    try {
+                        inject(im, display, up);
+                    } catch (RuntimeException ignored) {
+                        // Best effort: the original failure is what gets reported.
+                    }
                 }
+            }
+        }
+
+        private static void inject(InputManager im, int display, Key k) {
+            long now = SystemClock.uptimeMillis();
+            KeyEvent ev = new KeyEvent(now, now, k.action, k.keycode, 0, k.meta, k.deviceId, k.scanCode, 0,
+                Input.Policy.SOURCE_KEYBOARD);
+            boolean set = InputManager.setDisplayId(ev, display);
+            try {
+                Input.Policy.requireBound(set, displayIdOf(ev), display, "key");
+            } catch (IllegalStateException e) {
+                throw new Unbound();
+            }
+            if (!im.injectInputEvent(ev, InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH)) {
+                throw new IllegalStateException("inject failed");
             }
         }
 

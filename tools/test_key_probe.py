@@ -9,6 +9,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import types
@@ -58,6 +59,22 @@ Display #21 (activities from top to bottom):
 
 RDC = "com.microsoft.rdc.androidx"
 
+# Windows App on display 0 only (not opened through Lantern), Settings on Lantern display 21, and
+# the global lines `dumpsys` prints after the last display section.
+DUMPSYS_RDC_ON_0 = """\
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  * Task{8a1 #88 type=standard A=1010235:com.microsoft.rdc.androidx U=10 visible=true mode=fullscreen}
+    mResumedActivity: ActivityRecord{5aa u10 com.microsoft.rdc.androidx/com.microsoft.a3rdc.ui.activities.HomeActivity t88}
+    * Hist  #0: ActivityRecord{5aa u10 com.microsoft.rdc.androidx/com.microsoft.a3rdc.ui.activities.HomeActivity t88}
+Display #21 (activities from top to bottom):
+  * Task{b02 #90 type=standard A=1000:com.android.settings U=0 visible=true mode=fullscreen}
+    * Hist  #0: ActivityRecord{c11 u0 com.android.settings/.Settings t90}
+
+  ResumedActivity: ActivityRecord{5aa u10 com.microsoft.rdc.androidx/com.microsoft.a3rdc.ui.activities.HomeActivity t88}
+  topDisplayFocusedRootTask=Task{8a1 #88 type=standard A=1010235:com.microsoft.rdc.androidx U=10 visible=true mode=fullscreen}
+"""
+
 
 class Pure(unittest.TestCase):
     def test_rdc_display_finds_the_work_app(self):
@@ -69,6 +86,17 @@ class Pure(unittest.TestCase):
         self.assertIsNone(kp.rdc_display(only0, pkg=RDC))
         # Settings is found on its own display, not on Windows App's.
         self.assertEqual(kp.rdc_display(DUMPSYS, pkg="com.android.settings"), 21)
+
+    def test_rdc_display_ignores_global_lines_after_the_last_display(self):
+        # Windows App only on display 0, Settings on Lantern display 21; the global lines after the
+        # last section name Windows App but belong to no display.
+        self.assertIsNone(kp.rdc_display(DUMPSYS_RDC_ON_0, pkg=RDC))
+        self.assertEqual(kp.rdc_display(DUMPSYS_RDC_ON_0, pkg="com.android.settings"), 21)
+        # Non-task lines inside a Lantern display's section don't count either.
+        other = ("Display #21 (activities from top to bottom):\n"
+                 "  * Task{b02 #90 A=1000:com.android.settings U=0}\n"
+                 "    mLastPausedActivity: ActivityRecord{1 u10 " + RDC + "/.Home t5}\n")
+        self.assertIsNone(kp.rdc_display(other, pkg=RDC))
 
     def test_verdict(self):
         v = kp.verdict("start v0 v3 end")
@@ -96,6 +124,36 @@ class Pure(unittest.TestCase):
         self.assertEqual(kp.verdict("start v0 v2 v3 end"),
                          {"v0": False, "v1": True, "v2": False, "v3": False})
 
+    def test_verdict_marker_with_trailing_junk_is_present(self):
+        # A combo that typed a glyph (or DEL) after the digit leaves its marker standing.
+        self.assertEqual(kp.verdict("start v0\x7f v1 v2 v3 end"), {f"v{k}": False for k in range(4)})
+        self.assertEqual(kp.verdict("start v0\u25a1 v2 v3 end"),
+                         {"v0": False, "v1": True, "v2": False, "v3": False})
+        # A bare `v` followed by a glyph is still a bare `v` (plain Backspace + junk).
+        self.assertEqual(kp.verdict("start v\x7f v1 v2 v3 end"), {f"v{k}": False for k in range(4)})
+
+    def test_verdict_detail_marks_ambiguous_gaps(self):
+        d = kp.verdict_detail("start v0 v v3 end")
+        self.assertEqual(d, {"v0": "fails", "v1": "ambiguous", "v2": "ambiguous", "v3": "fails"})
+        # As many bare `v`s as absent variants: every one of them failed for sure.
+        self.assertEqual(kp.verdict_detail("start v v1 v2 v3 end")["v0"], "fails")
+        self.assertEqual(kp.verdict_detail("start v0 v v v3 end"),
+                         {"v0": "fails", "v1": "fails", "v2": "fails", "v3": "fails"})
+        self.assertEqual(kp.verdict_detail("start v0 v2 v3 end")["v1"], "works")
+
+    def test_verdict_over_a_subset_of_variants(self):
+        # Only the listed variants were typed (or judged); any other marker is ignored.
+        self.assertEqual(kp.verdict("start end", variants=[1]), {"v1": True})
+        self.assertEqual(kp.verdict("start v1 end", variants=[1]), {"v1": False})
+        self.assertEqual(kp.verdict("start v0 v3 end", variants=[0, 1, 2]),
+                         {"v0": False, "v1": True, "v2": True})
+        self.assertEqual(kp.verdict_detail("start v end", variants=[2]), {"v2": "fails"})
+        self.assertEqual(kp.parse_variants("0,1,2"), [0, 1, 2])
+        self.assertEqual(kp.parse_variants("3,1"), [1, 3])
+        for bad in ("", "4", "1,1", "a", "0,,1"):
+            with self.assertRaises(ValueError):
+                kp.parse_variants(bad)
+
     def test_no_stdin_reads(self):
         src = (HERE / "key_probe.py").read_text()
         self.assertNotIn("input(", src)
@@ -122,8 +180,9 @@ class Pure(unittest.TestCase):
 class FakeRunner:
     """Records every command; answers adb shell dumpsys, ls and lantern status."""
 
-    def __init__(self, status=None, probe_rc=0, ls_rc=0):
+    def __init__(self, status=None, probe_rc=0, ls_rc=0, combo_rc=0):
         self.calls = []
+        self.combo_rc = combo_rc
         self.status = status if status is not None else {"state": "ready", "helper": "ab12"}
         self.probe_rc = probe_rc
         self.ls_rc = ls_rc
@@ -143,6 +202,8 @@ class FakeRunner:
             if self.probe_rc:
                 return self.probe_rc, "probe: not bound to display 19\n", ""
             return 0, "probe: done\n", ""
+        if "keycombination" in cmd and self.combo_rc:
+            return self.combo_rc, "", "Error: Unknown command: keycombination"
         return 0, "", ""
 
 
@@ -225,6 +286,55 @@ class Driver(unittest.TestCase):
             "v2 scan-dev0: works",
             "v3 input-cmd: fails",
         ])
+
+    def test_missing_keycombination_still_types_end(self):
+        r = FakeRunner(combo_rc=1)
+        rc, out = self._main(["--serial", "S1", "--display", "19", "--jar", "/data/local/tmp/x.jar"], r)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(r.calls[-1][0][-1], kp.probe_command("/data/local/tmp/x.jar", 19, "end"))
+        self.assertIn("variant 3 input-cmd not run", out)
+        self.assertIn("--variants 0,1,2", out)
+
+    def test_serial_is_required(self):
+        r = FakeRunner()
+        old = os.environ.get("LANTERN_SERIAL")
+        os.environ["LANTERN_SERIAL"] = "S1"
+        try:
+            rc, out = self._main(["--display", "19", "--jar", "/data/local/tmp/x.jar"], r)
+        finally:
+            if old is None:
+                del os.environ["LANTERN_SERIAL"]
+            else:
+                os.environ["LANTERN_SERIAL"] = old
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--serial", out)
+        self.assertEqual(r.calls, [])
+
+    def test_variants_subset(self):
+        r = FakeRunner()
+        rc, out = self._main(["--serial", "S1", "--display", "19", "--jar", "/data/local/tmp/x.jar",
+                              "--variants", "1"], r)
+        self.assertEqual(rc, 0, out)
+        shells = [c[-1] for c, _ in r.calls]
+        self.assertEqual(shells, [kp.probe_command("/data/local/tmp/x.jar", 19, "variants=1"),
+                                  kp.probe_command("/data/local/tmp/x.jar", 19, "end")])
+        self.assertIn("--variants 1", out)
+        r = FakeRunner()
+        rc, out = self._main(["--serial", "S1", "--display", "19", "--jar", "/data/local/tmp/x.jar",
+                              "--variants", "3"], r)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse([c for c, _ in r.calls if "variants=" in c[-1]], "KeyProbe variants ran")
+        self.assertEqual(sum("input -d 19" in c[-1] for c, _ in r.calls), 2)
+
+    def test_readout_ambiguous_and_not_run(self):
+        rc, out = self._main(["--readout", "start v0 v v3 end"], FakeRunner())
+        self.assertEqual(rc, 0)
+        self.assertIn("v1 scan: ambiguous, re-run with variants=1", out)
+        self.assertIn("v2 scan-dev0: ambiguous, re-run with variants=2", out)
+        rc, out = self._main(["--readout", "start v0 v3 end", "--variants", "0,1,2"], FakeRunner())
+        self.assertEqual(rc, 0)
+        self.assertIn("v3 input-cmd: not run", out)
+        self.assertIn("v1 scan: works", out)
 
     def test_readout_without_end_fails(self):
         rc, out = self._main(["--readout", "start v0"], FakeRunner())
