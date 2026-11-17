@@ -488,6 +488,65 @@ async fn track_devices_reresolves_after_a_failed_spawn() {
     assert!(asked.load(Ordering::SeqCst) >= 2);
 }
 
+/// Log capture for this test binary: one global subscriber, installed once, whose writer appends
+/// to the calling thread's capture buffer (output on other threads is dropped). A scoped
+/// `set_default` subscriber flaked: a callsite first hit on another test thread with no
+/// subscriber caches `Interest::never`. With a global default every callsite stays enabled.
+mod log_capture {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex, Once};
+
+    thread_local! {
+        static BUF: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
+    }
+
+    struct Writer;
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            BUF.with(|b| {
+                if let Some(buf) = &*b.borrow() {
+                    buf.lock().unwrap().extend_from_slice(bytes);
+                }
+            });
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Captures this thread's log output until the returned guard drops.
+    pub fn start() -> Capture {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| Writer)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in this test binary");
+        });
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        BUF.with(|b| *b.borrow_mut() = Some(buf.clone()));
+        Capture(buf)
+    }
+
+    pub struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Capture {
+        pub fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            BUF.with(|b| *b.borrow_mut() = None);
+        }
+    }
+}
+
 /// adb missing for a while: `failed to start adb track-devices` is logged once per missing
 /// stretch (not on every ~5 s retry), and again after a successful spawn when adb goes missing
 /// once more. Device item 35 looks for that line, so a stretch must still log it once.
@@ -496,32 +555,9 @@ async fn track_devices_spawn_error_logged_once_per_missing_stretch() {
     use futures_util::StreamExt;
     use lantern::adb::{track_devices_from, DeviceEvent};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    #[derive(Clone, Default)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
-        type Writer = Buf;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-    let buf = Buf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let log = log_capture::start();
 
     let fake = FakeAdb::with_script("stretch", "adb-flap", "0");
     let missing = fake.dir.join("no-adb");
@@ -542,7 +578,7 @@ async fn track_devices_spawn_error_logged_once_per_missing_stretch() {
         }
     }
     assert!(asked.load(Ordering::SeqCst) >= 5);
-    let text = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+    let text = log.text();
     let errors = text
         .lines()
         .filter(|l| l.contains("ERROR") && l.contains("failed to start adb track-devices"))

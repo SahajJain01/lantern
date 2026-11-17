@@ -1018,8 +1018,9 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
     bound UP sends a stray UP); ordinary input checks `setDisplayId`'s result but doesn't read
     the display id back as the PIN path does.
   - Tests: `fake_adb::concurrent_starts_use_distinct_host_jar_paths` flaked in 1 of 3 loaded runs;
-    the tracing-capture tests in `adb_locate_tests.rs` could see a callsite cached as disabled by
-    another thread (1 in 20 runs; hardened with `rebuild_interest_cache()`).
+    the tracing-capture tests (`adb_locate_tests.rs`, `fake_adb.rs`) flaked when another test
+    thread cached a callsite as disabled with no subscriber (~7% of runs); fixed with one global
+    test subscriber that writes to a thread-local capture buffer (0/200 and 0/50 runs).
 - **Tests**
   - Several tests rely on fixed sleeps or timing windows (fake_adb, fake_helper, ipc, the catalogue
     debounce, CompanionLink); some assert little (`setExtrasAcceptsHandler`, the ipc mismatch step,
