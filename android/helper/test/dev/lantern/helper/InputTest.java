@@ -78,6 +78,64 @@ public final class InputTest {
         expectUnbound(() -> Input.Policy.requireBound(true, null, 0, "swipe"), "read back failed");
     }
 
+    /** Android keycodes to Linux evdev codes ({@code KEY_*} in linux/input-event-codes.h). */
+    static void scanCodesMatchLinux() {
+        int[][] pairs = {
+            {29, 30}, // A
+            {31, 46}, // C
+            {50, 47}, // V
+            {54, 44}, // Z
+            {67, 14}, // DEL -> KEY_BACKSPACE
+            {66, 28}, // ENTER
+            {61, 15}, // TAB
+            {62, 57}, // SPACE
+            {111, 1}, // ESCAPE
+            {112, 111}, // FORWARD_DEL -> KEY_DELETE
+            {113, 29}, // CTRL_LEFT -> KEY_LEFTCTRL
+            {114, 97}, // CTRL_RIGHT -> KEY_RIGHTCTRL
+            {59, 42}, // SHIFT_LEFT
+            {57, 56}, // ALT_LEFT
+            {117, 125}, // META_LEFT -> KEY_LEFTMETA
+            {19, 103}, // DPAD_UP -> KEY_UP
+            {7, 11}, // 0
+            {8, 2}, // 1
+            {131, 59}, // F1
+            {4, 158}, // BACK
+        };
+        for (int[] p : pairs) {
+            eq(p[1], Input.Policy.scanCode(p[0]), "scanCode(" + p[0] + ")");
+        }
+        eq(0, Input.Policy.scanCode(999), "unknown keycode");
+    }
+
+    /**
+     * Every Android keycode the window sends, copied from host/lantern/src/window/keymap.rs
+     * ({@code android_keycode} plus {@code KEYCODE_BACK}/{@code KEYCODE_ESCAPE}); keep in sync.
+     */
+    static final int[] WINDOW_KEYCODES = {
+        29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+        53, 54, // A..Z
+        7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // 0..9
+        131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, // F1..F12
+        19, 20, 21, 22, // arrows
+        66, 111, 67, 61, 62, 112, 124, 122, 123, 92, 93, // Enter Escape Backspace Tab Space Delete Insert Home End PgUp PgDn
+        59, 60, 113, 114, 57, 58, 117, 118, // Shift Ctrl Alt Super, left/right
+        115, 143, 116, 120, 121, 82, // CapsLock NumLock ScrollLock PrintScreen Pause ContextMenu
+        69, 70, 71, 72, 73, 74, 75, 76, 55, 56, 68, // punctuation
+        144, 145, 146, 147, 148, 149, 150, 151, 152, 153, // Numpad0..9
+        154, 155, 156, 157, 158, 159, 160, 161, // Numpad / * - + . , Enter =
+        24, 25, 164, 85, 86, 87, 88, // volume and media
+        4, // KEYCODE_BACK
+    };
+
+    static void everyWindowKeycodeHasAScanCode() {
+        for (int k : WINDOW_KEYCODES) {
+            if (Input.Policy.scanCode(k) == 0) {
+                throw new AssertionError("no scan code for window keycode " + k);
+            }
+        }
+    }
+
     private static void expectUnbound(Runnable r, String what) {
         try {
             r.run();
@@ -109,6 +167,8 @@ public final class InputTest {
             {"keyActionMapping", (Case) InputTest::keyActionMapping},
             {"swipeUpGeometry", (Case) InputTest::swipeUpGeometry},
             {"unlockEventMustBeBound", (Case) InputTest::unlockEventMustBeBound},
+            {"scanCodesMatchLinux", (Case) InputTest::scanCodesMatchLinux},
+            {"everyWindowKeycodeHasAScanCode", (Case) InputTest::everyWindowKeycodeHasAScanCode},
         };
         int failed = 0;
         for (Object[] c : cases) {
