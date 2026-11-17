@@ -655,6 +655,54 @@ class KeyboardItemsTests(unittest.TestCase):
         self.assertIsNone(dt.journal_entry(text, "secure", "default_input_method")["orig"])
         self.assertIsNone(dt.journal_entry(text, "secure", "missing"))
 
+    def _reselect(self, states):
+        """Runs `reselect_lantern_ime("g/.G")` with phone_state returning `states` in turn; the
+        adb calls it made, and the Fail it raised (or None)."""
+        calls = []
+        seq = iter(states)
+
+        def fake_adb(*args, **kw):
+            calls.append(args)
+            return ""
+        err = None
+        with mock.patch.object(dt, "phone_state", lambda serial=None: next(seq)), \
+                mock.patch.object(dt, "adb", fake_adb):
+            try:
+                dt.reselect_lantern_ime("g/.G")
+            except dt.Fail as e:
+                err = e
+        return calls, err
+
+    @staticmethod
+    def _st(journal, pids, ime="g/.G"):
+        return {"journal": journal, "helper_pids": pids, "ime": ime, "imes": "g/.G"}
+
+    def test_item_37_reselects_the_lantern_keyboard_only_in_a_session(self):
+        calls, err = self._reselect([self._st(True, ["42"]), self._st(True, ["42"], self.ID)])
+        self.assertEqual(calls, [("shell", "ime", "set", self.ID)])
+        self.assertIsNone(err)
+
+    def test_item_37_never_selects_the_lantern_keyboard_without_a_session(self):
+        calls, err = self._reselect([self._st(False, [])])
+        self.assertEqual(calls, [])
+        self.assertIsNone(err)
+
+    def test_item_37_heals_a_lantern_keyboard_left_without_a_session(self):
+        calls, err = self._reselect([self._st(False, [], self.ID)])
+        self.assertEqual(calls, [("shell", "ime", "set", "g/.G")])
+        self.assertIsNotNone(err)
+
+    def test_item_37_undoes_its_pick_when_the_session_ended_meanwhile(self):
+        calls, err = self._reselect([self._st(False, ["42"]), self._st(False, [], self.ID)])
+        self.assertEqual(calls, [("shell", "ime", "set", self.ID), ("shell", "ime", "set", "g/.G")])
+        self.assertIsNotNone(err)
+
+    def test_item_37_cleanup_uses_the_guard(self):
+        import inspect
+        src = inspect.getsource(dt.Suite.keyboard_change_is_logged)
+        self.assertIn("reselect_lantern_ime(", src)
+        self.assertNotIn('"ime", "set", LANTERN_IME', src)
+
     def test_lantern_first_is_the_session_list_reordered(self):
         self.assertEqual(dt.lantern_first("l/.L;1:g/.G"), self.ID + ":l/.L;1:g/.G")
         self.assertEqual(dt.lantern_first("null"), self.ID)

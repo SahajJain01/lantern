@@ -1074,6 +1074,23 @@ def klipper(*args):
     return r.stdout
 
 
+def reselect_lantern_ime(base_ime):
+    """Item 37's cleanup: select the Lantern keyboard again so the session's own restore applies,
+    but only while a session owns the keyboard (its journal or helpers are on the phone). With no
+    session there is no restore left to undo it, so it is never selected; a Lantern keyboard
+    found selected then (or after the session ended meanwhile) is replaced by `base_ime` and
+    reported."""
+    st = phone_state()
+    if st["journal"] or st["helper_pids"]:
+        adb("shell", "ime", "set", LANTERN_IME)
+        st = phone_state()
+        if st["journal"] or st["helper_pids"]:
+            return
+    if st["ime"] == LANTERN_IME:
+        adb("shell", "ime", "set", base_ime)
+        raise Fail(f"the Lantern keyboard was selected with no session; selected {base_ime}")
+
+
 def cleanup(ok, *steps):
     """Runs every (what, fn) cleanup step even if an earlier one fails. If the item itself
     failed (`ok` false) the step errors are only noted, so they never mask its real failure;
@@ -3451,10 +3468,10 @@ class Suite:
             note(f"helper: {want!r} within {secs:.1f} s")
             ok = True
         finally:
-            # 5. The Lantern keyboard first (so the end-of-session restore applies), then the
-            #    window, the test screen and lanternd ready.
+            # 5. The Lantern keyboard first, only while a session owns it (so the end-of-session
+            #    restore applies), then the window, the test screen and lanternd ready.
             cleanup(ok, ("select the Lantern keyboard",
-                         lambda: adb("shell", "ime", "set", LANTERN_IME)),
+                         lambda: reselect_lantern_ime(base["ime"])),
                     ("close the window", lambda: w and w.kill()),
                     ("disable the test screen", lambda: test_activity(False)),
                     ("lanternd ready", lambda: wait_ready(15)))
