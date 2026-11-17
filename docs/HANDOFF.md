@@ -114,8 +114,8 @@ settings to scratch, record `systemctl --user is-enabled lanternd`, and record b
 1. **Install:** `python3 tools/build.py install` (lanternd restarts and starts a session).
 2. **Motorola leftover heal evidence** (before Pass A/B): if
    `adb -s ZD222LMDFV shell settings get secure enabled_input_methods` lists
-   `dev.lantern.companion/.LanternIme`, run `lantern connect ZD222LMDFV`, wait until `lantern
-   status` shows it ready, and record `adb -s ZD222LMDFV shell cat
+   `dev.lantern.companion/.LanternIme`, run `lantern connect ZD222LMDFV` (the Motorola has a PIN:
+   Sahaj enters it in the unlock prompt), wait until `lantern status` shows it ready, and record `adb -s ZD222LMDFV shell cat
    /data/local/tmp/lantern-session.json`. Expect the `secure/enabled_input_methods` entry's
    `orig` without `LanternIme` and the `secure/default_input_method` entry's `orig` = his own
    keyboard (Gboard), never `LanternIme`. Then `lantern disconnect ZD222LMDFV`, and check that
@@ -127,8 +127,9 @@ settings to scratch, record `systemctl --user is-enabled lanternd`, and record b
    cleaned journal over a pre-enabled Lantern keyboard, 37 the `keyboard: …` log lines.
 4. **undo-setup's bounded `adb devices` against a killed adb server, once** (Task 2 concern,
    R5). Keep lanternd **running**: it is the guard. With both phones plugged in and
-   `LANTERN_SERIAL` unset in the shell, run `adb kill-server && lantern undo-setup` (no
-   `--serial`). In `main.rs` the serial is resolved first, with the bounded (10 s) `adb devices`,
+   `LANTERN_SERIAL` unset, in a reset shell (real `XDG_RUNTIME_DIR`, no scratch env left over),
+   run `lantern status >/dev/null && adb kill-server && lantern undo-setup` (no `--serial`): the
+   `lantern status` guard proves this shell reaches lanternd's socket, so `check_daemon` will too. In `main.rs` the serial is resolved first, with the bounded (10 s) `adb devices`,
    and only then does `undo::run` call `check_daemon`, which refuses while lanternd answers on its
    socket, before any phone step. Expected: exit 1 within a few seconds, possibly after an INFO
    `adb found …` line, with `several phones connected (…); pass --serial <serial>` (with one phone
@@ -164,7 +165,9 @@ settings to scratch, record `systemctl --user is-enabled lanternd`, and record b
    Read `Connect clicked … open=` in the journal before calling a result a Lantern bug.
 8. **Items 35–37** are part of Pass A; re-run any that fails alone with `--only`.
 9. **Restore:** Start at login as recorded, `LANTERN_SERIAL` unset, both phones' stay-awake,
-   keyboard and enabled list back to their originals; say which phone is connected.
+   keyboard and enabled list back to their originals, and each phone's switched-on/off record as
+   recorded before step 1 (step 2's `disconnect` saves the Motorola as off); say which phone is
+   connected.
 
 ### Plan 4c device acceptance (2026-11-16/18, desktop unlocked) — 33/34
 
