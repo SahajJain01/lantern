@@ -114,6 +114,51 @@ public final class JournalTest {
         eq("3", s.get("global", "c"), "c restored");
     }
 
+    static final String ID = "dev.lantern.companion/.LanternIme";
+
+    /** A journal written by an older helper with Lantern's IME as the original is cleaned at restore. */
+    static void restoreCleansAnOldPoisonedJournal() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", "l/.L:" + ID);
+        s.values.put("secure/default_input_method", ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", "l/.L:" + ID, "l/.L:" + ID),
+            e("secure", "default_input_method", ID, ID))).restore(s, log::add);
+        eq("l/.L", s.get("secure", "enabled_input_methods"), "enabled without Lantern");
+        check(s.writes.contains("selectIme l/.L"), "selectIme the first other keyboard: " + s.writes);
+        eq("l/.L", s.get("secure", "default_input_method"), "ime");
+        check(!s.writes.contains("selectIme " + ID), "never selects Lantern's own: " + s.writes);
+    }
+
+    static void restoreStripsOnlyLanternFromAChangedList() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", "l/.L:g/.G:" + ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", "l/.L", "l/.L:" + ID))).restore(s, log::add);
+        eq("l/.L:g/.G", s.get("secure", "enabled_input_methods"), "the user's addition kept, Lantern removed");
+        eq("[journal: removed the Lantern keyboard from secure/enabled_input_methods (changed since the session"
+            + " started)]", log.toString(), "log");
+    }
+
+    static void restoreLeavesAChangedListWithoutLanternAlone() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", "l/.L:g/.G");
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", "l/.L", "l/.L:" + ID))).restore(s, log::add);
+        eq("l/.L:g/.G", s.get("secure", "enabled_input_methods"), "unchanged");
+        eq(0, s.writes.size(), "no writes: " + s.writes);
+        eq("[journal: secure/enabled_input_methods changed since the session started (now l/.L:g/.G); left as is]",
+            log.toString(), "log");
+    }
+
+    static void restoreDeletesWhenOnlyLanternWasEnabled() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", ID);
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", ID, ID))).restore(s, msg -> { });
+        check(!s.values.containsKey("secure/enabled_input_methods"), "deleted: " + s.values);
+        eq(Arrays.asList("delete secure/enabled_input_methods"), s.writes, "delete, never put");
+    }
+
     private static void check(boolean ok, String what) {
         if (!ok) {
             throw new AssertionError(what);
@@ -140,6 +185,10 @@ public final class JournalTest {
             {"deletesAbsentOriginal", (Case) JournalTest::deletesAbsentOriginal},
             {"restoresImeWithSelectIme", (Case) JournalTest::restoresImeWithSelectIme},
             {"restoreAttemptsEveryEntryWhenOneThrows", (Case) JournalTest::restoreAttemptsEveryEntryWhenOneThrows},
+            {"restoreCleansAnOldPoisonedJournal", (Case) JournalTest::restoreCleansAnOldPoisonedJournal},
+            {"restoreStripsOnlyLanternFromAChangedList", (Case) JournalTest::restoreStripsOnlyLanternFromAChangedList},
+            {"restoreLeavesAChangedListWithoutLanternAlone", (Case) JournalTest::restoreLeavesAChangedListWithoutLanternAlone},
+            {"restoreDeletesWhenOnlyLanternWasEnabled", (Case) JournalTest::restoreDeletesWhenOnlyLanternWasEnabled},
         };
         int failed = 0;
         for (Object[] c : cases) {

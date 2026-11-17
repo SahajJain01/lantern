@@ -628,5 +628,42 @@ class AdbWithoutPathTests(unittest.TestCase):
             "INFO lantern::adb_locate: adb found path=/home/a/.local/bin/adb source=Fallback\n"))
 
 
+
+class KeyboardItemsTests(unittest.TestCase):
+    """Items 36 and 37's pure helpers (no adb)."""
+
+    ID = "dev.lantern.companion/.LanternIme"
+
+    def test_items_36_and_37_are_last_and_automatic(self):
+        self.assertEqual(dt.ITEMS[35:], ["poisoned_ime_original_heals", "keyboard_change_is_logged"])
+        for name in dt.ITEMS[35:]:
+            self.assertNotIn(name, dt.MANUAL)
+            self.assertNotIn(name, dt.PAIR)
+            self.assertTrue(callable(getattr(dt.Suite, name, None)), name)
+
+    def test_enabled_components(self):
+        self.assertEqual(dt.enabled_components("a/.A;1;2:" + self.ID + ":b/.B"), ["a/.A", self.ID, "b/.B"])
+        self.assertEqual(dt.enabled_components("null"), [])
+        self.assertEqual(dt.enabled_components(None), [])
+        self.assertNotIn(self.ID, dt.enabled_components("a/.A:" + self.ID + "Fake"))
+
+    def test_journal_entry(self):
+        text = json.dumps({"v": 2, "entries": [
+            {"ns": "global", "key": "stay_on_while_plugged_in", "orig": "0", "set": "7"},
+            {"ns": "secure", "key": "enabled_input_methods", "orig": "l/.L", "set": "l/.L:" + self.ID},
+            {"ns": "secure", "key": "default_input_method", "orig": None, "set": self.ID}]})
+        self.assertEqual(dt.journal_entry(text, "secure", "enabled_input_methods")["orig"], "l/.L")
+        self.assertIsNone(dt.journal_entry(text, "secure", "default_input_method")["orig"])
+        self.assertIsNone(dt.journal_entry(text, "secure", "missing"))
+
+    def test_lantern_first_is_the_session_list_reordered(self):
+        self.assertEqual(dt.lantern_first("l/.L;1:g/.G"), self.ID + ":l/.L;1:g/.G")
+        self.assertEqual(dt.lantern_first("null"), self.ID)
+        base = "l/.L;1:g/.G"
+        session = base + ":" + self.ID
+        self.assertNotEqual(dt.lantern_first(base), session)
+        self.assertEqual(sorted(dt.lantern_first(base).split(":")), sorted(session.split(":")))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -190,10 +190,15 @@ public final class Main {
                 Droid::log);
             routerRef[0] = router;
             java.util.concurrent.ExecutorService imeSender = ImeSetup.Relay.executor(ImeSetup.RELAY_QUEUE);
+            // Logs (never the text) when another keyboard was selected mid-session (field finding 2).
+            java.util.concurrent.ExecutorService kbdCheckExec = KeyboardCheck.executor();
+            KeyboardCheck keyboardCheck = new KeyboardCheck(
+                () -> new ShellSettings().get(Journal.IME_NS, Journal.IME_KEY),
+                () -> System.nanoTime() / 1_000_000, Droid::log, kbdCheckExec);
             ImeSetup.Relay ime = new ImeSetup.Relay(m -> {
                 CompanionLink l = companionRef[0];
                 return l != null && l.send(m);
-            }, lanternIme::get, Droid::log, imeSender);
+            }, lanternIme::get, keyboardCheck::onIme, Droid::log, imeSender);
             // Clipboard sync (Task 9): phone copies go to lanternd as clip{text} on stream 0, the
             // PC's clip{text} lands on the phone, each without echoing the other's text back.
             PhoneClipboard phoneClip = new PhoneClipboard(Droid::log);
@@ -297,6 +302,7 @@ public final class Main {
             } finally {
                 lockWatch.close();
                 imeSender.shutdownNow();
+                kbdCheckExec.shutdownNow();
                 phoneClip.close();
             }
         } catch (java.io.IOException e) {

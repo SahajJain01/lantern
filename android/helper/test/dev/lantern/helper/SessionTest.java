@@ -434,6 +434,67 @@ public final class SessionTest {
         eq("3", s.get(NS, KEY), "user's value kept");
     }
 
+    static final String ID = "dev.lantern.companion/.LanternIme";
+    static final String ENABLED = "secure/enabled_input_methods";
+    static final String DEFAULT_IME = "secure/default_input_method";
+
+    /**
+     * A phone left with the Lantern keyboard enabled and selected (an unrestored older session):
+     * neither becomes the journaled original, so close never puts it back.
+     */
+    static void poisonedOriginalsAreCleanedWhenJournaled() throws Exception {
+        FakeSettings s = new FakeSettings();
+        s.values.put(ENABLED, "l/.Latin:" + ID);
+        s.values.put(DEFAULT_IME, ID);
+        Session session = Session.start(s, new FakePower(), NO_GUARD_T, JournalStore.none(), ImeSetup.changes());
+        Journal j = session.journal();
+        eq(new Journal.Entry("secure", "enabled_input_methods", "l/.Latin", "l/.Latin:" + ID),
+            j.find("secure", "enabled_input_methods"), "enabled entry");
+        eq(new Journal.Entry("secure", "default_input_method", "l/.Latin", ID),
+            j.find("secure", "default_input_method"), "IME entry");
+        session.close();
+        eq("l/.Latin", s.get("secure", "enabled_input_methods"), "enabled list without Lantern");
+        eq("l/.Latin", s.get("secure", "default_input_method"), "a real keyboard selected");
+        check(s.writes.contains("selectIme l/.Latin"), "selected via selectIme: " + s.writes);
+    }
+
+    /** A persisted journal from an older helper, holding Lantern's IME as orig, is cleaned on recovery. */
+    static void recoveredPoisonedJournalIsCleaned() throws Exception {
+        java.io.File dir = JournalStoreTest.tempDir();
+        JournalStore st = JournalStoreTest.store(dir, new ArrayList<>());
+        st.save(new Journal(java.util.Arrays.asList(
+            new Journal.Entry(NS, KEY, "15", "7"),
+            new Journal.Entry("secure", "enabled_input_methods", "l/.L:" + ID, "l/.L:" + ID),
+            new Journal.Entry("secure", "default_input_method", ID, ID))));
+        FakeSettings s = new FakeSettings();
+        s.values.put(NS + "/" + KEY, "7");
+        s.values.put(ENABLED, "l/.L:" + ID);
+        s.values.put(DEFAULT_IME, ID);
+        List<Change> changes = new ArrayList<>();
+        changes.add(Session.STAY_ON);
+        changes.addAll(ImeSetup.changes());
+        Session session = Session.start(s, new FakePower(), NO_GUARD_T, st, changes);
+        Journal j = session.journal();
+        eq("15", j.find(NS, KEY).orig, "stay-awake original carried over");
+        eq("l/.L", j.find("secure", "enabled_input_methods").orig, "enabled original cleaned");
+        eq("l/.L", j.find("secure", "default_input_method").orig, "IME original cleaned");
+        eq(j.entries(), st.load().entries(), "the persisted journal is the cleaned one");
+        session.close();
+        eq("l/.L", s.get("secure", "enabled_input_methods"), "enabled restored without Lantern");
+        eq("l/.L", s.get("secure", "default_input_method"), "keyboard restored");
+        eq("15", s.get(NS, KEY), "stay-awake restored");
+    }
+
+    static final Session.Guard NO_GUARD_T = new Session.Guard() {
+        @Override
+        public void arm(String journalJson) {
+        }
+
+        @Override
+        public void disarm() {
+        }
+    };
+
     private static void check(boolean ok, String what) {
         if (!ok) {
             throw new AssertionError(what);
@@ -468,6 +529,8 @@ public final class SessionTest {
             {"cleanupRestoresPanelTheSessionTurnedOff", (Case) SessionTest::cleanupRestoresPanelTheSessionTurnedOff},
             {"changesAppliedInOrderAfterArm", (Case) SessionTest::changesAppliedInOrderAfterArm},
             {"closeLeavesValueChangedDuringSession", (Case) SessionTest::closeLeavesValueChangedDuringSession},
+            {"poisonedOriginalsAreCleanedWhenJournaled", (Case) SessionTest::poisonedOriginalsAreCleanedWhenJournaled},
+            {"recoveredPoisonedJournalIsCleaned", (Case) SessionTest::recoveredPoisonedJournalIsCleaned},
         };
         int failed = 0;
         for (Object[] c : cases) {

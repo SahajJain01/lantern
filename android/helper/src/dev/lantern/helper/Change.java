@@ -11,22 +11,42 @@ public final class Change {
     public final String key;
     private final UnaryOperator<String> next;
     private final boolean ime;
+    private final OrigRule origRule;
 
-    private Change(String ns, String key, UnaryOperator<String> next, boolean ime) {
+    /**
+     * Cleans the original a {@link Session} journals for this change (e.g. strips Lantern's own
+     * values that an unrestored older session left behind). {@code s} reads pre-session values.
+     */
+    public interface OrigRule {
+        String clean(String orig, SettingsBackend s);
+    }
+
+    private Change(String ns, String key, UnaryOperator<String> next, boolean ime, OrigRule origRule) {
         this.ns = ns;
         this.key = key;
         this.next = next;
         this.ime = ime;
+        this.origRule = origRule;
     }
 
     /** A plain setting; {@code next} gets the current value, which may be null. */
     public static Change setting(String ns, String key, UnaryOperator<String> next) {
-        return new Change(ns, key, next, false);
+        return new Change(ns, key, next, false, null);
     }
 
     /** Selects input method {@code id} ({@code secure/default_input_method}) via {@code selectIme}. */
     public static Change ime(String id) {
-        return new Change(Journal.IME_NS, Journal.IME_KEY, current -> id, true);
+        return new Change(Journal.IME_NS, Journal.IME_KEY, current -> id, true, null);
+    }
+
+    /** A copy of this change whose journaled original passes through {@code rule}. */
+    public Change withOrig(OrigRule rule) {
+        return new Change(ns, key, next, ime, rule);
+    }
+
+    /** {@code orig} as the journal records it: through the {@link OrigRule}, else unchanged. */
+    public String cleanOrig(String orig, SettingsBackend s) {
+        return origRule == null ? orig : origRule.clean(orig, s);
     }
 
     public String next(String current) {

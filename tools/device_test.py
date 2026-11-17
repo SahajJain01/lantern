@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-35
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-37
     python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
@@ -10,7 +10,7 @@
     python3 tools/device_test.py --pair                              # Plan 4c: two phones (28-30)
     python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
 
-Items (35; 22 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only with --pair,
+Items (37; 24 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only with --pair,
 31 and 32 also with --manual):
      1 session_starts_on_plug              11 title_is_label
      2 open_settings_creates_one_display   12 ime_unicode_text
@@ -37,7 +37,9 @@ Items (35; 22 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only 
                                            33 replug_keeps_requested_app (manual, replug, Sahaj clicks)
                                            34 notices_close_on_quit (restarts lanternd, real session bus)
                                            35 adb_found_without_path (restarts lanternd, PATH=/usr/bin:/bin)
-A full automatic run prints `22/22 PASS` when everything passes.
+                                           36 poisoned_ime_original_heals (Lantern keyboard pre-enabled)
+                                           37 keyboard_change_is_logged (another keyboard mid-session)
+A full automatic run prints `24/24 PASS` when everything passes.
 
 Manual items never read stdin. Before any item runs, the suite prints every selected manual
 item's steps for Sahaj (he answers through chat, often minutes later, so he gets the whole
@@ -918,6 +920,28 @@ def logcat_since(since, tags, serial=None):
         if m and float(m.group(1)) >= since:
             out.append((float(m.group(1)), m.group(3)))
     return out
+
+
+def enabled_components(imes):
+    """The components (before any `;subtype`) of an `enabled_input_methods` value, in order;
+    `settings get` prints `null` for an absent key."""
+    if not imes or imes == "null":
+        return []
+    return [e.split(";", 1)[0] for e in imes.split(":") if e]
+
+
+def journal_entry(journal_json, ns, key):
+    """The `{ns, key, orig, set}` entry of a v2 session journal's text, or None."""
+    for e in json.loads(journal_json).get("entries", []):
+        if e.get("ns") == ns and e.get("key") == key:
+            return e
+    return None
+
+
+def lantern_first(imes):
+    """`imes` (the phone's own enabled list) with the Lantern keyboard put first: the same
+    entries as the session's value, in another order, so the restore sees a changed list."""
+    return LANTERN_IME if not enabled_components(imes) else f"{LANTERN_IME}:{imes}"
 
 
 def test_activity(on, serial=None):
@@ -3349,6 +3373,92 @@ class Suite:
                   "journal since the restart has 'failed to start adb track-devices'")
         wait_ready(30)
 
+    def poisoned_ime_original_heals(self):
+        """Item 36 (automatic, SERIAL): a phone left with the Lantern keyboard enabled (an older
+        session that died unrestored, field finding 2) never gets it back as a restore target.
+        The session's journal holds originals without it, and a list changed mid-session that
+        still holds it loses only that entry at the restore. Any leftover is disabled in
+        cleanup (and reported)."""
+        base = baseline()  # 1. the originals, read with lanternd stopped
+        note(f"originals: stay_on={base['stay_on']} ime={base['ime']} imes={base['imes']}")
+        ok = False
+        try:
+            note(f"lantern disconnect {SERIAL}: {lantern_cmd('disconnect', SERIAL)}")
+            wait_until("phone restored", 20, lambda: restored(phone_state()), interval=0.5)
+            # 2. Poison: the Lantern keyboard enabled with no session.
+            note(f"ime enable: {adb('shell', 'ime', 'enable', LANTERN_IME).strip()}")
+            imes = phone_state()["imes"]
+            check(LANTERN_IME in enabled_components(imes),
+                  f"the Lantern keyboard is not enabled after `ime enable`: {imes}")
+            # 3. A session starts over the poisoned list.
+            note(f"lantern connect {SERIAL}: {lantern_cmd('connect', SERIAL)}")
+            wait_ready(20)
+            # 4. Its journal's originals are clean.
+            text = adb("shell", f"cat {JOURNAL}")
+            enabled = journal_entry(text, "secure", "enabled_input_methods")
+            ime = journal_entry(text, "secure", "default_input_method")
+            note(f"journal: enabled={enabled} ime={ime}")
+            check(enabled is not None and ime is not None, f"journal lacks a keyboard entry: {text}")
+            check(LANTERN_IME not in enabled_components(enabled["orig"]),
+                  f"journaled enabled_input_methods original holds the Lantern keyboard: {enabled}")
+            check(ime["orig"] == base["ime"],
+                  f"journaled default_input_method original {ime['orig']}, want {base['ime']}")
+            # 5. Mid-session: the same entries in another order (a changed list).
+            changed = lantern_first(base["imes"])
+            adb("shell", f"settings put secure enabled_input_methods {shlex.quote(changed)}")
+            note(f"enabled_input_methods set to {changed}")
+            # 6. The restore strips the Lantern keyboard from the changed list.
+            note(f"lantern disconnect {SERIAL}: {lantern_cmd('disconnect', SERIAL)}")
+            st, secs = wait_until("phone restored", 20,
+                                  lambda: restored(s := phone_state()) and s, interval=0.5)
+            note(f"restored {secs:.1f} s after disconnect: imes={st['imes']} ime={st['ime']}")
+            ok = True
+        finally:
+            def heal():
+                st = phone_state()
+                if st["journal"] or st["helper_pids"]:
+                    return  # a session owns the keyboard; its restore applies
+                if LANTERN_IME in enabled_components(st["imes"]):
+                    adb("shell", "ime", "disable", LANTERN_IME)
+                    raise Fail(f"the Lantern keyboard was still enabled with no session "
+                               f"({st['imes']}); disabled it")
+            # 7. No leftover, then connected again.
+            cleanup(ok, ("no Lantern keyboard left enabled", heal),
+                    ("lantern connect", lambda: lantern_connect_when_up()),
+                    ("lanternd ready", lambda: wait_ready(20)))
+
+    def keyboard_change_is_logged(self):
+        """Item 37 (automatic, SERIAL): another keyboard selected mid-session is logged by the
+        helper (`keyboard: default_input_method is <id>, not the Lantern keyboard`) once a
+        window sends ime frames. The Lantern keyboard is selected again before the session
+        ends, so its restore applies."""
+        base = baseline()
+        wait_ready(15)
+        t0 = phone_now()
+        ok = False
+        w = None
+        try:
+            # 2. Another keyboard (the phone's own) mid-session.
+            note(f"ime set {base['ime']}: {adb('shell', 'ime', 'set', base['ime']).strip()}")
+            # 3. A window sends ime frames.
+            test_activity(True)
+            wait_until("test screen in the launcher", 5, test_activity_listed, interval=0.2)
+            w = Window(COMPANION, "keyboard-change", debug_input="focus;text:k")
+            # 4. The helper notices within 15 s.
+            want = f"keyboard: default_input_method is {base['ime']}, not the Lantern keyboard"
+            _, secs = wait_until(f"helper logs {want!r}", 15, lambda: [
+                m for _, m in logcat_since(t0, ["lantern"]) if m == want], interval=1)
+            note(f"helper: {want!r} within {secs:.1f} s")
+            ok = True
+        finally:
+            # 5. The Lantern keyboard first (so the end-of-session restore applies), then the
+            #    window, the test screen and lanternd ready.
+            cleanup(ok, ("select the Lantern keyboard",
+                         lambda: adb("shell", "ime", "set", LANTERN_IME)),
+                    ("close the window", lambda: w and w.kill()),
+                    ("disable the test screen", lambda: test_activity(False)),
+                    ("lanternd ready", lambda: wait_ready(15)))
+
 
 ITEMS = [
     "session_starts_on_plug",
@@ -3386,6 +3496,8 @@ ITEMS = [
     "replug_keeps_requested_app",
     "notices_close_on_quit",
     "adb_found_without_path",
+    "poisoned_ime_original_heals",
+    "keyboard_change_is_logged",
 ]
 # Need a person: pull the cable (8, 14, 24, 25, 31, 33), type the phone's PIN (21, 27, 32) or
 # click Connect (26, 33).
