@@ -26,7 +26,9 @@ final class KeyboardCheck {
     private final LongSupplier clock;
     private final Consumer<String> log;
     private final Executor exec;
-    /** Guarded by this. */
+    /** The rate gate; its own lock, never held across a read, so onIme never waits for one. */
+    private final Object gate = new Object();
+    /** Guarded by gate. */
     private boolean everRead;
     private long lastRead;
     /** Touched only by the check (exec's single thread, or a direct executor in tests). */
@@ -58,7 +60,7 @@ final class KeyboardCheck {
     /** Called by the ime relay for each frame; reads at most every MIN_INTERVAL_MS, on exec. */
     void onIme() {
         long now = clock.getAsLong();
-        synchronized (this) {
+        synchronized (gate) {
             if (everRead && now - lastRead < MIN_INTERVAL_MS) {
                 return;
             }
@@ -72,7 +74,7 @@ final class KeyboardCheck {
         }
     }
 
-    private synchronized void check() {
+    private void check() {
         String value;
         try {
             value = current.get();

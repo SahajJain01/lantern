@@ -458,6 +458,26 @@ public final class SessionTest {
         check(s.writes.contains("selectIme l/.Latin"), "selected via selectIme: " + s.writes);
     }
 
+    /** Lantern left as the only keyboard: the IME original is journaled absent, restore deletes it. */
+    static void onlyLanternEnabledJournalsAbsentIme() throws Exception {
+        FakeSettings s = new FakeSettings();
+        s.values.put(ENABLED, ID);
+        s.values.put(DEFAULT_IME, ID);
+        Session session = Session.start(s, new FakePower(), NO_GUARD_T, JournalStore.none(), ImeSetup.changes());
+        Journal j = session.journal();
+        eq(new Journal.Entry("secure", "enabled_input_methods", null, ID),
+            j.find("secure", "enabled_input_methods"), "enabled entry");
+        eq(new Journal.Entry("secure", "default_input_method", null, ID),
+            j.find("secure", "default_input_method"), "IME entry: absent");
+        eq("", ImeSetup.prevIme(j), "no watchdog target");
+        int mark = s.writes.size();
+        session.close();
+        check(!s.values.containsKey(DEFAULT_IME), "ime deleted: " + s.values);
+        check(!s.values.containsKey(ENABLED), "enabled deleted: " + s.values);
+        check(!s.writes.subList(mark, s.writes.size()).contains("selectIme " + ID),
+            "the restore never selects Lantern: " + s.writes);
+    }
+
     /** A persisted journal from an older helper, holding Lantern's IME as orig, is cleaned on recovery. */
     static void recoveredPoisonedJournalIsCleaned() throws Exception {
         java.io.File dir = JournalStoreTest.tempDir();
@@ -531,6 +551,7 @@ public final class SessionTest {
             {"closeLeavesValueChangedDuringSession", (Case) SessionTest::closeLeavesValueChangedDuringSession},
             {"poisonedOriginalsAreCleanedWhenJournaled", (Case) SessionTest::poisonedOriginalsAreCleanedWhenJournaled},
             {"recoveredPoisonedJournalIsCleaned", (Case) SessionTest::recoveredPoisonedJournalIsCleaned},
+            {"onlyLanternEnabledJournalsAbsentIme", (Case) SessionTest::onlyLanternEnabledJournalsAbsentIme},
         };
         int failed = 0;
         for (Object[] c : cases) {

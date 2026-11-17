@@ -96,7 +96,8 @@ public final class Journal {
      * <p>The Lantern keyboard is never a restore target, even in a journal an older helper wrote:
      * {@code enabled_input_methods} is restored without it (deleted when nothing else is left), a
      * changed list that still holds it loses only that entry, and an IME original that is the
-     * Lantern keyboard becomes the first other enabled keyboard ({@link ImeSetup#cleanImeOrig}).
+     * Lantern keyboard becomes the first other enabled keyboard, or is deleted when there is none
+     * ({@link ImeSetup#cleanImeOrig}).
      */
     public void restore(SettingsBackend s, Consumer<String> log) {
         RuntimeException first = null;

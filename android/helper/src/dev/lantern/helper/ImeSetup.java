@@ -72,7 +72,8 @@ final class ImeSetup {
     /**
      * The keyboard to restore: {@code orig}, unless it is null or the Lantern IME (an unrestored
      * older session's leftover). Then the component of the first other keyboard in
-     * {@code enabledList}, or {@code orig} when there is none.
+     * {@code enabledList}, or null (absent: the restore deletes the key and Android picks a default)
+     * when there is none, so Lantern is never selected again by a restore.
      */
     static String cleanImeOrig(String orig, String enabledList) {
         if (orig != null && !orig.equals(ID)) {
@@ -80,7 +81,7 @@ final class ImeSetup {
         }
         String others = withoutEnabled(enabledList, ID);
         if (others == null) {
-            return orig;
+            return null;
         }
         return component(others.split(":")[0]);
     }

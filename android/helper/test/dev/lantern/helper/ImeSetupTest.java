@@ -99,7 +99,8 @@ public final class ImeSetupTest {
         eq("x/.X", ImeSetup.cleanImeOrig(ID, "x/.X:" + ID), "Lantern's own: the first other keyboard");
         eq("g/.G", ImeSetup.cleanImeOrig("g/.G", "x/.X:" + ID), "a real keyboard is kept");
         eq("y/.Y", ImeSetup.cleanImeOrig(null, "y/.Y;3"), "absent: the first other keyboard, without subtype");
-        eq(ID, ImeSetup.cleanImeOrig(ID, ID), "no other keyboard: unchanged");
+        eq(null, ImeSetup.cleanImeOrig(ID, ID), "no other keyboard: absent (Android picks a default)");
+        eq(null, ImeSetup.cleanImeOrig(ID, null), "Lantern's own, no list: absent");
         eq(null, ImeSetup.cleanImeOrig(null, null), "nothing known: unchanged");
     }
 

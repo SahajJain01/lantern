@@ -70,6 +70,42 @@ public final class KeyboardCheckTest {
             "logged once, never the changed line");
     }
 
+    /** A hung settings read on the check thread never blocks the relay's thread (the control thread). */
+    static void hungReadNeverBlocksOnIme() throws Exception {
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        long[] now = {1_000};
+        java.util.concurrent.ExecutorService exec = KeyboardCheck.executor();
+        KeyboardCheck k = new KeyboardCheck(() -> {
+            entered.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted");
+            }
+            return ID;
+        }, () -> now[0], msg -> { }, exec);
+        try {
+            k.onIme();
+            check(entered.await(5, java.util.concurrent.TimeUnit.SECONDS), "the first read started");
+            now[0] += KeyboardCheck.MIN_INTERVAL_MS + 1;
+            Thread t = new Thread(() -> {
+                k.onIme();
+                k.onIme();
+            }, "control");
+            long t0 = System.nanoTime();
+            t.start();
+            t.join(1_000);
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            check(!t.isAlive(), "onIme blocked behind the hung read");
+            check(ms < 100, "onIme returned within 100 ms, took " + ms);
+        } finally {
+            release.countDown();
+            exec.shutdownNow();
+        }
+    }
+
     private static void check(boolean ok, String what) {
         if (!ok) {
             throw new AssertionError(what);
@@ -91,6 +127,7 @@ public final class KeyboardCheckTest {
             {"logsOncePerChangedValue", (Case) KeyboardCheckTest::logsOncePerChangedValue},
             {"readsAtMostEveryTenSeconds", (Case) KeyboardCheckTest::readsAtMostEveryTenSeconds},
             {"failedReadIsNoChange", (Case) KeyboardCheckTest::failedReadIsNoChange},
+            {"hungReadNeverBlocksOnIme", (Case) KeyboardCheckTest::hungReadNeverBlocksOnIme},
         };
         int failed = 0;
         for (Object[] c : cases) {

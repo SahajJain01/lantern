@@ -628,7 +628,6 @@ class AdbWithoutPathTests(unittest.TestCase):
             "INFO lantern::adb_locate: adb found path=/home/a/.local/bin/adb source=Fallback\n"))
 
 
-
 class KeyboardItemsTests(unittest.TestCase):
     """Items 36 and 37's pure helpers (no adb)."""
 

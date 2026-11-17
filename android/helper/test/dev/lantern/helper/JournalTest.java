@@ -159,6 +159,31 @@ public final class JournalTest {
         eq(Arrays.asList("delete secure/enabled_input_methods"), s.writes, "delete, never put");
     }
 
+    /** An old journal from a phone where Lantern was the only keyboard: never select Lantern. */
+    static void restoreDeletesImeWhenLanternWasTheOnlyKeyboard() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", ID);
+        s.values.put("secure/default_input_method", ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", ID, ID),
+            e("secure", "default_input_method", ID, ID))).restore(s, log::add);
+        check(!s.writes.contains("selectIme " + ID), "never selects Lantern's own: " + s.writes);
+        eq(Arrays.asList("delete secure/default_input_method", "delete secure/enabled_input_methods"), s.writes,
+            "both deleted, newest first");
+        check(!s.values.containsKey("secure/default_input_method"), "ime absent: " + s.values);
+        eq("[journal: restored secure/default_input_method to <absent>,"
+            + " journal: restored secure/enabled_input_methods to <absent>]", log.toString(), "log");
+    }
+
+    /** Same, with no enabled entry journaled: the current list holds only Lantern. */
+    static void restoreDeletesImeWhenOnlyLanternIsEnabledNow() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", ID);
+        s.values.put("secure/default_input_method", ID);
+        new Journal(Arrays.asList(e("secure", "default_input_method", ID, ID))).restore(s, msg -> { });
+        eq(Arrays.asList("delete secure/default_input_method"), s.writes, "deleted, never selected");
+    }
+
     private static void check(boolean ok, String what) {
         if (!ok) {
             throw new AssertionError(what);
@@ -189,6 +214,8 @@ public final class JournalTest {
             {"restoreStripsOnlyLanternFromAChangedList", (Case) JournalTest::restoreStripsOnlyLanternFromAChangedList},
             {"restoreLeavesAChangedListWithoutLanternAlone", (Case) JournalTest::restoreLeavesAChangedListWithoutLanternAlone},
             {"restoreDeletesWhenOnlyLanternWasEnabled", (Case) JournalTest::restoreDeletesWhenOnlyLanternWasEnabled},
+            {"restoreDeletesImeWhenLanternWasTheOnlyKeyboard", (Case) JournalTest::restoreDeletesImeWhenLanternWasTheOnlyKeyboard},
+            {"restoreDeletesImeWhenOnlyLanternIsEnabledNow", (Case) JournalTest::restoreDeletesImeWhenOnlyLanternIsEnabledNow},
         };
         int failed = 0;
         for (Object[] c : cases) {
