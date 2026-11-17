@@ -180,9 +180,10 @@ class Pure(unittest.TestCase):
 class FakeRunner:
     """Records every command; answers adb shell dumpsys, ls and lantern status."""
 
-    def __init__(self, status=None, probe_rc=0, ls_rc=0, combo_rc=0):
+    def __init__(self, status=None, probe_rc=0, ls_rc=0, combo_rc=0, combo_out=""):
         self.calls = []
         self.combo_rc = combo_rc
+        self.combo_out = combo_out
         self.status = status if status is not None else {"state": "ready", "helper": "ab12"}
         self.probe_rc = probe_rc
         self.ls_rc = ls_rc
@@ -204,6 +205,8 @@ class FakeRunner:
             return 0, "probe: done\n", ""
         if "keycombination" in cmd and self.combo_rc:
             return self.combo_rc, "", "Error: Unknown command: keycombination"
+        if "keycombination" in cmd and self.combo_out:
+            return 0, self.combo_out, ""
         return 0, "", ""
 
 
@@ -294,6 +297,29 @@ class Driver(unittest.TestCase):
         self.assertEqual(r.calls[-1][0][-1], kp.probe_command("/data/local/tmp/x.jar", 19, "end"))
         self.assertIn("variant 3 input-cmd not run", out)
         self.assertIn("--variants 0,1,2", out)
+
+    def test_unknown_command_with_exit_0_is_not_run(self):
+        # Some `input` builds print the error and still exit 0.
+        r = FakeRunner(combo_out="Error: Unknown command: keycombination\n")
+        rc, out = self._main(["--serial", "S1", "--display", "19", "--jar", "/data/local/tmp/x.jar"], r)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("variant 3 input-cmd not run", out)
+        self.assertNotIn("variant 3 input-cmd sent", out)
+        self.assertIn("--variants 0,1,2", out)
+        self.assertEqual(r.calls[-1][0][-1], kp.probe_command("/data/local/tmp/x.jar", 19, "end"))
+
+    def test_nothing_left_to_judge(self):
+        r = FakeRunner(combo_rc=1)
+        rc, out = self._main(["--serial", "S1", "--display", "19", "--jar", "/data/local/tmp/x.jar",
+                              "--variants", "3"], r)
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("variant 3 input-cmd not run", out)
+        self.assertIn("nothing to judge", out)
+        self.assertNotIn("--readout", out.split("variant 3 input-cmd not run")[1])
+        self.assertNotIn("--variants \n", out + "\n")
+        self.assertNotRegex(out, r"--variants\s*$")
+        # `end` is still typed so the Notepad line is complete.
+        self.assertEqual(r.calls[-1][0][-1], kp.probe_command("/data/local/tmp/x.jar", 19, "end"))
 
     def test_serial_is_required(self):
         r = FakeRunner()

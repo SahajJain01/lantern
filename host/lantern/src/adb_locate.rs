@@ -45,10 +45,22 @@ impl Env {
     }
 }
 
+/// `LANTERN_ADB` as the path that is both checked and run. A bare name (`adb`, no slash) would
+/// be checked as a file in the working directory but run by `Command::new` through a PATH
+/// search, so it is pinned to `./<name>`; any value with a slash is already a path to `Command`.
+fn explicit_path(explicit: &OsString) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if explicit.as_bytes().contains(&b'/') {
+        PathBuf::from(explicit)
+    } else {
+        Path::new(".").join(explicit)
+    }
+}
+
 /// Decision 1's order; with `explicit` set, only that path (Decision 2).
 pub fn candidates(env: &Env) -> Vec<(PathBuf, Source)> {
     if let Some(explicit) = &env.explicit {
-        return vec![(PathBuf::from(explicit), Source::Explicit)];
+        return vec![(explicit_path(explicit), Source::Explicit)];
     }
     let mut list: Vec<(PathBuf, Source)> = Vec::new();
     let mut push = |path: PathBuf, source: Source| {
@@ -119,8 +131,8 @@ impl Locator {
 
     /// The cached path while still executable, else a fresh `resolve` with `env`. Logs `info`
     /// "adb found" (path, source) when the path changes, and `error` "adb not found …" once per
-    /// missing stretch. Missing: returns `"adb"` (or, with `LANTERN_ADB` set, its value, so no
-    /// PATH lookup can run another adb), so the spawn error stays readable.
+    /// missing stretch. Missing: returns `"adb"` (or, with `LANTERN_ADB` set, its path as
+    /// checked, so no PATH lookup can run another adb), so the spawn error stays readable.
     pub fn program_with(&self, env: &Env) -> OsString {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = &state.found {
@@ -143,7 +155,10 @@ impl Locator {
                     state.missing_logged = true;
                     tracing::error!("{}", missing_message(env));
                 }
-                env.explicit.clone().unwrap_or_else(|| "adb".into())
+                env.explicit
+                    .as_ref()
+                    .map(|explicit| explicit_path(explicit).into_os_string())
+                    .unwrap_or_else(|| "adb".into())
             }
         }
     }
@@ -153,7 +168,7 @@ fn missing_message(env: &Env) -> String {
     match &env.explicit {
         Some(explicit) => format!(
             "LANTERN_ADB={} is not an executable file",
-            Path::new(explicit).display()
+            explicit_path(explicit).display()
         ),
         None => {
             let searched: Vec<String> = candidates(env)

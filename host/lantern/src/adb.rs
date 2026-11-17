@@ -462,6 +462,9 @@ pub fn track_devices_from(
     async_stream::stream! {
         let mut tracker = DeviceTracker::default();
         let mut backoff = Duration::from_millis(250);
+        // A failed spawn is an error once per stretch of failures (re-armed by a spawn that
+        // worked), not on every retry while adb is missing.
+        let mut spawn_failing = false;
         loop {
             let spawned = tokio::time::Instant::now();
             let child = Command::new(program())
@@ -473,6 +476,7 @@ pub fn track_devices_from(
                 .spawn();
             match child {
                 Ok(mut child) => {
+                    spawn_failing = false;
                     if let Some(mut stdout) = child.stdout.take() {
                         let mut decoder = TrackDevicesDecoder::default();
                         let mut buf = [0u8; 4096];
@@ -504,7 +508,11 @@ pub fn track_devices_from(
                     let _ = child.wait().await;
                     tracing::warn!("adb track-devices ended; restarting");
                 }
-                Err(error) => tracing::error!(%error, "failed to start adb track-devices"),
+                Err(error) if !spawn_failing => {
+                    spawn_failing = true;
+                    tracing::error!(%error, "failed to start adb track-devices");
+                }
+                Err(error) => tracing::debug!(%error, "failed to start adb track-devices (again)"),
             }
             for event in tracker.update(&[]) {
                 yield event;

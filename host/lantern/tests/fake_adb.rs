@@ -488,6 +488,68 @@ async fn track_devices_reresolves_after_a_failed_spawn() {
     assert!(asked.load(Ordering::SeqCst) >= 2);
 }
 
+/// adb missing for a while: `failed to start adb track-devices` is logged once per missing
+/// stretch (not on every ~5 s retry), and again after a successful spawn when adb goes missing
+/// once more. Device item 35 looks for that line, so a stretch must still log it once.
+#[tokio::test]
+async fn track_devices_spawn_error_logged_once_per_missing_stretch() {
+    use futures_util::StreamExt;
+    use lantern::adb::{track_devices_from, DeviceEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+        type Writer = Buf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+
+    let fake = FakeAdb::with_script("stretch", "adb-flap", "0");
+    let missing = fake.dir.join("no-adb");
+    let program = fake.program.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    // Spawns 0-1 and 3 fail (two missing stretches); 2 and 4+ run the fake. With the backoff
+    // that is ~0, 0.25, 0.75 (fake), 1.75, 3.75 s (fake).
+    let events = track_devices_from(move || match counter.fetch_add(1, Ordering::SeqCst) {
+        0..=1 | 3 => missing.clone().into_os_string(),
+        _ => program.clone().into_os_string(),
+    });
+    tokio::pin!(events);
+    let mut onlines = 0;
+    while onlines < 2 {
+        if let Some(DeviceEvent::Online(_)) = events.next().await {
+            onlines += 1;
+        }
+    }
+    assert!(asked.load(Ordering::SeqCst) >= 5);
+    let text = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+    let errors = text
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("failed to start adb track-devices"))
+        .count();
+    assert_eq!(errors, 2, "{text}");
+}
+
 /// undo-setup's `adb devices` is bounded: a hung adb is killed and reaped.
 #[test]
 fn devices_text_times_out() {

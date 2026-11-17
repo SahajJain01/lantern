@@ -68,6 +68,11 @@ public final class ImeSetupTest {
             public void selectIme(String id) {
                 calls.add("ime " + id);
             }
+
+            @Override
+            public void resetIme() {
+                calls.add("ime reset");
+            }
         }, ID);
         eq(Collections.singletonList("ime " + ID), calls, "selectIme");
     }

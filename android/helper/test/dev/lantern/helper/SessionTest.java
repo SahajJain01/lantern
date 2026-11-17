@@ -40,6 +40,19 @@ public final class SessionTest {
             writes.add("selectIme " + id);
             values.put("secure/default_input_method", id);
         }
+
+        /** What {@code ime reset} selects (null: nothing). */
+        String resetPicks = "l/.Default";
+
+        @Override
+        public void resetIme() {
+            writes.add("resetIme");
+            if (resetPicks == null) {
+                values.remove("secure/default_input_method");
+            } else {
+                values.put("secure/default_input_method", resetPicks);
+            }
+        }
     }
 
     static final class FakePower implements Power {
@@ -472,10 +485,12 @@ public final class SessionTest {
         eq("", ImeSetup.prevIme(j), "no watchdog target");
         int mark = s.writes.size();
         session.close();
-        check(!s.values.containsKey(DEFAULT_IME), "ime deleted: " + s.values);
         check(!s.values.containsKey(ENABLED), "enabled deleted: " + s.values);
-        check(!s.writes.subList(mark, s.writes.size()).contains("selectIme " + ID),
-            "the restore never selects Lantern: " + s.writes);
+        List<String> restore = s.writes.subList(mark, s.writes.size());
+        check(restore.contains("delete " + DEFAULT_IME), "ime deleted: " + s.writes);
+        eq("resetIme", restore.get(restore.size() - 1), "ime reset last, so Android picks a keyboard now");
+        eq("l/.Default", s.values.get(DEFAULT_IME), "Android's pick");
+        check(!restore.contains("selectIme " + ID), "the restore never selects Lantern: " + s.writes);
     }
 
     /** A persisted journal from an older helper, holding Lantern's IME as orig, is cleaned on recovery. */

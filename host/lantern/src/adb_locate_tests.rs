@@ -70,6 +70,45 @@ fn explicit_is_the_only_candidate() {
     assert_eq!(resolve(&env, |p| p != Path::new("/x/adb")), None);
 }
 
+/// A bare `LANTERN_ADB=adb` would be checked as a file in the working directory but run by
+/// `Command::new` through a PATH search; it is pinned to `./adb` so the checked file is the run
+/// one. A value with a slash (relative or absolute) is already a path to `Command` and is kept.
+#[test]
+fn explicit_without_a_slash_is_the_working_directory_file() {
+    let bare = Env {
+        explicit: Some("adb".into()),
+        path: Some("/a".into()),
+        ..env()
+    };
+    assert_eq!(
+        paths(&candidates(&bare)),
+        [("./adb".to_string(), Source::Explicit)]
+    );
+    for kept in ["bin/adb", "/x/adb", "./adb"] {
+        let with = Env {
+            explicit: Some(kept.into()),
+            ..env()
+        };
+        assert_eq!(
+            paths(&candidates(&with)),
+            [(kept.to_string(), Source::Explicit)]
+        );
+    }
+}
+
+/// Missing bare `LANTERN_ADB=adb`: the spawn gets `./adb` too, never a PATH lookup of `adb`.
+#[test]
+fn locator_never_spawns_a_bare_explicit_name() {
+    let dir = scratch("bare");
+    let env = Env {
+        explicit: Some("lantern-no-such-adb".into()),
+        ..path_env(&[&dir])
+    };
+    let program = Locator::new().program_with(&env);
+    assert_eq!(program, OsString::from("./lantern-no-such-adb"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn empty_and_relative_path_entries_are_skipped() {
     let env = Env {
@@ -184,6 +223,9 @@ fn locator_logs_missing_once() {
         .with_ansi(false)
         .finish();
     tracing::subscriber::with_default(subscriber, || {
+        // Another test thread may have cached a callsite's interest as "never" while no
+        // subscriber existed; recompute it now that this one is in scope.
+        tracing::callsite::rebuild_interest_cache();
         let locator = Locator::new();
         for _ in 0..3 {
             assert_eq!(locator.program_with(&env), OsString::from("adb"));
@@ -227,6 +269,7 @@ fn locator_with_a_bad_explicit_never_falls_back() {
         .with_ansi(false)
         .finish();
     tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
         let locator = Locator::new();
         for _ in 0..3 {
             assert_eq!(locator.program_with(&env), missing.clone().into_os_string());

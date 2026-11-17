@@ -97,10 +97,12 @@ public final class Journal {
      * {@code enabled_input_methods} is restored without it (deleted when nothing else is left), a
      * changed list that still holds it loses only that entry, and an IME original that is the
      * Lantern keyboard becomes the first other enabled keyboard, or is deleted when there is none
-     * ({@link ImeSetup#cleanImeOrig}).
+     * ({@link ImeSetup#cleanImeOrig}). When {@code default_input_method} was deleted, {@code ime
+     * reset} runs after the last entry so Android selects a keyboard now (never the Lantern one).
      */
     public void restore(SettingsBackend s, Consumer<String> log) {
         RuntimeException first = null;
+        boolean imeDeleted = false;
         for (int i = entries.size() - 1; i >= 0; i--) {
             Entry e = entries.get(i);
             try {
@@ -131,6 +133,7 @@ public final class Journal {
                 }
                 if (target == null) {
                     s.delete(e.ns, e.key);
+                    imeDeleted |= e.isIme();
                 } else if (e.isIme()) {
                     s.selectIme(target);
                 } else {
@@ -144,8 +147,32 @@ public final class Journal {
                 }
             }
         }
+        if (imeDeleted) {
+            resetIme(s, log);
+        }
         if (first != null) {
             throw first;
+        }
+    }
+
+    /**
+     * After the restore deleted {@code default_input_method} (Lantern was the only keyboard, or
+     * none was selected before): {@code ime reset}, once every entry is back, so Android selects a
+     * keyboard now instead of at the next boot. Should it pick the Lantern keyboard, that pick is
+     * deleted again. Best effort: a failure is logged, the restore itself stands.
+     */
+    private static void resetIme(SettingsBackend s, Consumer<String> log) {
+        try {
+            s.resetIme();
+            String now = s.get(IME_NS, IME_KEY);
+            if (ImeSetup.ID.equals(now)) {
+                s.delete(IME_NS, IME_KEY);
+                log.accept("journal: ime reset selected the Lantern keyboard; removed");
+            } else {
+                log.accept("journal: ime reset; keyboard now " + (now == null ? "<none>" : now));
+            }
+        } catch (RuntimeException ex) {
+            log.accept("journal: ime reset failed: " + ex);
         }
     }
 

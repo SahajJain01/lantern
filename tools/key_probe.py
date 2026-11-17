@@ -16,7 +16,8 @@ Without --readout it types, into the focused field of Windows App's Lantern disp
 then ` end`. A variant works when Ctrl+Backspace deleted its marker word, so `v<k>` is gone from
 the readout; a variant whose result can't be told apart from a neighbour's reads "ambiguous" (re-run
 it alone with --variants k). If `input keycombination` is missing (before Android 13) variant 3
-is reported "not run" and the rest still finishes. The phone must be served by lanternd (the helper jar is found through `lantern
+(or `input` answers "Unknown command") is reported "not run" and the rest still finishes; with
+nothing left to judge (e.g. --variants 3 there) the probe says "nothing to judge" and exits 1. The phone must be served by lanternd (the helper jar is found through `lantern
 status`) and Windows App's window open. The tool reads nothing from the terminal; it prints the
 steps, waits --wait seconds (default 5) and types. Every adb call names the serial and has a
 timeout.
@@ -206,7 +207,8 @@ def probe(serial, display, jar, wait, run, variants=tuple(range(len(NAMES)))):
     if 3 in judged:
         for cmd in input_cmd_commands(display):
             rc, out, err = adb_shell(cmd)
-            if rc != 0:
+            # Some `input` builds print "Unknown command" and still exit 0.
+            if rc != 0 or "Unknown command" in out + err:
                 # `input keycombination` needs Android 13; keep variants 0-2 and still type `end`.
                 print(f"probe: variant 3 input-cmd not run ({cmd} -> {rc}: {err.strip() or out.strip()})")
                 judged.remove(3)
@@ -217,6 +219,8 @@ def probe(serial, display, jar, wait, run, variants=tuple(range(len(NAMES)))):
     print(out.rstrip())
     if rc != 0 or "probe: done" not in out:
         raise Fail(f"KeyProbe end -> {rc}: {err.strip()}")
+    if not judged:
+        raise Fail("nothing to judge: no variant ran (the Notepad line holds no result)")
     only = "" if judged == list(range(len(NAMES))) else " --variants " + ",".join(map(str, judged))
     print(f'Now read the Notepad line and run: python3 tools/key_probe.py --readout "<the line>"{only}')
 
