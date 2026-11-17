@@ -136,6 +136,47 @@ public final class InputTest {
         }
     }
 
+    /**
+     * Injected keys carry the Linux evdev scan code (field finding 3: apps that read the scan code
+     * saw Ctrl as nothing). Args: {action, keycode, repeat, meta, deviceId, scanCode, flags, source}.
+     */
+    static void keyEventArgsCarryTheScanCode() {
+        int[] ctrl = Input.Policy.keyEventArgs(new Proto.Key(Proto.KEY_DOWN, 113, 0x3000, 0));
+        eq(0, ctrl[0], "ctrl action");
+        eq(113, ctrl[1], "ctrl keycode");
+        eq(0, ctrl[2], "ctrl repeat");
+        eq(0x3000, ctrl[3], "ctrl meta");
+        eq(-1, ctrl[4], "ctrl deviceId (VIRTUAL_KEYBOARD)");
+        eq(29, ctrl[5], "ctrl scan code (KEY_LEFTCTRL)");
+        eq(0, ctrl[6], "ctrl flags");
+        eq(0x101, ctrl[7], "ctrl source (SOURCE_KEYBOARD)");
+        int[] a = Input.Policy.keyEventArgs(new Proto.Key(Proto.KEY_UP, 29, 0, 0));
+        eq(1, a[0], "A action");
+        eq(30, a[5], "A scan code (KEY_A)");
+        eq(8, a.length, "arg count");
+    }
+
+    /** Adding the scan code changes nothing else: keycode, meta and repeat pass through. */
+    static void scanCodeDoesNotChangeKeycodeOrMeta() {
+        int[] metas = {0, 0x1000 | 0x2000, 0x41, 0x100000};
+        for (int k : WINDOW_KEYCODES) {
+            for (int i = 0; i < metas.length; i++) {
+                int repeat = i;
+                int[] args = Input.Policy.keyEventArgs(new Proto.Key(Proto.KEY_DOWN, k, metas[i], repeat));
+                eq(k, args[1], "keycode " + k);
+                eq(repeat, args[2], "repeat for " + k);
+                eq(metas[i], args[3], "meta for " + k);
+                eq(Input.Policy.scanCode(k), args[5], "scan for " + k);
+            }
+        }
+    }
+
+    /** Ordinary input whose setDisplayId failed is dropped, never sent to the focused display. */
+    static void unboundOrdinaryEventIsDropped() {
+        eq(false, Input.Policy.boundOrDrop(false), "setDisplayId failed");
+        eq(true, Input.Policy.boundOrDrop(true), "bound");
+    }
+
     private static void expectUnbound(Runnable r, String what) {
         try {
             r.run();
@@ -169,6 +210,9 @@ public final class InputTest {
             {"unlockEventMustBeBound", (Case) InputTest::unlockEventMustBeBound},
             {"scanCodesMatchLinux", (Case) InputTest::scanCodesMatchLinux},
             {"everyWindowKeycodeHasAScanCode", (Case) InputTest::everyWindowKeycodeHasAScanCode},
+            {"keyEventArgsCarryTheScanCode", (Case) InputTest::keyEventArgsCarryTheScanCode},
+            {"scanCodeDoesNotChangeKeycodeOrMeta", (Case) InputTest::scanCodeDoesNotChangeKeycodeOrMeta},
+            {"unboundOrdinaryEventIsDropped", (Case) InputTest::unboundOrdinaryEventIsDropped},
         };
         int failed = 0;
         for (Object[] c : cases) {

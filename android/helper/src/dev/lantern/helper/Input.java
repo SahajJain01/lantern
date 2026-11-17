@@ -10,7 +10,9 @@ import com.genymobile.scrcpy.wrappers.InputManager;
 import com.genymobile.scrcpy.wrappers.ServiceManager;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Injects host input into a window's display and focuses its task. Pointer {@code x}/{@code y} are
@@ -200,6 +202,29 @@ final class Input implements Injector {
             }
         }
 
+        /** android.view.KeyCharacterMap.VIRTUAL_KEYBOARD: the device id of injected keys. */
+        static final int VIRTUAL_KEYBOARD = -1;
+
+        /**
+         * The {@code KeyEvent} constructor arguments for a host key, {action, keycode, repeat, meta,
+         * deviceId, scanCode, flags, source}: the virtual keyboard's device id and the keycode's Linux
+         * scan code ({@link #scanCode}), so apps that read the scan code (e.g. Ctrl shortcuts) see a
+         * real key. Keycode, meta and repeat pass through unchanged.
+         */
+        static int[] keyEventArgs(Proto.Key k) {
+            return new int[] {keyAction(k.action), k.keycode, k.repeat, k.meta, VIRTUAL_KEYBOARD,
+                scanCode(k.keycode), 0, SOURCE_KEYBOARD};
+        }
+
+        /**
+         * Whether an ordinary input event may be injected: only if {@code setDisplayId} succeeded
+         * ({@code set}). An unbound event goes to the top-focused display (another window), so it
+         * is dropped instead.
+         */
+        static boolean boundOrDrop(boolean set) {
+            return set;
+        }
+
         /** KEY_A..KEY_Z for KEYCODE_A..KEYCODE_Z (evdev follows the QWERTY layout). */
         private static final int[] LETTER_SCAN = {
             30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45,
@@ -217,6 +242,8 @@ final class Input implements Injector {
 
     private final InputManager im = ServiceManager.getInputManager();
     private final Map<Integer, State> states = new HashMap<>();
+    /** Displays whose last event could not be bound (logged once per stretch). */
+    private final Set<Integer> unbound = new HashSet<>();
 
     /** A single-pointer MotionEvent for {@code p} at the display's pixel size (no display id set). */
     static MotionEvent toMotion(Proto.Pointer p, int w, int h, long downTime) {
@@ -256,8 +283,8 @@ final class Input implements Injector {
         } else if (e instanceof Proto.Key) {
             Proto.Key k = (Proto.Key) e;
             long now = SystemClock.uptimeMillis();
-            send(displayId, new KeyEvent(now, now, Policy.keyAction(k.action), k.keycode, k.repeat, k.meta,
-                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, Policy.SOURCE_KEYBOARD));
+            int[] a = Policy.keyEventArgs(k);
+            send(displayId, new KeyEvent(now, now, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]));
         }
     }
 
@@ -321,10 +348,20 @@ final class Input implements Injector {
         s.buttons = p.buttons;
     }
 
+    /**
+     * Injects {@code ev} on {@code displayId}, or drops it if it can't be bound to that display
+     * (it would otherwise reach whichever display has focus). Never logs a keycode.
+     */
     private void send(int displayId, InputEvent ev) {
-        InputManager.setDisplayId(ev, displayId);
+        if (!Policy.boundOrDrop(InputManager.setDisplayId(ev, displayId))) {
+            if (unbound.add(displayId)) {
+                Droid.log("input: event not bound to display " + displayId + "; dropped");
+            }
+            return;
+        }
+        unbound.remove(displayId);
         if (!im.injectInputEvent(ev, InputManager.INJECT_INPUT_EVENT_MODE_ASYNC)) {
-            Droid.log("input: inject failed display=" + displayId + " " + ev);
+            Droid.log("input: inject failed display=" + displayId + " " + (ev instanceof KeyEvent ? "key" : ev));
         }
     }
 
