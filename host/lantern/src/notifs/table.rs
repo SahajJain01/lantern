@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::notices::escape_markup;
 
-/// Notifications tracked per phone; a new key past this drops the oldest (only forgotten, not
-/// closed: the server keeps it in its history).
+/// Notifications tracked per phone; a new key past this drops the oldest (the task closes it:
+/// nothing of a phone may outlive its session untracked).
 pub const MAX_TRACKED: usize = 256;
 /// Notifications an app may show at once before the rate limit holds it back.
 pub const BURST: u32 = 5;
@@ -167,6 +167,26 @@ impl Limiter {
             .map_or(0, |b| std::mem::take(&mut b.dropped))
     }
 
+    /// Every bucket's refused count since the last take, of `serial` only (every phone's with
+    /// `None`), as (serial, pkg, user, count) for the counts above 0; each resets to 0.
+    pub fn take_all_dropped(&mut self, serial: Option<&str>) -> Vec<(String, String, u32, u32)> {
+        let mut out: Vec<(String, String, u32, u32)> = self
+            .buckets
+            .iter_mut()
+            .filter(|((s, _, _), b)| b.dropped > 0 && serial.is_none_or(|serial| s == serial))
+            .map(|((s, pkg, user), b)| {
+                (
+                    s.clone(),
+                    pkg.clone(),
+                    *user,
+                    std::mem::take(&mut b.dropped),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Drops buckets that are full again with nothing counted (they'd start the same), then,
     /// if still at the bound, the least recently refilled ones.
     fn prune(&mut self, now: Instant) {
@@ -288,6 +308,31 @@ mod tests {
         assert_eq!(limiter.take_dropped("s2", "p", 0), 0);
         assert_eq!(limiter.take_dropped("s", "p", 10), 0);
         assert_eq!(limiter.take_dropped("nobody", "p", 0), 0);
+    }
+
+    #[test]
+    fn take_all_dropped_per_phone_or_all() {
+        let mut limiter = Limiter::new(BURST, REFILL);
+        let t0 = Instant::now();
+        for (serial, pkg, n) in [("a", "p", 7), ("a", "q", 6), ("b", "p", 8), ("c", "p", 3)] {
+            for _ in 0..n {
+                limiter.admit(serial, pkg, 0, t0);
+            }
+        }
+        assert_eq!(
+            limiter.take_all_dropped(Some("a")),
+            [
+                ("a".into(), "p".into(), 0, 2),
+                ("a".into(), "q".into(), 0, 1)
+            ]
+        );
+        assert!(limiter.take_all_dropped(Some("a")).is_empty(), "reset");
+        assert_eq!(
+            limiter.take_all_dropped(None),
+            [("b".into(), "p".into(), 0, 3)]
+        );
+        assert!(limiter.take_all_dropped(None).is_empty());
+        assert_eq!(limiter.take_dropped("b", "p", 0), 0);
     }
 
     #[test]

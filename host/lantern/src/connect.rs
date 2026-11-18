@@ -87,7 +87,7 @@ impl Health {
     pub fn set(&self, healthy: bool) {
         let was = self.0.swap(healthy, Ordering::SeqCst);
         if was != healthy {
-            tracing::info!(healthy, "connect prompt notifications");
+            tracing::info!(healthy, "notification server");
         }
     }
 }
@@ -130,6 +130,8 @@ pub async fn run(
     };
     // At most one notice per phone.
     let mut shown: HashMap<String, Shown> = HashMap::new();
+    // The notification server instance the ids in `shown` belong to.
+    let mut generation = notices.server_generation();
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -167,6 +169,13 @@ pub async fn run(
                     &[]
                 };
                 let id = notices.notify(replaces, &summary, &body, action).await;
+                if notices.server_generation() != generation {
+                    // The server restarted: the other notices' ids belong to the one that is
+                    // gone. Forgotten, not closed.
+                    generation = notices.server_generation();
+                    tracing::debug!(forgotten = shown.len(), "the notification server restarted: connect notices forgotten");
+                    shown.clear();
+                }
                 health.set(id != 0);
                 if id == 0 {
                     // The offer was already answered: the window that asked shows nothing.

@@ -248,16 +248,30 @@ fn phone_name(view: &watch::Receiver<View>, serial: &str) -> String {
         .unwrap_or_else(|| "phone".to_owned())
 }
 
-/// Shows (or replaces `replaces`) the notice with the `unlock` action labelled `label`.
+/// Shows phone `serial`'s notice (replacing the one it shows) with the `unlock` action
+/// labelled `label`. If another notification server answered than the one `generation`
+/// names (it restarted), every other phone's notice id belongs to the server that is gone:
+/// forgotten, not closed.
 async fn show(
     notices: &mut Notices,
-    replaces: u32,
+    generation: &mut u64,
+    locks: &mut HashMap<String, PhoneLock>,
+    serial: &str,
     (summary, body): (String, String),
     label: &str,
-) -> u32 {
-    notices
+) {
+    let replaces = locks.get(serial).map_or(0, |lock| lock.shown);
+    let id = notices
         .notify(replaces, &summary, &body, &[(ACTION, label)])
-        .await
+        .await;
+    if notices.server_generation() != *generation {
+        *generation = notices.server_generation();
+        tracing::debug!("the notification server restarted: unlock notices forgotten");
+        for lock in locks.values_mut() {
+            lock.shown = 0;
+        }
+    }
+    locks.entry(serial.to_owned()).or_default().shown = id;
 }
 
 /// Runs the PIN dialog: its stdout parsed as a [`Pin`], `Ok(None)` if the user cancelled.
@@ -418,6 +432,8 @@ pub async fn run(
 ) -> Result<()> {
     let (mut notices, mut actions) = Notices::new(conn).await?;
     let mut locks: HashMap<String, PhoneLock> = HashMap::new();
+    // The notification server instance the notice ids in `locks` belong to.
+    let mut generation = notices.server_generation();
     let mut asking: Option<Asking> = None;
     // Phones clicked while another phone's dialog was open, in click order.
     let mut queued: VecDeque<String> = VecDeque::new();
@@ -437,7 +453,7 @@ pub async fn run(
                         tracing::info!(serial, ?reason, "phone locked: asking for its PIN");
                         lock.stretch = true;
                         let name = phone_name(&view, &serial);
-                        lock.shown = show(&mut notices, lock.shown, locked_notice(&name), "Enter PIN…").await;
+                        show(&mut notices, &mut generation, &mut locks, &serial, locked_notice(&name), "Enter PIN…").await;
                     }
                     LockEvent::Result { serial, ok: false, reason } => {
                         tracing::info!(serial, reason = reason.as_deref().unwrap_or(""), "unlock failed");
@@ -448,8 +464,7 @@ pub async fn run(
                         }
                         let name = phone_name(&view, &serial);
                         let notice = failed_notice(&name, reason.as_deref());
-                        let lock = locks.entry(serial).or_default();
-                        lock.shown = show(&mut notices, lock.shown, notice, "Try again").await;
+                        show(&mut notices, &mut generation, &mut locks, &serial, notice, "Try again").await;
                     }
                     LockEvent::Result { serial, ok: true, .. } | LockEvent::Unlocked { serial } => {
                         let lock = locks.entry(serial.clone()).or_default();
@@ -508,8 +523,7 @@ pub async fn run(
                         tracing::warn!(serial, message, "PIN not sent");
                         let name = phone_name(&view, &serial);
                         let notice = (format!("Couldn't unlock {name}"), escape_markup(&message));
-                        let lock = locks.entry(serial).or_default();
-                        lock.shown = show(&mut notices, lock.shown, notice, "Try again").await;
+                        show(&mut notices, &mut generation, &mut locks, &serial, notice, "Try again").await;
                     }
                     Err(error) => tracing::warn!(%error, "PIN dialog task failed"),
                 }

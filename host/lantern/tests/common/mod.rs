@@ -91,6 +91,18 @@ impl Bus {
         calls: Arc<Mutex<Vec<Call>>>,
         answers: Arc<AtomicBool>,
     ) -> Connection {
+        self.serve_notes_full(calls, answers, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    /// The fake server whose `Notify` also fails (with an error, recording nothing) while
+    /// `fail` is set.
+    pub async fn serve_notes_full(
+        &self,
+        calls: Arc<Mutex<Vec<Call>>>,
+        answers: Arc<AtomicBool>,
+        fail: Arc<AtomicBool>,
+    ) -> Connection {
         connection::Builder::address(self.address.as_str())
             .unwrap()
             .serve_at(
@@ -99,6 +111,7 @@ impl Bus {
                     calls,
                     next: AtomicU32::new(0),
                     answers,
+                    fail,
                 },
             )
             .unwrap()
@@ -107,6 +120,40 @@ impl Bus {
             .build()
             .await
             .unwrap()
+    }
+
+    /// The notification server restarts (as plasmashell does): the fake server on `old` leaves
+    /// the bus (its unique name with it), and a new one under a new unique name, numbering ids
+    /// from 1 again, records into `calls`.
+    pub async fn restart_notes(
+        &self,
+        old: Connection,
+        calls: Arc<Mutex<Vec<Call>>>,
+        answers: Arc<AtomicBool>,
+    ) -> Connection {
+        let name = old.unique_name().expect("connected").to_owned();
+        old.close().await.unwrap();
+        let probe = self.connect().await;
+        let dbus = zbus::fdo::DBusProxy::new(&probe).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dbus
+            .name_has_owner(name.as_ref().into())
+            .await
+            .unwrap_or(true)
+            || dbus
+                .name_has_owner(NOTES.try_into().unwrap())
+                .await
+                .unwrap()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the old server did not leave the bus"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let new = self.serve_notes_with(calls, answers).await;
+        assert_ne!(new.unique_name(), Some(&name), "a new unique name");
+        new
     }
 }
 
@@ -141,6 +188,8 @@ pub struct Notes {
     pub next: AtomicU32,
     /// Whether `GetServerInformation` answers.
     pub answers: Arc<AtomicBool>,
+    /// Whether `Notify` fails.
+    pub fail: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -156,8 +205,11 @@ impl Notes {
         actions: Vec<String>,
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
-    ) -> u32 {
+    ) -> zbus::fdo::Result<u32> {
         assert_eq!(expire_timeout, -1);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::Failed("failing on purpose".into()));
+        }
         let id = if replaces_id != 0 {
             replaces_id
         } else {
@@ -179,7 +231,7 @@ impl Notes {
             urgency,
             hints,
         });
-        id
+        Ok(id)
     }
 
     fn close_notification(&self, id: u32) {
