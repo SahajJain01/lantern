@@ -88,12 +88,19 @@ impl Table {
         }
     }
 
-    /// Every entry of `serial`, which is then empty.
-    pub fn take_phone(&mut self, serial: &str) -> Vec<Tracked> {
-        self.phones
-            .remove(serial)
-            .map(|list| list.into_iter().map(|(_, t)| t).collect())
-            .unwrap_or_default()
+    /// Every entry of `serial` shown by its session `upto` or an earlier one; a later
+    /// session's entries stay.
+    pub fn take_phone(&mut self, serial: &str, upto: u64) -> Vec<Tracked> {
+        let Some(list) = self.phones.get_mut(serial) else {
+            return Vec::new();
+        };
+        let (gone, kept): (VecDeque<_>, VecDeque<_>) =
+            list.drain(..).partition(|(_, t)| t.session <= upto);
+        *list = kept;
+        if list.is_empty() {
+            self.phones.remove(serial);
+        }
+        gone.into_iter().map(|(_, t)| t).collect()
     }
 
     /// Every entry of every phone.
@@ -368,6 +375,31 @@ mod tests {
         assert_eq!(table.get("other", "k0"), Some(&tracked(9000)));
     }
 
+    /// A1: a session end takes that session's entries and earlier ones, never a later one's.
+    #[test]
+    fn take_phone_stops_at_its_session() {
+        let mut table = Table::new();
+        let at = |id, session| Tracked {
+            session,
+            ..tracked(id)
+        };
+        table.insert("a", "k1", at(1, 3));
+        table.insert("a", "k2", at(2, 4));
+        table.insert("a", "k3", at(3, 5));
+        table.insert("b", "k1", at(4, 3));
+        let ids = |v: Vec<Tracked>| v.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(table.take_phone("a", 4)), [1, 2]);
+        assert_eq!(
+            table.get("a", "k3"),
+            Some(&at(3, 5)),
+            "a later session stays"
+        );
+        assert_eq!(table.len("b"), 1, "another phone stays");
+        assert!(table.take_phone("a", 4).is_empty());
+        assert_eq!(ids(table.take_phone("a", 5)), [3]);
+        assert_eq!(table.len("a"), 0);
+    }
+
     #[test]
     fn by_id_and_forget_id() {
         let mut table = Table::new();
@@ -387,10 +419,10 @@ mod tests {
         table.insert("a", "x", tracked(5));
         table.insert("a", "y", tracked(6));
         table.insert("b", "z", tracked(7));
-        let mut a: Vec<u32> = table.take_phone("a").iter().map(|t| t.id).collect();
+        let mut a: Vec<u32> = table.take_phone("a", 1).iter().map(|t| t.id).collect();
         a.sort();
         assert_eq!(a, [5, 6]);
-        assert!(table.take_phone("a").is_empty());
+        assert!(table.take_phone("a", 1).is_empty());
         assert_eq!(table.take_all(), [tracked(7)]);
         assert!(table.take_all().is_empty());
     }

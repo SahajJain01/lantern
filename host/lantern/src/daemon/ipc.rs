@@ -16,7 +16,7 @@
 //! The helper side is never blocked by a client: each client has a bounded outbound queue, and a
 //! client that overflows it is dropped exactly as if it had disconnected (close = quit).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -463,6 +463,10 @@ pub struct Hub {
     notif_events: Option<mpsc::Sender<NotifEvent>>,
     /// Notification events dropped on a full channel in the current stretch (warned once).
     notif_dropped: u64,
+    /// Session ends the full channel couldn't take, per phone the newest session number (an
+    /// end closes that phone's notifications of every session up to it): handed over again
+    /// before the next event, or as soon as the channel has room ([`Self::ended_room`]).
+    ended: BTreeMap<String, u64>,
     /// The window that has the keyboard focus: set by its `focus`, cleared by its own `blur`
     /// or its release. A phone notification of its app (same phone and user) isn't shown.
     focused: Option<u32>,
@@ -504,6 +508,7 @@ impl Hub {
             sessions: 0,
             notif_events: None,
             notif_dropped: 0,
+            ended: BTreeMap::new(),
             focused: None,
             clicks: Vec::new(),
         }
@@ -519,6 +524,7 @@ impl Hub {
     /// Hands `event` to the notifications task without waiting. A full channel drops it: one
     /// warning per stretch, and the count when the stretch ends.
     fn notif_event(&mut self, event: NotifEvent) {
+        self.flush_ended();
         let Some(events) = &self.notif_events else {
             return;
         };
@@ -544,6 +550,88 @@ impl Hub {
                 tracing::debug!("notifications task gone; phone notification event dropped");
             }
         }
+    }
+
+    /// Phone `serial`'s session `session` ended: the notifications task closes what it showed.
+    /// Never dropped on a full channel: kept (newest per phone) until there is room.
+    fn session_ended(&mut self, serial: &str, session: u64) {
+        self.flush_ended();
+        let full = match &self.notif_events {
+            None => return,
+            // Others still wait for room: this one waits with them.
+            Some(_) if !self.ended.is_empty() => true,
+            Some(events) => match events.try_send(NotifEvent::SessionEnded {
+                serial: serial.to_owned(),
+                session,
+            }) {
+                Ok(()) => false,
+                Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Closed(_)) => {
+                    tracing::debug!(serial, "notifications task gone; session end dropped");
+                    false
+                }
+            },
+        };
+        if full {
+            self.keep_ended(serial, session);
+        }
+    }
+
+    fn keep_ended(&mut self, serial: &str, session: u64) {
+        let newest = self.ended.entry(serial.to_owned()).or_insert(session);
+        *newest = (*newest).max(session);
+        tracing::info!(
+            serial,
+            session,
+            "notifications task is behind; this session's end is handed over when it has room"
+        );
+    }
+
+    /// Hands kept session ends over while the channel takes them.
+    fn flush_ended(&mut self) {
+        let Some(events) = &self.notif_events else {
+            self.ended.clear();
+            return;
+        };
+        while let Some((serial, session)) = self.ended.pop_first() {
+            let event = NotifEvent::SessionEnded {
+                serial: serial.clone(),
+                session,
+            };
+            match events.try_send(event) {
+                Ok(()) => tracing::debug!(serial, session, "session end handed over late"),
+                Err(TrySendError::Full(_)) => {
+                    self.ended.insert(serial, session);
+                    return;
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.ended.clear();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// While a session end waits for room: the notifications sender, for the run loop to
+    /// `reserve` on (it holds no borrow of the hub). `None` when nothing waits.
+    pub fn ended_room(&self) -> Option<mpsc::Sender<NotifEvent>> {
+        if self.ended.is_empty() {
+            return None;
+        }
+        // A closed channel never has room: nothing waits on it.
+        self.notif_events
+            .clone()
+            .filter(|events| !events.is_closed())
+    }
+
+    /// The channel has room (`permit`, reserved on [`Self::ended_room`]): the oldest-named
+    /// kept session end goes out, then any others that fit.
+    pub fn deliver_ended(&mut self, permit: mpsc::Permit<'_, NotifEvent>) {
+        if let Some((serial, session)) = self.ended.pop_first() {
+            tracing::debug!(serial, session, "session end handed over late");
+            permit.send(NotifEvent::SessionEnded { serial, session });
+        }
+        self.flush_ended();
     }
 
     /// Phone `serial`'s notification state for `lantern status`: the helper's last
@@ -686,10 +774,8 @@ impl Hub {
         }
         self.clip.remove(serial);
         self.drop_clicks(|c| c.serial == serial, "its session ended");
-        // Its notifications on the desktop close.
-        self.notif_event(NotifEvent::SessionEnded {
-            serial: serial.to_owned(),
-        });
+        // Its notifications on the desktop close, even if the channel is full right now.
+        self.session_ended(serial, link.session);
         // The stretch ends with the session.
         if link.locked {
             self.lock_event(LockEvent::Unlocked {

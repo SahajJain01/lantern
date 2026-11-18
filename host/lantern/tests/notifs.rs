@@ -320,8 +320,11 @@ async fn session_end_closes_only_that_phone() {
         rig.notify_id(2).await,
         rig.notify_id(3).await,
     );
-    rig.send(NotifEvent::SessionEnded { serial: "a".into() })
-        .await;
+    rig.send(NotifEvent::SessionEnded {
+        serial: "a".into(),
+        session: 7,
+    })
+    .await;
     rig.wait_closed(a1).await;
     rig.wait_closed(a2).await;
     rig.drained().await;
@@ -598,6 +601,7 @@ async fn titles_never_logged() {
     rig.notify(3).await;
     rig.send(NotifEvent::SessionEnded {
         serial: "s1".into(),
+        session: 7,
     })
     .await;
     rig.send(show("s2", "k1", PKG)).await;
@@ -655,8 +659,11 @@ async fn removed_after_restart_closes_nothing() {
     rig.notify(2).await;
     rig.restart_server().await;
     rig.send(removed("a", "k1")).await;
-    rig.send(NotifEvent::SessionEnded { serial: "a".into() })
-        .await;
+    rig.send(NotifEvent::SessionEnded {
+        serial: "a".into(),
+        session: 7,
+    })
+    .await;
     rig.send(show("b", "k1", PKG)).await;
     match rig.notify(1).await {
         Call::Notify { replaces, .. } => assert_eq!(replaces, 0),
@@ -836,8 +843,11 @@ async fn over_limit_count_is_logged_when_the_stretch_ends() {
         0,
         "individual drops log nothing"
     );
-    rig.send(NotifEvent::SessionEnded { serial: "a".into() })
-        .await;
+    rig.send(NotifEvent::SessionEnded {
+        serial: "a".into(),
+        session: 7,
+    })
+    .await;
     // Phone b: 6 at once, 1 dropped; it is let through again after a refill.
     for i in 0..6 {
         rig.send(show("b", &format!("k{i}"), PKG)).await;
@@ -932,6 +942,7 @@ async fn click_after_the_session_ended_does_nothing() {
     let id = rig.notify_id(1).await;
     rig.send(NotifEvent::SessionEnded {
         serial: "s1".into(),
+        session: 7,
     })
     .await;
     rig.wait_closed(id).await;
@@ -949,4 +960,28 @@ fn health_log_names_the_server() {
     health.set(false);
     assert_eq!(capture.log.count("INFO", "notification server"), 2);
     assert_eq!(capture.log.count("", "connect prompt"), 0);
+}
+
+/// A1: a session end closes the notifications of that phone's sessions up to its number (one
+/// handed over late, after the next session already showed one, included) and never one of a
+/// later session of that phone.
+#[tokio::test]
+async fn session_end_closes_only_its_sessions() {
+    let rig = Rig::start(false).await;
+    let mut later = shown("a", "k2", PKG);
+    later.session = 8;
+    rig.send(show("a", "k1", PKG)).await; // session 7
+    rig.send(NotifEvent::Show(Box::new(later))).await;
+    let (old, new) = (rig.notify_id(1).await, rig.notify_id(2).await);
+    rig.send(NotifEvent::SessionEnded {
+        serial: "a".into(),
+        session: 7,
+    })
+    .await;
+    rig.wait_closed(old).await;
+    rig.drained().await;
+    assert_eq!(rig.closes(), vec![old], "session 8's notification stays");
+    // Still tracked: its own removal closes it.
+    rig.send(removed("a", "k2")).await;
+    rig.wait_closed(new).await;
 }

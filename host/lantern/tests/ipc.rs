@@ -4999,3 +4999,52 @@ async fn notif_click_spawns_the_opener_with_token() {
     helper.assert_quiet().await;
     ctl.shutdown().await;
 }
+
+/// A1: the events channel is full when the phone's session ends; once it is drained, the
+/// session end arrives by itself (the run loop waits for room), with the ended session's
+/// number, and no other event is needed to carry it.
+#[tokio::test]
+async fn session_end_reaches_a_full_notifications_channel_once_drained() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let (events_tx, mut events) = mpsc::channel(1);
+    let mut ctl = start_ctl_with(port, &["dev"], None, |parts| {
+        parts.notif_events = Some(events_tx);
+    });
+    assert_eq!(helper.next_session().await, 0);
+    ctl.ready("dev").await;
+    helper.send(control(
+        0,
+        Control::Notif {
+            key: TOKEN.into(),
+            pkg: "com.x".into(),
+            user: 0,
+            title: lantern_proto::NotifText::new("Synthetic title lantern-test-a1".into()),
+            text: lantern_proto::NotifText::new("Synthetic text lantern-test-a1".into()),
+            when: 1,
+            silent: false,
+        },
+    ));
+    // The channel holds the Show; the session then ends with it still full.
+    let deadline = Instant::now() + STEP;
+    while events.capacity() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the notif never reached the channel"
+        );
+        tokio::task::yield_now().await;
+    }
+    helper.die();
+    // Its restart is the sign the session end was handled.
+    assert_eq!(helper.next_session().await, 1);
+    match timeout(STEP, events.recv()).await.unwrap() {
+        Some(lantern::notifs::NotifEvent::Show(shown)) => assert_eq!(shown.session, 1),
+        other => panic!("expected the Show, got {other:?}"),
+    }
+    match timeout(STEP, events.recv()).await.unwrap() {
+        Some(lantern::notifs::NotifEvent::SessionEnded { serial, session }) => {
+            assert_eq!((serial.as_str(), session), ("dev", 1))
+        }
+        other => panic!("expected SessionEnded, got {other:?}"),
+    }
+    ctl.shutdown().await;
+}

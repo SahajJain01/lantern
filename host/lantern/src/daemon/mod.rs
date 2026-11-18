@@ -9,7 +9,7 @@ pub mod session;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -823,6 +823,8 @@ where
         let mut clear_live = false;
         // Commands to apply after this turn's event.
         let mut queued: Vec<Command> = Vec::new();
+        // A phone's session end the notifications channel couldn't take yet: wait for room.
+        let ended_room = hub.ended_room();
         tokio::select! {
             why = &mut stop => quit = Some(why),
             cmd = async { commands.as_mut().expect("guarded").recv().await }, if commands.is_some() => {
@@ -1117,6 +1119,13 @@ where
                     }
                 }
             }
+            permit = async { ended_room.as_ref().expect("guarded").reserve().await }, if ended_room.is_some() => {
+                match permit {
+                    Ok(permit) => hub.deliver_ended(permit),
+                    // The notifications task is gone: nothing left to close.
+                    Err(_) => tracing::debug!("notifications task gone; session ends dropped"),
+                }
+            }
             event = hub.next_event() => {
                 if let Err(wedged) = hub.on_client(event).await {
                     wedged_ends(&runs, wedged, &mut ended);
@@ -1394,6 +1403,26 @@ fn undo_runner() -> UndoRunner {
     })
 }
 
+/// The opener's child, `lantern open --phone S [--user N] -- pkg`, built by `base` (the desktop
+/// session's environment in production). A click's activation token goes into its environment
+/// only (the window passes it on to KWin); it is never an argument or logged. Without one, an
+/// inherited `XDG_ACTIVATION_TOKEN` is removed.
+fn open_command(
+    base: impl FnOnce(&Path, &[String]) -> std::process::Command,
+    exe: &Path,
+    serial: &str,
+    pkg: &str,
+    user: u32,
+    token: Option<&str>,
+) -> std::process::Command {
+    let mut command = base(exe, &unlock::reopen_args(pkg, user, Some(serial)));
+    match token {
+        Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),
+        None => command.env_remove("XDG_ACTIVATION_TOKEN"),
+    };
+    command
+}
+
 /// Opens a connect-and-open request's app: `lantern open --phone S [--user N] -- pkg`, not
 /// waiting for the window (as the unlock prompt's reopen does).
 fn opener() -> Option<Opener> {
@@ -1407,18 +1436,20 @@ fn opener() -> Option<Opener> {
     Some(Arc::new(
         move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
             let exe = exe.clone();
-            let args = unlock::reopen_args(pkg, user, Some(serial));
-            let pkg = pkg.to_owned();
+            let (serial, pkg) = (serial.to_owned(), pkg.to_owned());
             let token = token.map(str::to_owned);
             tokio::spawn(async move {
                 // desktop::command's systemctl lookup blocks: keep it off the async workers.
+                let log_pkg = pkg.clone();
                 let spawned = tokio::task::spawn_blocking(move || {
-                    let mut command = crate::desktop::command(&exe, &args);
-                    // The window passes it on to KWin; it is never logged or an argument.
-                    match &token {
-                        Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),
-                        None => command.env_remove("XDG_ACTIVATION_TOKEN"),
-                    };
+                    let command = open_command(
+                        |exe, args| crate::desktop::command(exe, args),
+                        &exe,
+                        &serial,
+                        &pkg,
+                        user,
+                        token.as_deref(),
+                    );
                     tokio::process::Command::from(command)
                         .kill_on_drop(false)
                         .spawn()
@@ -1429,9 +1460,9 @@ fn opener() -> Option<Opener> {
                         let _ = child.wait().await;
                     }
                     Ok(Err(error)) => {
-                        tracing::warn!(%error, pkg, "could not open the requested app")
+                        tracing::warn!(%error, pkg = log_pkg, "could not open the requested app")
                     }
-                    Err(error) => tracing::warn!(%error, pkg, "open task failed"),
+                    Err(error) => tracing::warn!(%error, pkg = log_pkg, "open task failed"),
                 }
             });
         },
@@ -1654,6 +1685,45 @@ async fn close_prompts(prompts: Vec<tokio::task::JoinHandle<()>>, cap: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain(exe: &Path, args: &[String]) -> std::process::Command {
+        let mut command = std::process::Command::new(exe);
+        command.args(args);
+        command
+    }
+
+    fn token_env(command: &std::process::Command) -> Vec<Option<String>> {
+        command
+            .get_envs()
+            .filter(|(k, _)| *k == "XDG_ACTIVATION_TOKEN")
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// A5: a click's activation token goes into the child's environment only, never into
+    /// its arguments; without one, an inherited token is removed.
+    #[test]
+    fn opener_puts_the_token_in_the_environment_only() {
+        let exe = Path::new("/usr/bin/lantern-test");
+        let with = open_command(plain, exe, "S1", "com.x", 10, Some("tok-123"));
+        let args: Vec<String> = with
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["open", "--phone", "S1", "--user", "10", "--", "com.x"]
+        );
+        assert!(!args.iter().any(|a| a.contains("tok-123")));
+        assert_eq!(token_env(&with), [Some("tok-123".to_owned())]);
+        let without = open_command(plain, exe, "S1", "com.x", 0, None);
+        let args: Vec<String> = without
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["open", "--phone", "S1", "--", "com.x"]);
+        assert_eq!(token_env(&without), [None], "an inherited token is removed");
+    }
 
     /// Decision 15: quitting waits for the prompts to end, but never longer than its cap.
     #[tokio::test]

@@ -302,7 +302,9 @@ async fn session_down_sends_session_ended() {
     let mut r = rig();
     r.hub.session_down("A");
     match r.events.try_recv() {
-        Ok(NotifEvent::SessionEnded { serial }) => assert_eq!(serial, "A"),
+        Ok(NotifEvent::SessionEnded { serial, session }) => {
+            assert_eq!((serial.as_str(), session), ("A", r.sa))
+        }
         other => panic!("expected SessionEnded, got {other:?}"),
     }
     // A phone with no link: nothing.
@@ -733,8 +735,10 @@ async fn click_waiting_for_window_dropped_when_session_replaced() {
 #[tokio::test]
 async fn two_phones_same_app_click_goes_to_its_phone() {
     let mut r = rig();
-    let (mut on_a, _win_a) = open_window(&mut r, "A", "com.x").await;
+    // B's window first, then A's: whichever way a broken phone filter picks by hash order,
+    // one of the two clicks below lands on the wrong window.
     let (mut on_b, win_b) = open_window(&mut r, "B", "com.x").await;
+    let (mut on_a, win_a) = open_window(&mut r, "A", "com.x").await;
     let out = r
         .hub
         .notif_click(click("B", r.sb, K, "com.x"))
@@ -757,6 +761,20 @@ async fn two_phones_same_app_click_goes_to_its_phone() {
     assert!(matches!(out, ClickOutcome::Dropped(_)));
     assert_helper_quiet(&mut r.a, "A");
     assert_helper_quiet(&mut r.b, "B");
+    // And A's click goes to A's window on A's helper only.
+    let out = r
+        .hub
+        .notif_click(click("A", r.sa, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Sent { win: win_a });
+    expect_notif_open(&mut r.a, K, win_a);
+    assert!(matches!(
+        decode(&recv(&mut on_a).await.unwrap()),
+        Control::Focus { .. }
+    ));
+    assert_helper_quiet(&mut r.b, "B");
+    assert_client_quiet(&mut on_b).await;
 }
 
 #[tokio::test]
@@ -824,4 +842,75 @@ async fn click_expires_after_ten_seconds() {
     // com.x's window is too late.
     let (_cx, _win_x) = open_window(&mut r, "A", "com.x").await;
     assert_helper_quiet(&mut r.a, "A");
+}
+
+// --- A1: a session end on a full events channel ------------------------------------------
+
+fn session_ended(events: &mut mpsc::Receiver<NotifEvent>) -> (String, u64) {
+    match events.try_recv() {
+        Ok(NotifEvent::SessionEnded { serial, session }) => (serial, session),
+        other => panic!("expected SessionEnded, got {other:?}"),
+    }
+}
+
+fn show_session(events: &mut mpsc::Receiver<NotifEvent>) -> (String, u64) {
+    match events.try_recv() {
+        Ok(NotifEvent::Show(shown)) => (shown.serial, shown.session),
+        other => panic!("expected Show, got {other:?}"),
+    }
+}
+
+/// The channel is full when A's session ends: the end is kept and handed over once there is
+/// room (the run loop's `ended_room` arm), with A's old session number; A's next session's
+/// notifications carry the new number.
+#[tokio::test]
+async fn session_end_on_a_full_channel_is_handed_over_later() {
+    let mut r = rig_with(1);
+    r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap(); // the channel is full now
+    assert!(r.hub.ended_room().is_none(), "nothing pending yet");
+    r.hub.session_down("A");
+    let (a_tx, _a2) = mpsc::channel(64);
+    let sa2 = r.hub.session_up("A", a_tx, "shaA");
+    assert!(sa2 > r.sa);
+    assert_eq!(show_session(&mut r.events), ("A".into(), r.sa));
+    assert_no_event(&mut r.events);
+    // Room now: the run loop reserves it and the hub hands the end over.
+    let room = r.hub.ended_room().expect("a session end is pending");
+    let permit = timeout(STEP, room.reserve()).await.unwrap().unwrap();
+    r.hub.deliver_ended(permit);
+    assert_eq!(session_ended(&mut r.events), ("A".into(), r.sa));
+    assert!(r.hub.ended_room().is_none(), "delivered once");
+    assert_no_event(&mut r.events);
+    // The next session's notifications carry its own number.
+    r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap();
+    assert_eq!(show_session(&mut r.events), ("A".into(), sa2));
+}
+
+/// Pending ends also go out ahead of the next event; per phone only the newest is kept (an end
+/// closes every session of that phone up to its number), other phones keep theirs.
+#[tokio::test]
+async fn pending_session_ends_newest_per_phone_flushed_before_the_next_event() {
+    let mut r = rig_with(1);
+    r.hub.on_helper("B", notif(K, "com.x", 0)).await.unwrap(); // full
+    r.hub.session_down("A");
+    let (a_tx, _a2) = mpsc::channel(64);
+    let sa2 = r.hub.session_up("A", a_tx, "shaA");
+    r.hub.session_down("A");
+    r.hub.session_down("B");
+    assert_eq!(show_session(&mut r.events), ("B".into(), r.sb));
+    // The next hand-over (a notif of A's third session) sends a pending end first; with room
+    // for one, the notif itself finds the channel full.
+    let (a_tx, _a3) = mpsc::channel(64);
+    r.hub.session_up("A", a_tx, "shaA");
+    r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap();
+    let first = session_ended(&mut r.events);
+    assert_no_event(&mut r.events);
+    let room = r.hub.ended_room().expect("one more pending");
+    let permit = timeout(STEP, room.reserve()).await.unwrap().unwrap();
+    r.hub.deliver_ended(permit);
+    let second = session_ended(&mut r.events);
+    let mut got = vec![first, second];
+    got.sort();
+    assert_eq!(got, vec![("A".into(), sa2), ("B".into(), r.sb)]);
+    assert!(r.hub.ended_room().is_none());
 }

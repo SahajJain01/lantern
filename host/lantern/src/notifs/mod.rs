@@ -65,9 +65,12 @@ pub enum NotifEvent {
         serial: String,
         key: String,
     },
-    /// That phone's session ended: all of its notifications close.
+    /// That phone's session number `session` ended: its notifications of that session and of
+    /// any earlier one close; a later session's stay. (The hub may hand one over late, after
+    /// the phone's next session already showed some.)
     SessionEnded {
         serial: String,
+        session: u64,
     },
 }
 
@@ -376,12 +379,12 @@ pub async fn run(
                 match event {
                     NotifEvent::Show(shown) => state.on_show(*shown, &settings, &health).await,
                     NotifEvent::Removed { serial, key } => state.on_removed(&serial, &key).await,
-                    NotifEvent::SessionEnded { serial } => {
+                    NotifEvent::SessionEnded { serial, session } => {
                         state.flush_dropped(Some(&serial));
-                        let gone = state.table.take_phone(&serial);
+                        let gone = state.table.take_phone(&serial, session);
                         let count = state.close_all(gone).await;
                         if count > 0 {
-                            tracing::info!(serial, count, "session ended: its phone notifications closed");
+                            tracing::info!(serial, session, count, "session ended: its phone notifications closed");
                         }
                     }
                 }
