@@ -179,84 +179,11 @@ fn locator_reresolves_when_the_cached_file_goes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Log capture for this test binary: one global subscriber, installed once, whose writer appends
-/// to the calling thread's capture buffer (and drops output on threads with none). A scoped
-/// `with_default` subscriber is not enough: a callsite first hit on another test thread while no
-/// subscriber existed caches `Interest::never`, and `rebuild_interest_cache` doesn't reliably undo
-/// it, so the capture tests flaked. With a global default every callsite is always enabled.
-mod capture {
-    use std::cell::RefCell;
-    use std::sync::{Arc, Mutex, Once};
-
-    thread_local! {
-        static BUF: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
-    }
-
-    struct Writer;
-
-    impl std::io::Write for Writer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            BUF.with(|b| {
-                if let Some(buf) = &*b.borrow() {
-                    buf.lock().unwrap().extend_from_slice(bytes);
-                }
-            });
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn install() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(|| Writer)
-                .with_ansi(false)
-                .finish();
-            tracing::subscriber::set_global_default(subscriber)
-                .expect("no other global subscriber in this test binary");
-        });
-    }
-
-    /// Runs `f` with this thread's log output captured into `Log`.
-    pub(super) fn logs<R>(f: impl FnOnce(&Log) -> R) -> R {
-        install();
-        let log = Log::default();
-        BUF.with(|b| *b.borrow_mut() = Some(log.0.clone()));
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                BUF.with(|b| *b.borrow_mut() = None);
-            }
-        }
-        let _reset = Reset;
-        f(&log)
-    }
-
-    /// The captured output so far.
-    #[derive(Clone, Default)]
-    pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl Log {
-        pub(super) fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-        }
-        pub(super) fn count(&self, level: &str, needle: &str) -> usize {
-            self.text()
-                .lines()
-                .filter(|l| l.contains(level) && l.contains(needle))
-                .count()
-        }
-    }
-}
-
 #[test]
 fn locator_logs_missing_once() {
     let dir = scratch("missing");
     let env = path_env(&[&dir]);
-    capture::logs(|buf| {
+    crate::test_log::logs(|buf| {
         let locator = Locator::new();
         for _ in 0..3 {
             assert_eq!(locator.program_with(&env), OsString::from("adb"));
@@ -294,7 +221,7 @@ fn locator_with_a_bad_explicit_never_falls_back() {
         explicit: Some(missing.clone().into_os_string()),
         ..path_env(&[&dir])
     };
-    let buf = capture::logs(|buf| {
+    let buf = crate::test_log::logs(|buf| {
         let locator = Locator::new();
         for _ in 0..3 {
             assert_eq!(locator.program_with(&env), missing.clone().into_os_string());

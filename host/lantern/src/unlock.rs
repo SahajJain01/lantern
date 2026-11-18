@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use zbus::Connection;
 
 use crate::daemon::control::View;
-use crate::notices::{escape_markup, Notices};
+use crate::notices::{escape_markup, Notices, Signal};
 
 /// What [`Pin::parse`] says about anything but 4 to 16 ASCII digits.
 pub const PIN_FORMAT: &str = "the PIN must be 4 to 16 digits";
@@ -468,7 +468,7 @@ pub async fn run(
             message = actions.next() => {
                 let Some(Ok(message)) = message else { continue };
                 // Only the notification server's own signal counts, for a notification of ours.
-                let Some((id, action)) = notices.action(&message) else { continue };
+                let Some(Signal::Action { id, key: action }) = notices.signal(&message) else { continue };
                 if id == 0 || action != ACTION {
                     continue;
                 }

@@ -124,6 +124,11 @@ impl Rig {
         self.calls()
             .into_iter()
             .filter(|c| matches!(c, Call::Notify { .. }))
+            .inspect(|c| {
+                if let Call::Notify { app_name, .. } = c {
+                    assert_eq!(app_name, "Lantern", "Lantern's own notices");
+                }
+            })
             .collect()
     }
 
@@ -195,12 +200,14 @@ async fn one_notice_per_locked_stretch() {
         rig.notifies(),
         [Call::Notify {
             id: 1,
+            app_name: "Lantern".into(),
             replaces: 0,
             icon: "smartphone".into(),
             summary: "Unlock your Test Phone".into(),
             body: "Lantern can't paste or open apps while Test Phone is locked.".into(),
             actions: vec!["unlock".into(), "Enter PIN…".into()],
             urgency: Some(1),
+            hints: Default::default(),
         }]
     );
     // A new stretch after the unlock gets its own notice.
@@ -235,12 +242,14 @@ async fn session_lock_prompts_at_once() {
         rig.notifies(),
         [Call::Notify {
             id: 1,
+            app_name: "Lantern".into(),
             replaces: 0,
             icon: "smartphone".into(),
             summary: "Unlock your Pixel".into(),
             body: "Lantern can't paste or open apps while Pixel is locked.".into(),
             actions: vec!["unlock".into(), "Enter PIN…".into()],
             urgency: Some(1),
+            hints: Default::default(),
         }]
     );
 }

@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use zbus::Connection;
 
 use crate::daemon::control::{Command, ConnectEvent};
-use crate::notices::{escape_markup, server_answers, Notices};
+use crate::notices::{escape_markup, server_answers, Notices, Signal, CLOSED_DISMISSED};
 
 /// The notification action that connects the phone.
 const ACTION: &str = "connect";
@@ -105,7 +105,8 @@ struct Shown {
 /// Shows the connect notices for `events` and sends a Connect click as
 /// [`Command::Connect`] on `commands` (`try_send`), until `events` closes; then it closes every
 /// notice it still shows. A `PluggedIn` replacing a shown offer keeps the offered app (its
-/// Connect opens it). `health` follows the notification server (see [`Health`]). Without a
+/// Connect opens it), unless he dismissed the offer (`NotificationClosed` reason 2): that drops
+/// the notice and its app. `health` follows the notification server (see [`Health`]). Without a
 /// server it logs one warning and carries on.
 pub async fn run(
     conn: Connection,
@@ -184,7 +185,21 @@ pub async fn run(
             }
             message = actions.next() => {
                 let Some(Ok(message)) = message else { continue };
-                let Some((id, action)) = notices.action(&message) else { continue };
+                let (id, action) = match notices.signal(&message) {
+                    Some(Signal::Action { id, key }) => (id, key),
+                    // He dismissed a notice (R10 2): it is gone, and an offered app with it, so
+                    // a later plug-in shows the plain notice. Expired ones stay in Plasma's
+                    // history, still clickable, and keep theirs.
+                    Some(Signal::Closed { id, reason: CLOSED_DISMISSED }) if id != 0 => {
+                        let serial = shown.iter().find(|(_, s)| s.id == id).map(|(serial, _)| serial.clone());
+                        if let Some(serial) = serial {
+                            tracing::debug!(serial, id, "connect notice dismissed");
+                            shown.remove(&serial);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
                 if id == 0 || action != ACTION {
                     continue;
                 }

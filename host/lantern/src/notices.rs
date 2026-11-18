@@ -1,7 +1,9 @@
-//! lanternd's own notifications with actions, straight on `org.freedesktop.Notifications`
-//! (`notify-send` can't wait for a click): the unlock prompt's and the connect prompt's. Every
-//! call has a 5 s timeout, so a hung server can't block a prompt for longer; without a server
-//! each call fails quietly after one warning.
+//! Notifications with actions, straight on `org.freedesktop.Notifications` (`notify-send`
+//! can't wait for a click, and its texts are process arguments): lanternd's own (the unlock
+//! prompt's and the connect prompt's, [`Notices::notify`]) and the phone's
+//! ([`Notices::show`]). Every call has a 5 s timeout, so a hung server can't block a prompt for
+//! longer; without a server each call fails quietly after one warning. Summaries and bodies are
+//! never logged: a phone's are its notification's title and text.
 
 use std::collections::HashMap;
 
@@ -14,6 +16,46 @@ const BUS: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 /// How long a notification server call may take (it blocks the caller's loop meanwhile).
 pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `NotificationClosed` reasons (Desktop Notifications spec): it expired (Plasma moved it to
+/// its history).
+pub const CLOSED_EXPIRED: u32 = 1;
+/// The user dismissed it.
+pub const CLOSED_DISMISSED: u32 = 2;
+/// A `CloseNotification` call closed it.
+pub const CLOSED_BY_CALL: u32 = 3;
+/// Undefined or reserved.
+pub const CLOSED_UNDEFINED: u32 = 4;
+
+/// A signal of the notification server, read by [`Notices::signal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signal {
+    /// `ActionInvoked(id, key)`: a click on action `key`.
+    Action { id: u32, key: String },
+    /// `NotificationClosed(id, reason)`, reason one of the `CLOSED_*` values.
+    Closed { id: u32, reason: u32 },
+    /// `ActivationToken(id, token)`: the XDG activation token for the click that follows. The
+    /// same body shape as `ActionInvoked`, and never an action.
+    Token { id: u32, token: String },
+}
+
+/// A notification for [`Notices::show`].
+pub struct Note<'a> {
+    pub app_name: &'a str,
+    /// The id it replaces (0: a new one).
+    pub replaces: u32,
+    pub icon: &'a str,
+    /// Plain text in Plasma.
+    pub summary: &'a str,
+    /// Markup: escape it ([`escape_markup`]).
+    pub body: &'a str,
+    /// (key, label) pairs.
+    pub actions: &'a [(&'a str, &'a str)],
+    /// Hint `desktop-entry`: the app's menu entry (its name and icon in Plasma).
+    pub desktop_entry: Option<&'a str>,
+    /// Hint `x-kde-origin-name`: where it comes from (the phone's name).
+    pub origin: Option<&'a str>,
+}
 
 /// `text` with `&`, `<` and `>` escaped, so Plasma's notification markup shows it as typed
 /// (a phone or app name like `A&B <1>`).
@@ -37,17 +79,18 @@ pub struct Notices {
     server: Option<UniqueName<'static>>,
     /// Whether the missing-server warning was logged (reset by the next success).
     warned: bool,
+    /// Test seam: accept signals from any sender (see [`Self::set_any_sender`]).
+    any_sender: bool,
 }
 
 impl Notices {
-    /// Notices on `conn`, and the stream of every `ActionInvoked` signal on the bus (filter it
-    /// with [`Self::action`]).
+    /// Notices on `conn`, and the stream of every signal of the notification interface on its
+    /// path (filter it with [`Self::signal`] or [`Self::action`]).
     pub async fn new(conn: Connection) -> Result<(Notices, MessageStream)> {
         let rule = MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .interface(BUS)?
             .path(PATH)?
-            .member("ActionInvoked")?
             .build();
         let actions = MessageStream::for_match_rule(rule, &conn, None).await?;
         Ok((
@@ -55,14 +98,15 @@ impl Notices {
                 conn,
                 server: None,
                 warned: false,
+                any_sender: false,
             },
             actions,
         ))
     }
 
-    /// Shows (or, with `replaces` != 0, replaces) a notification with `actions` as
-    /// (key, label) pairs. Its id, or 0 if the server didn't answer within 5 s (one warning
-    /// until the next success).
+    /// Shows (or, with `replaces` != 0, replaces) one of Lantern's own notifications with
+    /// `actions` as (key, label) pairs. Its id, or 0 if the server didn't answer within 5 s (one
+    /// warning until the next success).
     pub async fn notify(
         &mut self,
         replaces: u32,
@@ -70,18 +114,42 @@ impl Notices {
         body: &str,
         actions: &[(&str, &str)],
     ) -> u32 {
+        self.show(&Note {
+            app_name: "Lantern",
+            replaces,
+            icon: "smartphone",
+            summary,
+            body,
+            actions,
+            desktop_entry: None,
+            origin: None,
+        })
+        .await
+    }
+
+    /// Shows (or replaces) `note`: hints urgency 1 (normal) plus its `desktop-entry` and
+    /// `x-kde-origin-name`, never expiring by itself (timeout -1). Its id, or 0 if the server
+    /// didn't answer within 5 s (one warning until the next success). Logs ids only.
+    pub async fn show(&mut self, note: &Note<'_>) -> u32 {
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert("urgency", Value::U8(1));
-        let actions: Vec<&str> = actions
+        if let Some(entry) = note.desktop_entry {
+            hints.insert("desktop-entry", Value::from(entry));
+        }
+        if let Some(origin) = note.origin {
+            hints.insert("x-kde-origin-name", Value::from(origin));
+        }
+        let actions: Vec<&str> = note
+            .actions
             .iter()
             .flat_map(|(key, label)| [*key, *label])
             .collect();
         let message = (
-            "Lantern",
-            replaces,
-            "smartphone",
-            summary,
-            body,
+            note.app_name,
+            note.replaces,
+            note.icon,
+            note.summary,
+            note.body,
             actions,
             hints,
             -1i32,
@@ -93,12 +161,13 @@ impl Notices {
         )
         .await
         .unwrap_or_else(|_| Err(zbus::Error::Failure("no reply in time".into())));
+        let replaces = note.replaces;
         match reply.and_then(|reply| {
             let sender = reply.header().sender().map(|s| s.to_owned());
             reply.body().deserialize::<u32>().map(|id| (id, sender))
         }) {
             Ok((id, sender)) => {
-                tracing::info!(id, summary, "notification shown");
+                tracing::info!(id, replaces, "notification shown");
                 if let Some(sender) = sender {
                     self.server = Some(sender);
                 }
@@ -107,7 +176,9 @@ impl Notices {
             }
             Err(error) => {
                 if !self.warned {
-                    tracing::warn!(%error, summary, "notification not shown (no notification server?)");
+                    // The error is zbus's (a D-Bus error name and the server's message, or the
+                    // timeout); it never quotes the call's arguments.
+                    tracing::warn!(%error, replaces, "notification not shown (no notification server?)");
                     self.warned = true;
                 }
                 0
@@ -116,7 +187,7 @@ impl Notices {
     }
 
     /// Closes notification `id` (0: nothing), within 5 s; a failure is only logged.
-    pub async fn close(&mut self, id: u32) {
+    pub async fn close(&self, id: u32) {
         if id == 0 {
             return;
         }
@@ -133,15 +204,49 @@ impl Notices {
         }
     }
 
-    /// `(id, action)` of an `ActionInvoked` from the server that answered our last `Notify`;
-    /// `None` for anyone else's signal or a malformed one.
-    pub fn action(&self, message: &zbus::Message) -> Option<(u32, String)> {
+    /// The notification server's signal in `message`: `ActionInvoked`, `NotificationClosed` or
+    /// `ActivationToken` (told apart by member, never by body), from the server that answered
+    /// our last `Notify` (any sender with [`Self::set_any_sender`]). `None` for any other
+    /// member, sender or a malformed body.
+    pub fn signal(&self, message: &zbus::Message) -> Option<Signal> {
         let header = message.header();
-        let sender = header.sender()?;
-        if Some(sender) != self.server.as_ref() {
-            return None;
+        if !self.any_sender {
+            let sender = header.sender()?;
+            if Some(sender) != self.server.as_ref() {
+                return None;
+            }
         }
-        message.body().deserialize::<(u32, String)>().ok()
+        let body = message.body();
+        match header.member()?.as_str() {
+            "ActionInvoked" => {
+                let (id, key) = body.deserialize::<(u32, String)>().ok()?;
+                Some(Signal::Action { id, key })
+            }
+            "NotificationClosed" => {
+                let (id, reason) = body.deserialize::<(u32, u32)>().ok()?;
+                Some(Signal::Closed { id, reason })
+            }
+            "ActivationToken" => {
+                let (id, token) = body.deserialize::<(u32, String)>().ok()?;
+                Some(Signal::Token { id, token })
+            }
+            _ => None,
+        }
+    }
+
+    /// `(id, action)` of an `ActionInvoked` that [`Self::signal`] accepts; `None` for anything
+    /// else.
+    pub fn action(&self, message: &zbus::Message) -> Option<(u32, String)> {
+        match self.signal(message)? {
+            Signal::Action { id, key } => Some((id, key)),
+            _ => None,
+        }
+    }
+
+    /// Test seam (`LANTERN_TEST_NOTIF_ANY_SENDER`): accept signals from any sender, so a test
+    /// can click with `busctl emit`. Off by default; set once at start, never per message.
+    pub fn set_any_sender(&mut self, on: bool) {
+        self.any_sender = on;
     }
 
     /// The bus connection (for [`server_answers`] from another task).
