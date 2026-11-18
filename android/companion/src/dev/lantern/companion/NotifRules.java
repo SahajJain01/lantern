@@ -138,6 +138,15 @@ final class NotifRules {
         return Msg.of("notif_removed").put("key", key);
     }
 
+    /**
+     * Whether {@code TEST_NOTIFY} may run {@code op}: {@code cancel} always (it touches only the
+     * companion's own {@link #TEST_CHANNEL} tag, so a run killed after the test screen was reset
+     * can still clean up), {@code post} only while the test screen is enabled.
+     */
+    static boolean testNotifyAllowed(String op, boolean testScreenEnabled) {
+        return "cancel".equals(op) || ("post".equals(op) && testScreenEnabled);
+    }
+
     /** {@code TEST_NOTIFY}'s {@code id}: 1 to 6 ASCII digits, else null (malformed). */
     static Integer testId(String s) {
         if (s == null || s.isEmpty() || s.length() > 6) {

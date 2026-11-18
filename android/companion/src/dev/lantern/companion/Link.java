@@ -86,8 +86,7 @@ final class Link {
             linked = true;
             // Notifications go only to a link that asked for them (notif_sync); a new link starts
             // with an empty key table.
-            Notifs.TABLE.clear();
-            Notifs.GATE.linkUp(this);
+            Notifs.linkUp(this);
             // A new session within the grace keeps its keyboard, and the previous session's
             // ime_prev is marked stale (this session sends its own if it selects the Lantern IME;
             // the persisted copy stays the restore target until then).
@@ -146,7 +145,8 @@ final class Link {
                 Log.w(TAG, "link failed: " + e);
             }
         } finally {
-            Notifs.GATE.linkDown(this); // only closes the gate if this is still the current link
+            // Only if this is still the current link: closes the gate and drops the key table.
+            Notifs.linkDown(this);
             if (catalog != null) {
                 catalog.close();
             }

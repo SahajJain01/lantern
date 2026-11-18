@@ -51,6 +51,18 @@ public final class NotifTableTest {
         check(!t.contains("b"), "cleared");
     }
 
+    /** R10 M2: the put that goes past the cap names the one key it dropped (the oldest). */
+    static void putReturnsTheEvictedKey() {
+        NotifTable<Integer> t = new NotifTable<>(NotifTable.CAP);
+        for (int i = 0; i < NotifTable.CAP; i++) {
+            eq(null, t.put("k" + i, i), "no eviction below the cap (" + i + ")");
+        }
+        eq(null, t.put("k5", 5), "replacing a known key at the cap evicts nothing");
+        eq("k0", t.put("k256", 256), "the 257th key evicts the oldest");
+        eq(NotifTable.CAP, t.size(), "still at cap");
+        eq("k1", t.put("k257", 257), "the next one evicts the next oldest");
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -72,6 +84,7 @@ public final class NotifTableTest {
             {"evictsOldestPastCap", (Case) NotifTableTest::evictsOldestPastCap},
             {"replaceKeepsOneEntryAndIsNewest", (Case) NotifTableTest::replaceKeepsOneEntryAndIsNewest},
             {"removeForgets", (Case) NotifTableTest::removeForgets},
+            {"putReturnsTheEvictedKey", (Case) NotifTableTest::putReturnsTheEvictedKey},
         };
         int failed = 0;
         for (Object[] c : cases) {

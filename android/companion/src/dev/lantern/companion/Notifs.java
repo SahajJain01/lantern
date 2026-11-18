@@ -25,10 +25,12 @@ import java.util.concurrent.BlockingQueue;
 public final class Notifs extends NotificationListenerService {
     static final String TAG = Link.TAG;
 
+    /** The gate and the key table, kept in step and scoped to the current link (R10). */
+    static final NotifBook<StatusBarNotification> BOOK = new NotifBook<>(NotifTable.CAP);
     /** Forwarding is allowed only on the current link after its {@code notif_sync}. */
-    static final NotifGate GATE = new NotifGate();
+    static final NotifGate GATE = BOOK.gate;
     /** Opaque key → the live notification, for what was forwarded on the current link. */
-    static final NotifTable<StatusBarNotification> TABLE = new NotifTable<>(NotifTable.CAP);
+    static final NotifTable<StatusBarNotification> TABLE = BOOK.table;
 
     /** Per-process salt of the opaque keys (Decision 10). */
     private static final byte[] SALT = new byte[32];
@@ -157,8 +159,8 @@ public final class Notifs extends NotificationListenerService {
                 }
                 return;
             }
-            boolean tracked = TABLE.contains(key);
-            TABLE.put(key, sbn);
+            // A key evicted at the cap is removed on the PC too (R10 M2).
+            boolean tracked = BOOK.track(link, key, sbn, Notifs::enqueue);
             Bundle ex = n.extras;
             String title = ex == null ? null : str(ex.getCharSequence(Notification.EXTRA_TITLE));
             String text = ex == null ? null : str(ex.getCharSequence(Notification.EXTRA_TEXT));
@@ -220,6 +222,25 @@ public final class Notifs extends NotificationListenerService {
 
     // --- entry points for Link and NotifOpen ---
 
+    /** A new link is up after its handshake: an empty table, the gate on it (unsynced). */
+    static void linkUp(Object link) {
+        synchronized (LOCK) {
+            BOOK.linkUp(link);
+        }
+    }
+
+    /**
+     * {@code link} ended. If it was the current link, the gate closes and the key table (titles,
+     * texts, PendingIntents) is dropped at once, not kept until the next handshake (R10 M1).
+     */
+    static void linkDown(Object link) {
+        synchronized (LOCK) {
+            if (BOOK.linkDown(link)) {
+                Log.i(TAG, "notif link down: key table cleared");
+            }
+        }
+    }
+
     /**
      * {@code notif_sync} on {@code link}: open the gate for it with an empty table, and answer
      * {@code notif_ready{ok}} ({@code msg:} {@link NotifRules#NOT_GRANTED} when the listener isn't
@@ -243,6 +264,11 @@ public final class Notifs extends NotificationListenerService {
     /** The live notification forwarded under opaque {@code key}, or null. */
     static StatusBarNotification lookup(String key) {
         return key == null ? null : TABLE.get(key);
+    }
+
+    /** What a {@code notif_open} for {@code key} reaches: null unless a synced link tracks it. */
+    static StatusBarNotification openable(String key) {
+        return BOOK.open(key);
     }
 
     /**
