@@ -108,7 +108,9 @@ Start here in a new session. Read this file, then `README.md`, then the spec
   (rulings R14, R16, R18). The binding carry-overs R10, R12 and R15 (below) were built as "wave
   A" on the side branch `plan6-wave` and merged into `plan6-notifications` (`e466e37`); they are
   part of Plan 6. Wave A's fix round (branch `plan6-fixw`: the access record's write-back when a
-  session start is dropped part-way) merges before the final whole-branch review. What changed:
+  session start is dropped part-way) was merged as `a15041e`, and the suite's last fix round
+  (signals held during every cleanup block, `--restore-permissions` judging "not running" from
+  two facts) is `7b222d3`. What changed:
   - Companion: a notification listener (`Notifs`) that forwards only after the helper's
     link-only `notif_sync`, with spike S8's filter, the caps (title 1 KiB, text 4 KiB) and an
     opaque key per notification (at most 256 per link); a DUMP-only click trampoline
@@ -135,7 +137,8 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     true only once the phone's list was read back holding the companion: every other way out of
     a grant writes it back to false (a refused command, an adb error, a read-back that doesn't
     confirm within 3 s, the 5 s limit, and with the fix round a session start dropped part-way:
-    the phone going offline, Disconnect, lanternd stopping), so a grant that landed late is
+    the phone going offline, Disconnect, Remove, lanternd stopping or quitting), so a grant that
+    landed late is
     adopted, with the notice, at the next connection (R15). The one accepted gap is a lanternd
     crash between the record write and the read-back. Tests pin the 5 s access limit and the
     30 s token wait.
@@ -145,10 +148,10 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     the run's own notifications (`busctl --json=short`), and the test seams
     `LANTERN_TEST_NOTIF_ANY_SENDER` and `LANTERN_UNPLUG_GRACE_MS`, which never outlive a run
     (R19).
-  - Tests at `a7913ae` (wave A merged, before its fix round): `cargo test --workspace
-    --offline` 680 passed, 1 ignored; clippy `-D warnings` and `cargo fmt --check` clean;
-    helper build 284 host-JVM tests, companion build 61 (wave A's report: 279 + 5, 55 + 6);
-    `tools/test_device_test.py` 125 passed.
+  - Tests: `cargo test --workspace --offline` 683 passed, 0 failed, 1 ignored, clippy `-D
+    warnings` and `cargo fmt --check` clean (merged gate at `a15041e`; `7b222d3` changes only
+    `tools/`); `python3 tools/build.py all` at `7b222d3`: helper 286 host-JVM tests and companion
+    61, 0 failed; `tools/test_device_test.py` 144 OK (`7b222d3`).
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-18-lantern-notifications/` (copy it to the main checkout before
     removing the worktree).
@@ -172,32 +175,65 @@ and what to do when it fails.
 
 **Rules for the whole session:**
 
-- Work in a reset shell before any command against the real lanternd, and define the three
-  read-only helpers the steps use:
-
-  ```sh
-  unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
-  export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
-  # One line per phone: serial, state (ready, waiting, off, …), "off" if switched off, notifications.
-  phones() { lantern status | python3 -c 'import json,sys; [print(p["serial"], p["state"], "off" if p.get("off") else "-", p.get("notifications", "-")) for p in json.load(sys.stdin).get("phones", [])]'; }
-  # Prints nothing when no session is left on the phone (no helper process, no session journal).
-  released() { adb -s "$1" shell "pgrep -f 'dev[.]lantern[.]helper' || true; ls /data/local/tmp/lantern-session.json 2>/dev/null || true"; }
-  # The three settings a session changes.
-  settings3() { for k in "global stay_on_while_plugged_in" "secure default_input_method" "secure enabled_input_methods"; do echo "$k = $(adb -s "$1" shell settings get $k)"; done; }
-  ```
-
+- **Every command block starts with `. ~/.hermes/cache/scratch/acc56/env.sh`.** The agent's
+  shell keeps no variable or function from one call to the next, and other agents' scratch
+  `XDG_*`/`DBUS_*` exports can be left in it. Step 1 writes that file and the helper `acc.py`
+  beside it (see "Run-sheet helper" at the end of this section). `env.sh` points the shell at his
+  real session (`XDG_RUNTIME_DIR`, the session bus), defines `acc` and sets `T0` from the file
+  `t0.txt` that step 1 writes. Everything a later step needs from an earlier one is in a named
+  file in `~/.hermes/cache/scratch/acc56/` (the step 1 backup directory), never in a variable.
+- **Every check prints a result word for both outcomes** (`RELEASED` / `NOT RELEASED`, `SAME` /
+  `DIFFERENT`, `SETTLED` / `NOT SETTLED`, …); `UNKNOWN` means the read itself failed (adb or
+  lanternd didn't answer). Empty output is never a pass. The `acc` commands:
+  - `acc phones`: one line per phone lanternd lists: serial, state (`ready`, `waiting`, `off`,
+    …), `off` if switched off, its notifications' state; or `LANTERND NOT ANSWERING`.
+  - `acc flags`: each device record's `off`, `live` and `notif_access`.
+  - `acc released <serial>…`: `RELEASED` when the phone has no helper process and no session
+    journal, else `NOT RELEASED` with what is left.
+  - `acc settle <serial> <state> [seconds]`: waits (default 120 s) until lanternd lists the
+    phone in that state.
+  - `acc same3 <serial>`: his three settings (stay-awake, keyboard, enabled keyboards) now
+    against step 1; it refuses (`NOT COMPARED`) while a session is live, because the live values
+    are then Lantern's.
+  - The others are named in the steps that use them.
 - **Settle** after every lanternd restart (install, the end of each suite run, a step's own
-  restart): repeat `phones` every few seconds until the phone the next step needs reads `ready`
-  (or the state the step names). A run that pins `LANTERN_SERIAL` (Pass A, step 4, step 6)
-  does not resume the other phone: under `LANTERN_SERIAL` lanternd clears every other phone's
-  `live` flag 10 s after it starts (Plan 4b known minor), so afterwards that phone shows
-  "<phone> is plugged in" and reads `waiting`; waiting longer never makes it `ready`. When the
-  next step needs it, run `lantern connect <serial>` (that notice is expected).
+  restart): `acc settle <serial> ready` for the phone the next step needs (or the state the step
+  names). A run that pins `LANTERN_SERIAL` (Pass A, step 4, step 6) does not resume the other
+  phone: under `LANTERN_SERIAL` lanternd clears every other phone's `live` flag 10 s after it
+  starts (Plan 4b known minor), so afterwards that phone shows "<phone> is plugged in" and reads
+  `waiting`; waiting longer never makes it `ready`. When the next step needs it, run `lantern
+  connect <serial>` (that notice is expected).
+- **The approval gate.** A `systemctl --user` command from the agent's shell (start, stop,
+  restart, set-environment, unset-environment, disable) can be held for Sahaj's approval. Then
+  wait for him to approve that command; never work around it (no `kill`, no other route to the
+  same effect). Nothing else in that step runs until `systemctl --user is-active lanternd` prints
+  what the step expects (`active` after a start or restart, `inactive` after a stop).
 - **Re-running one item alone** right after another run can fail in its own setup with
   "<serial> released: not within 20 s" before it needs him (the suite's settle race, not a
-  product failure): `systemctl --user set-environment LANTERN_SERIAL=<serial> && systemctl
-  --user restart lanternd`, settle, run the item, then `systemctl --user unset-environment
-  LANTERN_SERIAL && systemctl --user restart lanternd` and settle.
+  product failure). Settle the way the preflight wants first, run the item, then put it back:
+
+  ```sh
+  . ~/.hermes/cache/scratch/acc56/env.sh
+  systemctl --user set-environment LANTERN_SERIAL=20e9318 && systemctl --user restart lanternd
+  acc settle 20e9318 ready
+  ```
+
+  (run the item), then:
+
+  ```sh
+  . ~/.hermes/cache/scratch/acc56/env.sh
+  systemctl --user unset-environment LANTERN_SERIAL && systemctl --user restart lanternd
+  acc settle 20e9318 ready
+  ```
+
+  For a Motorola item use `ZD222LMDFV` in all four places.
+- **Stopping a suite run** (only when a step says so, or a run hangs): `kill $(pgrep -f
+  'tools/device_test[.]py')` sends SIGTERM to the suite. The suite holds SIGTERM and SIGHUP while
+  one of its cleanup blocks runs and acts on them when that block has finished (inside its final
+  cleanup it drops them), so a kill can take as long as the cleanup step that is running (a
+  lanternd restart and settle can take a minute or more): wait for it to end. Never use Ctrl-C:
+  SIGINT is not held and can cut a cleanup short. Afterwards run `acc env` (step 9a) and `acc
+  phones`.
 - Cable pulls are asked one at a time, one per message, never "pull twice". Never use `adb
   reconnect` (it once left the Xiaomi in a USB mode without adb until a real replug).
 - `--only` runs items in item order, whatever order they are listed in. `--pair` items need
@@ -207,8 +243,9 @@ and what to do when it fails.
   (step 6) needs Sahaj at the desk until it ends: both of its clicks are his.
 - Never a real app's notification: every test notification is a synthetic `Lantern test …` one.
   Never record titles or texts of real notifications, or the names or packages of his apps,
-  anywhere in this repository: listener lists and journal lines that name his apps stay in
-  scratch (`~/.hermes/cache/scratch/acc56/`).
+  anywhere in this repository: listener lists, keyboard ids and journal lines that name his apps
+  stay in scratch (`~/.hermes/cache/scratch/acc56/`). `acc` never prints a listener list, only
+  counts.
 - **PINs.** The Xiaomi has a swipe lock and never asks. The Motorola shows "Unlock your edge 50
   pro" whenever it connects while locked. Sahaj types its PIN only where a step says it is
   needed; everywhere else he may ignore the prompt. Every wrong PIN counts toward the
@@ -216,111 +253,205 @@ and what to do when it fails.
   the result can't be read, Lantern says "Couldn't unlock" instead of "wrong PIN": check the
   phone before he tries again.
 
-1. **Before installing** (nothing is changed in this step).
+**How each phone's on/off choice moves** (read from the code at `7b222d3`; step 9 relies on it):
+
+| What | `live` flag | `off` flag | Sessions |
+|---|---|---|---|
+| `lantern connect <serial>` (or its tray row) | set once the session is ready (`daemon/mod.rs:1025`) | cleared (`:1219`) | starts |
+| `lantern disconnect <serial>` (or unchecking its row) | cleared (`:1269`) | set (`:1268`) | that phone's ends |
+| Remove / `lantern undo-setup` | cleared (`:1316`) | set (`:1315`) | that phone's ends |
+| Tray **Quit Lantern** (`tray/mod.rs:340` → `Command::Quit`) | cleared on every phone lanternd is serving or starting (`:832-835`, `:1159-1166`) | kept | all end through `close_all` (`:239-253`: bye, each helper restores its phone); lanternd exits 0 and systemd doesn't restart it (`Restart=on-failure` in `packaging/lanternd.service`) |
+| `systemctl --user stop lanternd` (SIGTERM) | kept (`:829` only ends the loop; `clear_live` stays false) | kept | all end the same way |
+| A connected phone unplugged for longer than the unplug grace (10 s) | cleared (`:952-956`) | kept | its session ended at the unplug |
+| `systemctl --user restart lanternd`, or a start | the stop keeps them; at the start each plugged phone gets `on_plug` (`phones.rs:52-75`, `mod.rs:899-921`): `live` → it connects; otherwise, with autoconnect off (his setting), "<phone> is plugged in" and it waits, **also when it is `off`** (it stays off until he clicks Connect); 10 s after the start (once adb's first device list is in) a phone that isn't plugged in, or isn't `LANTERN_SERIAL`'s, loses `live` (`mod.rs:1000-1013`) | kept | the `live` phones start |
+
+So `lantern connect` is the one command that clears `off`, and it sets `live`; a phone gets
+back to **waiting** (neither flag) only when something then clears `live` without setting `off`:
+Quit, or a cable pull longer than the grace. Step 9 uses Quit (no cable pull).
+
+1. **Before installing** (nothing on the phones or in Lantern is changed in this step).
    - Check that no other project is using the phones: `ps -eo pid,lstart,args | grep -E
-     'gradle|cargo'`, and foreign debug packages with `adb -s <serial> shell pm list packages`.
-     If one is, wait.
-   - Back up the launcher files, menus, Lantern state, settings, the suite's state and Plasma's
-     panel config to scratch: `mkdir -p ~/.hermes/cache/scratch/acc56 && tar czf
-     ~/.hermes/cache/scratch/acc56/before.tgz -C ~ .local/share/applications
-     .local/share/desktop-directories .config/menus .local/state/lantern
-     .local/state/lantern-device-test .config/lantern .local/share/lantern/icons
-     .config/plasma-org.kde.plasma.desktop-appletsrc` (a missing path is reported and skipped).
-   - Record, as `T0`, the time: `T0=$(date '+%F %T')`.
-   - Record whether lanternd runs (`systemctl --user is-active lanternd`), Start at login
-     (`systemctl --user is-enabled lanternd`) and the systemd user
-     environment (`systemctl --user show-environment | grep -E '^LANTERN_'`; expected: nothing).
-     A `LANTERN_SERIAL` found set is a leftover of an earlier run: ask Sahaj before going on.
-   - **Each phone's on/off choice**: `phones`, and each record's flags:
-     `python3 -c 'import json,sys; [print(f, {k: json.load(open(f)).get(k, False) for k in ("off", "live", "notif_access")}) for f in sys.argv[1:]]' ~/.local/state/lantern/devices/*.json`.
-     Write down one of three choices per phone:
-     - **live**: `phones` reads `ready`, `starting`, `retrying` or `reconnecting`, or the record
-       has `live: true`. It reconnects by itself after a restart or a replug.
-     - **switched off**: the record has `off: true` (`phones` reads `off`).
-     - **waiting**: neither (`phones` reads `waiting`): plugged in, not connected, asked about
-       on plug-in.
-   - **His phone settings (the restore targets).** For each phone, run `released <serial>`:
-     - It prints nothing (no session on the phone): `settings3 <serial>` shows his values.
-     - It prints a pid or the journal (a session is live, or a dead one left its journal): the
-       live values of journaled settings are Lantern's (stay-awake `7`, keyboard
-       `dev.lantern.companion/.LanternIme`), never his. Read `adb -s <serial> shell cat
-       /data/local/tmp/lantern-session.json`: his value of each setting is its entry's `orig`
-       (`null` means the key was absent; `settings get` then prints `null`). A setting with no
-       entry was not changed by that session; read it with `settings3`.
-     - **The Motorola's leftover:** if his `enabled_input_methods` (from either source) lists
-       `dev.lantern.companion/.LanternIme`, write down "leftover: yes" separately, and write his
-       list *without* that entry (every other entry as it was, in order). If his
-       `default_input_method` is `dev.lantern.companion/.LanternIme`, his keyboard is the first
-       entry of that cleaned list. Lantern's keyboard is never a restore target. Don't clear the
-       leftover now: step 3a must heal it.
-   - Each phone's pre-Lantern listener list (it names his apps: keep it in
-     `~/.hermes/cache/scratch/acc56/listeners-before.txt`, never in a committed file): `adb -s
-     <serial> shell settings --user 0 get secure enabled_notification_listeners`, for `20e9318`
-     and `ZD222LMDFV`.
-   - Each phone's `POST_NOTIFICATIONS` for the companion: `adb -s <serial> shell dumpsys package
-     dev.lantern.companion | grep -E '^ *User [0-9]+:|POST_NOTIFICATIONS'`; write down user 0's
-     `granted=` (absent if the companion isn't installed).
-   - The suite's state file: `cat ~/.local/state/lantern-device-test/state.json`. Expected: no
-     such file. If it exists, keep it: it holds originals an earlier run recorded before its
-     first grant, which `--restore-permissions` will use in step 9f. Write down its entries.
-   - Each phone's own Do Not Disturb (read only): `adb -s <serial> shell settings get global
-     zen_mode`. `0` is off. Anything else: ask Sahaj to switch Do Not Disturb off on that phone
-     himself (the companion skips notifications Do Not Disturb holds back, so items 40–42 would
-     fail for that reason, not a bug); the sheet never changes it.
+     'gradle|cargo'`, and foreign debug packages with `adb -s 20e9318 shell pm list packages`
+     and `adb -s ZD222LMDFV shell pm list packages`. If one is, wait.
+   - Write the run-sheet helper: `mkdir -p ~/.hermes/cache/scratch/acc56`, then run the block
+     under "Run-sheet helper" below (it writes `env.sh` and `acc.py` there; running it again
+     rewrites the same two files and nothing else).
+   - Record the start time, back up his PC files, and record lanternd's unit and environment:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     [ -e ~/.hermes/cache/scratch/acc56/t0.txt ] || date '+%F %T' > ~/.hermes/cache/scratch/acc56/t0.txt
+     echo "T0 = $(cat ~/.hermes/cache/scratch/acc56/t0.txt)"
+     acc backup
+     acc unit
+     acc env
+     ```
+
+     `acc backup` writes `before.tgz` (launcher files, menus, Lantern state and settings, the
+     suite's state, Plasma's panel config; a missing path is listed as `absent`) and prints
+     `BACKED UP`; run again it prints `KEPT` and never overwrites the first backup. `acc unit`
+     records whether lanternd runs and whether Start at login is on (`RECORDED: lanternd active,
+     Start at login enabled`; later calls compare with it). `acc env` must print `NO LANTERN_
+     VARIABLES`; `SET: LANTERN_SERIAL=…` is a leftover of an earlier run: ask Sahaj before going
+     on.
+   - **Each phone's on/off choice, his phone settings, his listener list and
+     `POST_NOTIFICATIONS`**, once per phone:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc phones
+     acc flags
+     acc record 20e9318
+     acc record ZD222LMDFV
+     ```
+
+     `acc record` writes `<serial>.json` in the backup directory (never overwritten; run again
+     it prints `KEPT` and shows what step 1 recorded) and prints `RECORDED` with:
+     - **choice**, one of four:
+       - **live**: lanternd lists it `ready`, `starting`, `retrying` or `reconnecting`, or the
+         record has `live: true`. It reconnects by itself after a restart or a replug.
+       - **off** (switched off): the record has `off: true` (`acc phones` shows it `off`).
+       - **waiting**: neither: plugged in, not connected, asked about on plug-in.
+       - **unplugged**: not on adb. Its flags are kept as found; ask Sahaj to plug it in (one
+         step), then run `acc record <serial>` again, which adds the phone's values and keeps
+         the choice `unplugged`.
+     - **His three settings (the restore targets).** With no session on the phone (`released`)
+       they are read live. With a session live, or a dead one's journal left, the live values
+       of journaled settings are Lantern's (stay-awake `7`, keyboard
+       `dev.lantern.companion/.LanternIme`), so each comes from the `orig` of its entry in
+       `/data/local/tmp/lantern-session.json` (`null` = the key was absent); a setting with no
+       entry was not changed by that session and is read live. `source:` says which.
+     - **The Motorola's leftover:** if his enabled-keyboards list holds
+       `dev.lantern.companion/.LanternIme`, it prints `leftover Lantern keyboard: yes` and
+       records his list *without* that entry (every other entry as it was, in order); if his
+       default keyboard is Lantern's, his keyboard is the first entry of the cleaned list.
+       Lantern's keyboard is never a restore target. Don't clear the leftover now: step 3a must
+       heal it.
+     - His listener list (`settings --user 0 get secure enabled_notification_listeners`; stored
+       in the file, printed as a count only, because it names his apps) and the companion's
+       `POST_NOTIFICATIONS` for user 0 (`granted`, `not granted`, or `absent` when the
+       companion isn't installed).
+     - `UNKNOWN` (adb failed, or a helper runs but its journal can't be read yet) records
+       nothing: run it again after a few seconds.
+   - The suite's state file:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     f=~/.local/state/lantern-device-test/state.json
+     if [ -e "$f" ]; then echo "SUITE STATE FILE PRESENT (kept for step 9f):"; cat "$f"; else echo "NO SUITE STATE FILE"; fi
+     ```
+
+     Expected: `NO SUITE STATE FILE`. If it exists, keep it: it holds originals an earlier run
+     recorded before its first grant, which `--restore-permissions` uses in step 9f. Write down
+     its entries.
+   - Each phone's own Do Not Disturb (read only):
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc zen 20e9318
+     acc zen ZD222LMDFV
+     ```
+
+     `DND OFF` is what the notification items need. `DND ON` (or `UNKNOWN`): ask Sahaj to switch
+     Do Not Disturb off on that phone himself (the companion skips notifications Do Not Disturb
+     holds back, so items 40–42 would fail for that reason, not a bug); the sheet never changes
+     it.
    - Ask Sahaj whether `lantern status` shows windows he is using: `build.py install` restarts
      lanternd (those windows close) and re-enables Start at login. Ask him to switch the PC's Do
      Not Disturb off for the session (item 42 refuses with it on).
    - **Sahaj:** answers the windows question; switches Do Not Disturb off (PC, and a phone
-     where it is on). **PIN:** none. **If it fails:** a missing record or path is fine (write
-     down "absent"); an `adb` that doesn't list a phone: ask him to replug it (one step) and
-     read again.
+     where it is on); plugs in a phone that `acc record` found `unplugged`. **PIN:** none. **If
+     it fails:** a missing record or path is fine (it shows as `absent` or the defaults); a
+     phone `acc record` can't reach: ask him to replug it (one step) and run it again.
 2. **Install** the Plan 6 build: `python3 tools/build.py install`.
    - Expect: lanternd restarts and starts a session for each phone that step 1 found **live**;
      a **waiting** phone shows "<phone> is plugged in" (autoconnect off) and waits; a
-     **switched off** phone stays off. Settle.
-   - Journal: `journalctl --user -u lanternd --since "$T0" --no-pager -o short-iso | sed
-     's/\x1b\[[0-9;]*m//g' | grep -E 'notification access'` shows `notification access granted`
-     for each phone at its first session on this build. Each phone set up before this build
-     gets "Lantern now shows your <name>'s notifications here" at that first session: the
-     Xiaomi now if it was live, else in Pass A (3b); the Motorola now if it was live, else at
-     3a's heal (if it had the leftover), else in Pass B (3d). Under the rule that the setting
-     decides at every connection (R14), the notice shows again after every later confirmed
-     grant on an already set-up phone: item 38's cleanup (3b and step 4); item 39 instead shows
-     "Lantern set up your phone". Tell him these notices are expected.
+     **switched off** phone stays off, and with autoconnect off it also shows "<phone> is
+     plugged in" (the start-up rule asks for every plugged phone that isn't live; nobody clicks
+     Connect on it). Settle.
+   - Journal (`$T0` comes from `env.sh`):
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     journalctl --user -u lanternd --since "$T0" --no-pager -o short-iso | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'notification access' || echo "NO NOTIFICATION ACCESS LINE YET"
+     ```
+
+     shows `notification access granted` for each phone at its first session on this build.
+     Each phone set up before this build gets "Lantern now shows your <name>'s notifications
+     here" at that first session: the Xiaomi now if it was live, else in Pass A (3b); the
+     Motorola now if it was live, else at 3a's heal (if it had the leftover), else in Pass B
+     (3d). Under the rule that the setting decides at every connection (R14), the notice shows
+     again after every later confirmed grant on an already set-up phone: item 38's cleanup (3b
+     and step 4); item 39 instead shows "Lantern set up your phone". Tell him these notices are
+     expected.
    - **Sahaj:** nothing. **PIN:** if the Motorola was live, "Unlock your edge 50 pro" may show;
      nothing before 3d needs it unlocked, so he may ignore it. **If it fails:** a build error:
-     stop and report (the old build keeps running). lanternd not answering after install:
-     `journalctl --user -u lanternd -n 50 --no-pager`, report, and don't run the suite.
+     stop and report (the old build keeps running). lanternd not answering after install
+     (`acc phones` prints `LANTERND NOT ANSWERING`): `journalctl --user -u lanternd -n 50
+     --no-pager`, report, and don't run the suite.
 3. **Plan 5's steps, as written** (its steps 2–8):
-   - **3a. Motorola leftover heal evidence** (before Pass A/B), only if step 1 wrote "leftover:
-     yes" for the Motorola. If `phones` doesn't show it `ready`, run `lantern connect
-     ZD222LMDFV` and settle until it is `ready`. Record `adb -s ZD222LMDFV shell cat
-     /data/local/tmp/lantern-session.json`. Expect the `secure/enabled_input_methods` entry's
-     `orig` without `LanternIme` and the `secure/default_input_method` entry's `orig` = his own
-     keyboard (Gboard), never `LanternIme`. Then `lantern disconnect ZD222LMDFV`, wait until
-     `phones` shows it `off` and `released ZD222LMDFV` prints nothing, and run `settings3
-     ZD222LMDFV`: `enabled_input_methods` = his list from step 1 (without the leftover),
-     `default_input_method` = his keyboard. If there is no leftover, record that and skip.
+   - **3a. Motorola leftover heal evidence** (before Pass A/B), only if step 1 printed
+     `leftover Lantern keyboard: yes` for the Motorola (`acc show ZD222LMDFV` shows it again).
+     Connect it if `acc phones` doesn't show it `ready`, and read its new journal:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc phones
+     lantern connect ZD222LMDFV
+     acc settle ZD222LMDFV ready
+     adb -s ZD222LMDFV shell cat /data/local/tmp/lantern-session.json
+     ```
+
+     (`lantern connect` on a phone that is already `ready` changes nothing.) Expect the
+     `secure/enabled_input_methods` entry's `orig` without `LanternIme` and the
+     `secure/default_input_method` entry's `orig` = his own keyboard (Gboard), never
+     `LanternIme`. Then disconnect it and compare with step 1:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     lantern disconnect ZD222LMDFV
+     acc settle ZD222LMDFV off 60
+     acc wait-released ZD222LMDFV
+     acc same3 ZD222LMDFV
+     ```
+
+     Expect `SETTLED`, `RELEASED` and `SAME` (his list from step 1, without the leftover, and
+     his keyboard). If step 1 printed `leftover Lantern keyboard: no`, record that and skip.
      - Expect, if the Motorola wasn't live at install: its grant and the one-time notice (its
        first connection on this build).
      - **Sahaj:** nothing. **PIN:** "Unlock your edge 50 pro" may show at the connect; the heal
        needs no unlock, so he may ignore it.
-     - **If it fails:** `LanternIme` still listed after the disconnect: stop, record it as a
-       Plan 5 failure (the heal didn't work), and only with `released ZD222LMDFV` printing
-       nothing run `adb -s ZD222LMDFV shell ime disable dev.lantern.companion/.LanternIme`
-       (his own keyboard stays default; check with `settings3 ZD222LMDFV`) so Pass B's baseline can pass.
-       Then go on.
-   - **3b. Pass A** (both phones attached, the preflight pins `LANTERN_SERIAL=20e9318`). First
-     `adb -s 20e9318 shell settings get global zen_mode` must read `0` (step 1's rule), then
-     `python3 tools/device_test.py`. Expect every automatic item to pass, **27/27**: 1–7, 9–13,
-     15–20, 22, 23, 34–38, 40 and 41. Item 35 shows `adb found … ~/.local/bin/adb` with PATH
-     `/usr/bin:/bin`, 36 a cleaned journal over a pre-enabled Lantern keyboard, 37 the
-     `keyboard: …` log lines. Item 38's cleanup grants the access again, so "Lantern now shows
-     your Xiaomi 11T Pro's notifications here" appears on his desktop during the pass
-     (expected). Items 40 and 41 pop `Lantern test …` notifications: he must not click them (a
-     click makes those items fail); they close by themselves. Item 41 restarts lanternd with
-     the click seam and puts it back. At the end the suite puts `LANTERN_SERIAL` back and
-     restarts lanternd: settle. The Motorola is not resumed (see Settle).
+     - **If it fails:** `acc same3` prints `DIFFERENT` with `LanternIme` still in the list: stop,
+       record it as a Plan 5 failure (the heal didn't work); then, only if `acc released
+       ZD222LMDFV` prints `RELEASED`:
+
+       ```sh
+       . ~/.hermes/cache/scratch/acc56/env.sh
+       acc released ZD222LMDFV && adb -s ZD222LMDFV shell ime disable dev.lantern.companion/.LanternIme
+       acc same3 ZD222LMDFV
+       ```
+
+       (his own keyboard stays default; `acc same3` must now print `SAME`) so Pass B's baseline
+       can pass. Then go on. `NOT RELEASED` after 60 s: the restore hung; stop and report.
+   - **3b. Pass A** (both phones attached, the preflight pins `LANTERN_SERIAL=20e9318`). The
+     Xiaomi's Do Not Disturb must be off, then the run:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc zen 20e9318
+     python3 -u tools/device_test.py 2>&1 | tee ~/.hermes/cache/scratch/acc56/passA.log
+     ```
+
+     Run it in the background (`terminal(background=true, notify=true)`) and read the log.
+     Expect every automatic item to pass, **27/27**: 1–7, 9–13, 15–20, 22, 23, 34–38, 40 and 41.
+     Item 35 shows `adb found … ~/.local/bin/adb` with PATH `/usr/bin:/bin`, 36 a cleaned
+     journal over a pre-enabled Lantern keyboard, 37 the `keyboard: …` log lines. Item 38's
+     cleanup grants the access again, so "Lantern now shows your Xiaomi 11T Pro's notifications
+     here" appears on his desktop during the pass (expected). Items 40 and 41 pop `Lantern test
+     …` notifications: he must not click them (a click makes those items fail); they close by
+     themselves. Item 41 restarts lanternd with the click seam and puts it back. At the end the
+     suite puts `LANTERN_SERIAL` back and restarts lanternd: `acc settle 20e9318 ready`. The
+     Motorola is not resumed (see Settle).
      - **Sahaj:** no input; keeps the desktop unlocked (items 20, 40 and 41) and leaves the
        `Lantern test …` popups alone. **PIN:** none (only the Xiaomi is served).
      - **If it fails:** re-run a failed item alone with `--only N` after settling (see
@@ -328,34 +459,46 @@ and what to do when it fails.
        41 failing with `notif_open refused: caller uid` in logcat is the open fact about
        `getLaunchedFromUid()` (below), not a regression.
    - **3c. undo-setup's bounded `adb devices` against a killed adb server, once** (Plan 5 Task
-      2 concern, R5). Keep lanternd **running**: it is the guard. With both phones plugged in
-      and `LANTERN_SERIAL` unset, in a reset shell (real `XDG_RUNTIME_DIR`, no scratch env left
-      over), run `lantern status >/dev/null && adb kill-server && lantern undo-setup` (no
-      `--serial`): the `lantern status` guard proves this shell reaches lanternd's socket, so
-      `check_daemon` will too. In `main.rs` the serial is resolved first, with the bounded
-      (10 s) `adb devices`, and only then does `undo::run` call `check_daemon`, which refuses
-      while lanternd answers on its socket, before any phone step. Expected: exit 1 within a
-      few seconds, possibly after an INFO `adb found …` line, with `several phones connected
-      (…); pass --serial <serial>` (with one phone it would print `stop lanternd first
-      (systemctl --user stop lanternd), or use "Remove Lantern from a phone…" in Lantern's tray
-      menu` instead); no `helper --forget:`, `notifications:` or `companion:` line, nothing
-      undone. A 10 s wait ending in an `adb devices` error means the started server held the
-      pipe: a bug. Note: `adb kill-server` drops both live sessions (their Cleanup restores the
-      phones) and lanternd's own `track-devices` may restart the server first; either way the
-      bounded call must return at once. Wait for `lantern status` to settle before the next
-      step.
+     2 concern, R5). Keep lanternd **running**: it is the guard. With both phones plugged in
+     and `LANTERN_SERIAL` unset (`acc env` prints `NO LANTERN_ VARIABLES`):
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc env
+     lantern status >/dev/null && adb kill-server && lantern undo-setup; echo "exit $?"
+     ```
+
+     (no `--serial`). `env.sh` gives this shell his real `XDG_RUNTIME_DIR`, and the `lantern
+     status` guard proves it reaches lanternd's socket, so `check_daemon` will too. In
+     `main.rs` the serial is resolved first, with the bounded (10 s) `adb devices`, and only
+     then does `undo::run` call `check_daemon`, which refuses while lanternd answers on its
+     socket, before any phone step. Expected: `exit 1` within a few seconds, possibly after an
+     INFO `adb found …` line, with `several phones connected (…); pass --serial <serial>` (with
+     one phone it would print `stop lanternd first (systemctl --user stop lanternd), or use
+     "Remove Lantern from a phone…" in Lantern's tray menu` instead); no `helper --forget:`,
+     `notifications:` or `companion:` line, nothing undone. A 10 s wait ending in an `adb
+     devices` error means the started server held the pipe: a bug. Note: `adb kill-server`
+     drops both live sessions (their Cleanup restores the phones) and lanternd's own
+     `track-devices` may restart the server first; either way the bounded call must return at
+     once. Then `acc settle 20e9318 ready`.
      - **Sahaj:** nothing. **PIN:** a live Motorola reconnecting after the kill may show
        "Unlock your edge 50 pro"; ignore it.
      - **If it fails:** any `helper --forget:`, `notifications:` or `companion:` line means a
        phone step ran: stop, tell him which phone, check it (`adb -s <serial> shell pm list
-       packages dev.lantern.companion`, `settings3 <serial>`), and set it up again with
-       `lantern connect <serial>` only with his OK.
-   - **3d. Pass B** (two phones): `python3 tools/device_test.py --pair --manual --only 28 29 30
-      31` (runs 28, 29, 30, 31 in that order). Expect 4/4 with no `ime disable` by hand;
-      afterwards the Motorola's `enabled_input_methods` has no `LanternIme`. Item 31 needs the
-      cable out at least 15 s: ask for the one pull only when the suite prints its `>>>` prompt
-      (one pull per message). The pass puts both phones' records back and leaves lanternd
-      serving the Xiaomi. Settle afterwards.
+       packages dev.lantern.companion`, and `acc same3 <serial>` once `acc released <serial>`
+       prints `RELEASED`), and set it up again with `lantern connect <serial>` only with his OK.
+   - **3d. Pass B** (two phones):
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     python3 -u tools/device_test.py --pair --manual --only 28 29 30 31 2>&1 | tee ~/.hermes/cache/scratch/acc56/passB.log
+     ```
+
+     (runs 28, 29, 30, 31 in that order; in the background, relaying each `>>>` prompt). Expect
+     4/4 with no `ime disable` by hand; afterwards the Motorola's enabled keyboards have no
+     `LanternIme`. Item 31 needs the cable out at least 15 s: ask for the one pull only when the
+     suite prints its `>>>` prompt (one pull per message). The pass puts both phones' records
+     back and leaves lanternd serving the Xiaomi: `acc settle 20e9318 ready`.
      - **Sahaj:** types the Motorola's PIN when the suite asks him to unlock it (it waits for
        an unlocked phone), and pulls the Xiaomi's cable once for item 31 when asked.
      - **PIN:** yes, in Lantern's PIN dialog (or on the phone); a wrong one counts toward the
@@ -366,33 +509,40 @@ and what to do when it fails.
        together. A baseline failing with "Lantern keyboard is still selected or enabled … with
        no session" on the Motorola: the leftover recipe in 3a's "If it fails", then re-run.
    - **3e. Ctrl probe** (Motorola served, Windows App window open, remote Notepad focused with
-      `start` typed). Pass B left only the Xiaomi served, so first `lantern connect ZD222LMDFV`
-      and settle until it is `ready`; Sahaj opens that window from the launcher. Then
-      `python3 tools/key_probe.py --serial ZD222LMDFV`, then
-      `python3 tools/key_probe.py --readout "<his line>"` (add the `--variants` the probe
-      printed). Then Sahaj tries Ctrl+A, Ctrl+C and Ctrl+V in that Notepad by hand.
-      **Keep or partially revert Plan 5 Task 5 (Plan 5 Decision 10, R11).** A *partial revert*
-      means: in `Input.Policy.keyEventArgs` the scan-code argument (index 5) goes back to `0`,
-      and the two tests of it (`InputTest.keyEventArgsCarryTheScanCode`,
-      `scanCodeDoesNotChangeKeycodeOrMeta`) are removed; the fail-closed drop of unbound input
-      and the scan-code table (`KeyProbe` uses it) stay. Never revert the whole of `bafd203`.
-      - v1 `scan` works → keep `bafd203` as is.
-      - Only v0 `lantern-now` works → partial revert (scan codes don't help and aren't needed).
-      - Only v3 `input-cmd` works → partial revert, and a "Next" item: send what Android's
-        `input keycombination` sends (its deviceId/source/flags) in a later plan.
-      - Only v2 `scan-dev0` works → partial revert, and a "Next" item for scan codes with
-        deviceId 0.
-      - None works → partial revert, and a "Next" probe idea: a real keyboard source (a UHID
-        keyboard or a physical keyboard's deviceId), or Windows App's own keyboard-mode
-        settings.
-      A partial revert is made on `plan5-field-fixes` and `plan6-notifications` is rebased onto
-      it. Then run the gate on the rebased Plan 6 (`python3 tools/build.py all`, then in
-      `host/`: `cargo test --workspace --offline`, `cargo clippy --workspace --offline
-      --all-targets -- -D warnings`, `cargo fmt --check`) and record both branches' new commit
-      ids in the ledger (the final review saw the old ones). Then, **before step 4**: rebuild
-      and reinstall (`python3 tools/build.py install`, settle) and re-run `python3
-      tools/device_test.py --only 12 13 40 41`. Record the verdict and the hand check in field
-      finding 3.
+     `start` typed). Pass B left only the Xiaomi served, so first:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     lantern connect ZD222LMDFV
+     acc settle ZD222LMDFV ready
+     ```
+
+     Sahaj opens that window from the launcher. Then `python3 tools/key_probe.py --serial
+     ZD222LMDFV`, then `python3 tools/key_probe.py --readout "<his line>"` (add the
+     `--variants` the probe printed). Then Sahaj tries Ctrl+A, Ctrl+C and Ctrl+V in that
+     Notepad by hand.
+     **Keep or partially revert Plan 5 Task 5 (Plan 5 Decision 10, R11).** A *partial revert*
+     means: in `Input.Policy.keyEventArgs` the scan-code argument (index 5) goes back to `0`,
+     and the two tests of it (`InputTest.keyEventArgsCarryTheScanCode`,
+     `scanCodeDoesNotChangeKeycodeOrMeta`) are removed; the fail-closed drop of unbound input
+     and the scan-code table (`KeyProbe` uses it) stay. Never revert the whole of `bafd203`.
+     - v1 `scan` works → keep `bafd203` as is.
+     - Only v0 `lantern-now` works → partial revert (scan codes don't help and aren't needed).
+     - Only v3 `input-cmd` works → partial revert, and a "Next" item: send what Android's
+       `input keycombination` sends (its deviceId/source/flags) in a later plan.
+     - Only v2 `scan-dev0` works → partial revert, and a "Next" item for scan codes with
+       deviceId 0.
+     - None works → partial revert, and a "Next" probe idea: a real keyboard source (a UHID
+       keyboard or a physical keyboard's deviceId), or Windows App's own keyboard-mode
+       settings.
+     A partial revert is made on `plan5-field-fixes` and `plan6-notifications` is rebased onto
+     it. Then run the gate on the rebased Plan 6 (`python3 tools/build.py all`, then in
+     `host/`: `cargo test --workspace --offline`, `cargo clippy --workspace --offline
+     --all-targets -- -D warnings`, `cargo fmt --check`) and record both branches' new commit
+     ids in the ledger (the final review saw the old ones). Then, **before step 4**: rebuild
+     and reinstall (`python3 tools/build.py install`, `acc settle 20e9318 ready`) and re-run
+     `python3 tools/device_test.py --only 12 13 40 41`. Record the verdict and the hand check
+     in field finding 3.
      - **Sahaj:** opens that window, focuses the remote Notepad, types `start`, reads the
        probe's line back, tries the three shortcuts.
      - **PIN:** "Unlock your edge 50 pro" shows at the connect if the phone is locked. He types
@@ -400,11 +550,20 @@ and what to do when it fails.
      - **If it fails:** the probe refuses without `--serial` or with the Motorola not served:
        connect it and re-run. A gate failure after the rebase: stop; don't reinstall.
    - **3f. Item 26** (Motorola unplugged, Xiaomi only). Ask him to unplug the Motorola (one
-      step), wait until `adb devices` no longer lists it, then `python3 tools/device_test.py
-      --manual --only 26`; Sahaj clicks **Connect** on "Connect your Xiaomi 11T Pro" at once and
-      leaves the cable alone (if the popup has gone, it is in the notification history, the
-      bell in the tray). Read `Connect clicked … open=` in the journal before calling a result a
-      Lantern bug. Then ask him to plug the Motorola back in (one step), and settle.
+     step), then:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc attached ZD222LMDFV
+     ```
+
+     must print `ZD222LMDFV NOT ATTACHED` (`ATTACHED`: wait and read again). Then
+     `python3 -u tools/device_test.py --manual --only 26 2>&1 | tee
+     ~/.hermes/cache/scratch/acc56/item26.log`; Sahaj clicks **Connect** on "Connect your
+     Xiaomi 11T Pro" at once and leaves the cable alone (if the popup has gone, it is in the
+     notification history, the bell in the tray). Read `Connect clicked … open=` in the journal
+     before calling a result a Lantern bug. Then ask him to plug the Motorola back in (one
+     step); `acc attached ZD222LMDFV` prints `ATTACHED`; `acc settle 20e9318 ready`.
      - **Sahaj:** unplugs the Motorola, clicks Connect at once, plugs the Motorola back in.
        **PIN:** none (the Xiaomi).
      - **If it fails:** no `Connect clicked` in the journal means the click never reached
@@ -412,54 +571,83 @@ and what to do when it fails.
        and ask him whether to retry later (the skill's rule). The item refuses while another
        phone is attached: the Motorola is still plugged in.
    - **3g. Items 35–38, 40 and 41** are part of Pass A; re-run any that fails alone with
-      `--only` (after lanternd settled).
+     `--only` (after lanternd settled).
 4. **Item 38 on the Motorola** (the Motorola plugged in, its leftover healed by 3a, else the
-   item's baseline fails): `LANTERN_SERIAL=ZD222LMDFV python3 tools/device_test.py --only 38`.
+   item's baseline fails):
+
+   ```sh
+   . ~/.hermes/cache/scratch/acc56/env.sh
+   LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only 38 2>&1 | tee ~/.hermes/cache/scratch/acc56/item38-moto.log
+   acc listeners ZD222LMDFV
+   ```
+
    The suite serves only the Motorola for the run (the Xiaomi's session ends and its Cleanup
    restores it), then puts `LANTERN_SERIAL` back and restarts lanternd. Its cleanup grants the
    access again, so "Lantern now shows your edge 50 pro's notifications here" appears on his
-   desktop (expected). Afterwards `adb -s ZD222LMDFV shell settings --user 0 get secure
-   enabled_notification_listeners` must equal the step 1 list plus only the companion's entry
-   (`dev.lantern.companion/dev.lantern.companion.Notifs`), every other entry byte-identical and
-   in order. The Xiaomi is not resumed (a pinned run): it reads `waiting` with "Xiaomi 11T Pro
-   is plugged in" (expected); step 5 connects it.
+   desktop (expected). `acc listeners` must print `SAME PLUS COMPANION`: the step 1 list plus
+   only the companion's entry (`dev.lantern.companion/dev.lantern.companion.Notifs`), every
+   other entry byte-identical and in order. The Xiaomi is not resumed (a pinned run): it reads
+   `waiting` with "Xiaomi 11T Pro is plugged in" (expected); step 5 connects it.
    - **Sahaj:** nothing. **PIN:** the item needs no unlock, and no step of it waits for one,
      but the item and its cleanup connect the Motorola several times (the preflight's restart,
      its Disconnect and Connect, the cleanup's Connect), so "Unlock your edge 50 pro" can show
-     each time: he ignores those prompts. Typing the PIN there only risks a mistype, which counts toward the lockout.
+     each time: he ignores those prompts. Typing the PIN there only risks a mistype, which
+     counts toward the lockout.
    - **If it fails:** the baseline failing on the Lantern keyboard: the leftover recipe in 3a.
-     A setup failure before it touches anything: "Re-running one item alone". The list
-     differing beyond the companion's entry: stop and tell him (Lantern never writes that
-     setting; only `allow_listener`/`disallow_listener`).
+     A setup failure before it touches anything: "Re-running one item alone". `acc listeners`
+     printing `DIFFERENT`: stop and tell him (Lantern never writes that setting; only
+     `allow_listener`/`disallow_listener`); it saved the list it read beside step 1's for a
+     comparison by hand (scratch only).
 5. **Item 39 on the Xiaomi** (removes Lantern from the Xiaomi and sets it up again).
    - Before: check that nothing of his is pinned to a Xiaomi entry (this is no longer known
-     from the Plan 4b acceptance; counts only, no names): `grep -c 'p20e9318'
-     ~/.config/plasma-org.kde.plasma.desktop-appletsrc` and
-     `python3 -c "import os,sqlite3; c=sqlite3.connect('file:'+os.path.expanduser('~/.local/share/kactivitymanagerd/resources/database')+'?mode=ro', uri=True); print(c.execute(\"select count(*) from ResourceLink where targettedResource like '%p20e9318%'\").fetchone()[0])"`
-     (Kickoff favourites). Both `0`: nothing pinned. Otherwise tell him a pin may disappear when
-     the entries are rewritten, and run the item only if he agrees. If the second command fails,
-     ask him to look at his favourites instead.
+     from the Plan 4b acceptance; counts only, no names):
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc pins
+     ```
+
+     `NOTHING PINNED (panel 0, favourites 0)`: go on. `PINNED (…)`: tell him a pin may disappear
+     when the entries are rewritten, and run the item only if he agrees. `FAVOURITES
+     UNREADABLE`: ask him to look at his Kickoff favourites instead. (It counts `p20e9318` in
+     Plasma's applets config and in kactivitymanagerd's `ResourceLink` table, opened
+     read-only.)
    - Ask him first: undo-setup uninstalls the companion (its stored data and the
      `POST_NOTIFICATIONS` the suite granted go with it), removes the Xiaomi's menu entries and
      leaves its record switched off until the item's own Connect sets the phone up again; the
      menu entries are then written again.
-   - The Xiaomi must be served: `lantern connect 20e9318` (after step 4 it waits) and settle
-     until it is `ready`. Then `python3 tools/device_test.py --only 39`. It refuses before any
-     change unless `20e9318` is attached and, once lanternd has settled, served ready; it runs
-     `lantern undo-setup --serial 20e9318` with lanternd stopped, after checking the phone is
-     still attached. Expect `notifications: access removed` and `companion: uninstalled`, the
-     other listeners unchanged, then "Lantern set up your phone" (which mentions
-     notifications) on his desktop and the access granted again. Settle.
+   - The Xiaomi must be served (after step 4 it waits):
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     lantern connect 20e9318
+     acc settle 20e9318 ready
+     python3 -u tools/device_test.py --only 39 2>&1 | tee ~/.hermes/cache/scratch/acc56/item39.log
+     acc listeners 20e9318
+     ```
+
+     The item refuses before any change unless `20e9318` is attached and, once lanternd has
+     settled, served ready; it runs `lantern undo-setup --serial 20e9318` with lanternd
+     stopped, after checking the phone is still attached. Expect `notifications: access
+     removed` and `companion: uninstalled`, then "Lantern set up your phone" (which mentions
+     notifications) on his desktop and the access granted again; `acc listeners` prints `SAME
+     PLUS COMPANION`. Then `acc settle 20e9318 ready`.
    - **Sahaj:** says yes (or no) before it runs. **PIN:** none (the Xiaomi).
    - **If it fails:** a refusal changed nothing. A failure after the undo-setup ran (companion
      uninstalled, record off): `adb -s 20e9318 shell pm list packages dev.lantern.companion`;
      `lantern connect 20e9318` sets the phone up again (he already agreed to the re-setup).
-6. **Item 42** (manual, desktop unlocked, Do Not Disturb off on the PC and on the Xiaomi:
-   `adb -s 20e9318 shell settings get global zen_mode` reads `0`; the item refuses a locked
-   desktop or the PC's Do Not Disturb by itself):
-   `python3 -u tools/device_test.py --manual --only 42 | tee
-   ~/.hermes/cache/scratch/acc56/item42.log`. Send him its steps in one message, in the item's
-   own words (it prints them up front and again with `>>>` when the item starts):
+6. **Item 42** (manual, desktop unlocked, Do Not Disturb off on the PC and on the Xiaomi; the
+   item refuses a locked desktop or the PC's Do Not Disturb by itself):
+
+   ```sh
+   . ~/.hermes/cache/scratch/acc56/env.sh
+   acc zen 20e9318
+   python3 -u tools/device_test.py --manual --only 42 2>&1 | tee ~/.hermes/cache/scratch/acc56/item42.log
+   ```
+
+   `acc zen` must print `20e9318 DND OFF`. Run the item in the background. Send him its steps
+   in one message, in the item's own words (it prints them up front and again with `>>>` when
+   the item starts):
    > 1. Leave every 'Lantern test …' popup of items 40 and 41 alone: they close by themselves
    >    (a click there makes those items fail).
    > 2. Only when item 42 prints '>>> Click the notification 'Lantern test 42 …' now', click
@@ -488,89 +676,212 @@ and what to do when it fails.
    - **If it fails:** item 42 A asserts that the companion's window becomes active after the
      click. A FAIL at "the active window …" can be an open fact, not a Lantern bug: Plasma may
      send no `ActivationToken` before `ActionInvoked`, and KWin's focus-stealing prevention then
-     keeps the window back. Read `token=` from `journalctl --user -u lanternd --since "<item
-     start>" --no-pager | grep 'phone notification clicked'`: `token=false` with `notif=` in
-     logcat records the fact; `token=true` and still not active is a finding. A refusal for the
-     locked desktop or Do Not Disturb: fix that and re-run. No popup at all: check the
-     Xiaomi's `zen_mode`.
+     keeps the window back. Read `token=` from the journal:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     journalctl --user -u lanternd --since "$T0" --no-pager | grep 'phone notification clicked' || echo "NO CLICK LINE"
+     ```
+
+     `token=false` with `notif=` in logcat records the fact; `token=true` and still not active
+     is a finding. A refusal for the locked desktop or Do Not Disturb: fix that and re-run. No
+     popup at all: check `acc zen 20e9318`.
 7. **Passive, no item:** if a work-profile app's notification arrives on the Motorola while it
    is connected during the session, the journal shows a `phone notification shown … user=10`
    line. Record only that such a line appeared and its time, never its `pkg` (it names his work
-   app) and never its title or text: `journalctl --user -u lanternd --since "$T0" -o short-iso
-   --no-pager | sed 's/\x1b\[[0-9;]*m//g' | grep 'phone notification shown' | grep -E
-   'user=10( |$)' | cut -d' ' -f1` prints the times only. Nothing is posted into user 10.
-   - **Sahaj:** nothing. **PIN:** none. **If it fails:** no line is "not observed", not a
-     failure (it depends on his work apps posting while the Motorola is connected).
+   app) and never its title or text. This prints the times only:
+
+   ```sh
+   . ~/.hermes/cache/scratch/acc56/env.sh
+   journalctl --user -u lanternd --since "$T0" -o short-iso --no-pager | sed 's/\x1b\[[0-9;]*m//g' | grep 'phone notification shown' | grep -E 'user=10( |$)' | cut -d' ' -f1 | grep . || echo "NO USER 10 LINE"
+   ```
+
+   Nothing is posted into user 10.
+   - **Sahaj:** nothing. **PIN:** none. **If it fails:** `NO USER 10 LINE` is "not observed",
+     not a failure (it depends on his work apps posting while the Motorola is connected).
 8. **Optional, only with Sahaj's explicit OK: notification access survives a phone reboot
    (Xiaomi only).** It checks that the listener entry and the record survive a reboot and the
    listener binds again; it does not test a fresh grant after a reboot (the list stays listed,
    so the access step does nothing). Without his OK, skip it and keep it under "Still
    unverified".
-   - `lantern disconnect 20e9318`, wait until `phones` shows it `off` and `released 20e9318`
-     prints nothing. Then `adb -s 20e9318 reboot`; wait until `adb -s 20e9318 shell getprop
-     sys.boot_completed` prints `1`. Then `lantern connect 20e9318` and settle until `ready`.
-   - Expect: the listener list still holds the companion's entry; the record's `notif_access`
-     is still `true` (the `python3` record line of step 1); `phones` shows its notifications
-     `{'state': 'ready'}`; the journal has no new `notification access granted` for this
-     connection.
-   - **Sahaj:** gives the OK; nothing else. **PIN:** none (swipe lock). **If it fails:** the
-     phone not back on adb within 3 minutes: ask him to look at it (never `adb reconnect`).
-     Notifications not `ready`: record the state and `msg`; that is the finding.
+
+   ```sh
+   . ~/.hermes/cache/scratch/acc56/env.sh
+   lantern disconnect 20e9318
+   acc settle 20e9318 off 60
+   acc wait-released 20e9318 && adb -s 20e9318 reboot
+   acc wait-boot 20e9318
+   ```
+
+   Run the reboot line only after `SETTLED` and `RELEASED`. `acc wait-boot` waits for the phone
+   to leave adb and come back with `sys.boot_completed` 1 (`BOOTED`, up to 3 minutes). Then:
+
+   ```sh
+   . ~/.hermes/cache/scratch/acc56/env.sh
+   date '+%F %T' > ~/.hermes/cache/scratch/acc56/t8.txt
+   lantern connect 20e9318
+   acc settle 20e9318 ready
+   acc listeners 20e9318
+   acc flags
+   acc phones
+   echo "grants since the reconnect: $(journalctl --user -u lanternd --since "$(cat ~/.hermes/cache/scratch/acc56/t8.txt)" --no-pager | grep -c 'notification access granted')"
+   ```
+
+   - Expect: `SAME PLUS COMPANION`; the Xiaomi's record still has `notif_access=True`; `acc
+     phones` shows its notifications `ready`; `grants since the reconnect: 0`.
+   - **Sahaj:** gives the OK; nothing else. **PIN:** none (swipe lock). **If it fails:** `NOT
+     BOOTED`: ask him to look at the phone (never `adb reconnect`). Notifications not `ready`:
+     record the state and its reason; that is the finding.
 9. **Restore.** Everything goes back to what step 1 recorded: his phone settings, his PC files,
-   and each phone's on/off choice. The way back to each choice comes from lanternd's rules:
-   `lantern connect` clears `off` and the phone becomes `live` once ready; `lantern disconnect`
-   sets `off` and clears `live`; stopping lanternd ends every session but **keeps every flag**,
-   and at the next start a `live` phone reconnects by itself, a plugged-in phone that is neither
-   `off` nor `live` shows "… is plugged in" and waits (with autoconnect off, as he has it; with
-   it on, it connects), and an `off` phone stays off. No command
-   clears `off` without connecting the phone. Ask Sahaj first whether windows are open that he
-   is using: 9c stops lanternd, which closes them.
-   - **9a. No pin, no seam.** `systemctl --user show-environment | grep -E '^LANTERN_'` prints
-     nothing. If it prints a line: `systemctl --user unset-environment <names>` and
-     `systemctl --user restart lanternd`, and settle. (Under `LANTERN_SERIAL` the commands below
-     refuse the other phone.)
-   - **9b. Each phone's flags as step 1 found them**, with lanternd running. Never run `lantern
-     connect` on a phone that step 1 didn't find live.
-     - **live:** if `phones` doesn't show it `ready`, `lantern connect <serial>` and settle until
-       it is `ready` (its record now has `live: true`). On the Motorola, "Unlock your edge 50
-       pro" may show (**PIN:** his choice; nothing here needs it).
-     - **switched off:** `lantern disconnect <serial>` (sets `off`, ends a session it has).
-     - **waiting:** if `phones` shows it `waiting` (a pinned run leaves the other phone so),
-       nothing: its record already has neither `off` nor `live`. If it shows anything else, run
-       `lantern disconnect <serial>`: Lantern has no command that gets it back to waiting, so it
-       stays switched off (the less-connected state). Tell him so in 9l, with the one action
-       that gets it back.
-     - Check with the record line of step 1 (it prints Python's `True`/`False`): live phones
-       `'live': True, 'off': False`, switched-off phones `'off': True`, waiting phones `'off':
-       False, 'live': False` (or `'off': True` where it had to be disconnected).
-   - **9c. Stop lanternd, so no session is left on either phone and nothing reconnects:**
-     `systemctl --user stop lanternd`. A stop keeps every flag of 9b. Wait until `lantern
-     status` says `lanternd is not running` and both `released 20e9318` and `released
-     ZD222LMDFV` print nothing (the helpers restore the phones as their sessions end; normally a
-     few seconds). If a helper is still there after 30 s, stop: the restore hung. Record it and
-     run neither 9d's hand restore nor 9f on that phone.
-   - **9d. His settings, now, before anything reconnects.** `settings3 20e9318` and `settings3
-     ZD222LMDFV` must show his values from step 1 (the Motorola's list without the leftover,
-     never with it). A setting that differs is a Lantern defect: record it, then put back only
-     that setting, to his value: `adb -s <serial> shell settings put global
-     stay_on_while_plugged_in <his value>`; the keyboard with `adb -s <serial> shell ime set
-     <his keyboard>`; an enabled list that only has an extra Lantern entry with `adb -s
-     <serial> shell ime disable dev.lantern.companion/.LanternIme`, any other difference with
-     `adb -s <serial> shell settings put secure enabled_input_methods '<his list>'`; a value
-     that was `null` (absent) with `adb -s <serial> shell settings delete <global|secure>
-     <key>`. Read `settings3` again.
-   - **9e. Listener lists.** `adb -s <serial> shell settings --user 0 get secure
-     enabled_notification_listeners` for each phone equals its step 1 list plus exactly the
-     companion's entry (the setting is on and both phones connected on this build); every other
-     entry byte-identical and in order (compare with `listeners-before.txt`). Another entry
-     changed: stop and tell him (Lantern only ever adds or removes its own entry).
-   - **9f. `POST_NOTIFICATIONS` as found** (lanternd is stopped, so no session can start while
-     the revoke kills the companion): `python3 tools/device_test.py --restore-permissions; echo
-     "exit $?"`. Before and after it, `adb -s 20e9318 shell pidof dev.lantern.companion`
-     (whether the revoke kills the companion: an open fact). It reads the suite's state file
-     and, on an attached phone, only while lanternd is not running or lists the phone `off`
-     (checked again right before each revoke), revokes the permission where it was not granted
-     before the suite, then clears that entry. Only the Xiaomi has an entry (items 40–42 ran on
+   and each phone's on/off choice. The way back to each choice comes from the table above: the
+   flags are set while lanternd runs (9b), Lantern is quit from the tray, which ends every
+   session, clears `live` and keeps `off` (9c), the phones' settings are checked with no session
+   left (9d–9g), and lanternd is started again with `lantern connect` only for the phones step 1
+   found **live** (9j). Ask Sahaj first whether windows are open that he is using: 9c closes
+   them.
+   - **9a. No pin, no seam:**
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc env
+     ```
+
+     must print `NO LANTERN_ VARIABLES`. `SET: …`: `systemctl --user unset-environment <each
+     name it printed>` and `systemctl --user restart lanternd`, then `acc env` again and settle.
+     (Under `LANTERN_SERIAL` lanternd refuses the other phone's commands.)
+   - **9b. Each phone's flags as step 1 found them**, with lanternd running. See what step 1
+     recorded and what holds now:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc show 20e9318
+     acc show ZD222LMDFV
+     acc phones
+     ```
+
+     Then per phone, by step 1's choice:
+     - **off**, or **unplugged** with `'off': True` in its flags: if `acc phones` doesn't show
+       it `off`, `lantern disconnect <serial>` (sets `off`, ends a session it has) and `acc
+       settle <serial> off 60`.
+     - **live**, **waiting**, or **unplugged** with `'off': False`: if `acc phones` shows it
+       `off`, `lantern connect <serial>` and `acc settle <serial> ready`. Connect is the only
+       command that clears `off`; the `live` it sets goes again in 9c. On the Motorola,
+       "Unlock your edge 50 pro" may show (**PIN:** his choice; nothing here needs it).
+     - Otherwise nothing.
+   - **9c. Quit Lantern from the tray**, so no session is left on either phone and every `live`
+     flag is cleared. Ask Sahaj, in one message: "Please click Lantern's phone icon in the
+     system tray and choose **Quit Lantern** (the last row). Every Lantern window closes, the
+     icon leaves the tray and Lantern's notices close; your phones put their own settings back
+     by themselves. Nothing on the phones needs you." (No command reaches Quit: it is a tray
+     row, `device-acceptance.md` §7.2 names no command for it, and a `systemctl --user stop`
+     keeps `live`, so a phone that step 1 found waiting would reconnect at 9j.) When he says
+     done:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc wait-down 20e9318 ZD222LMDFV
+     acc flags
+     ```
+
+     Expect `DOWN AND RELEASED after N s (unit inactive, lanternd pids none)`: lanternd's
+     socket under `/run/user/<uid>` doesn't answer, no lanternd process of his runs (the two
+     facts `--restore-permissions` checks in 9f), systemd shows the unit `inactive`, and both
+     phones have no helper and no journal (their helpers restored them). `acc flags` shows
+     `live=False` on every record and `off` as 9b left it.
+     - A record still showing `live=True` for a phone step 1 found waiting: it reconnects at
+       9j; there, run `lantern disconnect <serial>` for it, and it ends switched off (tell him
+       in 9l, with the action back).
+     - **If he can't reach the tray** (no icon, the menu doesn't open): for each phone step 1
+       found **waiting** (or unplugged with `'off': False`) that `acc phones` doesn't show
+       `waiting`, run `lantern disconnect <serial>`; then `systemctl --user stop lanternd` (the
+       approval gate rule applies) and the same wait. Those phones end switched off: tell him
+       in 9l, with the action back.
+     - **If it fails:** `NOT DOWN AND RELEASED after 60 s` with lanternd `UP`: the Quit didn't
+       arrive; ask him to try once more. With a phone `NOT RELEASED` (a helper or the journal
+       left): the restore hung or failed on that phone; record it and run neither 9d's hand
+       restore nor 9f on that phone.
+   - **9d. His settings, now, before anything reconnects:**
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc same3 20e9318
+     acc same3 ZD222LMDFV
+     ```
+
+     Each must print `SAME` (the Motorola's list without the leftover, never with it). A
+     `DIFFERENT` setting is a Lantern defect: record it, then put back only that setting, to
+     his value, with the block below for it, and read back (the block ends with `acc same3`).
+     These blocks show the Motorola; for the Xiaomi set `S=20e9318`. A value goes to the phone
+     inside one double-quoted `adb shell` argument with the value in single quotes: adb joins
+     its arguments into one command line for the phone's `sh`, so an unquoted `;` (the
+     separator between a keyboard and its subtype ids in `enabled_input_methods`) would end the
+     command there and cut his list. Keyboard ids never contain a single quote; the block
+     refuses one anyway. Each block writes only when `acc released` prints `RELEASED`.
+     - Stay-awake or the enabled-keyboards list (set `NS`/`K` to the one `acc same3` named:
+       `global`/`stay_on_while_plugged_in` or `secure`/`enabled_input_methods`):
+
+       ```sh
+       . ~/.hermes/cache/scratch/acc56/env.sh
+       S=ZD222LMDFV; NS=secure; K=enabled_input_methods
+       if ! acc released "$S"; then echo "NOT RESTORED: $S still has a session (see 9c)"
+       elif v=$(acc his "$S" "$K"); then
+         case "$v" in
+           null) adb -s "$S" shell "settings delete $NS $K" ;;
+           *\'*) echo "REFUSED: $K's value holds a quote; nothing written" ;;
+           *) adb -s "$S" shell "settings put $NS $K '$v'" ;;
+         esac
+         acc same3 "$S"
+       else echo "NOT RESTORED: $v"; fi
+       ```
+
+       When his list differs only by an extra Lantern entry, 3a's `ime disable` block (it
+       checks `RELEASED` first and ends with `acc same3`) does the same.
+     - The keyboard (`default_input_method`):
+
+       ```sh
+       . ~/.hermes/cache/scratch/acc56/env.sh
+       S=ZD222LMDFV
+       if ! acc released "$S"; then echo "NOT RESTORED: $S still has a session (see 9c)"
+       elif v=$(acc his "$S" default_input_method); then
+         case "$v" in
+           null) adb -s "$S" shell "settings delete secure default_input_method" ;;
+           *\'*) echo "REFUSED: the keyboard id holds a quote; nothing written" ;;
+           *) adb -s "$S" shell "ime set '$v'" ;;
+         esac
+         acc same3 "$S"
+       else echo "NOT RESTORED: $v"; fi
+       ```
+
+     A hand restore that still reads `DIFFERENT`: stop and tell him what differs.
+   - **9e. Listener lists:**
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc listeners 20e9318
+     acc listeners ZD222LMDFV
+     ```
+
+     Each prints `SAME PLUS COMPANION`: its step 1 list plus exactly the companion's entry (the
+     setting is on and both phones connected on this build), every other entry byte-identical
+     and in order. `DIFFERENT`: stop and tell him (Lantern only ever adds or removes its own
+     entry).
+   - **9f. `POST_NOTIFICATIONS` as found** (lanternd is down, so no session can start while the
+     revoke kills the companion):
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     echo "companion pid before: $(adb -s 20e9318 shell pidof dev.lantern.companion || echo none)"
+     python3 tools/device_test.py --restore-permissions; echo "exit $?"
+     echo "companion pid after: $(adb -s 20e9318 shell pidof dev.lantern.companion || echo none)"
+     ```
+
+     (The two pid lines show whether the revoke kills the companion: an open fact.) It reads
+     the suite's state file and, on each recorded phone that is attached, revokes the
+     permission where it was not granted before the suite, then clears that entry, but only
+     while lanternd will not start a session there: lanternd **not running**, which it judges
+     from two facts that must both hold (the socket under `/run/user/<uid>` does not answer,
+     and no `lantern daemon` process of this user exists), or lanternd listing the phone `off`.
+     It checks again right before each revoke. Only the Xiaomi has an entry (items 40–42 ran on
      it), unless step 1 found an older state file. Expected output (the first line shows the
      file's absolute path):
 
@@ -584,45 +895,104 @@ and what to do when it fails.
      ```
 
      (`20e9318: granted before; left granted` instead, if it was granted before; with no state
-     file at all only `originals recorded: 0` and exit 0.) Other lines: `<serial>: REFUSED:
-     lanternd reports it <state> (a revoke kills the companion); disconnect it in the tray
-     first. Nothing touched.` or `<serial>: SKIPPED: lanternd now reports it <state>; nothing
-     touched, entry kept`: lanternd is running again (check `systemctl --user is-active
-     lanternd`), so redo 9c and run it again. `<serial>: not attached; entry kept`: ask him to
-     replug that phone. `cannot use the suite state file: <why>; nothing touched` or `adb
-     devices failed: …; nothing touched` (exit 1): don't edit the file by hand; show it to the
-     controller and ask him. Item 39's uninstall already dropped the Xiaomi's grant; item 42
-     granted it again.
-   - **9g. Read it back:** `adb -s <serial> shell dumpsys package dev.lantern.companion | grep
-     -E '^ *User [0-9]+:|POST_NOTIFICATIONS'` for each phone: user 0's `granted=` equals step
-     1's.
-   - **9h. PC files.** `tar xzf ~/.hermes/cache/scratch/acc56/before.tgz -O
-     .config/lantern/settings.toml | diff - ~/.config/lantern/settings.toml && echo same`
-     (items 17, 18, 24, 25, 38 and 40 edit it and put it back). If the backup has no
-     settings.toml, the file must be absent. A difference: put the backup's copy back (`tar
-     xzf ~/.hermes/cache/scratch/acc56/before.tgz -C ~ .config/lantern/settings.toml`) before
-     9j, and tell him.
-   - **9i. Start at login as recorded** (`build.py install` enabled it): if step 1 read
-     `disabled`, run `systemctl --user disable lanternd` (it won't start at his next login)
-     and tell him.
-   - **9j. Start lanternd again:** `systemctl --user start lanternd` (unless step 1 found it
-     not running: then leave it stopped and tell him). Settle: each **live** phone reconnects
-     by itself and reads `ready`; a **waiting** phone reads `waiting` and shows "<phone> is
-     plugged in" (expected); a **switched off** phone reads `off`. A live phone's listener list
-     stays as in 9e (the access step finds it listed; nothing changes). On the Motorola,
-     "Unlock your edge 50 pro" may show (**PIN:** his choice; nothing here needs it).
-   - **9k. Check:** `phones` and the record line of step 1 show each phone's choice as step 1
-     found it, except a waiting phone that 9b had to switch off.
-   - **9l. Tell him:** which phone is connected; any phone left switched off that was waiting,
-     and the one action that gets it back (when he wants that phone, check its row in Lantern's
-     tray, or `lantern connect <serial>`: that connects it, and once it has been unplugged for
-     more than 10 s it asks on plug-in again as before); that Lantern now shows his phones'
-     notifications (the tray row "Show phone notifications" switches it off); Start at login as
-     he had it.
-   - **Sahaj:** answers the windows question; nothing else unless a hand restore or a replug is
-     needed. **PIN:** only at a live Motorola's connect (9b, 9j), optional. **If it fails:**
-     each sub-step says what to do; anything left changed is told to him in 9l, with what still
-     differs.
+     file at all only `POST_NOTIFICATIONS originals recorded: 0` and `exit 0`.) Other lines,
+     each with `exit 1` and nothing touched on that phone:
+     - `<serial>: REFUSED: lanternd reports it <state> (a revoke kills the companion);
+       disconnect it in the tray first. Nothing touched.`, or `<serial>: SKIPPED: lanternd now
+       reports it <state>; nothing touched, entry kept`: lanternd runs again (`acc down` prints
+       `UP`). Find out why (a start at login, someone started it), redo 9c, run it again.
+     - `<serial>: REFUSED: cannot tell whether lanternd may start a session on it: unreadable
+       (its socket under /run/user/<uid> does not answer, but lanternd runs: pid <n>) (a revoke
+       kills the companion). Nothing touched.`: lanternd is still exiting; run `acc wait-down
+       20e9318 ZD222LMDFV` again, then this. Any other `unreadable (…)`: show it to the
+       controller.
+     - ``<serial>: REFUSED: lanternd is running and does not list this phone (it serves other
+       phones only), so it can't be disconnected there; stop lanternd (`systemctl --user stop
+       lanternd`) and run this again. Nothing touched.``: lanternd runs under `LANTERN_SERIAL`;
+       redo 9a and 9c instead of that stop.
+     - `<serial>: not attached; entry kept`: ask him to replug that phone, then run it again.
+     - `<serial>: revoke failed: …; entry kept`: read `acc post <serial>` (9g) and show it to
+       the controller.
+     - `cannot use the suite state file: <why>; nothing touched` or `adb devices failed: …;
+       nothing touched`: don't edit the file by hand; show it to the controller and ask him.
+
+     Item 39's uninstall already dropped the Xiaomi's grant; item 42 granted it again.
+   - **9g. Read it back:**
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc post 20e9318
+     acc post ZD222LMDFV
+     ```
+
+     Each prints `SAME` (user 0's `granted` as step 1 found it; a companion that was absent at
+     step 1 counts as `not granted`). `DIFFERENT`: tell him.
+   - **9h. PC files:**
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc toml
+     ```
+
+     must print `SAME` (items 17, 18, 24, 25, 38 and 40 edit `settings.toml` and put it back).
+     `DIFFERENT`: put the backup's copy back before 9j and tell him: `tar xzf
+     ~/.hermes/cache/scratch/acc56/before.tgz -C ~ .config/lantern/settings.toml` (or, when it
+     says `absent in the backup`, `rm ~/.config/lantern/settings.toml`), then `acc toml` again.
+   - **9i. Start at login as recorded** (`build.py install` enabled it):
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc unit
+     ```
+
+     It prints step 1's state and now's; here it says `DIFFERENT` only because lanternd is down
+     (`now inactive, …`): read the Start at login part. If step 1 read `disabled`: `systemctl --user disable lanternd` (it won't start
+     at his next login) and tell him.
+   - **9j. Start lanternd again** if step 1 found it `active`:
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     systemctl --user start lanternd
+     acc settle 20e9318 waiting 60
+     acc settle ZD222LMDFV waiting 60
+     ```
+
+     In the two settle lines, name the state each phone must reach first: `off` for a phone
+     step 1 found **off** (or unplugged with `'off': True`), else `waiting` (after the Quit no
+     phone is `live`, so none connects by itself). Then, **only for each phone step 1 found
+     live**: `lantern connect <serial>` and `acc settle <serial> ready`. A waiting phone shows
+     "<phone> is plugged in" (expected); so does a switched-off phone (the start-up rule asks
+     for every plugged phone that isn't live; nobody clicks Connect). On the Motorola, "Unlock
+     your edge 50 pro" may show (**PIN:** his choice; nothing here needs it). A live phone's
+     listener list stays as in 9e (the access step finds it listed; nothing changes).
+     - If step 1 found lanternd **not running**: when step 1 found no phone live, leave it
+       stopped. Otherwise start it as above, connect and settle the live phones (their record
+       gets `live: true` at ready), then `systemctl --user stop lanternd` (a stop keeps `live`)
+       and `acc wait-down 20e9318 ZD222LMDFV`.
+   - **9k. Check:**
+
+     ```sh
+     . ~/.hermes/cache/scratch/acc56/env.sh
+     acc choices
+     acc unit
+     ```
+
+     `acc choices` prints `AS FOUND` per phone: live phones `ready` with `live=True off=False`,
+     waiting phones `waiting` with both false, switched-off phones `off` with `off=True`, a
+     phone that step 1 found unplugged with its `off` as found and `live=False` (its state is
+     whatever its flags give now that it is plugged in). `acc unit` prints `SAME`.
+   - **9l. Tell him:** which phone is connected; a phone left switched off that was waiting (only
+     after the fallback in 9c, or a `live=True` left by the Quit), and the one action that gets
+     it back (when he wants that phone, check its row in Lantern's tray, or `lantern connect
+     <serial>`: that connects it, and once it has been unplugged for more than 10 s it asks on
+     plug-in again as before); a phone that was
+     unplugged when the session started may be unplugged again (its flags are as found); that
+     Lantern now shows his phones' notifications (the tray row "Show phone notifications"
+     switches it off); Start at login as he had it.
+   - **Sahaj:** answers the windows question; clicks Quit in 9c; nothing else unless a hand
+     restore or a replug is needed. **PIN:** only at a Motorola connect (9b, 9j), optional.
+     **If it fails:** each sub-step says what to do; anything left changed is told to him in
+     9l, with what still differs.
 
 **Check while you're there** (open facts; record each answer, or "unverified" with why):
 - Whether Plasma sends `ActivationToken` for a default-action click before `ActionInvoked`
@@ -645,11 +1015,581 @@ and what to do when it fails.
   plasmashell restart with phone notifications on screen (not run: it restarts his panel; only
   with his OK).
 - Whether revoking `POST_NOTIFICATIONS` kills the companion on these phones (step 9f, with
-  lanternd stopped: `adb -s <serial> shell pidof dev.lantern.companion` before and after).
+  lanternd quit: the companion's pid before and after).
 - The Motorola's one-time-code redaction, and whether Android 17's
   `redact_otp_from_untrusted_listeners` affects the Xiaomi (only if a real code arrives; record
   "redacted or not", never the code).
 - Whether notification access survives a phone reboot (step 8, optional).
+
+**Run-sheet helper.** Step 1 runs this block once (after `mkdir -p
+~/.hermes/cache/scratch/acc56`). It writes `env.sh` and `acc.py` into the backup directory and
+nothing else; running it again rewrites the same two files. `acc.py` reads the phones through
+`adb -s <serial> shell` with one quoted command string, lanternd through `lantern status`, the
+unit through `systemctl --user`, and writes only `before.tgz`, `t0.txt` (written by step 1's
+own line), `unit.txt` and `<serial>.json` (once each) in that directory, plus
+`listeners-<serial>-now.txt` when a listener list differs.
+
+```sh
+cat > ~/.hermes/cache/scratch/acc56/env.sh <<'ENV_SH'
+# Sourced at the start of every run-sheet command block: the agent's shell keeps no variable or
+# function between calls, and may carry other agents' scratch XDG/DBUS exports.
+unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
+export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+acc() { python3 ~/.hermes/cache/scratch/acc56/acc.py "$@"; }
+T0=$(cat ~/.hermes/cache/scratch/acc56/t0.txt 2>/dev/null)
+ENV_SH
+cat > ~/.hermes/cache/scratch/acc56/acc.py <<'ACC_PY'
+#!/usr/bin/env python3
+"""Run-sheet helper for the Plan 5 + Plan 6 device acceptance (docs/HANDOFF.md).
+
+Every command prints a result word for each outcome (never empty output for success). It only
+reads, except `backup` and `record`, which write files in this directory once and never
+overwrite them. Listener lists name his apps: they are stored here, never printed."""
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+ACC = Path(__file__).resolve().parent
+HOME = Path.home()
+RECORDS = HOME / ".local/state/lantern/devices"
+IME = "dev.lantern.companion/.LanternIme"
+LISTENERS = ("dev.lantern.companion/.Notifs", "dev.lantern.companion/dev.lantern.companion.Notifs")
+KEYS = (("global", "stay_on_while_plugged_in"), ("secure", "default_input_method"),
+        ("secure", "enabled_input_methods"))
+LIVE = ("ready", "starting", "retrying", "reconnecting")
+BACKUP = (".local/share/applications", ".local/share/desktop-directories", ".config/menus",
+          ".local/state/lantern", ".local/state/lantern-device-test", ".config/lantern",
+          ".local/share/lantern/icons", ".config/plasma-org.kde.plasma.desktop-appletsrc")
+TOML = ".config/lantern/settings.toml"
+
+
+def env():
+    """This user's real session (a shell may carry another agent's scratch XDG dirs)."""
+    e = dict(os.environ)
+    for k in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        e.pop(k, None)
+    rt = f"/run/user/{os.getuid()}"
+    e.update(XDG_RUNTIME_DIR=rt, DBUS_SESSION_BUS_ADDRESS=f"unix:path={rt}/bus")
+    return e
+
+
+def run(*argv, timeout=30):
+    """(exit code, stdout, stderr); the code is None when argv could not run in time."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, "", str(e)
+    return r.returncode, r.stdout.replace("\r", ""), r.stderr.replace("\r", "")
+
+
+def shell(serial, command):
+    """`adb -s SERIAL shell COMMAND` with COMMAND as one argument: the phone's sh parses it."""
+    return run("adb", "-s", serial, "shell", command)
+
+
+def first(text, default):
+    lines = [l for l in text.strip().splitlines() if l.strip()]
+    return lines[0].strip() if lines else default
+
+
+def status():
+    """({serial: phone} from `lantern status`, None) or (None, why)."""
+    code, out, err = run("lantern", "status")
+    if code != 0:
+        return None, first(err, f"lantern status exit {code}")
+    try:
+        return {p["serial"]: p for p in json.loads(out).get("phones", [])}, None
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return None, f"lantern status: unexpected output ({type(e).__name__})"
+
+
+def flags(serial):
+    """The device record's off/live/notif_access (False when absent), or None (no record)."""
+    try:
+        rec = json.loads((RECORDS / f"{serial}.json").read_text())
+    except FileNotFoundError:
+        return None
+    return {k: bool(rec.get(k, False)) for k in ("off", "live", "notif_access")}
+
+
+def attached():
+    code, out, _ = run("adb", "devices")
+    if code != 0:
+        return None
+    return {p[0] for p in (l.split() for l in out.splitlines()[1:]) if len(p) == 2
+            and p[1] == "device"}
+
+
+def released(serial):
+    """("RELEASED"|"NOT RELEASED"|"UNKNOWN", detail): no helper process and no session journal."""
+    code, out, err = shell(serial, "pgrep -f 'dev[.]lantern[.]helper'; "
+                                   "ls /data/local/tmp/lantern-session.json 2>/dev/null; echo END")
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if code != 0 or not lines or lines[-1] != "END":
+        return "UNKNOWN", first(err, f"adb exit {code}")
+    left = lines[:-1]
+    return ("NOT RELEASED", "left: " + " ".join(left)) if left else ("RELEASED", "")
+
+
+def setting(serial, ns, key):
+    code, out, err = shell(serial, f"settings get {ns} {key}")
+    if code != 0:
+        raise SystemExit(f"UNKNOWN: {serial}: settings get {ns} {key}: {first(err, code)}")
+    return out.strip()
+
+
+def live3(serial):
+    return {key: setting(serial, ns, key) for ns, key in KEYS}
+
+
+def clean(imes):
+    """(the enabled list without Lantern's keyboard, whether it held it)."""
+    if imes == "null":
+        return imes, False
+    parts = [e for e in imes.split(":") if e]
+    kept = [e for e in parts if e.split(";", 1)[0] != IME]
+    return ":".join(kept), len(kept) != len(parts)
+
+
+def journal_origs(serial):
+    """{key: orig} from the session journal ("null" for an absent key), or None."""
+    code, out, _ = shell(serial, "cat /data/local/tmp/lantern-session.json 2>/dev/null; echo")
+    try:
+        j = json.loads(out)
+    except ValueError:
+        return None
+    entries = j.get("entries") if isinstance(j, dict) and "entries" in j else [j]
+    origs = {}
+    for e in entries:
+        if isinstance(e, dict) and "key" in e:
+            origs[e["key"]] = "null" if e.get("orig") is None else str(e["orig"])
+    return origs
+
+
+def post(serial):
+    """POST_NOTIFICATIONS of user 0 for the companion: "granted", "not granted" or "absent"."""
+    code, out, _ = shell(serial, "dumpsys package dev.lantern.companion")
+    if code != 0:
+        raise SystemExit(f"UNKNOWN: {serial}: dumpsys package failed")
+    user = None
+    for line in out.splitlines():
+        m = re.match(r"\s*User (\d+):", line)
+        if m:
+            user = int(m.group(1))
+        elif user == 0 and "android.permission.POST_NOTIFICATIONS" in line:
+            return "granted" if "granted=true" in line else "not granted"
+    return "absent"
+
+
+def listeners(serial):
+    code, out, err = shell(serial, "settings --user 0 get secure enabled_notification_listeners")
+    if code != 0:
+        raise SystemExit(f"UNKNOWN: {serial}: listener list unreadable: {first(err, code)}")
+    return out.strip()
+
+
+def others(text):
+    """The listener list without Lantern's entry, in order; empty and `null` are the same."""
+    text = text.strip()
+    return [] if text in ("", "null") else [e for e in text.split(":") if e and e not in LISTENERS]
+
+
+def recorded(serial):
+    try:
+        return json.loads((ACC / f"{serial}.json").read_text())
+    except FileNotFoundError:
+        raise SystemExit(f"NOT RECORDED: {serial}: run `acc record {serial}` (step 1) first")
+
+
+def lanternd_pids():
+    """This user's `lantern daemon` processes (as the suite's --restore-permissions reads them)."""
+    uid, found = os.getuid(), []
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            m = re.search(r"(?m)^Uid:\s+(\d+)", (d / "status").read_text(errors="replace"))
+            argv = [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0")
+                    if a]
+        except OSError:
+            continue
+        if m and int(m.group(1)) == uid and len(argv) >= 2 and Path(argv[0]).name == "lantern" \
+                and argv[1] == "daemon":
+            found.append(int(d.name))
+    return found
+
+
+def down():
+    """("DOWN"|"UP"|"UNCLEAR", detail). DOWN: the socket under /run/user/<uid> does not answer
+    and no lanternd process of this user runs (what --restore-permissions requires)."""
+    code, _, err = run("lantern", "status")
+    pids = lanternd_pids()
+    _, unit, _ = run("systemctl", "--user", "is-active", "lanternd")
+    detail = f"unit {unit.strip() or 'unknown'}, lanternd pids {pids or 'none'}"
+    if code != 0 and "lanternd is not running" in err and not pids:
+        return "DOWN", detail
+    if code == 0 and pids:
+        return "UP", detail
+    return "UNCLEAR", f"{detail}; lantern status: {first(err, code)}"
+
+
+def cmd_backup():
+    path = ACC / "before.tgz"
+    if path.exists():
+        print(f"KEPT: {path} exists (made at step 1); not overwritten")
+        return 0
+    with tarfile.open(path, "w:gz") as tar:
+        for rel in BACKUP:
+            if (HOME / rel).exists():
+                tar.add(HOME / rel, arcname=rel)
+            else:
+                print(f"  absent: ~/{rel}")
+    print(f"BACKED UP: {path}")
+    return 0
+
+
+def cmd_phones():
+    phones, why = status()
+    if phones is None:
+        print(f"LANTERND NOT ANSWERING: {why}")
+        return 1
+    if not phones:
+        print("NO PHONES LISTED")
+    for s, p in phones.items():
+        n = p.get("notifications") or {}
+        notif = n.get("state", "-") + (f" ({n['msg']})" if n.get("msg") else "")
+        print(s, p.get("state"), "off" if p.get("off") else "-", notif)
+    return 0
+
+
+def cmd_flags():
+    files = sorted(RECORDS.glob("*.json")) if RECORDS.is_dir() else []
+    if not files:
+        print("NO RECORDS")
+    for f in files:
+        print(f.stem, " ".join(f"{k}={v}" for k, v in flags(f.stem).items()))
+    return 0
+
+
+def cmd_released(*serials):
+    rc = 0
+    for s in serials:
+        word, detail = released(s)
+        print(s, word, detail)
+        rc |= word != "RELEASED"
+    return rc
+
+
+def cmd_down():
+    word, detail = down()
+    print(word, detail)
+    return word != "DOWN"
+
+
+def cmd_wait_down(*serials):
+    """Up to 60 s: lanternd DOWN and every serial RELEASED."""
+    t0 = time.monotonic()
+    while True:
+        word, detail = down()
+        rel = {s: released(s) for s in serials}
+        if word == "DOWN" and all(w == "RELEASED" for w, _ in rel.values()):
+            print(f"DOWN AND RELEASED after {time.monotonic() - t0:.0f} s ({detail})")
+            return 0
+        if time.monotonic() - t0 > 60:
+            print(f"NOT DOWN AND RELEASED after 60 s: lanternd {word} ({detail}); " + "; ".join(
+                f"{s} {w} {d}".strip() for s, (w, d) in rel.items()))
+            return 1
+        time.sleep(2)
+
+
+def cmd_wait_released(*serials):
+    """Up to 60 s: every serial RELEASED (its session ended and its helper restored it)."""
+    t0 = time.monotonic()
+    while True:
+        rel = {s: released(s) for s in serials}
+        if all(w == "RELEASED" for w, _ in rel.values()):
+            print(f"RELEASED after {time.monotonic() - t0:.0f} s: {' '.join(serials)}")
+            return 0
+        if time.monotonic() - t0 > 60:
+            print("NOT RELEASED after 60 s: " + "; ".join(f"{s} {w} {d}".strip()
+                                                         for s, (w, d) in rel.items()))
+            return 1
+        time.sleep(2)
+
+
+def cmd_attached(serial):
+    devs = attached()
+    print("UNKNOWN: adb devices failed" if devs is None else
+          f"{serial} {'ATTACHED' if serial in devs else 'NOT ATTACHED'}")
+    return 2 if devs is None else serial not in devs
+
+
+def cmd_wait_boot(serial, secs="180"):
+    """After `adb reboot`: up to 60 s for the phone to leave adb, then up to SECS seconds until
+    it is back with sys.boot_completed 1."""
+    t0 = time.monotonic()
+    while shell(serial, "getprop sys.boot_completed")[0] == 0:
+        if time.monotonic() - t0 > 60:
+            print(f"NOT REBOOTED: {serial} still answers on adb after 60 s")
+            return 1
+        time.sleep(1)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 <= float(secs):
+        code, out, _ = shell(serial, "getprop sys.boot_completed")
+        if code == 0 and out.strip() == "1":
+            print(f"BOOTED: {serial} after {time.monotonic() - t0:.0f} s")
+            return 0
+        time.sleep(3)
+    print(f"NOT BOOTED after {secs} s: {serial}")
+    return 1
+
+
+def cmd_unit():
+    """lanternd's unit: active and Start at login, recorded once (step 1), then compared."""
+    _, active, _ = run("systemctl", "--user", "is-active", "lanternd")
+    _, enabled, _ = run("systemctl", "--user", "is-enabled", "lanternd")
+    now = {"active": active.strip() or "unknown", "enabled": enabled.strip() or "unknown"}
+    path = ACC / "unit.txt"
+    if not path.exists():
+        path.write_text(json.dumps(now) + "\n")
+        print(f"RECORDED: lanternd {now['active']}, Start at login {now['enabled']}")
+        return 0
+    was = json.loads(path.read_text())
+    same = was == now
+    print(f"{'SAME' if same else 'DIFFERENT'}: step 1 lanternd {was['active']}, Start at login "
+          f"{was['enabled']}; now {now['active']}, {now['enabled']}")
+    return not same
+
+
+def cmd_settle(serial, want, secs="120"):
+    """Up to SECS seconds until lanternd lists SERIAL in state WANT."""
+    t0, last = time.monotonic(), "not listed"
+    while time.monotonic() - t0 <= float(secs):
+        phones, why = status()
+        last = why if phones is None else (phones.get(serial) or {}).get("state", "not listed")
+        if last == want:
+            print(f"SETTLED: {serial} {want} after {time.monotonic() - t0:.0f} s")
+            return 0
+        time.sleep(2)
+    print(f"NOT SETTLED after {secs} s: {serial} reads {last}, wanted {want}")
+    return 1
+
+
+def cmd_record(serial):
+    """Step 1, once per phone: his on/off choice, his three settings (the restore targets),
+    the leftover, the listener list, POST_NOTIFICATIONS. Never overwrites."""
+    path = ACC / f"{serial}.json"
+    old = json.loads(path.read_text()) if path.exists() else None
+    if old is not None and "settings" in old:
+        print(f"KEPT: {serial} was recorded at step 1 ({path}); not overwritten")
+        return cmd_show(serial)
+    devs = attached()
+    if devs is None:
+        print("UNKNOWN: adb devices failed")
+        return 1
+    if old is not None:
+        # Unplugged at step 1: its choice and flags stay as found; its phone values are added
+        # once he has plugged it in.
+        data = old
+        if serial not in devs:
+            print(f"KEPT: {serial} is still not attached; plug it in, then run this again")
+            return cmd_show(serial)
+    else:
+        phones, why = status()
+        rec = flags(serial) or {"off": False, "live": False, "notif_access": False}
+        state = (phones or {}).get(serial, {}).get("state") if phones is not None else None
+        if serial not in devs:
+            choice = "unplugged"
+        elif state in LIVE or rec["live"]:
+            choice = "live"
+        elif rec["off"]:
+            choice = "off"
+        else:
+            choice = "waiting"
+        data = {"serial": serial, "choice": choice, "state": state or f"({why})", "flags": rec}
+    if serial in devs:
+        word, detail = released(serial)
+        if word == "UNKNOWN":
+            print(f"UNKNOWN: {serial}: {detail}; nothing recorded")
+            return 1
+        values = live3(serial)
+        source = "live values (no session)"
+        if word == "NOT RELEASED":
+            origs = journal_origs(serial)
+            if origs is None:
+                print(f"UNKNOWN: {serial}: a helper runs but its journal is unreadable; "
+                      "nothing recorded, run this again in a few seconds")
+                return 1
+            values.update({k: v for k, v in origs.items() if k in values})
+            source = "the session journal's originals"
+        imes, leftover = clean(values["enabled_input_methods"])
+        values["enabled_input_methods"] = imes
+        if values["default_input_method"] == IME:
+            leftover = True
+            values["default_input_method"] = (imes.split(":")[0].split(";")[0]
+                                              if imes not in ("", "null") else "null")
+        data.update(settings=values, source=source, leftover=leftover,
+                    listeners=listeners(serial), post=post(serial))
+    path.write_text(json.dumps(data, indent=1) + "\n")
+    print(f"RECORDED: {path}")
+    return cmd_show(serial)
+
+
+def cmd_show(serial):
+    d = recorded(serial)
+    print(f"{serial}: choice={d['choice']} (state {d['state']}, flags {d['flags']})")
+    if "settings" in d:
+        for ns, key in KEYS:
+            print(f"  {ns} {key} = {d['settings'][key]}")
+        print(f"  source: {d['source']}; leftover Lantern keyboard: "
+              f"{'yes' if d['leftover'] else 'no'}")
+        print(f"  listeners: {len(others(d['listeners']))} other entries, companion "
+              f"{'listed' if any(e in LISTENERS for e in d['listeners'].split(':')) else 'not listed'}"
+              f"; POST_NOTIFICATIONS: {d['post']}")
+    else:
+        print("  unplugged at step 1: no phone values recorded")
+    return 0
+
+
+def cmd_his(serial, key):
+    """His recorded value of KEY, alone on one line (for a hand restore)."""
+    print(recorded(serial)["settings"][key])
+    return 0
+
+
+def cmd_same3(serial):
+    word, detail = released(serial)
+    if word != "RELEASED":
+        print(f"NOT COMPARED: {serial} {word} {detail} (with a session live the values are "
+              "Lantern's)")
+        return 2
+    his, now = recorded(serial)["settings"], live3(serial)
+    diff = [k for _, k in KEYS if his[k] != now[k]]
+    if not diff:
+        print(f"SAME: {serial}'s three settings are his values from step 1")
+        return 0
+    print(f"DIFFERENT: {serial}")
+    for k in diff:
+        print(f"  {k}: his {his[k]} / now {now[k]}")
+    return 1
+
+
+def cmd_listeners(serial):
+    before, now = recorded(serial)["listeners"], listeners(serial)
+    listed = any(e in LISTENERS for e in now.split(":"))
+    if others(before) != others(now):
+        print(f"DIFFERENT: {serial}: other apps' entries changed ({len(others(before))} at "
+              f"step 1, {len(others(now))} now); compare the files by hand, never in a commit")
+        (ACC / f"listeners-{serial}-now.txt").write_text(now + "\n")
+        return 1
+    print(f"SAME {'PLUS' if listed else 'WITHOUT'} COMPANION: {serial}'s other entries are as "
+          "at step 1, in order")
+    return 0
+
+
+def cmd_post(serial):
+    before, now = recorded(serial)["post"], post(serial)
+    if before == now or (before == "absent" and now == "not granted"):
+        print(f"SAME: {serial} POST_NOTIFICATIONS {now} (step 1: {before})")
+        return 0
+    print(f"DIFFERENT: {serial} POST_NOTIFICATIONS {now}, step 1: {before}")
+    return 1
+
+
+def cmd_zen(serial):
+    v = setting(serial, "global", "zen_mode")
+    print(f"{serial} DND OFF" if v == "0" else f"{serial} DND ON (zen_mode {v})" if v.isdigit()
+          else f"{serial} DND UNKNOWN (zen_mode {v})")
+    return v != "0"
+
+
+def cmd_env():
+    code, out, err = run("systemctl", "--user", "show-environment")
+    if code != 0:
+        print(f"UNKNOWN: systemctl --user show-environment: {first(err, code)}")
+        return 1
+    found = [l for l in out.splitlines() if l.startswith("LANTERN_")]
+    print("SET: " + " ".join(found) if found else "NO LANTERN_ VARIABLES")
+    return 1 if found else 0
+
+
+def cmd_toml():
+    try:
+        with tarfile.open(ACC / "before.tgz") as tar:
+            try:
+                old = tar.extractfile(TOML).read().decode()
+            except KeyError:
+                old = None
+    except FileNotFoundError:
+        print("UNKNOWN: no backup (step 1)")
+        return 1
+    p = HOME / TOML
+    now = p.read_text() if p.exists() else None
+    if old == now:
+        print("SAME" + (" (absent before and now)" if now is None else ""))
+        return 0
+    print("DIFFERENT: settings.toml " + ("absent in the backup" if old is None else
+                                         "absent now" if now is None else "content differs"))
+    return 1
+
+
+def cmd_choices():
+    """Each recorded phone's on/off choice now, against step 1."""
+    phones, why = status()
+    rc = 0
+    for f in sorted(ACC.glob("*.json")):
+        d = json.loads(f.read_text())
+        s, c = d["serial"], d["choice"]
+        now = flags(s) or {"off": False, "live": False}
+        state = (phones or {}).get(s, {}).get("state") if phones is not None else None
+        want_off = d["flags"]["off"] if c == "unplugged" else c == "off"
+        want_live = c == "live"
+        want_state = {"live": "ready", "waiting": "waiting", "off": "off"}.get(c)
+        ok = now["off"] == want_off and now["live"] == want_live and (
+            phones is None or want_state is None or state == want_state)
+        print(f"{s}: {'AS FOUND' if ok else 'DIFFERENT'}: step 1 {c}; now state "
+              f"{state or '(' + str(why) + ')'}, off={now['off']} live={now['live']}")
+        rc |= not ok
+    return rc
+
+
+def cmd_pins():
+    """Step 5: how many Xiaomi (p20e9318) entries are pinned (counts only, never names)."""
+    applets = HOME / ".config/plasma-org.kde.plasma.desktop-appletsrc"
+    panel = applets.read_text(errors="replace").count("p20e9318") if applets.exists() else 0
+    try:
+        import sqlite3
+        db = HOME / ".local/share/kactivitymanagerd/resources/database"
+        c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        fav = c.execute("select count(*) from ResourceLink where targettedResource like "
+                        "'%p20e9318%'").fetchone()[0]
+    except Exception as e:  # noqa: BLE001 - any failure means "ask him"
+        print(f"FAVOURITES UNREADABLE ({type(e).__name__}); panel {panel}: ask him to look")
+        return 1
+    print("NOTHING PINNED" if panel == fav == 0 else "PINNED", f"(panel {panel}, favourites {fav})")
+    return 0 if panel == fav == 0 else 1
+
+
+COMMANDS = {"backup": cmd_backup, "phones": cmd_phones, "flags": cmd_flags,
+            "released": cmd_released, "down": cmd_down, "wait-down": cmd_wait_down,
+            "wait-released": cmd_wait_released, "attached": cmd_attached,
+            "wait-boot": cmd_wait_boot, "unit": cmd_unit,
+            "settle": cmd_settle, "record": cmd_record, "show": cmd_show, "his": cmd_his,
+            "same3": cmd_same3, "listeners": cmd_listeners, "post": cmd_post, "zen": cmd_zen,
+            "env": cmd_env, "toml": cmd_toml, "choices": cmd_choices, "pins": cmd_pins}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.exit("usage: acc " + "|".join(COMMANDS) + " [args]")
+    sys.exit(int(COMMANDS[sys.argv[1]](*sys.argv[2:]) or 0))
+ACC_PY
+echo "WRITTEN: ~/.hermes/cache/scratch/acc56/env.sh and acc.py"
+```
 
 ### Plan 4c device acceptance (2026-11-16/18, desktop unlocked) — 33/34
 
@@ -1250,8 +2190,8 @@ PC only, access over adb) left these to the builder; the plan's numbering, as bu
    *before* it runs `allow_listener`. The record stays true only for a grant read back listed
    (R15, wave A): every grant not read back listed writes it back to false, whether the command
    reported a failure, adb failed, the 3 s read-back didn't confirm, the 5 s limit cut in, or the
-   session start was dropped part-way (the phone going offline, Disconnect, lanternd stopping;
-   wave A's fix round). A grant that landed after all is then found listed at the next
+   session start was dropped part-way (the phone going offline, Disconnect, Remove, lanternd
+   stopping or quitting; wave A's fix round). A grant that landed after all is then found listed at the next
    connection, adopted, and announced with the notice of decision 4. A lanternd crash between
    the record write and the read-back leaves `true` unconfirmed (accepted): the next connection
    still makes the phone match the setting, and the next Remove disallows (harmless); only the
@@ -1305,7 +2245,9 @@ PC only, access over adb) left these to the builder; the plan's numbering, as bu
     the original in `~/.local/state/lantern-device-test/state.json`. No item revokes it (a
     revoke kills the companion's process): `device_test.py --restore-permissions` puts it back
     at the end of the acceptance run, only on a phone `lantern status` lists `off` or with
-    lanternd not running (re-checked before each revoke; the run sheet stops lanternd). The
+    lanternd not running, which it judges from two facts that must both hold: its socket under
+    `/run/user/<uid>` does not answer and no `lantern daemon` process of this user exists
+    (re-checked before each revoke; the run sheet quits Lantern from the tray first). The
     filter skips
     the companion's own notifications, except channel `lantern-test` while the test screen is
     enabled.
@@ -1344,15 +2286,16 @@ Also settled during execution (ledger rulings):
 
 ## Next
 
-1. **Plan 6's final whole-branch review**, once wave A's fix round (`plan6-fixw`) is merged
-   (wave A itself is merged as `e466e37`). It triages every `minor (deferred)` line of the
-   ledger and checks the run sheet's steps for phone safety and runnability.
+1. **Plan 6's final whole-branch review** (wave A and its fix round are merged as `e466e37`
+   and `a15041e`; the suite's fix rounds end at `7b222d3`). It triages every `minor (deferred)`
+   line of the ledger and checks the run sheet's steps for phone safety and runnability.
 2. **Plan 5 + Plan 6 device acceptance** with Sahaj, one desk session (see "Plan 5 + Plan 6
    device acceptance (pending)"): the Motorola heal evidence, Pass A (now with 38, 40 and 41),
    undo-setup once after `adb kill-server` (lanternd running), Pass B, the Ctrl probe and the
    Plan 5 Task 5 keep/partial-revert decision, item 26 (click Connect promptly), item 38 on the
    Motorola, item 39 on the Xiaomi, item 42 (a real click), the optional reboot, then the
-   restore (his settings, `--restore-permissions`, each phone's on/off choice as found). Record
+   restore (each phone's flags, his click on Quit, his settings, `--restore-permissions`,
+   lanternd started with only the phones he had connected). Record
    the results here in a separate docs commit.
 3. **Merge:** Plan 5 first (`plan5-field-fixes`, fast-forward into `main`), then Plan 6
    (`plan6-notifications` contains Plan 5, so it fast-forwards over it). A partial revert at the
@@ -1670,7 +2613,8 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
 - **Plan 6** (`minor (deferred)` in the Plan 6 SDD ledger, for the final review's triage; none
   leaves the phone changed). Fixed by Plan 6 and removed above: the connect prompt keeping a
   dismissed notice's app (Plan 4c R10(2)), the tray toggle race, and the key-release order on
-  focus loss.
+  focus loss. Ledgered and since fixed by wave A: no test pinned the production 5 s access
+  limit or `TOKEN_KEEP` (30 s); both are pinned now.
   - Companion: the text cut stops at a code point, so it can split a combining sequence or an
     emoji ZWJ sequence; `TestActivity` logs its `notif` extra unchecked (any app may start it
     while it is enabled, test-only screen).
@@ -1704,6 +2648,15 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
   - Companion link (wave A, pre-existing): an old link's thread paused after its handshake can
     call `Notifs.linkUp` late, move the gate to the dead link and clear the new link's table;
     nothing is forwarded until the next relink (m4).
+  - Suite (`device_test.py`): once the terminal is gone, the cleanup's output is discarded, not
+    saved to a file; a SIGINT (Ctrl-C) during the final cleanup still cuts it (SIGTERM and
+    SIGHUP are held). A signal that lands in the few bytecodes between a `finally:` and its
+    cleanup block can still skip that block (theoretical). A test seam whose unset succeeded
+    but whose lanternd restart was cut (Ctrl-C, or a failed restart with `LANTERN_SERIAL`
+    already pinned) stays in the running lanternd's environment until its next restart.
+  - Code comment: the `GrantGuard` doc comment in `daemon/companion.rs` still names "a switch
+    to another phone" as a way a session start is dropped; nothing switches a phone away since
+    Plan 4c.
 - **Tests**
   - Several tests rely on fixed sleeps or timing windows (fake_adb, fake_helper, ipc, the catalogue
     debounce, CompanionLink); some assert little (`setExtrasAcceptsHandler`, the ipc mismatch step,

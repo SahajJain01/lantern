@@ -833,7 +833,8 @@ lanternd reads the phone's `enabled_notification_listeners` (user 0) once and le
   choice in the same record is kept): a refused command (status `notification access not
   granted: <first line>`), an adb error, a read-back that doesn't confirm, the 5 s limit (status
   `notification access not confirmed` for these three), and a session start dropped part-way
-  through the grant (the phone going offline, Disconnect, lanternd stopping). If the grant landed
+  through the grant (the phone going offline, Disconnect, Remove / undo-setup, lanternd stopping
+  or quitting). If the grant landed
   after all, the next connection finds the phone listed with the record false, adopts it and
   shows the notice below; if not, it grants again. The
   one gap: a lanternd crash between the record write and the read-back leaves the record true

@@ -340,10 +340,14 @@ name). An update of the same notification replaces the shown one.
   not confirmed).
 - **What Lantern reads** from each notification: its title, its text, the app's package, the
   profile user (0, or 10 for a work-profile app) and the post time. That is all that crosses the
-  cable. It lives only in memory (the companion's and lanternd's) while the notification is
-  shown, and none of it is ever written to disk on the PC or the phone. Titles and texts are
-  never logged, on either side (sizes and counts only; the lanternd journal names the package).
-  Android may give Lantern a redacted text for one-time codes; Lantern shows what it gets.
+  cable. Titles and texts live only in memory (the companion's and lanternd's) while the
+  notification is shown: Lantern never writes a title or a text to disk and never logs one, on
+  the PC or the phone. What the logs do keep: the lanternd journal (journald stores it on disk)
+  has the phone's serial, the app's package name, the profile user, KDE's notification ids and
+  counts; the phone's logcat has the package, the user and the title and text sizes. A
+  notification Plasma shows also goes into Plasma's own notification history, which is
+  Plasma's, not Lantern's. Android may give Lantern a redacted text for one-time codes; Lantern
+  shows what it gets.
 
 ## What it does to your phone
 
@@ -402,8 +406,8 @@ even if no window is open:
   companion forwards notifications only while a session that asked for them is up, and only
   over the helper's link; a click fires only the notification's own action. It reads each
   notification's title, text, package, profile user and post time, keeps them in memory only
-  while the link is up, and writes none of it to disk (see
-  [Phone notifications](#phone-notifications)).
+  while the link is up, and writes no title or text to disk or to its log (logcat gets the
+  package, the user and sizes; see [Phone notifications](#phone-notifications)).
 - **The clipboard is shared while a session runs** (unless `clipboard_sync = false`): a text
   copied on the PC becomes the phone's clipboard, and the other way round (never sensitive or
   password-manager clips).
@@ -518,9 +522,11 @@ grant the companion `POST_NOTIFICATIONS` for that (the original is recorded in
 `~/.local/state/lantern-device-test/state.json`; no item revokes it, because a revoke kills the
 companion's process mid-session). `--restore-permissions` puts it back at the end of a run,
 only on attached phones that `lantern status` lists as switched off in Lantern (`off`), or with
-lanternd not running; any other state, or an unreadable status, is refused with nothing
-touched, and the state is checked again right before each revoke. A state file it can't read
-exits 1 with nothing touched. Item 41 restarts
+lanternd not running, which it judges from two facts that must both hold: lanternd's socket
+under `/run/user/<uid>` does not answer, and no `lantern daemon` process of this user exists.
+Any other state, the two facts disagreeing, or an unreadable status is refused with nothing
+touched, and the state is checked again right before each revoke. A state file it can't read,
+or a failing or missing `adb`, exits 1 with nothing touched. Item 41 restarts
 lanternd with the test-only click seam `LANTERN_TEST_NOTIF_ANY_SENDER=1`, and items 24–26 and 33
 with `LANTERN_UNPLUG_GRACE_MS=0`; neither outlives a run (a killed run's leftover is removed by
 the next run's start). The suite's session-bus monitors keep only Lantern's own notices and the
