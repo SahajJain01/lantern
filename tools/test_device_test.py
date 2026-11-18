@@ -114,12 +114,15 @@ def suite_process():
     import signal
     saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
     out, err = sys.stdout, sys.stderr
+    held = {k: getattr(dt, k, None) for k in ("CLEANUP_DEPTH", "HELD_SIGNAL")}
     try:
         yield
     finally:
         sys.stdout, sys.stderr = out, err
         for s, h in saved.items():
             signal.signal(s, h)
+        for k, v in held.items():  # the module's counter and slot as they were
+            setattr(dt, k, v)
 
 
 class BrokenStream(io.StringIO):
@@ -141,6 +144,22 @@ class BrokenStream(io.StringIO):
         if self.closed_pipe:
             self.failures += 1
             raise BrokenPipeError(32, "Broken pipe")
+
+
+def fake_proc(procs):
+    """A scratch /proc: {pid: (uid, argv)}; a pid whose value is None is a process that exited
+    between the listing and the read (its directory is empty)."""
+    root = Path(tempfile.mkdtemp(prefix="proc-", dir=SCRATCH))
+    (root / "self").mkdir()
+    for pid, entry in procs.items():
+        d = root / str(pid)
+        d.mkdir()
+        if entry is None:
+            continue
+        uid, argv = entry
+        (d / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+    return root
 
 
 def released_state(**over):
@@ -1835,6 +1854,7 @@ class FinalCleanupTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     dt.main()
         self.assertEqual(steps, [
+            ("is-active", dt.UNIT),  # R2-1: whether lanternd ran before the run
             ("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"), ("restart", dt.UNIT),
             "close click windows", "screen on", "cancel 7", "screen off",
             ("set-environment", "LANTERN_SERIAL=HIS-PHONE"), ("restart", dt.UNIT)])
@@ -1869,13 +1889,15 @@ class RestorePermissionsTests(unittest.TestCase):
     run_restore = CleanupRidersTests.run_restore
     REVOKE = CleanupRidersTests.REVOKE
 
-    def status_run(self, rc=0, out="", err="", exc=None):
+    def status_run(self, rc=0, out="", err="", exc=None, procs=None):
         def run(args, **kw):
             self.assertEqual(list(args[1:]), ["status"])
             if exc:
                 raise exc
             return subprocess.CompletedProcess(args, rc, out, err)
-        with patched(dt.subprocess, run=run):
+        if procs is None:  # lanternd's process runs exactly while it answers
+            procs = {} if rc else {4242: (os.getuid(), [dt.LANTERN, "daemon"])}
+        with patched(dt.subprocess, run=run), patched(dt, PROC=fake_proc(procs)):
             return dt.daemon_phone_state("S1")
 
     @staticmethod
@@ -1893,8 +1915,10 @@ class RestorePermissionsTests(unittest.TestCase):
         self.assertEqual(self.status_run(out=json.dumps({"phones": [{"serial": "S0",
                                                                      "state": "off"}]})),
                          "not listed")
+        # R2-4: lanternd omits an empty `phones` list: it lists no phone.
+        self.assertEqual(self.status_run(out=json.dumps({"state": "idle"})), "not listed")
         for kw in (dict(rc=1, err="Error: lanternd: something else"), dict(out="not json"),
-                   dict(out="[1]"), dict(out=json.dumps({"state": "idle"})),
+                   dict(out="[1]"), dict(out=json.dumps({"phones": {}})),
                    dict(exc=subprocess.TimeoutExpired(["lantern"], 10)),
                    dict(exc=OSError(2, "No such file"))):
             self.assertTrue(self.status_run(**kw).startswith("unreadable"), kw)
@@ -2010,3 +2034,452 @@ class MarkerOutsideTheSummaryTests(unittest.TestCase):
             self.assertEqual(watch.msgs, redacted)
             self.assertNotIn("PRIVATE", watch.f.getvalue())
             self.assertNotIn("lantern-test-1-1", watch.f.getvalue())
+
+
+# --- Task 6 fix round 3: R2-1 to R2-4 -------------------------------------------------------
+
+def _try_bodies(tree):
+    """(kind, line, statements) of every cleanup block in device_test.py's syntax tree: each
+    `finally:` body, each `except BaseException:` body, each `__exit__` method body (after its
+    docstring) and the bodies of `cleanup` and `final_cleanup`. `cleanup_block`'s own
+    `__exit__` is the mechanism itself and is left out."""
+    import ast
+    out = []
+    mechanism = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "cleanup_block":
+            mechanism.update(id(f) for f in node.body)
+    for node in ast.walk(tree):
+        if id(node) in mechanism:
+            continue
+        if isinstance(node, ast.Try) and node.finalbody:
+            out.append(("finally", node.finalbody[0].lineno, node.finalbody))
+        if isinstance(node, ast.Try):
+            for h in node.handlers:
+                if isinstance(h.type, ast.Name) and h.type.id == "BaseException":
+                    out.append(("except BaseException", h.lineno, h.body))
+        if isinstance(node, ast.FunctionDef) and node.name in ("__exit__", "cleanup",
+                                                                "final_cleanup"):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(getattr(body[0], "value", None), ast.Constant)):
+                body = body[1:]
+            out.append((node.name, node.lineno, body))
+    return out
+
+
+class HeldSignalTests(unittest.TestCase):
+    """R2-1: a SIGTERM or SIGHUP never interrupts a cleanup block part-way; it is held until the
+    outermost running block has finished, then the run aborts and the final cleanup runs."""
+
+    def test_every_cleanup_block_uses_the_context_manager(self):
+        import ast
+        tree = ast.parse((HERE / "device_test.py").read_text())
+        blocks = _try_bodies(tree)
+        self.assertGreater(len(blocks), 40)
+        left_out = []
+        for kind, line, body in blocks:
+            ok = (len(body) == 1 and isinstance(body[0], ast.With)
+                  and isinstance(body[0].items[0].context_expr, ast.Call)
+                  and getattr(body[0].items[0].context_expr.func, "id", None)
+                  == "cleanup_block")
+            if not ok:
+                left_out.append(f"{kind} at line {line}")
+        self.assertEqual(left_out, [], "cleanup blocks not wholly inside `with cleanup_block()`")
+
+    def test_nested_blocks_deliver_once_at_the_outermost_exit(self):
+        import signal
+        order = []
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with self.assertRaises(KeyboardInterrupt):
+                try:
+                    with dt.cleanup_block():
+                        with dt.cleanup_block():
+                            os.kill(os.getpid(), signal.SIGTERM)
+                            order.append("inner went on")
+                            os.kill(os.getpid(), signal.SIGHUP)  # a second one: dropped
+                            order.append("inner end")
+                        order.append("outer went on")
+                    order.append("after the outer block")
+                except KeyboardInterrupt:
+                    order.append("abort")
+                    raise
+            self.assertEqual(dt.CLEANUP_DEPTH, 0)
+            self.assertIsNone(dt.HELD_SIGNAL)
+        self.assertEqual(order, ["inner went on", "inner end", "outer went on", "abort"])
+
+    def test_outside_a_cleanup_block_a_signal_still_unwinds_at_once(self):
+        import signal
+        import time as _t
+        order = []
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with self.assertRaises(KeyboardInterrupt):
+                os.kill(os.getpid(), signal.SIGTERM)
+                _t.sleep(5)
+                order.append("went on")
+        self.assertEqual(order, [])
+
+    def test_a_signal_during_an_items_own_cleanup(self):
+        """`cleanup()` (every item's own cleanup) runs its later steps, then aborts."""
+        import signal
+        ran = []
+
+        def first():
+            ran.append("first")
+            os.kill(os.getpid(), signal.SIGTERM)
+            ran.append("first done")
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with self.assertRaises(KeyboardInterrupt):
+                dt.cleanup(True, ("first", first), ("second", lambda: ran.append("second")))
+        self.assertEqual(ran, ["first", "first done", "second"])
+
+    def test_a_signal_in_a_bare_finally_lets_it_finish(self):
+        """baseline()'s finally starts lanternd again: a SIGTERM there lets the start finish,
+        then aborts before anything after the block."""
+        import signal
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            if args[0] == "start":
+                os.kill(os.getpid(), signal.SIGTERM)
+                calls.append("start done")
+            return ""
+        saved = dict(dt.BASELINES)
+        dt.BASELINES.clear()
+        try:
+            with suite_process():
+                sys.stdout = io.StringIO()
+                dt.install_signal_handlers()
+                with patched(dt, systemctl=systemctl, read_baseline=lambda serial: True,
+                             wait_daemon=lambda timeout=10: calls.append("wait daemon")):
+                    with self.assertRaises(KeyboardInterrupt):
+                        dt.baseline("S9")
+        finally:
+            dt.BASELINES.clear()
+            dt.BASELINES.update(saved)
+        self.assertEqual(calls, [("start", dt.UNIT), "start done"])
+
+    def test_a_sighup_during_manager_envs_exit_restores_and_restarts_first(self):
+        import signal
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            if args[0] == "unset-environment":
+                os.kill(os.getpid(), signal.SIGHUP)
+                calls.append("unset done")
+            return ""
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with patched(dt, systemd_env=lambda: {}, systemctl=systemctl):
+                with self.assertRaises(KeyboardInterrupt):
+                    try:
+                        with dt.manager_env(set={dt.ANY_SENDER: "1"}):
+                            calls.append("body")
+                    except KeyboardInterrupt:
+                        calls.append("abort")
+                        raise
+        exit_calls = calls[calls.index("body") + 1:]
+        self.assertEqual(exit_calls, [("unset-environment", dt.ANY_SENDER), "unset done",
+                                      ("restart", dt.UNIT), "abort"])
+
+    def test_a_sigterm_during_the_two_phone_wait_still_puts_both_flags_back(self):
+        """Through `main --pair --only 28` (fakes only): SIGTERM while `two_phones`' cleanup waits
+        for the first phone's release. Both phones are still waited for, both records' flags
+        put back, the environment restored and lanternd awaited; then the run aborts and the
+        final cleanup runs once."""
+        import signal
+        steps = []
+        env = {"LANTERN_SERIAL": "HIS-PHONE"}
+
+        def systemctl(*args, check_rc=True):
+            steps.append(args)
+            return ""
+
+        def wait_phone(what, timeout, want, serial=None):
+            steps.append(f"released {serial}")
+            if serial == dt.SERIAL:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return released_state(), 0.0
+
+        class FakeSuite:
+            settings = None
+
+            def two_phones_live(suite):
+                pair = dt.two_phones()
+                pair.entered = True
+                pair.env = dt.manager_env(unset=["LANTERN_SERIAL"])
+                pair.env.saved = {"LANTERN_SERIAL": dt.SERIAL}
+                pair.records = {dt.SERIAL: {"off": dt.ABSENT, "live": True},
+                                "O1": {"off": True, "live": dt.ABSENT}}
+                pair.__exit__(None, None, None)
+                steps.append("item went on")
+        finals = []
+        real_final = dt.final_cleanup
+
+        def final_cleanup(*a, **k):
+            finals.append(a)
+            return real_final(*a, **k)
+        environ = {k: v for k, v in os.environ.items() if k != "LANTERN_TEST_NESTED"}
+        with suite_process(), mock.patch.object(
+                sys, "argv", ["device_test.py", "--pair", "--only", "28"]), \
+                mock.patch.dict(os.environ, environ, clear=True):
+            sys.stdout = io.StringIO()
+            with patched(dt, Suite=FakeSuite, desktop_locked=lambda: False, MANUAL_RUN=False,
+                         KILL_SIGNAL=dt.KILL_SIGNAL, OTHER="O1", NESTED=None,
+                         systemctl=systemctl, systemd_env=lambda: dict(env),
+                         wait_phone=wait_phone,
+                         write_record_flags=lambda s, saved: steps.append(f"records {s}"),
+                         wait_daemon=lambda timeout=10: steps.append("wait daemon"),
+                         wait_ready=lambda timeout=10: steps.append("wait ready"),
+                         final_cleanup=final_cleanup), patched(dt.Window, every=[]):
+                with self.assertRaises(KeyboardInterrupt):
+                    dt.main()
+        item = steps[steps.index(("stop", dt.UNIT)):]
+        self.assertEqual(item, [
+            ("stop", dt.UNIT), f"released {dt.SERIAL}", "released O1",
+            f"records {dt.SERIAL}", "records O1",
+            ("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"), ("restart", dt.UNIT),
+            "wait daemon", "wait ready",
+            # the abort: the final cleanup, once
+            ("set-environment", "LANTERN_SERIAL=HIS-PHONE"), ("restart", dt.UNIT)])
+        self.assertEqual(len(finals), 1)
+
+
+class PinnedSerialTests(unittest.TestCase):
+    """R2-1 (also binding): the final cleanup ends with lanternd running whenever it ran when
+    the run started, also with LANTERN_SERIAL already pinned to the test phone, and with no test
+    seam left in the systemd user environment."""
+
+    def run_main(self, item, active=True):
+        """`main --only 41`-style run with a stateful fake systemd: LANTERN_SERIAL pinned to
+        SERIAL before the run. Returns (calls, env, active) after the run."""
+        state = {"active": active}
+        env = {"LANTERN_SERIAL": dt.SERIAL}
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            if args[0] == "is-active":
+                return "active\n" if state["active"] else "inactive\n"
+            if args[0] in ("start", "restart"):
+                state["active"] = True
+            elif args[0] == "stop":
+                state["active"] = False
+            elif args[0] == "set-environment":
+                for kv in args[1:]:
+                    k, v = kv.split("=", 1)
+                    env[k] = v
+            elif args[0] == "unset-environment":
+                for k in args[1:]:
+                    env.pop(k, None)
+            return ""
+
+        class FakeSuite:
+            settings = None
+        setattr(FakeSuite, "session_starts_on_plug", lambda suite: item(systemctl, env))
+        environ = {k: v for k, v in os.environ.items() if k != "LANTERN_TEST_NESTED"}
+        with suite_process(), mock.patch.object(
+                sys, "argv", ["device_test.py", "--only", "session_starts_on_plug"]), \
+                mock.patch.dict(os.environ, environ, clear=True):
+            sys.stdout = io.StringIO()
+            with patched(dt, Suite=FakeSuite, desktop_locked=lambda: False, MANUAL_RUN=False,
+                         KILL_SIGNAL=dt.KILL_SIGNAL, OTHER=dt.OTHER, NESTED=None,
+                         systemctl=systemctl, systemd_env=lambda: dict(env)), \
+                    patched(dt.Window, every=[]):
+                try:
+                    dt.main()
+                except KeyboardInterrupt:
+                    pass
+        return calls, env, state["active"]
+
+    def test_pinned_and_a_cut_pair_exit_left_lanternd_stopped(self):
+        def item(systemctl, env):
+            systemctl("stop", dt.UNIT)  # two_phones' exit, cut right after its stop (Ctrl-C)
+            raise KeyboardInterrupt
+        calls, env, active = self.run_main(item)
+        self.assertTrue(active, calls)
+        self.assertEqual(env, {"LANTERN_SERIAL": dt.SERIAL})
+        self.assertNotIn(("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"), calls)
+
+    def test_pinned_and_a_cut_manager_env_left_a_seam(self):
+        def item(systemctl, env):
+            systemctl("set-environment", f"{dt.ANY_SENDER}=1")  # manager_env, its exit cut
+            systemctl("restart", dt.UNIT)
+            raise KeyboardInterrupt
+        calls, env, active = self.run_main(item)
+        self.assertTrue(active)
+        self.assertEqual(env, {"LANTERN_SERIAL": dt.SERIAL})
+        # the seam is gone and lanternd restarted without it
+        last_unset = max(i for i, c in enumerate(calls) if c == ("unset-environment",
+                                                                  dt.ANY_SENDER))
+        self.assertIn(("restart", dt.UNIT), calls[last_unset:])
+
+    def test_not_running_before_the_run_is_not_started(self):
+        def item(systemctl, env):
+            systemctl("stop", dt.UNIT)
+        calls, env, active = self.run_main(item, active=False)
+        self.assertFalse(active, calls)
+
+    def test_final_cleanup_pinned(self):
+        """final_cleanup alone: pinned, lanternd stopped, a seam left: seam unset, restarted."""
+        calls = []
+        env = {"LANTERN_SERIAL": dt.SERIAL, dt.ANY_SENDER: "1", "PATH": "/x"}
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return "inactive\n" if args[0] == "is-active" else ""
+        with suite_process():
+            sys.stdout = io.StringIO()
+            with patched(dt, systemctl=systemctl, systemd_env=lambda: dict(env), NESTED=None), \
+                    patched(dt.Window, every=[]):
+                dt.final_cleanup([], dt.SERIAL, running=True)
+        self.assertEqual(calls, [("unset-environment", dt.ANY_SENDER), ("restart", dt.UNIT)])
+        calls.clear()
+        env.pop(dt.ANY_SENDER)
+        with suite_process():
+            sys.stdout = io.StringIO()
+            with patched(dt, systemctl=systemctl, systemd_env=lambda: dict(env), NESTED=None), \
+                    patched(dt.Window, every=[]):
+                dt.final_cleanup([], dt.SERIAL, running=True)
+                self.assertEqual(calls, [("is-active", dt.UNIT), ("start", dt.UNIT)])
+                calls.clear()
+                dt.final_cleanup([], dt.SERIAL, running=False)
+        self.assertEqual(calls, [])
+
+
+class RestorePermissionsRound3Tests(unittest.TestCase):
+    """R2-2, R2-3, R2-4."""
+
+    run_restore = CleanupRidersTests.run_restore
+    REVOKE = CleanupRidersTests.REVOKE
+
+    def failing_adb(self, exc):
+        def adb_state(serial=None):
+            raise exc
+        raw = json.dumps({"post_notifications": {"A": False}})
+        path = dt.suite_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw)
+        out = io.StringIO()
+        with patched(dt, adb_state=adb_state, adb=_no_subprocess,
+                     daemon_phone_state=_no_subprocess), contextlib.redirect_stdout(out):
+            rc = dt.restore_permissions()
+        lines = out.getvalue().splitlines()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("adb devices failed", lines[-1])
+        self.assertIn("nothing touched", lines[-1])
+        self.assertEqual(path.read_text(), raw)
+        return lines[-1]
+
+    def test_adb_missing_is_one_line(self):
+        line = self.failing_adb(FileNotFoundError(2, "No such file or directory", "adb"))
+        self.assertIn("No such file", line)
+
+    def test_adb_timing_out_is_one_line(self):
+        line = self.failing_adb(subprocess.TimeoutExpired(["adb", "devices"], 10))
+        self.assertIn("timed out", line)
+
+    def test_lanternd_pids_reads_this_users_daemon(self):
+        me, other = os.getuid(), os.getuid() + 1
+        proc = fake_proc({
+            10: (me, ["/home/x/.local/bin/lantern", "daemon"]),
+            11: (other, ["/home/y/.local/bin/lantern", "daemon"]),
+            12: (me, [dt.LANTERN, "status"]),
+            13: (me, [dt.LANTERN, "open", "--phone", "S1", "--", "com.x"]),
+            14: (me, ["/usr/bin/vim", "daemon"]),
+            15: None,  # exited meanwhile
+            16: (me, []),  # a kernel thread / zombie
+        })
+        self.assertEqual(dt.lanternd_pids(proc), [10])
+        with self.assertRaises(OSError):
+            dt.lanternd_pids(Path(SCRATCH) / "no-such-proc")
+
+    def daemon_view(self, answers_on_real_dir, procs, runtime="scratch"):
+        """daemon_phone_state with `lantern status` answering (phone S1 off) only when it is
+        given the user's real runtime directory (when `answers_on_real_dir`), a scratch
+        XDG_RUNTIME_DIR exported in the shell, and `procs` as /proc."""
+        seen = []
+        real = f"/run/user/{os.getuid()}"
+
+        def run(args, **kw):
+            seen.append((kw.get("env") or {}).get("XDG_RUNTIME_DIR"))
+            if answers_on_real_dir and seen[-1] == real:
+                return subprocess.CompletedProcess(args, 0, json.dumps(
+                    {"phones": [{"serial": "S1", "state": "off"}]}), "")
+            return subprocess.CompletedProcess(
+                args, 1, "", "Error: lanternd is not running (cannot connect)")
+        scratch_rt = os.path.join(SCRATCH, "runtime")
+        with patched(dt.subprocess, run=run), patched(dt, PROC=fake_proc(procs)), \
+                mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": scratch_rt}):
+            view = dt.daemon_phone_state("S1")
+        self.assertEqual(seen, [real], "the socket is looked up under /run/user/<uid>")
+        return view
+
+    LIVE = {77: (os.getuid(), ["/home/x/.local/bin/lantern", "daemon"])}
+
+    def test_a_scratch_runtime_dir_with_a_live_daemon_is_refused(self):
+        # The real socket answers (the scratch one would not): its state decides.
+        self.assertEqual(self.daemon_view(True, self.LIVE), "off")
+        # The socket is silent but a lanternd process runs: refused, saying why.
+        view = self.daemon_view(False, self.LIVE)
+        self.assertFalse(dt.revoke_allowed(view), view)
+        self.assertIn("77", view)
+
+    def test_socket_silent_and_no_process_is_not_running(self):
+        self.assertEqual(self.daemon_view(False, {}), dt.NOT_RUNNING)
+
+    def test_an_answer_with_no_process_or_an_unreadable_proc_is_refused(self):
+        view = self.daemon_view(True, {})
+        self.assertFalse(dt.revoke_allowed(view), view)
+
+        def run(args, **kw):
+            return subprocess.CompletedProcess(args, 1, "", "Error: lanternd is not running")
+        with patched(dt.subprocess, run=run), patched(dt, PROC=Path(SCRATCH) / "no-proc"):
+            view = dt.daemon_phone_state("S1")
+        self.assertFalse(dt.revoke_allowed(view), view)
+        self.assertTrue(view.startswith("unreadable"), view)
+
+    def test_the_command_refuses_with_a_scratch_runtime_dir_and_a_live_daemon(self):
+        """End to end through restore_permissions (real daemon_phone_state)."""
+        raw = json.dumps({"post_notifications": {"S1": False}})
+        path = dt.suite_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw)
+        revokes = []
+
+        def run(args, **kw):
+            return subprocess.CompletedProcess(args, 1, "", "Error: lanternd is not running")
+        out = io.StringIO()
+        with patched(dt.subprocess, run=run), patched(
+                dt, PROC=fake_proc(self.LIVE), adb_state=lambda s=None: "device",
+                adb=lambda *a, **k: revokes.append(a)), \
+                mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": os.path.join(SCRATCH, "rt")}), \
+                contextlib.redirect_stdout(out):
+            rc = dt.restore_permissions()
+        self.assertEqual((rc, revokes, path.read_text()), (1, [], raw))
+        self.assertIn("S1: REFUSED", out.getvalue())
+        self.assertIn("77", out.getvalue())
+
+    def test_a_phone_lanternd_does_not_list_is_told_plainly(self):
+        rc, calls, out, after = self.run_restore(
+            {"post_notifications": {"P1": False, "P2": False}}, attached={"P1", "P2"},
+            views={"P1": "not listed", "P2": "ready"})
+        p1 = [l for l in out.splitlines() if l.startswith("P1:")]
+        p2 = [l for l in out.splitlines() if l.startswith("P2:")]
+        self.assertEqual(len(p1), 1, out)
+        self.assertIn("REFUSED", p1[0])
+        self.assertIn("does not list", p1[0])
+        self.assertNotIn("tray", p1[0])
+        self.assertIn("systemctl --user stop lanternd", p1[0])
+        self.assertIn("disconnect it in the tray first", p2[0])
+        self.assertFalse([c for c in calls if c[1] == self.REVOKE])
