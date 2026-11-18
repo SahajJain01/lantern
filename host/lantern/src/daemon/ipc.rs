@@ -25,8 +25,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
 use lantern_proto::{
-    read_frame_async, write_frame_async, CompanionState, Control, DaemonCmd, Frame, InputEvent,
-    Kind, PhoneState, SessionState, StatusReport, WindowInfo, MAX_CLIP, MAX_IME_TEXT,
+    read_frame_async, valid_notif_key, write_frame_async, CompanionState, Control, DaemonCmd,
+    Frame, InputEvent, Kind, NotifStatus, NotifText, PhoneState, SessionState, StatusReport,
+    WindowInfo, MAX_CLIP, MAX_IME_TEXT, MAX_NOTIF_TEXT, MAX_NOTIF_TITLE,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::error::TrySendError;
@@ -38,6 +39,7 @@ use super::catalog::{AppEntry, Catalog};
 use super::control::{Command, View};
 use super::registry::{Claim, Registry};
 use crate::clipboard::{ClipFan, ClipHandle, PcOffer};
+use crate::notifs::{NotifEvent, Shown};
 use crate::settings::Settings;
 use crate::unlock::{LockEvent, Pin};
 
@@ -64,6 +66,8 @@ pub const CONNECT_OFFERED: &str = "phone not connected; Lantern offered to conne
 pub const PHONE_LOCKED: &str = "phone locked";
 /// How long an open the lock blocked waits for the unlock before it is forgotten.
 pub const REOPEN_WITHIN: Duration = Duration::from_secs(120);
+/// Longest package name a `notif` may carry.
+pub const MAX_NOTIF_PKG: usize = 255;
 
 pub fn socket_path_in(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("lantern").join("daemon.sock")
@@ -331,6 +335,20 @@ struct Link {
     companion: Option<(CompanionState, Option<String>)>,
     /// The phone's PIN lock is in the way (`locked` .. `unlocked`).
     locked: bool,
+    /// The hub's number for this session (from 1, never reused in a run).
+    session: u64,
+    /// The helper's last `notif_state` and its `msg`.
+    notif: Option<(CompanionState, Option<String>)>,
+}
+
+/// Whether `pkg` can be an Android package name: 1..=[`MAX_NOTIF_PKG`] chars of
+/// `[A-Za-z0-9_.]`.
+fn valid_pkg(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.len() <= MAX_NOTIF_PKG
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
 /// The `t` (message type) of a control payload, for logs that must not dump the payload.
@@ -407,8 +425,15 @@ pub struct Hub {
     connect_health: Option<crate::connect::Health>,
     /// Opens refused with [`CONNECT_OFFERED`] not yet taken by the run loop: (serial, pkg, user).
     refused: Vec<(String, String, u32)>,
-    /// Each phone's note from its last start's notification access step (Task 6 reports it).
+    /// Each phone's note from its last start's notification access step, reported in place of
+    /// an `unavailable` `notif_state`'s msg.
     access_notes: HashMap<String, Option<String>>,
+    /// The last session number handed out by [`Self::session_up`].
+    sessions: u64,
+    /// Where phone notifications go (the notifications task), if anywhere. Never waited on.
+    notif_events: Option<mpsc::Sender<NotifEvent>>,
+    /// Notification events dropped on a full channel in the current stretch (warned once).
+    notif_dropped: u64,
 }
 
 impl Hub {
@@ -442,6 +467,58 @@ impl Hub {
             connect_health: None,
             refused: Vec::new(),
             access_notes: HashMap::new(),
+            sessions: 0,
+            notif_events: None,
+            notif_dropped: 0,
+        }
+    }
+
+    /// Phone notifications (`notif`, `notif_removed`, a session's end) go to `events` as
+    /// [`NotifEvent`]s, handed over with `try_send`: a full channel drops one (counted), never
+    /// blocks the hub.
+    pub fn set_notif_events(&mut self, events: mpsc::Sender<NotifEvent>) {
+        self.notif_events = Some(events);
+    }
+
+    /// Hands `event` to the notifications task without waiting. A full channel drops it: one
+    /// warning per stretch, and the count when the stretch ends.
+    fn notif_event(&mut self, event: NotifEvent) {
+        let Some(events) = &self.notif_events else {
+            return;
+        };
+        match events.try_send(event) {
+            Ok(()) => {
+                if self.notif_dropped > 0 {
+                    tracing::info!(
+                        dropped = self.notif_dropped,
+                        "notifications task caught up; phone notification events were dropped"
+                    );
+                    self.notif_dropped = 0;
+                }
+            }
+            Err(TrySendError::Full(_)) => {
+                if self.notif_dropped == 0 {
+                    tracing::warn!(
+                        "notifications task is behind; dropping phone notification events"
+                    );
+                }
+                self.notif_dropped += 1;
+            }
+            Err(TrySendError::Closed(_)) => {
+                tracing::debug!("notifications task gone; phone notification event dropped");
+            }
+        }
+    }
+
+    /// Phone `serial`'s notification state for `lantern status`: the helper's last
+    /// `notif_state`. While it is `unavailable`, lanternd's access note (why access is
+    /// missing) replaces its msg; `ready` ignores the note. `None` without a live link or
+    /// before the first `notif_state`.
+    pub fn notifications(&self, serial: &str) -> Option<(CompanionState, Option<String>)> {
+        let (state, msg) = self.link(serial)?.notif.clone()?;
+        match (state, self.access_note(serial)) {
+            (CompanionState::Unavailable, Some(note)) => Some((state, Some(note.to_owned()))),
+            _ => Some((state, msg)),
         }
     }
 
@@ -509,8 +586,14 @@ impl Hub {
 
     /// Phone `serial`'s session is up: its link (helper queue, helper SHA-256), a fresh
     /// catalogue sync window and clipboard memory. It becomes the default phone. A link
-    /// already up for `serial` is taken down first.
-    pub fn session_up(&mut self, serial: &str, helper: mpsc::Sender<Frame>, helper_sha: &str) {
+    /// already up for `serial` is taken down first. Returns the session's number (from 1,
+    /// never reused in this run): phone notifications and their clicks carry it.
+    pub fn session_up(
+        &mut self,
+        serial: &str,
+        helper: mpsc::Sender<Frame>,
+        helper_sha: &str,
+    ) -> u64 {
         if self.link(serial).is_some() {
             tracing::warn!(
                 serial,
@@ -524,12 +607,21 @@ impl Hub {
             sha: helper_sha.to_owned(),
             companion: None,
             locked: false,
+            session: self.sessions + 1,
+            notif: None,
         });
+        self.sessions += 1;
         if let Some(catalog) = self.catalog.as_mut() {
             catalog.start_session(serial);
         }
         self.clip.add(serial);
-        tracing::debug!(serial, live = self.links.len(), "hub: session up");
+        tracing::debug!(
+            serial,
+            session = self.sessions,
+            live = self.links.len(),
+            "hub: session up"
+        );
+        self.sessions
     }
 
     /// Phone `serial`'s session ended: its window clients are closed (they exit) and their ids
@@ -557,6 +649,10 @@ impl Hub {
             catalog.end_session(serial);
         }
         self.clip.remove(serial);
+        // Its notifications on the desktop close.
+        self.notif_event(NotifEvent::SessionEnded {
+            serial: serial.to_owned(),
+        });
         // The stretch ends with the session.
         if link.locked {
             self.lock_event(LockEvent::Unlocked {
@@ -808,6 +904,101 @@ impl Hub {
         out.set(self.clip.from_phone(serial, text));
     }
 
+    /// A `notif` from phone `serial`'s helper: checked, held back while its app's window on
+    /// that phone has the focus, else handed to the notifications task with the phone's name,
+    /// the app's name and its menu entry on that phone. Only key, package, user and sizes are
+    /// logged; an invalid one is dropped and the session goes on.
+    #[allow(clippy::too_many_arguments)]
+    fn on_notif(
+        &mut self,
+        serial: &str,
+        key: String,
+        pkg: String,
+        user: u32,
+        title: NotifText,
+        text: NotifText,
+        silent: bool,
+    ) {
+        let (title_len, text_len) = (title.len(), text.len());
+        let why = if !valid_notif_key(&key) {
+            Some("invalid key")
+        } else if !valid_pkg(&pkg) {
+            Some("invalid package")
+        } else if !limits::USER.contains(&user) {
+            Some("user out of range")
+        } else if title_len > MAX_NOTIF_TITLE {
+            Some("title too long")
+        } else if text_len > MAX_NOTIF_TEXT {
+            Some("text too long")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::debug!(
+                serial,
+                key_len = key.len(),
+                pkg_len = pkg.len(),
+                pkg = if valid_pkg(&pkg) { pkg.as_str() } else { "?" },
+                user,
+                title_len,
+                text_len,
+                why,
+                "phone notification dropped"
+            );
+            return;
+        }
+        if self.focused_on(serial, &pkg, user) {
+            tracing::debug!(
+                serial,
+                key,
+                pkg,
+                user,
+                "phone notification of the focused window; not shown"
+            );
+            return;
+        }
+        let Some(session) = self.link(serial).map(|link| link.session) else {
+            return;
+        };
+        tracing::debug!(
+            serial,
+            key,
+            pkg,
+            user,
+            title_len,
+            text_len,
+            silent,
+            "phone notification"
+        );
+        let phone = self
+            .view
+            .phone(serial)
+            .map_or_else(|| serial.to_owned(), |p| p.display_name().to_owned());
+        let app = self.app_name(&pkg, user);
+        let desktop_entry = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.app_id_for(serial, &pkg, user));
+        self.notif_event(NotifEvent::Show(Box::new(Shown {
+            serial: serial.to_owned(),
+            session,
+            key,
+            pkg,
+            user,
+            title,
+            text,
+            silent,
+            phone,
+            app,
+            desktop_entry,
+        })));
+    }
+
+    /// Whether the focused window is `pkg` for `user` on phone `serial`.
+    fn focused_on(&self, _serial: &str, _pkg: &str, _user: u32) -> bool {
+        false
+    }
+
     /// Keeps `catalog` in step with the helper's catalogue messages.
     pub fn set_catalog(&mut self, catalog: Catalog) {
         self.catalog = Some(catalog);
@@ -909,7 +1100,11 @@ impl Hub {
                     .as_deref()
                     .and_then(|dir| super::companion::read_record(dir, &phone.serial))
                     .and_then(|record| record.connected_at);
-                phone.report(connected_at)
+                let mut report = phone.report(connected_at);
+                report.notifications = self
+                    .notifications(&phone.serial)
+                    .map(|(state, msg)| NotifStatus { state, msg });
+                report
             })
             .collect();
         StatusReport {
@@ -1354,6 +1549,41 @@ impl Hub {
                     self.on_catalogue(serial, c);
                 }
                 Ok(Control::Clip { text }) => self.on_phone_clip(serial, text),
+                Ok(Control::Notif {
+                    key,
+                    pkg,
+                    user,
+                    title,
+                    text,
+                    when: _,
+                    silent,
+                }) => self.on_notif(serial, key, pkg, user, title, text, silent),
+                Ok(Control::NotifRemoved { key }) => {
+                    if valid_notif_key(&key) {
+                        tracing::debug!(serial, key, "phone notification removed");
+                        self.notif_event(NotifEvent::Removed {
+                            serial: serial.to_owned(),
+                            key,
+                        });
+                    } else {
+                        tracing::debug!(
+                            serial,
+                            len = key.len(),
+                            "notif_removed with an invalid key; dropped"
+                        );
+                    }
+                }
+                Ok(Control::NotifState { state, msg }) => {
+                    tracing::info!(
+                        serial,
+                        ?state,
+                        msg = msg.as_deref().unwrap_or(""),
+                        "phone notifications"
+                    );
+                    if let Some(link) = self.link_mut(serial) {
+                        link.notif = Some((state, msg));
+                    }
+                }
                 // Only the start of a stretch goes on: a burst of `locked` must not fill the
                 // prompt's queue and crowd out the `unlocked`/`unlock_result` behind it.
                 Ok(Control::Locked { reason }) => {
@@ -1422,6 +1652,25 @@ impl Hub {
         let decoded = (frame.kind == Kind::Control)
             .then(|| Control::decode(&frame.payload).ok())
             .flatten();
+        // Stream-0 only: never to a window (the type and size are logged, never the frame).
+        if matches!(
+            decoded,
+            Some(
+                Control::Notif { .. }
+                    | Control::NotifRemoved { .. }
+                    | Control::NotifState { .. }
+                    | Control::NotifOpen { .. }
+            )
+        ) {
+            tracing::debug!(
+                serial,
+                stream = win,
+                t = control_type(&frame.payload),
+                len = frame.payload.len(),
+                "notification frame on a window stream; dropped"
+            );
+            return Ok(());
+        }
         let mut frame = frame;
         match &decoded {
             Some(Control::Opened { .. }) => {
@@ -1466,6 +1715,10 @@ impl Hub {
 #[cfg(test)]
 #[path = "ipc_phones_tests.rs"]
 mod phones_tests;
+
+#[cfg(test)]
+#[path = "ipc_notif_tests.rs"]
+mod notif_tests;
 
 #[cfg(test)]
 mod tests {

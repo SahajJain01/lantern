@@ -1,0 +1,423 @@
+//! Phone notifications through the hub: validation, the focus rule (`focus`/`blur`), the
+//! session numbers, `notif_state` in `lantern status`, and clicks. Phones `A` (named "Phone A")
+//! and `B` over in-memory helper queues; window clients are `UnixStream::pair()` ends added with
+//! `add_client`. No daemon, no socket, no bus, no phone. Texts are synthetic.
+
+use super::*;
+use crate::daemon::control::{PhoneView, View};
+use crate::notifs::{NotifEvent, Shown};
+use lantern_proto::{NotifStatus, NotifText, PhoneState};
+use tokio::net::UnixStream;
+
+const QUIET: Duration = Duration::from_millis(200);
+const STEP: Duration = Duration::from_secs(2);
+const K: &str = "0123456789abcdef0123456789abcdef";
+const TITLE: &str = "Synthetic title lantern-test-t6";
+const TEXT: &str = "Synthetic text lantern-test-t6 <b>&";
+
+struct Rig {
+    hub: Hub,
+    a: mpsc::Receiver<Frame>,
+    b: mpsc::Receiver<Frame>,
+    events: mpsc::Receiver<NotifEvent>,
+    /// A's and B's session numbers.
+    sa: u64,
+    sb: u64,
+}
+
+fn view_phone(serial: &str, name: Option<&str>) -> PhoneView {
+    PhoneView {
+        serial: serial.into(),
+        name: name.map(str::to_owned),
+        state: PhoneState::Ready,
+        plugged: true,
+        off: false,
+        locked: false,
+        companion: None,
+    }
+}
+
+/// A hub with links `A` then `B`, a view naming A, and an events channel of `cap`.
+fn rig_with(cap: usize) -> Rig {
+    let mut hub = Hub::new(None);
+    hub.set_view(&View {
+        phones: vec![view_phone("A", Some("Phone A")), view_phone("B", None)],
+    });
+    let (tx, events) = mpsc::channel(cap);
+    hub.set_notif_events(tx);
+    let (a_tx, a) = mpsc::channel(64);
+    let (b_tx, b) = mpsc::channel(64);
+    let sa = hub.session_up("A", a_tx, "shaA");
+    let sb = hub.session_up("B", b_tx, "shaB");
+    Rig {
+        hub,
+        a,
+        b,
+        events,
+        sa,
+        sb,
+    }
+}
+
+fn rig() -> Rig {
+    rig_with(64)
+}
+
+fn notif_on(stream: u32, key: &str, pkg: &str, user: u32, title: &str, text: &str) -> Frame {
+    control(
+        stream,
+        Control::Notif {
+            key: key.into(),
+            pkg: pkg.into(),
+            user,
+            title: NotifText::new(title.into()),
+            text: NotifText::new(text.into()),
+            when: 1,
+            silent: false,
+        },
+    )
+}
+
+fn notif(key: &str, pkg: &str, user: u32) -> Frame {
+    notif_on(0, key, pkg, user, TITLE, TEXT)
+}
+
+fn open(pkg: &str, phone: Option<&str>) -> Frame {
+    control(
+        0,
+        Control::Open {
+            pkg: pkg.into(),
+            user: 0,
+            w: 800,
+            h: 600,
+            dpi: 160,
+            activation_token: None,
+            phone: phone.map(str::to_owned),
+        },
+    )
+}
+
+fn decode(frame: &Frame) -> Control {
+    assert_eq!(frame.kind, Kind::Control, "{frame:?}");
+    Control::decode(&frame.payload).unwrap()
+}
+
+async fn pump(hub: &mut Hub) {
+    let event = timeout(STEP, hub.next_event())
+        .await
+        .expect("no client event");
+    hub.on_client(event).await.unwrap();
+}
+
+async fn client(hub: &mut Hub, first: Frame) -> UnixStream {
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    hub.add_client(theirs);
+    write_frame_async(&mut ours, &first).await.unwrap();
+    pump(hub).await;
+    ours
+}
+
+async fn recv(client: &mut UnixStream) -> Option<Frame> {
+    timeout(STEP, read_frame_async(client))
+        .await
+        .expect("client got nothing")
+        .unwrap()
+}
+
+async fn assert_client_quiet(client: &mut UnixStream) {
+    if let Ok(read) = timeout(QUIET, read_frame_async(client)).await {
+        panic!("unexpected client frame: {read:?}");
+    }
+}
+
+fn assert_helper_quiet(helper: &mut mpsc::Receiver<Frame>, who: &str) {
+    if let Ok(frame) = helper.try_recv() {
+        panic!("{who}'s helper got {frame:?}");
+    }
+}
+
+fn opened_on(helper: &mut mpsc::Receiver<Frame>) -> u32 {
+    let frame = helper.try_recv().expect("no open");
+    assert!(matches!(decode(&frame), Control::Open { .. }), "{frame:?}");
+    frame.stream
+}
+
+fn opened(win: u32) -> Frame {
+    control(
+        win,
+        Control::Opened {
+            display: 7,
+            task: 1,
+            codec: "h264".into(),
+            w: 800,
+            h: 600,
+            moved: false,
+            label: None,
+            work: false,
+        },
+    )
+}
+
+fn shown(events: &mut mpsc::Receiver<NotifEvent>) -> Shown {
+    match events.try_recv() {
+        Ok(NotifEvent::Show(shown)) => *shown,
+        other => panic!("expected a Show, got {other:?}"),
+    }
+}
+
+fn assert_no_event(events: &mut mpsc::Receiver<NotifEvent>) {
+    if let Ok(event) = events.try_recv() {
+        panic!("unexpected notification event {event:?}");
+    }
+}
+
+// --- group 1: hub state, status, routing ----------------------------------------------------
+
+#[tokio::test]
+async fn session_numbers_count_up_and_are_never_reused() {
+    let mut r = rig();
+    assert_eq!((r.sa, r.sb), (1, 2));
+    r.hub.session_down("A");
+    let (tx, _a) = mpsc::channel(4);
+    assert_eq!(r.hub.session_up("A", tx, "shaA"), 3);
+    // Up again without going down: a new number too.
+    let (tx, _b) = mpsc::channel(4);
+    assert_eq!(r.hub.session_up("B", tx, "shaB"), 4);
+}
+
+#[tokio::test]
+async fn notif_becomes_show_with_identity() {
+    let mut r = rig();
+    r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap();
+    let s = shown(&mut r.events);
+    assert_eq!(
+        (s.serial.as_str(), s.session, s.key.as_str()),
+        ("A", r.sa, K)
+    );
+    assert_eq!((s.pkg.as_str(), s.user, s.silent), ("com.x", 0, false));
+    assert_eq!((s.title.expose(), s.text.expose()), (TITLE, TEXT));
+    assert_eq!(s.phone, "Phone A", "the view's name");
+    assert_eq!(s.app, "com.x", "no catalogue: the package");
+    assert_eq!(s.desktop_entry, None, "no catalogue: no entry");
+    // B has no name: its serial.
+    r.hub.on_helper("B", notif(K, "com.x", 10)).await.unwrap();
+    let s = shown(&mut r.events);
+    assert_eq!((s.serial.as_str(), s.session, s.user), ("B", r.sb, 10));
+    assert_eq!(s.phone, "B");
+    assert_no_event(&mut r.events);
+    assert_helper_quiet(&mut r.a, "A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
+#[test]
+fn invalid_notif_dropped_session_lives() {
+    crate::test_log::logs(|log| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut r = rig();
+            let long_title = format!("{TITLE}{}", "x".repeat(MAX_NOTIF_TITLE + 1 - TITLE.len()));
+            let long_text = format!("{TEXT}{}", "y".repeat(MAX_NOTIF_TEXT + 1 - TEXT.len()));
+            assert_eq!(long_title.len(), 1025);
+            let bad = [
+                notif("not-a-key", "com.x", 0),
+                notif(&K.to_uppercase(), "com.x", 0),
+                notif_on(0, K, "com.x", 0, &long_title, TEXT),
+                notif_on(0, K, "com.x", 0, TITLE, &long_text),
+                notif(K, "com.x", 1 << 31),
+                notif(K, "a b", 0),
+                notif(K, "", 0),
+                notif(K, &"a".repeat(256), 0),
+                notif(K, "com.x/y", 0),
+            ];
+            for frame in bad {
+                r.hub.on_helper("A", frame).await.unwrap();
+            }
+            assert_no_event(&mut r.events);
+            assert_eq!(r.hub.live_serials(), ["A", "B"], "the session lives");
+            // The limits themselves pass.
+            let title = format!("{TITLE}{}", "x".repeat(MAX_NOTIF_TITLE - TITLE.len()));
+            let pkg = "a".repeat(255);
+            r.hub
+                .on_helper("A", notif_on(0, K, &pkg, i32::MAX as u32, &title, TEXT))
+                .await
+                .unwrap();
+            assert_eq!(shown(&mut r.events).title.len(), MAX_NOTIF_TITLE);
+            assert_helper_quiet(&mut r.a, "A");
+        });
+        let text = log.text();
+        assert!(!text.contains("lantern-test-t6"), "a text reached the log");
+        assert!(!text.contains("Synthetic"), "a text reached the log");
+        assert_eq!(
+            log.count("DEBUG", "phone notification dropped"),
+            9,
+            "{text}"
+        );
+    });
+}
+
+#[tokio::test]
+async fn notif_removed_becomes_removed() {
+    let mut r = rig();
+    r.hub
+        .on_helper("B", control(0, Control::NotifRemoved { key: K.into() }))
+        .await
+        .unwrap();
+    match r.events.try_recv() {
+        Ok(NotifEvent::Removed { serial, key }) => {
+            assert_eq!((serial.as_str(), key.as_str()), ("B", K))
+        }
+        other => panic!("expected Removed, got {other:?}"),
+    }
+    r.hub
+        .on_helper("B", control(0, Control::NotifRemoved { key: "x".into() }))
+        .await
+        .unwrap();
+    assert_no_event(&mut r.events);
+}
+
+#[tokio::test]
+async fn session_down_sends_session_ended() {
+    let mut r = rig();
+    r.hub.session_down("A");
+    match r.events.try_recv() {
+        Ok(NotifEvent::SessionEnded { serial }) => assert_eq!(serial, "A"),
+        other => panic!("expected SessionEnded, got {other:?}"),
+    }
+    // A phone with no link: nothing.
+    r.hub.session_down("A");
+    r.hub.session_down("Z");
+    assert_no_event(&mut r.events);
+    // A notif from the gone phone is dropped.
+    r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap();
+    assert_no_event(&mut r.events);
+}
+
+/// The view's phone plus the helper's last `notif_state` (and the access note) in status.
+#[tokio::test]
+async fn notif_state_and_note_in_status() {
+    let mut r = rig();
+    let of = |hub: &Hub, serial: &str| {
+        hub.status()
+            .phones
+            .into_iter()
+            .find(|p| p.serial == serial)
+            .unwrap()
+            .notifications
+    };
+    assert_eq!(of(&r.hub, "A"), None, "no notif_state yet");
+    assert_eq!(r.hub.notifications("A"), None);
+    let state = |state, msg: Option<&str>| {
+        control(
+            0,
+            Control::NotifState {
+                state,
+                msg: msg.map(str::to_owned),
+            },
+        )
+    };
+    let not_granted = "notification access not granted";
+    r.hub
+        .on_helper("A", state(CompanionState::Unavailable, Some(not_granted)))
+        .await
+        .unwrap();
+    assert_eq!(
+        of(&r.hub, "A"),
+        Some(NotifStatus {
+            state: CompanionState::Unavailable,
+            msg: Some(not_granted.into())
+        })
+    );
+    // lanternd's own note says why: it replaces the helper's msg while unavailable.
+    let note = "notification access not granted: cmd failed";
+    r.hub.set_access_note("A", Some(note.into()));
+    assert_eq!(
+        r.hub.notifications("A"),
+        Some((CompanionState::Unavailable, Some(note.into())))
+    );
+    assert_eq!(of(&r.hub, "A").unwrap().msg.as_deref(), Some(note));
+    // Ready ignores the note.
+    r.hub
+        .on_helper("A", state(CompanionState::Ready, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        of(&r.hub, "A"),
+        Some(NotifStatus {
+            state: CompanionState::Ready,
+            msg: None
+        })
+    );
+    assert_eq!(of(&r.hub, "B"), None, "per phone");
+    // An unavailable without a note keeps the helper's msg.
+    r.hub
+        .on_helper(
+            "B",
+            state(CompanionState::Unavailable, Some("companion unavailable")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.hub.notifications("B"),
+        Some((
+            CompanionState::Unavailable,
+            Some("companion unavailable".into())
+        ))
+    );
+    r.hub.session_down("A");
+    assert_eq!(of(&r.hub, "A"), None, "gone with the session");
+    assert_helper_quiet(&mut r.a, "A");
+}
+
+/// Binding (4): the hub never waits on the notifications task.
+#[tokio::test]
+async fn full_notif_channel_never_blocks_the_hub() {
+    let mut r = rig_with(1);
+    let handled = timeout(Duration::from_secs(1), async {
+        for _ in 0..100 {
+            r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap();
+        }
+    })
+    .await;
+    assert!(handled.is_ok(), "the hub waited on a full channel");
+    assert_eq!(r.hub.live_serials(), ["A", "B"], "no session ended");
+    assert!(matches!(r.events.try_recv(), Ok(NotifEvent::Show(_))));
+    assert_no_event(&mut r.events);
+    // Room again: the next one goes through.
+    r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap();
+    assert!(matches!(r.events.try_recv(), Ok(NotifEvent::Show(_))));
+}
+
+/// Binding (2): notification frames on a window stream never reach the window.
+#[tokio::test]
+async fn notification_frames_on_a_window_stream_are_dropped() {
+    let mut r = rig();
+    let mut on_a = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let win = opened_on(&mut r.a);
+    let frames = [
+        notif_on(win, K, "com.x", 0, TITLE, TEXT),
+        control(win, Control::NotifRemoved { key: K.into() }),
+        control(
+            win,
+            Control::NotifState {
+                state: CompanionState::Ready,
+                msg: None,
+            },
+        ),
+        control(win, Control::NotifOpen { key: K.into(), win }),
+    ];
+    for frame in frames {
+        r.hub.on_helper("A", frame).await.unwrap();
+    }
+    assert_client_quiet(&mut on_a).await;
+    assert_no_event(&mut r.events);
+    assert_eq!(r.hub.notifications("A"), None, "not a stream-0 notif_state");
+    // The window still works.
+    r.hub.on_helper("A", opened(win)).await.unwrap();
+    assert!(matches!(
+        decode(&recv(&mut on_a).await.unwrap()),
+        Control::Opened { .. }
+    ));
+}

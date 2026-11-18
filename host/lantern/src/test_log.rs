@@ -32,7 +32,9 @@ impl std::io::Write for Writer {
 fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // Every level: privacy tests must also see the debug lines (e.g. a dropped `notif`).
         let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
             .with_writer(|| Writer)
             .with_ansi(false)
             .finish();
