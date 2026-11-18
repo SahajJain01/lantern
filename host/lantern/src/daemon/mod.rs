@@ -1000,6 +1000,7 @@ where
                 RunEvent::Started(serial, Ok(session)) => {
                     tracing::info!(serial, helper = session.helper_sha(), "session ready");
                     hub.session_up(&serial, session.tx.clone(), session.helper_sha());
+                    hub.set_access_note(&serial, session.notif_note.clone());
                     // The start has just recorded the phone's name.
                     names.refresh(&serial);
                     if let Some(run) = runs.get_mut(&serial) {

@@ -1,11 +1,18 @@
 //! Keeps the companion app (`dev.lantern.companion`: keyboard and app list) installed on the
 //! phone at exactly the build embedded in `lantern`, and tells the user the first time Lantern
 //! installs something on a phone.
+//!
+//! It also grants and revokes the companion's notification access ([`LISTENER`]) to follow the
+//! `notifications` setting. Access changes go only through `cmd notification
+//! allow_listener|disallow_listener` (the `enabled_notification_listeners` setting is only
+//! read), are recorded in the device record (`notif_access`) before the phone is changed, and
+//! never fail or hold up a session past [`ACCESS_LIMIT`].
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -232,6 +239,9 @@ pub struct Record {
     pub live: bool,
     /// When it last became ready (unix seconds).
     pub connected_at: Option<u64>,
+    /// Lantern granted the companion notification access (written before the grant, cleared
+    /// once a revoke is confirmed).
+    pub notif_access: bool,
 }
 
 /// `serial`'s device record; `None` when there is none or it is not a JSON object.
@@ -251,6 +261,7 @@ pub fn read_record(state_dir: &Path, serial: &str) -> Option<Record> {
         off: flag("off"),
         live: flag("live"),
         connected_at: map.get("connected_at").and_then(|v| v.as_u64()),
+        notif_access: flag("notif_access"),
     })
 }
 
@@ -320,6 +331,14 @@ fn update_record_locked(
 pub fn set_off(state_dir: &Path, serial: &str, off: bool) -> Result<bool> {
     update_record(state_dir, serial, |map| {
         map.insert("off".to_owned(), off.into());
+    })
+}
+
+/// Sets `serial`'s `notif_access` flag (creating its record if needed), under the record lock.
+/// Returns whether it changed.
+pub fn set_notif_access(state_dir: &Path, serial: &str, on: bool) -> Result<bool> {
+    update_record(state_dir, serial, |map| {
+        map.insert("notif_access".to_owned(), on.into());
     })
 }
 
@@ -468,11 +487,162 @@ pub const SETUP_SUMMARY: &str = "Lantern set up your phone";
 /// The summary of the notice that the companion could not be installed.
 pub const FAILURE_SUMMARY: &str = "Lantern couldn't install its companion app";
 
-fn setup_body(serial: &str) -> String {
-    format!(
+fn setup_body(serial: &str, notifications: bool) -> String {
+    let mut body = format!(
         "Installed the Lantern companion app (keyboard and app list) on {serial}. \
          Run `lantern undo-setup` to remove it."
+    );
+    if notifications {
+        body.push_str(
+            " It can also show the phone's notifications here: switch that off with \
+             \"Show phone notifications\" in Lantern's tray menu.",
+        );
+    }
+    body
+}
+
+/// The one-time notice after Lantern granted notification access on a phone it had already set
+/// up: (summary, body). `name` is the phone's recorded name, else its serial. The summary is
+/// shown as plain text; the body carries no name.
+pub fn notif_notice(name: &str) -> (String, String) {
+    (
+        format!("Lantern now shows your {name}'s notifications here"),
+        "Switch it off with \"Show phone notifications\" in Lantern's tray menu.".to_owned(),
     )
+}
+
+/// The companion's notification listener, as `cmd notification` takes it.
+pub const LISTENER: &str = "dev.lantern.companion/.Notifs";
+/// The same listener as `enabled_notification_listeners` lists it.
+pub const LISTENER_FULL: &str = "dev.lantern.companion/dev.lantern.companion.Notifs";
+/// The whole access step's bound inside a session start; past it the step counts as
+/// unconfirmed.
+pub const ACCESS_LIMIT: Duration = Duration::from_secs(5);
+/// How often, and for how long, the listener list is read back after a change.
+const READBACK_EVERY: Duration = Duration::from_millis(250);
+const READBACK_FOR: Duration = Duration::from_secs(3);
+
+/// Whether the `enabled_notification_listeners` value `list` holds the companion's listener
+/// (either form). `null` and an empty list hold nothing.
+pub fn listener_listed(list: &str) -> bool {
+    list.split(':')
+        .map(str::trim)
+        .any(|entry| entry == LISTENER || entry == LISTENER_FULL)
+}
+
+/// What the access step does at a session start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessStep {
+    Grant,
+    Revoke,
+    Nothing,
+}
+
+/// The access step for the `notifications` setting (`wanted`), the record's `notif_access`
+/// (`recorded`), whether the companion is installed (`companion`) and whether this connection
+/// installed it (`fresh_install`: `Install::Installed`, so any earlier access went with the old
+/// package). A recorded grant is not repeated otherwise (the user may have removed it on the
+/// phone).
+pub fn access_step(
+    wanted: bool,
+    recorded: bool,
+    companion: bool,
+    fresh_install: bool,
+) -> AccessStep {
+    if wanted && companion && (!recorded || fresh_install) {
+        AccessStep::Grant
+    } else if !wanted && recorded {
+        AccessStep::Revoke
+    } else {
+        AccessStep::Nothing
+    }
+}
+
+/// Reads `enabled_notification_listeners` (user 0): `Some(listed)` from a successful read,
+/// `None` when the read failed (adb error or non-zero exit), which counts as neither.
+pub async fn read_listener_listed(adb: &Adb) -> Option<bool> {
+    let args = [
+        "settings",
+        "get",
+        "secure",
+        "enabled_notification_listeners",
+    ];
+    match adb.shell_output(&args, ADB_CALL_TIMEOUT).await {
+        Ok(out) if out.success => Some(listener_listed(&out.text)),
+        Ok(_) => {
+            tracing::debug!(serial = adb.serial(), "listener list read failed");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(
+                serial = adb.serial(),
+                error = format!("{error:#}"),
+                "listener list read failed"
+            );
+            None
+        }
+    }
+}
+
+/// Reads the list every [`READBACK_EVERY`] for up to [`READBACK_FOR`] until it shows the
+/// listener `listed` (true) or absent (false). Only a successful read counts.
+async fn readback(adb: &Adb, listed: bool) -> bool {
+    let deadline = tokio::time::Instant::now() + READBACK_FOR;
+    loop {
+        if read_listener_listed(adb).await == Some(listed) {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(READBACK_EVERY.min(deadline - now)).await;
+    }
+}
+
+/// `cmd notification allow_listener|disallow_listener <LISTENER> 0`. Success is exit 0 with no
+/// output; otherwise `Err` holds the output's first line (or the adb error).
+pub async fn listener_cmd(adb: &Adb, allow: bool) -> Result<(), String> {
+    let verb = if allow {
+        "allow_listener"
+    } else {
+        "disallow_listener"
+    };
+    let args = ["cmd", "notification", verb, LISTENER, "0"];
+    match adb.shell_output(&args, ADB_CALL_TIMEOUT).await {
+        Ok(out) if out.success && out.text.trim().is_empty() => Ok(()),
+        Ok(out) => Err(out
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("failed with no output")
+            .to_owned()),
+        Err(error) => Err(format!("{error:#}").lines().next().unwrap_or("").to_owned()),
+    }
+}
+
+/// Takes the companion's notification access back: `disallow_listener`, then reads back until
+/// the listener is absent. `Err` (first line) if the command failed or the removal was not
+/// confirmed.
+pub async fn revoke_access(adb: &Adb) -> Result<(), String> {
+    listener_cmd(adb, false)
+        .await
+        .map_err(|line| format!("disallow_listener: {line}"))?;
+    if readback(adb, false).await {
+        Ok(())
+    } else {
+        Err("removal not confirmed".to_owned())
+    }
+}
+
+/// What [`Setup::prepare`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// What [`ensure`] did; `None` when it failed (the session starts without the companion).
+    pub install: Option<Install>,
+    /// Why notifications can't work on this connection, from the access step (for status).
+    pub notif_note: Option<String>,
 }
 
 type Notifier = Box<dyn Fn(&str, &str) + Send + Sync>;
@@ -523,11 +693,126 @@ impl Setup {
         }
     }
 
-    /// Runs [`ensure`] and records the device and its name; never fails the session start. The
-    /// first record for a serial notifies the user. A failure is logged in full and notified
-    /// (first line) once per phone per daemon run; the session then starts without the
-    /// companion.
-    pub async fn prepare(&self, adb: &Adb) -> Option<Install> {
+    /// Runs [`ensure`], records the device and its name, then runs the notification access
+    /// step for the `notifications` setting (see [`access_step`]); never fails the session
+    /// start. The first record for a serial notifies the user. A companion failure is logged in
+    /// full and notified (first line) once per phone per daemon run; the session then starts
+    /// without the companion.
+    pub async fn prepare(&self, adb: &Adb, notifications: bool) -> Prepared {
+        let mut first_setup = false;
+        let install = self.install(adb, notifications, &mut first_setup).await;
+        let notif_note = match &self.state_dir {
+            Some(state_dir) => {
+                let access = self.access(adb, state_dir, notifications, install, first_setup);
+                match tokio::time::timeout(ACCESS_LIMIT, access).await {
+                    Ok(note) => note,
+                    Err(_) => {
+                        tracing::warn!(serial = adb.serial(), "notification access step timed out");
+                        notifications.then(|| "notification access not confirmed".to_owned())
+                    }
+                }
+            }
+            None if notifications && install.is_none() => Some("companion unavailable".to_owned()),
+            None => None,
+        };
+        Prepared {
+            install,
+            notif_note,
+        }
+    }
+
+    /// The access step (see [`Self::prepare`]); returns the note for status.
+    async fn access(
+        &self,
+        adb: &Adb,
+        state_dir: &Path,
+        wanted: bool,
+        install: Option<Install>,
+        first_setup: bool,
+    ) -> Option<String> {
+        let serial = adb.serial();
+        let recorded = read_record(state_dir, serial).is_some_and(|r| r.notif_access);
+        let fresh = install == Some(Install::Installed);
+        match access_step(wanted, recorded, install.is_some(), fresh) {
+            AccessStep::Nothing if wanted && install.is_none() => {
+                Some("companion unavailable".to_owned())
+            }
+            AccessStep::Nothing => None,
+            AccessStep::Grant => self.grant(adb, state_dir, recorded, first_setup).await,
+            AccessStep::Revoke => {
+                match revoke_access(adb).await {
+                    Ok(()) => match set_notif_access(state_dir, serial, false) {
+                        Ok(_) => tracing::info!(serial, "notification access removed"),
+                        Err(error) => tracing::warn!(
+                            serial,
+                            error = format!("{error:#}"),
+                            "notification access removed but not recorded"
+                        ),
+                    },
+                    // The record stays true: the next connection tries again.
+                    Err(error) => tracing::warn!(
+                        serial,
+                        error,
+                        "notification access not removed; retrying next connection"
+                    ),
+                }
+                None
+            }
+        }
+    }
+
+    /// Grants notification access: recorded first, then `allow_listener`, then read back. A
+    /// grant that turns `notif_access` false→true on a phone set up before this connection
+    /// shows [`notif_notice`] once confirmed (a first setup's notice already says it).
+    async fn grant(
+        &self,
+        adb: &Adb,
+        state_dir: &Path,
+        recorded: bool,
+        first_setup: bool,
+    ) -> Option<String> {
+        let serial = adb.serial();
+        let notice = !recorded && !first_setup;
+        let already = read_listener_listed(adb).await == Some(true);
+        if let Err(error) = set_notif_access(state_dir, serial, true) {
+            // Not recorded, so the phone is not changed.
+            tracing::warn!(
+                serial,
+                error = format!("{error:#}"),
+                "notification access not recorded; not granting"
+            );
+            return Some("notification access not granted: device record not written".to_owned());
+        }
+        if !already {
+            if let Err(line) = listener_cmd(adb, true).await {
+                tracing::warn!(serial, error = line, "notification access not granted");
+                if let Err(error) = set_notif_access(state_dir, serial, false) {
+                    tracing::warn!(serial, error = format!("{error:#}"), "device record");
+                }
+                return Some(format!("notification access not granted: {line}"));
+            }
+        }
+        if !readback(adb, true).await {
+            tracing::warn!(serial, "notification access not confirmed");
+            return Some("notification access not confirmed".to_owned());
+        }
+        tracing::info!(serial, already, "notification access granted");
+        if notice {
+            let name = device_name(state_dir, serial).unwrap_or_else(|| serial.to_owned());
+            let (summary, body) = notif_notice(&name);
+            (self.notify)(&summary, &body);
+        }
+        None
+    }
+
+    /// [`ensure`] plus the device record (see [`Self::prepare`]); sets `first_setup` when this
+    /// call wrote the first record (and showed the setup notice).
+    async fn install(
+        &self,
+        adb: &Adb,
+        notifications: bool,
+        first_setup: &mut bool,
+    ) -> Option<Install> {
         let serial = adb.serial();
         match ensure(adb).await {
             Ok(install) => {
@@ -543,7 +828,8 @@ impl Setup {
                 match record_setup(state_dir, serial, install) {
                     Ok(first) => {
                         if first {
-                            (self.notify)(SETUP_SUMMARY, &setup_body(serial));
+                            *first_setup = true;
+                            (self.notify)(SETUP_SUMMARY, &setup_body(serial, notifications));
                         }
                         self.record_name(adb, state_dir).await;
                     }
@@ -590,6 +876,110 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn listener_listed_reads_both_forms() {
+        assert!(listener_listed(
+            "a/b.C:dev.lantern.companion/dev.lantern.companion.Notifs"
+        ));
+        assert!(listener_listed("dev.lantern.companion/.Notifs"));
+        assert!(listener_listed(" a/b.C : dev.lantern.companion/.Notifs \n"));
+        assert!(!listener_listed("null"));
+        assert!(!listener_listed(""));
+        assert!(!listener_listed("null\n"));
+        assert!(!listener_listed("dev.lantern.companion/.NotifsX"));
+        assert!(!listener_listed("a/b.C:x.dev.lantern.companion/.Notifs"));
+        assert_eq!(LISTENER, "dev.lantern.companion/.Notifs");
+        assert_eq!(
+            LISTENER_FULL,
+            "dev.lantern.companion/dev.lantern.companion.Notifs"
+        );
+    }
+
+    /// All 16 combinations: Grant iff wanted && companion && (!recorded || fresh_install);
+    /// Revoke iff !wanted && recorded; else Nothing.
+    #[test]
+    fn access_step_table() {
+        use AccessStep::*;
+        let mut seen = 0;
+        for wanted in [false, true] {
+            for recorded in [false, true] {
+                for companion in [false, true] {
+                    for fresh in [false, true] {
+                        let expected = match (wanted, recorded, companion, fresh) {
+                            (true, false, true, _) => Grant,
+                            (true, true, true, true) => Grant,
+                            (false, true, _, _) => Revoke,
+                            _ => Nothing,
+                        };
+                        assert_eq!(
+                            access_step(wanted, recorded, companion, fresh),
+                            expected,
+                            "wanted={wanted} recorded={recorded} companion={companion} fresh={fresh}"
+                        );
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, 16);
+        // Spelled out: a recorded grant is not repeated, except after a fresh install.
+        assert_eq!(access_step(true, true, true, false), Nothing);
+        assert_eq!(access_step(true, true, true, true), Grant);
+        assert_eq!(access_step(true, false, false, true), Nothing);
+        assert_eq!(access_step(false, true, false, false), Revoke);
+        assert_eq!(ACCESS_LIMIT, std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn notif_access_roundtrips_keeping_keys() {
+        let state = scratch("notif");
+        let path = record_path(&state, "20e9318");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"companion":true,"since":42,"extra":[1]}"#).unwrap();
+        assert!(!read_record(&state, "20e9318").unwrap().notif_access);
+        assert!(set_notif_access(&state, "20e9318", true).unwrap());
+        assert!(
+            !set_notif_access(&state, "20e9318", true).unwrap(),
+            "no change"
+        );
+        assert!(read_record(&state, "20e9318").unwrap().notif_access);
+        assert_eq!(
+            raw(&state, "20e9318"),
+            serde_json::json!({"companion": true, "since": 42, "extra": [1],
+                "notif_access": true, "serial": "20e9318"})
+        );
+        assert!(set_notif_access(&state, "20e9318", false).unwrap());
+        let record = read_record(&state, "20e9318").unwrap();
+        assert!(!record.notif_access && record.companion);
+        assert_eq!(
+            raw(&state, "20e9318")["notif_access"],
+            serde_json::json!(false)
+        );
+        assert_eq!(files_in(&state.join("devices")), ["20e9318.json"]);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn notices_name_the_phone_and_the_tray_row() {
+        assert_eq!(
+            notif_notice("Xiaomi 11T Pro"),
+            (
+                "Lantern now shows your Xiaomi 11T Pro's notifications here".to_owned(),
+                "Switch it off with \"Show phone notifications\" in Lantern's tray menu."
+                    .to_owned()
+            )
+        );
+        assert!(
+            !notif_notice("A & B").1.contains("A & B"),
+            "the body has no name"
+        );
+        assert!(setup_body("s", true).ends_with(
+            " It can also show the phone's notifications here: switch that off with \
+             \"Show phone notifications\" in Lantern's tray menu."
+        ));
+        assert!(!setup_body("s", false).contains("notifications"));
+    }
+
     /// The failure notice comes once per phone per run: a second failing phone gets its own.
     #[tokio::test]
     async fn failure_notice_once_per_phone() {
@@ -604,16 +994,16 @@ mod tests {
         let missing = scratch("no-adb").join("adb");
         let a = Adb::with_program(&missing, "a");
         let b = Adb::with_program(&missing, "b");
-        assert!(setup.prepare(&a).await.is_none());
-        assert!(setup.prepare(&a).await.is_none());
+        assert!(setup.prepare(&a, false).await.install.is_none());
+        assert!(setup.prepare(&a, false).await.install.is_none());
         assert_eq!(
             notes.lock().unwrap().len(),
             1,
             "{:?}",
             notes.lock().unwrap()
         );
-        assert!(setup.prepare(&b).await.is_none());
-        assert!(setup.prepare(&a).await.is_none());
+        assert!(setup.prepare(&b, false).await.install.is_none());
+        assert!(setup.prepare(&a, false).await.install.is_none());
         let notes = notes.lock().unwrap().clone();
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes.iter().all(|(summary, _)| summary == FAILURE_SUMMARY));
@@ -876,7 +1266,7 @@ mod tests {
     #[test]
     fn setup_body_names_the_serial_and_the_undo_command() {
         assert_eq!(
-            setup_body("20e9318"),
+            setup_body("20e9318", false),
             "Installed the Lantern companion app (keyboard and app list) on 20e9318. \
              Run `lantern undo-setup` to remove it."
         );

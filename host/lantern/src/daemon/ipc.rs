@@ -407,6 +407,8 @@ pub struct Hub {
     connect_health: Option<crate::connect::Health>,
     /// Opens refused with [`CONNECT_OFFERED`] not yet taken by the run loop: (serial, pkg, user).
     refused: Vec<(String, String, u32)>,
+    /// Each phone's note from its last start's notification access step (Task 6 reports it).
+    access_notes: HashMap<String, Option<String>>,
 }
 
 impl Hub {
@@ -439,7 +441,19 @@ impl Hub {
             connect_prompt: false,
             connect_health: None,
             refused: Vec::new(),
+            access_notes: HashMap::new(),
         }
+    }
+
+    /// Phone `serial`'s note from its last session start's notification access step
+    /// (`None`: nothing in the way), set right after [`Self::session_up`].
+    pub fn set_access_note(&mut self, serial: &str, note: Option<String>) {
+        self.access_notes.insert(serial.to_owned(), note);
+    }
+
+    /// The note [`Self::set_access_note`] stored for `serial`.
+    pub fn access_note(&self, serial: &str) -> Option<&str> {
+        self.access_notes.get(serial)?.as_deref()
     }
 
     /// The connect prompt runs: an open naming a phone that isn't connected (but is plugged in

@@ -81,6 +81,9 @@ pub struct SessionConn {
     adb: Adb,
     forward: Option<u16>,
     helper_sha: String,
+    /// Why notifications can't work on this connection, from the start's access step
+    /// (`None` from [`Self::attach`]).
+    pub notif_note: Option<String>,
 }
 
 impl SessionConn {
@@ -95,6 +98,12 @@ impl SessionConn {
     #[doc(hidden)]
     pub fn with_forward(mut self, port: u16) -> Self {
         self.forward = Some(port);
+        self
+    }
+
+    /// This session with `note` as its [`Self::notif_note`].
+    pub fn with_notif_note(mut self, note: Option<String>) -> Self {
+        self.notif_note = note;
         self
     }
 
@@ -161,6 +170,7 @@ impl SessionConn {
             adb,
             forward,
             helper_sha,
+            notif_note: None,
         }
     }
 
@@ -406,15 +416,16 @@ pub async fn deploy_helper(adb: &Adb) -> Result<(String, String)> {
 /// starts a helper session. What `lanternd` runs for every session start. The wait comes first:
 /// a companion update kills the companion's process, and a previous helper or its Cleanup may
 /// still be restoring the keyboard while the companion's watchdog is armed. `opts` are the
-/// user's settings (see [`start`]).
+/// user's settings (see [`start`]); `opts.notifications` also drives the notification access
+/// step, whose note rides on the session ([`SessionConn::notif_note`]) and never fails it.
 pub async fn start_with_companion(
     adb: &Adb,
     setup: &companion::Setup,
     opts: HelloOpts,
 ) -> Result<SessionConn> {
     wait_for_previous_helpers(adb, PREVIOUS_HELPER_WAIT).await?;
-    setup.prepare(adb).await;
-    start(adb, opts).await
+    let prepared = setup.prepare(adb, opts.notifications).await;
+    Ok(start(adb, opts).await?.with_notif_note(prepared.notif_note))
 }
 
 /// Starts a helper session. Every await is bounded, and the future is cancel-safe: dropping it

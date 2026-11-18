@@ -4,11 +4,16 @@
 //! 1. `helper --forget`: restores a journal a dead session left behind and deletes it and every
 //!    Lantern file in `/data/local/tmp`. `--forget` deletes the jar it runs from, so the
 //!    embedded jar is pushed first whenever it is missing.
-//! 2. `pm uninstall --user 0 dev.lantern.companion` (not installed is fine).
-//! 3. The serial's menu entries, icons and folder (see [`remove_catalogue_entries`]).
-//! 4. The device record is kept and switched off (`off:true, live:false`), so lanternd does
+//! 2. Notification access: when the record says Lantern granted it (`notif_access`) or the
+//!    phone's `enabled_notification_listeners` lists the companion's listener (or that list
+//!    can't be read), `cmd notification disallow_listener`, then read back until it is gone.
+//!    Before the uninstall, so the access never outlives the companion unrecorded.
+//! 3. `pm uninstall --user 0 dev.lantern.companion` (not installed is fine).
+//! 4. The serial's menu entries, icons and folder (see [`remove_catalogue_entries`]).
+//! 5. The device record is kept and switched off (`off:true, live:false`), so lanternd does
 //!    not reconnect the phone by itself; `companion:false` too when the phone steps succeeded,
-//!    so setting the phone up again says so.
+//!    so setting the phone up again says so, and `notif_access:false` after a confirmed
+//!    removal.
 
 use std::io::Write;
 use std::path::Path;
@@ -120,6 +125,19 @@ async fn forget(adb: &Adb) -> Result<String> {
         .to_owned())
 }
 
+/// Step 2: `Ok(true)` when access was removed (confirmed), `Ok(false)` when it was never
+/// granted (not recorded, and a successful read shows it absent), `Err` (first line) when the
+/// removal failed or could not be confirmed.
+async fn remove_notif_access(adb: &Adb, state_dir: &Path) -> Result<bool, String> {
+    let recorded = companion::read_record(state_dir, adb.serial()).is_some_and(|r| r.notif_access);
+    // An unreadable list may still hold it: try, and report what the read-back shows.
+    let listed = companion::read_listener_listed(adb).await != Some(false);
+    if !recorded && !listed {
+        return Ok(false);
+    }
+    companion::revoke_access(adb).await.map(|()| true)
+}
+
 async fn remove_companion(adb: &Adb) -> Result<&'static str> {
     if companion::installed_path(adb).await?.is_none() {
         return Ok("not installed");
@@ -144,7 +162,7 @@ pub async fn run(
     run_steps(adb, state_dir, &remove_catalogue_entries, out).await
 }
 
-/// Steps 1–4 for `adb`'s serial, one line each to `out` (see the module doc); `remove_entries`
+/// Steps 1–5 for `adb`'s serial, one line each to `out` (see the module doc); `remove_entries`
 /// removes the serial's menu entries. lanternd runs this itself (tray "Remove Lantern from a
 /// phone…") once its session on the phone is closed. `Err` only if writing to `out` fails; otherwise
 /// `Ok(all steps ok)`. (`Sync`/`Send` so lanternd can run it on its multi-threaded runtime.)
@@ -162,6 +180,18 @@ pub async fn run_steps(
         Err(error) => {
             phone_ok = false;
             writeln!(out, "helper --forget: FAILED: {}", first_line(&error))?;
+        }
+    }
+    let mut access_removed = false;
+    match remove_notif_access(adb, state_dir).await {
+        Ok(true) => {
+            access_removed = true;
+            writeln!(out, "notifications: access removed")?
+        }
+        Ok(false) => writeln!(out, "notifications: not granted")?,
+        Err(error) => {
+            phone_ok = false;
+            writeln!(out, "notifications: FAILED: {}", error.replace('\n', " "))?;
         }
     }
     match remove_companion(adb).await {
@@ -184,6 +214,9 @@ pub async fn run_steps(
         map.insert("live".to_owned(), false.into());
         if phone_ok {
             map.insert("companion".to_owned(), false.into());
+        }
+        if access_removed {
+            map.insert("notif_access".to_owned(), false.into());
         }
     });
     match record {
