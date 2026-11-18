@@ -117,6 +117,25 @@ async fn client(hub: &mut Hub, first: Frame) -> UnixStream {
     ours
 }
 
+/// The client sends `frame` and the hub handles it.
+async fn say(hub: &mut Hub, client: &mut UnixStream, frame: Frame) {
+    write_frame_async(client, &frame).await.unwrap();
+    pump(hub).await;
+}
+
+fn focus(win: u32) -> Frame {
+    control(
+        win,
+        Control::Focus {
+            activation_token: None,
+        },
+    )
+}
+
+fn blur(win: u32) -> Frame {
+    control(win, Control::Blur)
+}
+
 async fn recv(client: &mut UnixStream) -> Option<Frame> {
     timeout(STEP, read_frame_async(client))
         .await
@@ -420,4 +439,113 @@ async fn notification_frames_on_a_window_stream_are_dropped() {
         decode(&recv(&mut on_a).await.unwrap()),
         Control::Opened { .. }
     ));
+}
+
+// --- group 2: the focus rule, `focus` and `blur` ---------------------------------------------
+
+/// Whether a notif for `pkg` from `serial` is shown now.
+async fn is_shown(r: &mut Rig, serial: &str, pkg: &str) -> bool {
+    r.hub.on_helper(serial, notif(K, pkg, 0)).await.unwrap();
+    let shown = matches!(r.events.try_recv(), Ok(NotifEvent::Show(_)));
+    assert_no_event(&mut r.events);
+    shown
+}
+
+#[tokio::test]
+async fn focused_app_is_not_shown() {
+    let mut r = rig();
+    let mut on_a = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let win = opened_on(&mut r.a);
+    let mut other = client(&mut r.hub, open("com.y", Some("A"))).await;
+    let other_win = opened_on(&mut r.a);
+    assert!(is_shown(&mut r, "A", "com.x").await, "not focused yet");
+    say(&mut r.hub, &mut on_a, focus(win)).await;
+    assert!(
+        !is_shown(&mut r, "A", "com.x").await,
+        "its window has the focus"
+    );
+    assert!(
+        is_shown(&mut r, "B", "com.x").await,
+        "B's app is another window"
+    );
+    assert!(is_shown(&mut r, "A", "com.y").await, "another app");
+    // A blur from another window keeps it dropped.
+    say(&mut r.hub, &mut other, blur(other_win)).await;
+    assert!(
+        !is_shown(&mut r, "A", "com.x").await,
+        "another window's blur"
+    );
+    // Its own blur: shown again.
+    say(&mut r.hub, &mut on_a, blur(win)).await;
+    assert!(is_shown(&mut r, "A", "com.x").await, "after its own blur");
+}
+
+/// Binding (1): window B's `focus` can reach the hub before window A's `blur`; A's late blur
+/// must not clear B's focus.
+#[tokio::test]
+async fn late_blur_from_another_window_keeps_the_focus() {
+    let mut r = rig();
+    let mut on_x = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let x = opened_on(&mut r.a);
+    let mut on_y = client(&mut r.hub, open("com.y", Some("A"))).await;
+    let y = opened_on(&mut r.a);
+    say(&mut r.hub, &mut on_x, focus(x)).await;
+    say(&mut r.hub, &mut on_y, focus(y)).await;
+    say(&mut r.hub, &mut on_x, blur(x)).await;
+    assert!(!is_shown(&mut r, "A", "com.y").await, "y keeps the focus");
+    assert!(is_shown(&mut r, "A", "com.x").await, "x lost it");
+}
+
+/// The focused window's release (its client gone) clears the focus.
+#[tokio::test]
+async fn release_clears_the_focus() {
+    let mut r = rig();
+    let mut on_a = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let win = opened_on(&mut r.a);
+    say(&mut r.hub, &mut on_a, focus(win)).await;
+    assert!(matches!(
+        decode(&r.a.try_recv().unwrap()),
+        Control::Focus { .. }
+    ));
+    assert!(!is_shown(&mut r, "A", "com.x").await);
+    drop(on_a);
+    pump(&mut r.hub).await;
+    assert!(matches!(decode(&r.a.try_recv().unwrap()), Control::Close));
+    assert!(is_shown(&mut r, "A", "com.x").await, "released: no focus");
+    // A new window for the same app is not focused until it says so.
+    let _again = client(&mut r.hub, open("com.x", Some("A"))).await;
+    opened_on(&mut r.a);
+    assert!(is_shown(&mut r, "A", "com.x").await);
+}
+
+/// Binding (1): `blur` is consumed by lanternd: never forwarded (the helper's Router would end
+/// the session on it), never a protocol error.
+#[tokio::test]
+async fn blur_never_reaches_the_helper() {
+    let mut r = rig();
+    let mut on_a = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let win = opened_on(&mut r.a);
+    say(&mut r.hub, &mut on_a, focus(win)).await;
+    let frame = r.a.try_recv().expect("focus is forwarded");
+    assert_eq!(frame.stream, win);
+    assert!(matches!(decode(&frame), Control::Focus { .. }));
+    for _ in 0..3 {
+        say(&mut r.hub, &mut on_a, blur(win)).await;
+    }
+    assert_helper_quiet(&mut r.a, "A");
+    assert_helper_quiet(&mut r.b, "B");
+    // The client is still connected and routed.
+    r.hub.on_helper("A", opened(win)).await.unwrap();
+    assert!(matches!(
+        decode(&recv(&mut on_a).await.unwrap()),
+        Control::Opened { .. }
+    ));
+    say(&mut r.hub, &mut on_a, focus(win)).await;
+    assert!(matches!(
+        decode(&r.a.try_recv().unwrap()),
+        Control::Focus { .. }
+    ));
+    // A blur on another stream is still a protocol error (it names a window not its own).
+    say(&mut r.hub, &mut on_a, blur(win + 1)).await;
+    assert!(matches!(decode(&r.a.try_recv().unwrap()), Control::Close));
 }

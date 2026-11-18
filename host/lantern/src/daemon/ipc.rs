@@ -434,6 +434,9 @@ pub struct Hub {
     notif_events: Option<mpsc::Sender<NotifEvent>>,
     /// Notification events dropped on a full channel in the current stretch (warned once).
     notif_dropped: u64,
+    /// The window that has the keyboard focus: set by its `focus`, cleared by its own `blur`
+    /// or its release. A phone notification of its app (same phone and user) isn't shown.
+    focused: Option<u32>,
 }
 
 impl Hub {
@@ -470,6 +473,7 @@ impl Hub {
             sessions: 0,
             notif_events: None,
             notif_dropped: 0,
+            focused: None,
         }
     }
 
@@ -995,8 +999,10 @@ impl Hub {
     }
 
     /// Whether the focused window is `pkg` for `user` on phone `serial`.
-    fn focused_on(&self, _serial: &str, _pkg: &str, _user: u32) -> bool {
-        false
+    fn focused_on(&self, serial: &str, pkg: &str, user: u32) -> bool {
+        self.focused
+            .and_then(|win| self.info.get(&win))
+            .is_some_and(|w| w.phone.as_deref() == Some(serial) && w.pkg == pkg && w.user == user)
     }
 
     /// Keeps `catalog` in step with the helper's catalogue messages.
@@ -1125,6 +1131,9 @@ impl Hub {
 
     /// Forgets window `win` (registry and status).
     fn release(&mut self, win: u32) {
+        if self.focused == Some(win) {
+            self.focused = None;
+        }
         self.opened.remove(&win);
         self.windows.remove(&win);
         self.info.remove(&win);
@@ -1267,6 +1276,22 @@ impl Hub {
             return self.on_open(cid, frame).await;
         };
         let (stream, kind) = (frame.stream, frame.kind);
+        // The focus rule: `focus` (forwarded below) marks this window focused; `blur` is
+        // host-only and ends here. Only this window's own blur clears it: another window's
+        // `focus` may have arrived before this late blur.
+        if stream == win && kind == Kind::Control {
+            match Control::decode(&frame.payload) {
+                Ok(Control::Blur) => {
+                    if self.focused == Some(win) {
+                        self.focused = None;
+                    }
+                    tracing::debug!(cid, win, "window lost the focus");
+                    return Ok(());
+                }
+                Ok(Control::Focus { .. }) => self.focused = Some(win),
+                _ => {}
+            }
+        }
         match (stream == win)
             .then(|| client_frame_for_helper(frame))
             .flatten()
