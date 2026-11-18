@@ -1,0 +1,1060 @@
+#!/usr/bin/env python3
+"""Self-tests of tools/acc.py (the device-acceptance run-sheet helper). No real adb, lantern,
+systemctl, journalctl or phone is reached: each test builds a fake world in a scratch directory
+(fake `adb`, `lantern`, `systemctl`, `journalctl` and a fake suite `python3` on a scratch PATH,
+and fake phone commands `settings`, `ime`, `pgrep`, ... that the fake adb runs under a real
+`sh -c` with the command line adb would send), records every argument vector, and removes the
+directory afterwards. HOME and PATH are changed only inside the test process.
+
+    TMPDIR=$(mktemp -d) python3 -m unittest tools/test_acc.py -v
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("acc", HERE / "acc.py")
+acc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(acc)
+
+IME = acc.IME
+GBOARD = "kbd.g/.G"
+SWIFT = "kbd.s/.S"
+LISTENER = "dev.lantern.companion/dev.lantern.companion.Notifs"
+PRIVATE_LISTENER = "net.example.private/.Listener"
+X, M = "20e9318", "ZD222LMDFV"
+
+# The fake world: every fake executable imports this module. State is world.json; every call
+# is appended to calls.jsonl as {"tool", "argv"} (phone commands as "phone:<name>").
+FAKEWORLD = r'''
+import json, os, subprocess, sys
+WORLD = os.environ["FAKE_WORLD"]
+IME = "dev.lantern.companion/.LanternIme"
+LISTENER = "dev.lantern.companion/dev.lantern.companion.Notifs"
+KEYS = {"global/stay_on_while_plugged_in": "7", "secure/default_input_method": IME}
+
+
+def load():
+    with open(WORLD) as f:
+        return json.load(f)
+
+
+def save(w):
+    with open(WORLD, "w") as f:
+        json.dump(w, f, indent=1)
+
+
+def log(tool, argv):
+    with open(os.path.join(os.path.dirname(WORLD), "calls.jsonl"), "a") as f:
+        f.write(json.dumps({"tool": tool, "argv": argv}) + "\n")
+
+
+def rec_path(w, s):
+    return os.path.join(w["home"], ".local/state/lantern/devices", s + ".json")
+
+
+def rec(w, s):
+    try:
+        with open(rec_path(w, s)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def set_rec(w, s, **kv):
+    r = rec(w, s) or {"serial": s}
+    r.update(kv)
+    os.makedirs(os.path.dirname(rec_path(w, s)), exist_ok=True)
+    with open(rec_path(w, s), "w") as f:
+        json.dump(r, f)
+
+
+def clean(v):
+    if v == "null":
+        return v
+    return ":".join(e for e in v.split(":") if e and e.split(";")[0] != IME)
+
+
+def start(w, s):
+    p = w["phones"][s]
+    if p["session"] or not p["attached"]:
+        return
+    st = p["settings"]
+    imes = st["secure/enabled_input_methods"]
+    sets = dict(KEYS, **{"secure/enabled_input_methods":
+                         (clean(imes) + ":" if clean(imes) not in ("", "null") else "") + IME})
+    entries = []
+    for k, v in sets.items():
+        ns, key = k.split("/")
+        orig = st[k] if k != "secure/enabled_input_methods" or w.get("poison") else clean(st[k])
+        entries.append({"ns": ns, "key": key, "orig": None if orig == "null" else orig,
+                        "set": v})
+        st[k] = v
+    p["journal"] = {"v": 2, "entries": entries}
+    p["session"] = True
+    if LISTENER not in p["listeners"].split(":"):
+        p["listeners"] = (p["listeners"] + ":" if p["listeners"] not in ("", "null") else "") \
+            + LISTENER
+    if p["post"] is None:
+        p["post"] = "not granted"
+    set_rec(w, s, live=True, notif_access=True)
+
+
+def end(w, s):
+    p = w["phones"][s]
+    if not p["session"]:
+        return
+    for e in p["journal"]["entries"]:
+        k = e["ns"] + "/" + e["key"]
+        if p["settings"][k] == e["set"]:
+            p["settings"][k] = "null" if e["orig"] is None else e["orig"]
+    p["journal"] = None
+    p["session"] = False
+
+
+def lanternd_start(w):
+    w["up"] = True
+    pin = w["env"].get("LANTERN_SERIAL")
+    for s, p in w["phones"].items():
+        r = rec(w, s) or {}
+        if pin and s != pin:
+            if r.get("live"):
+                set_rec(w, s, live=False)  # the start-up rule under LANTERN_SERIAL
+            continue
+        if not p["attached"]:
+            if r.get("live"):
+                set_rec(w, s, live=False)
+            continue
+        if pin == s or r.get("live"):
+            start(w, s)
+
+
+def lanternd_stop(w, clear_live=False):
+    for s, p in w["phones"].items():
+        if p["session"]:
+            if clear_live:
+                set_rec(w, s, live=False)
+            end(w, s)
+    w["up"] = False
+
+
+def state_of(w, s):
+    p, r = w["phones"][s], rec(w, s) or {}
+    pin = w["env"].get("LANTERN_SERIAL")
+    if pin and s != pin:
+        return None
+    if p["session"]:
+        return "ready"
+    if not p["attached"]:
+        return "unplugged" if rec(w, s) else None
+    return "off" if r.get("off") else "waiting"
+
+
+def lantern(argv):
+    w = load()
+    if not w["up"]:
+        sys.stderr.write("Error: lanternd is not running (cannot connect to /run/user/x/s)\n")
+        return 1
+    cmd = argv[0]
+    if cmd == "status":
+        if w.get("status_garbage"):
+            print("not json")
+            return 0
+        phones = []
+        for s in w["phones"]:
+            st = state_of(w, s)
+            if st:
+                ph = {"serial": s, "state": st, "plugged": w["phones"][s]["attached"]}
+                if (rec(w, s) or {}).get("off"):
+                    ph["off"] = True
+                phones.append(ph)
+        print(json.dumps({"phones": phones} if phones else {}))
+        return 0
+    if cmd == "connect":
+        s = argv[1]
+        set_rec(w, s, off=False)
+        start(w, s)
+    elif cmd == "disconnect":
+        s = argv[1]
+        set_rec(w, s, off=True, live=False)
+        end(w, s)
+    elif cmd == "undo-setup":
+        n = sum(p["attached"] for p in w["phones"].values())
+        sys.stderr.write("Error: several phones connected (a, b); pass --serial <serial>\n"
+                         if n > 1 else "Error: stop lanternd first (systemctl --user stop "
+                         "lanternd)\n")
+        save(w)
+        return 1
+    save(w)
+    return 0
+
+
+def systemctl(argv):
+    w = load()
+    args = [a for a in argv if a != "--user"]
+    cmd = args[0]
+    if cmd == "is-active":
+        print("active" if w["up"] else "inactive")
+        return 0 if w["up"] else 3
+    if cmd == "is-enabled":
+        print(w["enabled"])
+        return 0 if w["enabled"] == "enabled" else 1
+    if cmd == "show-environment":
+        print("PATH=/usr/bin:/bin")
+        for k, v in w["env"].items():
+            print(k + "=" + v)
+        return 0
+    if cmd == "set-environment":
+        for kv in args[1:]:
+            k, v = kv.split("=", 1)
+            w["env"][k] = v
+    elif cmd == "unset-environment":
+        for k in args[1:]:
+            w["env"].pop(k, None)
+    elif cmd == "stop":
+        lanternd_stop(w)
+    elif cmd == "start":
+        if not w["up"]:
+            lanternd_start(w)
+    elif cmd == "restart":
+        lanternd_stop(w)
+        lanternd_start(w)
+    elif cmd in ("enable", "disable"):
+        w["enabled"] = cmd + "d"
+    save(w)
+    return 0
+
+
+def adb(argv):
+    w = load()
+    if w.get("adb_broken"):
+        sys.stderr.write("adb: cannot connect to daemon\n")
+        return 1
+    if argv[0] == "devices":
+        print("List of devices attached")
+        for s, p in w["phones"].items():
+            if p["attached"]:
+                print(s + "\tdevice")
+        print()
+        return 0
+    if argv[0] == "kill-server":
+        return 0
+    s, rest = argv[1], argv[2:]
+    p = w["phones"].get(s)
+    if not p or not p["attached"]:
+        sys.stderr.write("adb: device '" + s + "' not found\n")
+        return 1
+    if rest[0] == "reboot":
+        end(w, s)
+        p["reboot_polls"] = 2
+        save(w)
+        return 0
+    if p.get("reboot_polls"):
+        p["reboot_polls"] -= 1
+        save(w)
+        sys.stderr.write("adb: device offline\n")
+        return 1
+    if rest[0] != "shell":
+        return 1
+    line = " ".join(rest[1:])  # what adb sends: its arguments joined with spaces
+    if w.get("shell_silent"):
+        return 0
+    r = subprocess.run(["/bin/sh", "-c", line], env=dict(
+        os.environ, PATH=w["phone_bin"] + ":/usr/bin:/bin", PHONE=s))
+    return r.returncode
+
+
+def phone(name, argv):
+    w = load()
+    s = os.environ["PHONE"]
+    p = w["phones"][s]
+    st = p["settings"]
+    if name == "settings":
+        a = argv[2:] if argv[:2] == ["--user", "0"] else argv
+        if a[0] == "get":
+            if a[2] == "enabled_notification_listeners":
+                print(p["listeners"])
+            else:
+                print(st.get(a[1] + "/" + a[2], "null"))
+            return 0
+        if a[0] == "put":
+            if len(a) != 4:
+                sys.stderr.write("settings: bad arguments\n")
+                return 1
+            v = a[3]
+            if w.get("mangle_put"):
+                v = v[:-1]
+            st[a[1] + "/" + a[2]] = v
+            if w.get("session_after_write"):
+                p["session"] = True
+                p["journal"] = {"v": 2, "entries": []}
+        elif a[0] == "delete":
+            st[a[1] + "/" + a[2]] = "null"
+        save(w)
+        return 0
+    if name == "ime":
+        if argv[0] == "set":
+            st["secure/default_input_method"] = argv[1]
+        elif argv[0] == "disable":
+            v = st["secure/enabled_input_methods"]
+            st["secure/enabled_input_methods"] = ":".join(
+                e for e in v.split(":") if e.split(";")[0] != argv[1]) or "null"
+        save(w)
+        return 0
+    if name == "pgrep":
+        if p["session"]:
+            print("4321")
+            return 0
+        return 1
+    if name == "ls":
+        if p["journal"] is not None:
+            print(argv[0])
+            return 0
+        return 2
+    if name == "cat":
+        if p["journal"] is None:
+            return 1
+        print(json.dumps(p["journal"]))
+        return 0
+    if name == "dumpsys":
+        print("Service host:")
+        if p["post"] is not None:
+            print("Packages:")
+            print("  Package [dev.lantern.companion] (1a2b):")
+            print("    User 0: ceDataInode=1 installed=true")
+            print("      runtime permissions:")
+            print("        android.permission.POST_NOTIFICATIONS: granted="
+                  + ("true" if p["post"] == "granted" else "false"))
+        return 0
+    if name == "getprop":
+        print("1")
+        return 0
+    if name == "pidof":
+        if p.get("companion_pid"):
+            print(p["companion_pid"])
+            return 0
+        return 1
+    return 127
+
+
+def journalctl(argv):
+    w = load()
+    for line in w["journal"]:
+        print(line)
+    return 0
+
+
+def suite(argv):
+    """The fake `python3 tools/device_test.py`: a pinned run grants POST_NOTIFICATIONS on its
+    phone (recording the original), leaves the other phones' live flag cleared, and puts
+    lanternd back serving as before; --restore-permissions revokes as the suite does."""
+    w = load()
+    if argv[-2:] == ["tools/build.py", "install"]:  # restarts lanternd, enables the unit
+        lanternd_stop(w)
+        lanternd_start(w)
+        w["enabled"] = "enabled"
+        save(w)
+        print("installed")
+        return 0
+    state_file = os.path.join(w["home"], ".local/state/lantern-device-test/state.json")
+    try:
+        with open(state_file) as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        state = {}
+    posts = state.setdefault("post_notifications", {})
+    if "--restore-permissions" in argv:
+        rc = 0
+        for s in list(posts):
+            if w["up"] and state_of(w, s) != "off":
+                print(s + ": REFUSED")
+                rc = 1
+                continue
+            if not posts[s]:
+                w["phones"][s]["post"] = "not granted"
+            del posts[s]
+    else:
+        pin = os.environ.get("LANTERN_SERIAL") or "20e9318"
+        serials = list(w["phones"]) if "--pair" in argv else [pin]
+        for s in serials:
+            p = w["phones"][s]
+            if not p["attached"]:
+                continue
+            set_rec(w, s, off=False)
+            start(w, s)
+            if s not in posts:
+                posts[s] = p["post"] == "granted"
+            p["post"] = "granted"
+        # the pinned run's restarts: every other phone loses its session and its live flag
+        for s in w["phones"]:
+            if s not in serials and w["phones"][s]["session"]:
+                end(w, s)
+                set_rec(w, s, live=False)
+        rc = 0
+        print("1/1 PASS")
+    os.makedirs(os.path.dirname(state_file), exist_ok=True)
+    with open(state_file, "w") as f:
+        json.dump(state, f)
+    save(w)
+    return rc
+
+
+def main(tool):
+    argv = sys.argv[1:]
+    log(tool, argv)
+    if tool.startswith("phone:"):
+        sys.exit(phone(tool[6:], argv))
+    sys.exit({"adb": adb, "lantern": lantern, "systemctl": systemctl, "journalctl": journalctl,
+              "python3": suite}[tool](argv))
+'''
+
+PHONE_TOOLS = ("settings", "ime", "pgrep", "ls", "cat", "dumpsys", "getprop", "pidof")
+
+
+def phone_state(stay="0", default=GBOARD, enabled=f"{GBOARD};-921088104;77:{SWIFT}",
+                attached=True, listeners=PRIVATE_LISTENER, post="not granted"):
+    return {"attached": attached, "session": False, "journal": None, "listeners": listeners,
+            "post": post, "settings": {"global/stay_on_while_plugged_in": stay,
+                                       "secure/default_input_method": default,
+                                       "secure/enabled_input_methods": enabled,
+                                       "global/zen_mode": "0"}}
+
+
+class World:
+    """A scratch fake world; `with World(...) as w:` runs acc in it (in-process)."""
+
+    def __init__(self, phones=None, up=True, enabled="enabled"):
+        self.root = Path(tempfile.mkdtemp(prefix="acc-selftest-"))
+        self.bin, self.phone_bin = self.root / "bin", self.root / "phone"
+        self.home, self.dir = self.root / "home", self.root / "home/acceptance"
+        for d in (self.bin, self.phone_bin, self.home):
+            d.mkdir(parents=True)
+        (self.bin / "fakeworld.py").write_text(FAKEWORLD)
+        for tool, where in [(t, self.bin) for t in ("adb", "lantern", "systemctl", "journalctl",
+                                                     "python3")] + \
+                [(f"phone:{t}", self.phone_bin) for t in PHONE_TOOLS]:
+            f = where / tool.split(":")[-1]
+            f.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(self.bin)!r})"
+                         f"\nimport fakeworld\nfakeworld.main({tool!r})\n")
+            f.chmod(0o755)
+        self.world = self.root / "world.json"
+        self.save({"up": up, "enabled": enabled, "env": {}, "home": str(self.home),
+                   "phone_bin": str(self.phone_bin), "journal": [],
+                   "phones": phones if phones is not None else {X: phone_state()}})
+        self.patches = []
+
+    def load(self):
+        return json.loads(self.world.read_text())
+
+    def save(self, w):
+        self.world.write_text(json.dumps(w, indent=1))
+
+    def update(self, fn):
+        w = self.load()
+        fn(w)
+        self.save(w)
+
+    def phone(self, s):
+        return self.load()["phones"][s]
+
+    def record(self, s, **flags):
+        d = self.home / ".local/state/lantern/devices"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{s}.json").write_text(json.dumps(dict({"serial": s}, **flags)))
+
+    def flags(self, s):
+        p = self.home / ".local/state/lantern/devices" / f"{s}.json"
+        r = json.loads(p.read_text()) if p.exists() else {}
+        return {k: bool(r.get(k, False)) for k in ("off", "live")}
+
+    def calls(self):
+        f = self.root / "calls.jsonl"
+        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
+    def clear_calls(self):
+        (self.root / "calls.jsonl").unlink(missing_ok=True)
+
+    def fake(self, fn, *args):
+        """Runs one of fakeworld's model functions on the world (Sahaj's actions)."""
+        spec = importlib.util.spec_from_file_location("fw", self.bin / "fakeworld.py")
+        fw = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, {"FAKE_WORLD": str(self.world)}):
+            spec.loader.exec_module(fw)
+            w = fw.load()
+            getattr(fw, fn)(w, *args)
+            fw.save(w)
+
+    def quit(self):
+        """Sahaj clicks Quit Lantern in the tray: every wanted phone's live cleared, every
+        session ends, lanternd exits."""
+        self.fake("lanternd_stop", True)
+
+    def acc(self, *argv):
+        """(rc, stdout) of `acc.py --dir <scratch> ARGV` run in this world."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = acc.main(["--dir", str(self.dir), *argv])
+        return rc, out.getvalue()
+
+    def __enter__(self):
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home),
+               "FAKE_WORLD": str(self.world)}
+        self.patches = [mock.patch.dict(os.environ, env),
+                        mock.patch.object(acc, "POLL", 0.01),
+                        mock.patch.object(acc, "lanternd_pids",
+                                          lambda: [4242] if self.load()["up"] else [])]
+        for p in self.patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.root, ignore_errors=True)
+        return False
+
+
+WRITE_VERBS = {
+    "phone:settings": lambda a: bool({"put", "delete"} & set(a)),
+    "phone:ime": lambda a: a[:1] in (["set"], ["disable"], ["enable"]),
+    "adb": lambda a: "reboot" in a or "kill-server" in a or "install" in a or "uninstall" in a,
+    "lantern": lambda a: a[:1] != ["status"],
+    "systemctl": lambda a: not set(a) & {"is-active", "is-enabled", "show-environment"},
+    "python3": lambda a: True,
+}
+
+
+def writes(calls):
+    return [c for c in calls if WRITE_VERBS.get(c["tool"], lambda a: False)(c["argv"])]
+
+
+def two_phones(**kw):
+    return {X: phone_state(**kw), M: phone_state(**kw)}
+
+
+class AccTests(unittest.TestCase):
+
+    def test_help_lists_every_subcommand_and_marks_read_only_ones(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+            acc.main(["--help"])
+        self.assertEqual(e.exception.code, 0)
+        sub = acc.parser()._subparsers._group_actions[0].choices
+        for name in sub:
+            self.assertIn(name, out.getvalue())
+        marked = {n for n, p in sub.items() if "(read only)" in (p.description or "")}
+        self.assertEqual(marked, acc.READ_ONLY - {"show"})
+
+    def test_refuses_without_a_backup_directory_or_with_one_in_the_repository(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(out):
+            os.environ.pop("LANTERN_ACC_DIR", None)
+            self.assertEqual(acc.main(["phones"]), 2)
+            self.assertEqual(acc.main(["--dir", str(HERE / "x"), "phones"]), 2)
+        self.assertEqual(out.getvalue().count("REFUSED"), 2)
+        self.assertIn("inside the repository", out.getvalue())
+
+    def test_the_backup_directory_may_come_from_the_environment(self):
+        with World() as w, mock.patch.dict(os.environ, {"LANTERN_ACC_DIR": str(w.dir)}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(acc.main(["record-pc"]), 0)
+            self.assertTrue((w.dir / "t0.txt").exists())
+
+    def test_spawned_processes_get_the_real_session_and_no_scratch_variables(self):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": "/scratch/s", "XDG_CONFIG_HOME": "/c",
+                                          "XDG_RUNTIME_DIR": "/scratch/rt", "LANTERN_SERIAL": "Q",
+                                          "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dead"}):
+            env = acc.clean_env()
+        rt = f"/run/user/{os.getuid()}"
+        self.assertEqual(env["XDG_RUNTIME_DIR"], rt)
+        self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={rt}/bus")
+        for k in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "LANTERN_SERIAL"):
+            self.assertNotIn(k, env)
+
+    # 1. Read-only subcommands issue no write.
+    def test_read_only_subcommands_issue_no_write(self):
+        with World(two_phones()) as w:
+            w.record(X, live=True)
+            w.fake("start", X)
+            w.update(lambda d: d["journal"].append("2026-11-18T10:00:00+0700 h lantern[1]: "
+                                                   "INFO notification access granted serial=x"))
+            for args in (["record-pc"], ["record", X], ["record", M], ["mark", "m"]):
+                self.assertIn(w.acc(*args)[0], (0, 1))
+            w.clear_calls()
+            for args in (["show", X], ["phones"], ["flags"], ["env"], ["attached", X],
+                         ["released", X, M], ["wait-released", M, "--secs", "0"], ["down"],
+                         ["wait-down", M, "--secs", "0"], ["settle", X, "ready"], ["zen", X],
+                         ["same3", M], ["same3", X], ["heal-check", X], ["listeners", X],
+                         ["post", X], ["pid", X], ["unit"], ["pins", X], ["journal", "access"],
+                         ["journal", "user10", "--since-mark", "m"], ["journal", "click"],
+                         ["choices"], ["toml"]):
+                w.acc(*args)
+            calls = w.calls()
+            self.assertGreater(len(calls), 30)
+            self.assertEqual(writes(calls), [])
+            # every command sent to a phone went through `adb -s <serial> shell <one argument>`
+            for c in calls:
+                if c["tool"] == "adb" and "shell" in c["argv"]:
+                    self.assertEqual(len(c["argv"]), 4, c)
+
+    def test_wait_boot_issues_no_write(self):
+        with World() as w:
+            w.update(lambda d: d["phones"][X].update(reboot_polls=1))
+            rc, out = w.acc("wait-boot", X, "--secs", "5")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("BOOTED", out)
+            self.assertEqual(writes(w.calls()), [])
+
+    # 2. One argument for the phone's shell, read back whole.
+    def test_a_value_reaches_the_phones_shell_as_one_argument_and_is_read_back(self):
+        his = f"{GBOARD};-921088104;77:{SWIFT};1 2:odd 'q' \"dq\"/.K;$HOME;`x`"
+        with World({X: phone_state(enabled=his)}) as w:
+            w.acc("record-pc")
+            self.assertEqual(w.acc("record", X)[0], 0)
+            w.update(lambda d: d["phones"][X]["settings"].update(
+                {"secure/enabled_input_methods": "other.k/.K"}))
+            w.clear_calls()
+            rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 0, out)
+            puts = [c["argv"] for c in w.calls() if c["tool"] == "phone:settings"
+                    and c["argv"][:1] == ["put"]]
+            self.assertEqual(puts, [["put", "secure", "enabled_input_methods", his]])
+            self.assertEqual(w.phone(X)["settings"]["secure/enabled_input_methods"], his)
+            self.assertIn("OK: 20e9318 enabled_input_methods reads back his value", out)
+            # adb itself got the whole command line as one argument after `shell`
+            adb_put = [c["argv"] for c in w.calls() if c["tool"] == "adb"
+                       and "settings put" in " ".join(c["argv"])]
+            self.assertEqual(len(adb_put), 1)
+            self.assertEqual(adb_put[0][:3], ["-s", X, "shell"])
+            self.assertEqual(len(adb_put[0]), 4)
+
+    def test_a_write_that_reads_back_different_is_a_mismatch(self):
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            w.update(lambda d: (d["phones"][X]["settings"].update(
+                {"global/stay_on_while_plugged_in": "3"}), d.update(mangle_put=True)))
+            rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 1)
+            self.assertIn("MISMATCH: 20e9318 stay_on_while_plugged_in", out)
+            self.assertNotIn("OK:", out)
+
+    def test_an_absent_value_is_deleted_and_read_back_as_null(self):
+        with World({X: phone_state(stay="null")}) as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            w.update(lambda d: d["phones"][X]["settings"].update(
+                {"global/stay_on_while_plugged_in": "7"}))
+            w.clear_calls()
+            rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 0, out)
+            self.assertIn(["delete", "global", "stay_on_while_plugged_in"],
+                          [c["argv"] for c in w.calls() if c["tool"] == "phone:settings"])
+            self.assertIn("OK: 20e9318 stay_on_while_plugged_in", out)
+
+    # 3. No write while a session is live; the guard is checked right before each write.
+    def test_no_write_while_a_session_is_live(self):
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            w.acc("connect", X)
+            w.clear_calls()
+            rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 2)
+            self.assertIn("REFUSED", out)
+            self.assertEqual(writes(w.calls()), [])
+
+    def test_no_write_while_lanternd_starts_a_session_there(self):
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            w.update(lambda d: d["phones"][X]["settings"].update(
+                {"global/stay_on_while_plugged_in": "3"}))
+            real = acc.status
+            with mock.patch.object(acc, "status", lambda: (
+                    {X: {"serial": X, "state": "starting"}}, None)):
+                rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("lanternd lists 20e9318 starting", out)
+            self.assertEqual(writes(w.calls()), [])
+            self.assertIs(acc.status, real)
+
+    def test_the_guard_is_checked_again_right_before_each_write(self):
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            # two settings differ; a session appears on the phone right after the first write
+            w.update(lambda d: (d["phones"][X]["settings"].update(
+                {"secure/enabled_input_methods": "other.k/.K",
+                 "global/stay_on_while_plugged_in": "3"}), d.update(session_after_write=True)))
+            w.clear_calls()
+            rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 2, out)
+            self.assertEqual(len(writes(w.calls())), 1, out)
+            self.assertIn("REFUSED", out)
+            self.assertEqual(w.phone(X)["settings"]["global/stay_on_while_plugged_in"], "3")
+
+    # 4. The restore target is his value, never Lantern's.
+    def test_the_leftover_lantern_keyboard_is_never_a_restore_target(self):
+        with World({M: phone_state(default=IME,
+                                   enabled=f"{GBOARD};1:{IME}:{SWIFT}")}) as w:
+            w.acc("record-pc")
+            rc, out = w.acc("record", M)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("leftover Lantern keyboard: yes", out)
+            his = json.loads((w.dir / f"{M}.json").read_text())["settings"]
+            self.assertEqual(his["enabled_input_methods"], f"{GBOARD};1:{SWIFT}")
+            self.assertEqual(his["default_input_method"], GBOARD)
+            w.clear_calls()
+            rc, out = w.acc("put-back", M)
+            self.assertEqual(rc, 0, out)
+            sent = " ".join(" ".join(c["argv"]) for c in writes(w.calls()))
+            self.assertIn(f"ime disable {IME}", " ".join(" ".join(c["argv"]) for c in w.calls()
+                                                         if c["tool"] == "adb"))
+            self.assertNotIn(IME, sent.replace(f"disable {IME}", ""))
+            self.assertEqual(w.acc("same3", M)[0], 0)
+
+    def test_with_a_session_live_the_journals_originals_are_recorded(self):
+        with World() as w:
+            w.record(X, live=True)
+            w.fake("start", X)  # live values are now Lantern's (7, its keyboard)
+            w.acc("record-pc")
+            rc, out = w.acc("record", X)
+            self.assertEqual(rc, 0, out)
+            his = json.loads((w.dir / f"{X}.json").read_text())
+            self.assertEqual(his["choice"], "live")
+            self.assertEqual(his["settings"], {
+                "stay_on_while_plugged_in": "0", "default_input_method": GBOARD,
+                "enabled_input_methods": f"{GBOARD};-921088104;77:{SWIFT}"})
+            self.assertIn("the session journal's originals", out)
+
+    def test_a_record_holding_lanterns_keyboard_is_refused(self):
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            f = w.dir / f"{X}.json"
+            d = json.loads(f.read_text())
+            d["settings"]["default_input_method"] = IME
+            f.write_text(json.dumps(d))
+            w.update(lambda d: d["phones"][X]["settings"].update(
+                {"secure/default_input_method": SWIFT}))
+            w.clear_calls()
+            rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 2)
+            self.assertIn("holds the Lantern keyboard", out)
+            self.assertEqual(writes(w.calls()), [])
+
+    # 5. Per-phone choice.
+    def restore(self, w):
+        """Steps 9b-9k of the sheet: restore-flags, Quit (Sahaj), wait-down, start, reconnect,
+        choices. Returns (choices rc, choices output, every vector of the restore)."""
+        w.clear_calls()
+        out = [w.acc("restore-flags")[1]]
+        w.quit()
+        out.append(w.acc("wait-down", X, M, "--secs", "1")[1])
+        out.append(w.acc("run", "--", "systemctl", "--user", "start", "lanternd")[1])
+        out.append(w.acc("reconnect", "--secs", "1")[1])
+        rc, text = w.acc("choices")
+        return rc, "".join(out) + text, w.calls()
+
+    def step1(self, w, x_choice, m_choice):
+        """Puts each phone in a step 1 state, then records."""
+        for s, c in ((X, x_choice), (M, m_choice)):
+            if c == "live":
+                w.record(s, live=True, off=False)
+                w.fake("start", s)
+            elif c == "off":
+                w.record(s, off=True)
+            elif c == "unplugged":
+                w.record(s, off=False)
+                w.update(lambda d, s=s: d["phones"][s].update(attached=False))
+        self.assertEqual(w.acc("record-pc")[0], 0)
+        for s in (X, M):
+            w.acc("record", s)
+            self.assertEqual(json.loads((w.dir / f"{s}.json").read_text())["choice"],
+                             {X: x_choice, M: m_choice}[s])
+
+    def test_every_step_1_choice_ends_as_found(self):
+        states = ("live", "waiting", "off", "unplugged")
+        for xc in states:
+            for mc in ("live", "waiting", "off"):
+                with self.subTest(xiaomi=xc, motorola=mc), World(two_phones()) as w:
+                    self.step1(w, xc, mc)
+                    # the session: both phones connected, the Xiaomi's cable back in
+                    w.update(lambda d: d["phones"][X].update(attached=True))
+                    w.acc("connect", X)
+                    w.acc("connect", M)
+                    if xc == "unplugged":
+                        w.update(lambda d: d["phones"][X].update(attached=False))
+                    rc, out, calls = self.restore(w)
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(out.count("AS FOUND"), 2, out)
+                    connected = [c["argv"][1] for c in calls if c["tool"] == "lantern"
+                                 and c["argv"][:1] == ["connect"]]
+                    live = {s for s, c in ((X, xc), (M, mc)) if c == "live"}
+                    self.assertLessEqual(set(connected), live, out)
+
+    def test_a_waiting_phone_left_switched_off_stays_off_with_the_action_back(self):
+        with World(two_phones()) as w:
+            self.step1(w, "waiting", "live")
+            w.acc("disconnect", X)  # e.g. a cut item left it switched off
+            rc, out, calls = self.restore(w)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("LEFT OFF", out)
+            self.assertIn("LESS CONNECTED", out)
+            # the one action, printed by restore-flags (9b) and again by choices (9i)
+            self.assertEqual(out.count(f"lantern connect {X}`"), 2, out)
+            self.assertNotIn(["connect", X], [c["argv"] for c in calls if c["tool"] == "lantern"])
+            self.assertEqual(w.flags(X), {"off": True, "live": False})
+            self.assertIn(f"{M}: AS FOUND", out)
+
+    def test_the_tray_fallback_disconnects_a_waiting_phone_before_the_stop(self):
+        with World(two_phones()) as w:
+            self.step1(w, "waiting", "live")
+            w.acc("connect", X)  # the Xiaomi has `live` now: a stop would keep it
+            w.clear_calls()
+            rc, out = w.acc("prepare-stop")
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"{X}: DISCONNECTED", out)
+            self.assertIn("LESS CONNECTED", out)
+            w.acc("run", "--", "systemctl", "--user", "stop", "lanternd")
+            self.assertEqual(w.acc("wait-down", X, M, "--secs", "1")[0], 0)
+            w.acc("run", "--", "systemctl", "--user", "start", "lanternd")
+            w.acc("reconnect", "--secs", "1")
+            rc, out = w.acc("choices")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"{M}: AS FOUND", out)
+            self.assertIn(f"{X}: DIFFERENT", out)
+            self.assertNotIn(["connect", X], [c["argv"] for c in w.calls()
+                                              if c["tool"] == "lantern"])
+
+    def test_lanternd_not_running_at_step_1_ends_stopped_with_the_flags_as_found(self):
+        with World(two_phones(), up=False) as w:
+            self.step1(w, "live", "waiting")
+            w.acc("run", "--", "systemctl", "--user", "start", "lanternd")
+            w.acc("connect", M)
+            w.acc("connect", X)
+            rc, out, calls = self.restore(w)  # restore-flags ... reconnect: X live again
+            w.acc("run", "--", "systemctl", "--user", "stop", "lanternd")
+            rc, out = w.acc("choices")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count("AS FOUND"), 2, out)
+            self.assertEqual(w.acc("unit")[0], 0)
+
+    # 6. Result words for both outcomes; an unreadable fact is the bad one.
+    def test_checks_print_a_word_for_both_outcomes_and_unknown_when_unreadable(self):
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            good = {("same3", X): "SAME", ("zen", X): "DND OFF", ("released", X): "RELEASED",
+                    ("attached", X): "ATTACHED", ("post", X): "SAME", ("env",): "NO LANTERN_",
+                    ("listeners", X): "SAME WITHOUT COMPANION", ("unit",): "SAME",
+                    ("toml",): "SAME", ("choices",): "AS FOUND", ("pins", X): "FAVOURITES",
+                    ("journal", "user10"): "NO USER10 LINE", ("phones",): f"{X} waiting"}
+            for args, word in good.items():
+                rc, out = w.acc(*args)
+                self.assertIn(word, out, args)
+                if word not in ("FAVOURITES", "NO USER10 LINE"):
+                    self.assertEqual(rc, 0, (args, out))
+                else:
+                    self.assertNotEqual(rc, 0, (args, out))
+            # the bad outcome of each
+            w.update(lambda d: (d["phones"][X]["settings"].update(
+                {"global/zen_mode": "1", "global/stay_on_while_plugged_in": "3"}),
+                d["phones"][X].update(post="granted", listeners="x/.Y"),
+                d["env"].update(LANTERN_SERIAL=X), d.update(enabled="disabled")))
+            bad = {("same3", X): "DIFFERENT", ("zen", X): "DND ON", ("post", X): "DIFFERENT",
+                   ("listeners", X): "DIFFERENT", ("env",): "SET: LANTERN_SERIAL",
+                   ("unit",): "DIFFERENT", ("attached", M): "NOT ATTACHED"}
+            for args, word in bad.items():
+                rc, out = w.acc(*args)
+                self.assertIn(word, out, args)
+                self.assertNotEqual(rc, 0, (args, out))
+            w.fake("start", X)
+            rc, out = w.acc("released", X)
+            self.assertEqual((rc, out.split()[1:3]), (1, ["NOT", "RELEASED"]))
+            # adb failing, or answering with nothing at all, is never a pass
+            for broken in ({"adb_broken": True}, {"shell_silent": True}):
+                w.update(lambda d: (d.pop("adb_broken", None), d.pop("shell_silent", None),
+                                    d.update(broken)))
+                for args in (("same3", X), ("zen", X), ("released", X), ("post", X),
+                             ("listeners", X), ("pid", X), ("heal-check", X)):
+                    rc, out = w.acc(*args)
+                    self.assertNotEqual(rc, 0, (broken, args, out))
+                    self.assertTrue(re.search(r"UNKNOWN|REFUSED", out), (broken, args, out))
+            w.update(lambda d: (d.pop("adb_broken", None), d.pop("shell_silent", None),
+                                d.update(status_garbage=True)))
+            self.assertEqual(w.acc("phones")[0], 1)
+            rc, out = w.acc("choices")
+            self.assertEqual(rc, 2)
+            self.assertIn("UNKNOWN", out)
+
+    def test_a_settle_that_never_arrives_says_so(self):
+        with World() as w:
+            rc, out = w.acc("settle", X, "ready", "--secs", "0.05")
+            self.assertEqual(rc, 1)
+            self.assertIn("NOT SETTLED", out)
+            self.assertIn("reads waiting", out)
+
+    # 7. Step 1's records are never overwritten.
+    def test_re_running_step_1_refuses_and_overwrites_nothing(self):
+        with World() as w:
+            self.assertEqual(w.acc("record-pc")[0], 0)
+            self.assertEqual(w.acc("record", X)[0], 0)
+            before = {f.name: f.read_bytes() for f in w.dir.iterdir()}
+            w.update(lambda d: d["phones"][X]["settings"].update(
+                {"global/stay_on_while_plugged_in": "7"}))
+            rc, out = w.acc("record-pc")
+            self.assertEqual(rc, 2)
+            self.assertIn("REFUSED", out)
+            rc, out = w.acc("record", X)
+            self.assertEqual(rc, 2)
+            self.assertIn("REFUSED", out)
+            self.assertEqual({f.name: f.read_bytes() for f in w.dir.iterdir()}, before)
+
+    def test_an_unplugged_phone_keeps_its_choice_when_its_values_are_added(self):
+        with World(two_phones()) as w:
+            w.record(M, off=True)
+            w.update(lambda d: d["phones"][M].update(attached=False))
+            w.acc("record-pc")
+            rc, out = w.acc("record", M)
+            self.assertIn("no phone values recorded yet", out)
+            self.assertEqual(w.acc("record", M)[0], 1)  # still not plugged in
+            w.update(lambda d: d["phones"][M].update(attached=True))
+            rc, out = w.acc("record", M)
+            self.assertEqual(rc, 0, out)
+            d = json.loads((w.dir / f"{M}.json").read_text())
+            self.assertEqual((d["choice"], d["flags"]["off"]), ("unplugged", True))
+            self.assertIn("settings", d)
+            self.assertEqual(w.acc("record", M)[0], 2)
+
+    # 8. Privacy.
+    def test_no_title_text_or_other_apps_package_is_printed_or_stored(self):
+        secret = "Lantern test private-title-text"
+        lines = [
+            "2026-11-18T10:00:01+0700 h lantern[1]: \x1b[32mINFO\x1b[0m lantern::notifs: phone "
+            "notification shown serial=\"ZD222LMDFV\" pkg=\"org.example.work\" user=10 id=4 "
+            f"replaces=0 {secret}",
+            "2026-11-18T10:00:02+0700 h lantern[1]: INFO phone notification shown "
+            "serial=\"20e9318\" pkg=\"org.example.home\" user=0 id=5",
+            "2026-11-18T10:00:03+0700 h lantern[1]: INFO phone notification clicked "
+            "serial=\"20e9318\" pkg=\"org.example.home\" user=0 token=true",
+            "2026-11-18T10:00:04+0700 h lantern[1]: INFO phone notification clicked "
+            "serial=\"20e9318\" pkg=\"dev.lantern.companion\" user=0 token=false",
+            "2026-11-18T10:00:05+0700 h lantern[1]: INFO notification access granted "
+            f"serial=\"20e9318\" {secret}",
+        ]
+        with World() as w:
+            w.update(lambda d: d.update(journal=lines))
+            w.acc("record-pc")
+            rc, rec_out = w.acc("record", X)
+            outs = [rec_out]
+            for kind in ("user10", "click", "access"):
+                rc, out = w.acc("journal", kind)
+                self.assertEqual(rc, 0, out)
+                outs.append(out)
+            user10 = outs[1].splitlines()[1:]
+            self.assertEqual(user10, ["  2026-11-18T10:00:01+0700"])
+            self.assertIn("token=true pkg=another app", outs[2])
+            self.assertIn("token=false pkg=the companion", outs[2])
+            everything = "".join(outs) + "".join(
+                f.read_text(errors="replace") for f in w.dir.iterdir() if f.suffix != ".tgz")
+            for word in ("org.example", "private-title-text"):
+                self.assertNotIn(word, everything)
+            self.assertIn(PRIVATE_LISTENER, (w.dir / f"{X}.json").read_text())
+            # the listener list is stored for the restore check but never printed
+            self.assertNotIn(PRIVATE_LISTENER, "".join(outs))
+
+    # The run sheet itself, end to end.
+    SHEET_A = [  # the sheet's main path, in its order (Sahaj's Quit at 9c)
+        ["record-pc"], ["record", X], ["record", M], ["zen", X], ["zen", M],
+        ["run", "--log", "install.log", "--", "python3", "tools/build.py", "install"],
+        ["phones"], ["journal", "access"],
+        ["connect", M], ["heal-check", M], ["disconnect", M], ["same3", M],
+        ["zen", X], ["run", "--log", "passA.log", "--", "python3", "-u", "tools/device_test.py"],
+        ["settle", X, "ready"], ["undo-probe"], ["settle", X, "ready"],
+        ["run", "--log", "passB.log", "--", "python3", "-u", "tools/device_test.py", "--pair",
+         "--manual", "--only", "28", "29", "30", "31"],
+        ["settle", X, "ready"], ["connect", M],
+        ["run", "--log", "item38-moto.log", "--", "env", "LANTERN_SERIAL=ZD222LMDFV", "python3",
+         "-u", "tools/device_test.py", "--only", "38"],
+        ["listeners", M, "--want-companion"], ["pins", X], ["connect", X],
+        ["run", "--log", "item39.log", "--", "python3", "-u", "tools/device_test.py", "--only",
+         "39"],
+        ["listeners", X, "--want-companion"], ["settle", X, "ready"], ["zen", X],
+        ["run", "--log", "item42.log", "--", "python3", "-u", "tools/device_test.py",
+         "--manual", "--only", "42"],
+        ["journal", "click"], ["journal", "user10"],
+        ["env"], ["restore-flags"],
+        "QUIT", ["wait-down", X, M], ["flags"], ["same3", X], ["same3", M],
+        ["listeners", X, "--want-companion"], ["listeners", M, "--want-companion"],
+        ["pid", X], ["run", "--", "python3", "tools/device_test.py", "--restore-permissions"],
+        ["pid", X], ["post", X], ["post", M], ["toml"],
+        ["run", "--", "systemctl", "--user", "start", "lanternd"], ["reconnect"],
+        ["choices"], ["unit"],
+    ]
+
+    def run_sheet(self, w, steps):
+        log = []
+        for step in steps:
+            if step == "QUIT":
+                w.quit()
+                continue
+            if step == ["restore-flags"]:
+                w.clear_calls()  # from here on: the restore
+            rc, out = w.acc(*step)
+            log.append((step, rc, out))
+        return log
+
+    def test_the_sheet_scenario_xiaomi_waiting_motorola_live_ends_as_found(self):
+        with World({X: phone_state(), M: phone_state(
+                enabled=f"{GBOARD};1:{IME}", listeners="null")}) as w:
+            w.record(M, live=True)
+            w.update(lambda d: d.update(poison=True))  # the installed build journals it
+            w.fake("start", M)
+            w.update(lambda d: d.update(poison=False))
+            log = self.run_sheet(w, self.SHEET_A)
+            last = dict((" ".join(s), (rc, out)) for s, rc, out in log)
+            self.assertEqual(last["choices"][0], 0, last["choices"][1])
+            self.assertIn(f"{X}: AS FOUND: step 1 waiting", last["choices"][1])
+            self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+            self.assertEqual(last["unit"][0], 0, last["unit"][1])
+            for s in (X, M):
+                self.assertEqual(last[f"same3 {s}"][0], 0, last[f"same3 {s}"][1])
+                self.assertEqual(last[f"post {s}"][0], 0, last[f"post {s}"][1])
+            self.assertEqual(last["undo-probe"][0], 0, last["undo-probe"][1])
+            self.assertIn("leftover Lantern keyboard: yes", last[f"record {M}"][1])
+            self.assertEqual(last[f"heal-check {M}"][0], 0)
+            restore = [c["argv"] for c in w.calls() if c["tool"] == "lantern"]
+            self.assertNotIn(["connect", X], restore)
+            self.assertIn(["connect", M], restore)
+            # the logs of the suite runs are in the backup directory
+            self.assertIn("1/1 PASS", (w.dir / "passA.log").read_text())
+
+    def test_the_sheet_scenario_xiaomi_live_motorola_off_ends_as_found(self):
+        steps = [s for s in self.SHEET_A if s not in (["heal-check", M],)]
+        with World(two_phones()) as w:
+            w.record(X, live=True)
+            w.fake("start", X)
+            w.record(M, off=True)
+            log = self.run_sheet(w, steps)
+            last = dict((" ".join(s), (rc, out)) for s, rc, out in log)
+            self.assertEqual(last["choices"][0], 0, last["choices"][1])
+            self.assertIn(f"{X}: AS FOUND: step 1 live", last["choices"][1])
+            self.assertIn(f"{M}: AS FOUND: step 1 off", last["choices"][1])
+            self.assertIn(f"{M}: SET OFF", last["restore-flags"][1])
+            self.assertEqual(last["unit"][0], 0, last["unit"][1])
+
+
+if __name__ == "__main__":
+    unittest.main()
