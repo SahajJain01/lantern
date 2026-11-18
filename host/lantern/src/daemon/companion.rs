@@ -9,13 +9,14 @@
 //! never fail or hold up a session past [`ACCESS_LIMIT`]. Each connection reads the phone's
 //! list once and the setting decides ([`access_step`]); the record never decides whether a
 //! grant is tried, so no crash, timeout or reinstall can leave the access stuck off. A grant
-//! keeps `notif_access` true only once the list was read back holding the listener; otherwise
-//! the record goes back to false, so a grant that lands late is adopted, with its one-time
-//! notice, at the next connection.
+//! keeps `notif_access` true only once the list was read back holding the listener; on every
+//! other way out (including the session start being dropped part-way) the record goes back to
+//! false, so a grant that lands late is adopted, with its one-time notice, at the next
+//! connection.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -691,6 +692,42 @@ fn unconfirm_grant(state_dir: &Path, serial: &str) {
     }
 }
 
+/// Armed by [`Setup::grant`] right after it writes the record true; disarmed only by a
+/// confirmed read-back ([`Self::confirm`]). Dropped armed — an unconfirmed read-back, a failed
+/// or lost `allow_listener`, the access limit's cut-off, or the whole session start dropped
+/// part-way (device offline, Disconnect, a switch to another phone, lanternd stopping) — it
+/// writes the record back to false (R15) through [`unconfirm_grant`]: one synchronous
+/// read-modify-write under the record lock that touches only `notif_access`, with no adb call
+/// and no await.
+struct GrantGuard<'a> {
+    state_dir: &'a Path,
+    serial: &'a str,
+    armed: bool,
+}
+
+impl<'a> GrantGuard<'a> {
+    fn arm(state_dir: &'a Path, serial: &'a str) -> Self {
+        Self {
+            state_dir,
+            serial,
+            armed: true,
+        }
+    }
+
+    /// The read-back showed the listener: the record stays true.
+    fn confirm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GrantGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            unconfirm_grant(self.state_dir, self.serial);
+        }
+    }
+}
+
 /// What [`Setup::prepare`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
@@ -768,27 +805,14 @@ impl Setup {
         let install = self.install(adb, notifications, &mut first_setup).await;
         let notif_note = match &self.state_dir {
             Some(state_dir) => {
-                // Set while a grant has written the record true and not yet read it back.
-                let granting = AtomicBool::new(false);
-                let access = self.access(
-                    adb,
-                    state_dir,
-                    notifications,
-                    install,
-                    first_setup,
-                    &granting,
-                );
+                let access = self.access(adb, state_dir, notifications, install, first_setup);
                 match tokio::time::timeout(self.access_limit, access).await {
                     Ok(note) => note,
                     Err(_) => {
+                        // A grant cut off here has already written its record back (its
+                        // GrantGuard dropped with the step). Anything else stays as it stands:
+                        // the next connection reads the phone again.
                         tracing::warn!(serial = adb.serial(), "notification access step timed out");
-                        if granting.load(Ordering::SeqCst) {
-                            // R15: true only once read back listed. A grant that landed after
-                            // all is adopted (with the notice) at the next connection.
-                            unconfirm_grant(state_dir, adb.serial());
-                        }
-                        // Otherwise the record stays as it stands: the next connection reads
-                        // the phone again.
                         notifications.then(|| "notification access not confirmed".to_owned())
                     }
                 }
@@ -811,7 +835,6 @@ impl Setup {
         wanted: bool,
         install: Option<Install>,
         first_setup: bool,
-        granting: &AtomicBool,
     ) -> Option<String> {
         let serial = adb.serial();
         let companion = install.is_some();
@@ -829,7 +852,7 @@ impl Setup {
                 tracing::warn!(serial, "listener list unreadable; access unchanged");
                 Some("notification access not confirmed".to_owned())
             }
-            AccessStep::Grant => self.grant(adb, state_dir, first_setup, granting).await,
+            AccessStep::Grant => self.grant(adb, state_dir, first_setup).await,
             AccessStep::Adopt => {
                 match set_notif_access(state_dir, serial, true) {
                     Ok(_) => {
@@ -890,15 +913,10 @@ impl Setup {
     /// record stays true only when the read-back shows the listener (R15); otherwise it is
     /// written back to false, so a grant that lands later is adopted with the notice at the
     /// next connection. A confirmed grant shows [`notif_notice`] unless this connection showed
-    /// the setup notice (which already says it). `granting` is set while the record is true
-    /// but not yet confirmed (the caller's timeout writes it back then).
-    async fn grant(
-        &self,
-        adb: &Adb,
-        state_dir: &Path,
-        first_setup: bool,
-        granting: &AtomicBool,
-    ) -> Option<String> {
+    /// the setup notice (which already says it). From the record write to a confirmed read-back
+    /// a [`GrantGuard`] is armed, so every other way out (this future dropped with it) writes
+    /// the record back.
+    async fn grant(&self, adb: &Adb, state_dir: &Path, first_setup: bool) -> Option<String> {
         let serial = adb.serial();
         if let Err(error) = set_notif_access(state_dir, serial, true) {
             // Not recorded, so the phone is not changed.
@@ -909,7 +927,7 @@ impl Setup {
             );
             return Some("notification access not granted: device record not written".to_owned());
         }
-        granting.store(true, Ordering::SeqCst);
+        let guard = GrantGuard::arm(state_dir, serial);
         let note = match listener_cmd(adb, true).await {
             Ok(()) if readback(adb, true).await => None,
             Ok(()) => {
@@ -928,12 +946,10 @@ impl Setup {
             }
         };
         if note.is_some() {
-            unconfirm_grant(state_dir, serial);
-        }
-        granting.store(false, Ordering::SeqCst);
-        if note.is_some() {
+            drop(guard); // written back to false
             return note; // no notice before it is confirmed
         }
+        guard.confirm();
         tracing::info!(serial, "notification access granted");
         if !first_setup {
             self.notif_notice(state_dir, serial);
