@@ -108,6 +108,40 @@ impl Bus {
             .await
             .unwrap()
     }
+
+    /// The notification server restarts (as plasmashell does): the fake server on `old` leaves
+    /// the bus (its unique name with it), and a new one under a new unique name, numbering ids
+    /// from 1 again, records into `calls`.
+    pub async fn restart_notes(
+        &self,
+        old: Connection,
+        calls: Arc<Mutex<Vec<Call>>>,
+        answers: Arc<AtomicBool>,
+    ) -> Connection {
+        let name = old.unique_name().expect("connected").to_owned();
+        old.close().await.unwrap();
+        let probe = self.connect().await;
+        let dbus = zbus::fdo::DBusProxy::new(&probe).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dbus
+            .name_has_owner(name.as_ref().into())
+            .await
+            .unwrap_or(true)
+            || dbus
+                .name_has_owner(NOTES.try_into().unwrap())
+                .await
+                .unwrap()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the old server did not leave the bus"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let new = self.serve_notes_with(calls, answers).await;
+        assert_ne!(new.unique_name(), Some(&name), "a new unique name");
+        new
+    }
 }
 
 impl Drop for Bus {

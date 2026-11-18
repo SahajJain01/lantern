@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use zbus::names::UniqueName;
+use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, MessageStream};
 
@@ -75,12 +75,15 @@ pub fn escape_markup(text: &str) -> String {
 /// The notification server as a prompt uses it.
 pub struct Notices {
     conn: Connection,
-    /// The server's unique name, from its last reply: only its `ActionInvoked` counts.
+    /// The server's unique name, from its last reply: only its signals count, and every call
+    /// carrying an id goes to it (the server instance that issued the id).
     server: Option<UniqueName<'static>>,
     /// Whether the missing-server warning was logged (reset by the next success).
     warned: bool,
     /// Test seam: accept signals from any sender (see [`Self::set_any_sender`]).
     any_sender: bool,
+    /// See [`Self::server_generation`].
+    generation: u64,
 }
 
 impl Notices {
@@ -99,6 +102,7 @@ impl Notices {
                 server: None,
                 warned: false,
                 any_sender: false,
+                generation: 0,
             },
             actions,
         ))
@@ -130,38 +134,27 @@ impl Notices {
     /// Shows (or replaces) `note`: hints urgency 1 (normal) plus its `desktop-entry` and
     /// `x-kde-origin-name`, never expiring by itself (timeout -1). Its id, or 0 if the server
     /// didn't answer within 5 s (one warning until the next success). Logs ids only.
+    ///
+    /// An id is only ever used with the server instance that issued it: a replace goes to that
+    /// server's unique name, and if it has left the bus (a restart), `note` is shown as a new
+    /// notification instead. When a different server answers than before,
+    /// [`Self::server_generation`] moves on.
     pub async fn show(&mut self, note: &Note<'_>) -> u32 {
-        let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
-        hints.insert("urgency", Value::U8(1));
-        if let Some(entry) = note.desktop_entry {
-            hints.insert("desktop-entry", Value::from(entry));
+        // Without a known server no id can be live: nothing to replace.
+        let mut replaces = if self.server.is_some() {
+            note.replaces
+        } else {
+            0
+        };
+        let mut reply = self.call_notify(note, replaces).await;
+        if replaces != 0 && matches!(&reply, Err(error) if server_gone(error)) {
+            tracing::info!(
+                replaces,
+                "the notification server that showed it is gone: shown as a new one"
+            );
+            replaces = 0;
+            reply = self.call_notify(note, 0).await;
         }
-        if let Some(origin) = note.origin {
-            hints.insert("x-kde-origin-name", Value::from(origin));
-        }
-        let actions: Vec<&str> = note
-            .actions
-            .iter()
-            .flat_map(|(key, label)| [*key, *label])
-            .collect();
-        let message = (
-            note.app_name,
-            note.replaces,
-            note.icon,
-            note.summary,
-            note.body,
-            actions,
-            hints,
-            -1i32,
-        );
-        let reply = tokio::time::timeout(
-            CALL_TIMEOUT,
-            self.conn
-                .call_method(Some(BUS), PATH, Some(BUS), "Notify", &message),
-        )
-        .await
-        .unwrap_or_else(|_| Err(zbus::Error::Failure("no reply in time".into())));
-        let replaces = note.replaces;
         match reply.and_then(|reply| {
             let sender = reply.header().sender().map(|s| s.to_owned());
             reply.body().deserialize::<u32>().map(|id| (id, sender))
@@ -169,6 +162,13 @@ impl Notices {
             Ok((id, sender)) => {
                 tracing::info!(id, replaces, "notification shown");
                 if let Some(sender) = sender {
+                    if self.server.as_ref().is_some_and(|server| *server != sender) {
+                        self.generation += 1;
+                        tracing::info!(
+                            generation = self.generation,
+                            "another notification server answers (a restart): earlier ids are void"
+                        );
+                    }
                     self.server = Some(sender);
                 }
                 self.warned = false;
@@ -186,15 +186,76 @@ impl Notices {
         }
     }
 
-    /// Closes notification `id` (0: nothing), within 5 s; a failure is only logged.
+    /// One `Notify` call (5 s at most): a replace to the server that issued `replaces`, a new
+    /// one to whichever server owns the well-known name.
+    async fn call_notify(&self, note: &Note<'_>, replaces: u32) -> zbus::Result<zbus::Message> {
+        let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+        hints.insert("urgency", Value::U8(1));
+        if let Some(entry) = note.desktop_entry {
+            hints.insert("desktop-entry", Value::from(entry));
+        }
+        if let Some(origin) = note.origin {
+            hints.insert("x-kde-origin-name", Value::from(origin));
+        }
+        let actions: Vec<&str> = note
+            .actions
+            .iter()
+            .flat_map(|(key, label)| [*key, *label])
+            .collect();
+        let message = (
+            note.app_name,
+            replaces,
+            note.icon,
+            note.summary,
+            note.body,
+            actions,
+            hints,
+            -1i32,
+        );
+        let Some(destination) = self.destination(replaces != 0) else {
+            return Err(zbus::Error::Failure("no notification server yet".into()));
+        };
+        tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.conn
+                .call_method(Some(destination), PATH, Some(BUS), "Notify", &message),
+        )
+        .await
+        .unwrap_or_else(|_| Err(zbus::Error::Failure("no reply in time".into())))
+    }
+
+    /// Where a call goes: one carrying an id to the server that issued it (`None` before any
+    /// server answered), any other to the well-known name.
+    fn destination(&self, carries_id: bool) -> Option<BusName<'static>> {
+        if carries_id {
+            self.server.clone().map(BusName::Unique)
+        } else {
+            Some(BusName::WellKnown(
+                WellKnownName::from_static_str_unchecked(BUS),
+            ))
+        }
+    }
+
+    /// Changes whenever a different notification server answers `Notify` than the one before
+    /// (it restarted). Every id handed out before belongs to a server that is gone: forget
+    /// them without closing anything.
+    pub fn server_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Closes notification `id` (0: nothing) on the server that issued it, within 5 s; a
+    /// failure (also: that server is gone) is only logged.
     pub async fn close(&self, id: u32) {
         if id == 0 {
             return;
         }
+        let Some(destination) = self.destination(true) else {
+            return;
+        };
         let reply = tokio::time::timeout(
             CALL_TIMEOUT,
             self.conn
-                .call_method(Some(BUS), PATH, Some(BUS), "CloseNotification", &id),
+                .call_method(Some(destination), PATH, Some(BUS), "CloseNotification", &id),
         )
         .await;
         match reply {
@@ -253,6 +314,14 @@ impl Notices {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+}
+
+/// Whether `error` says the destination is no longer on the bus (the server that issued an id
+/// exited).
+fn server_gone(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::MethodError(name, _, _)
+        if matches!(name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner"))
 }
 
 /// Whether a notification server answers `GetServerInformation` within 5 s.

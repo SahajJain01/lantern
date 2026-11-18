@@ -154,6 +154,18 @@ impl Rig {
         }
     }
 
+    /// The notification server restarts: the old one leaves the bus, and a new one (a new
+    /// unique name, ids from 1 again) records into fresh `calls`, which the rig reads from now
+    /// on.
+    async fn restart_server(&mut self) {
+        let old = std::mem::replace(&mut self.server, self.bus.connect().await);
+        self.calls = Arc::new(Mutex::new(Vec::new()));
+        self.server = self
+            .bus
+            .restart_notes(old, self.calls.clone(), self.answers.clone())
+            .await;
+    }
+
     /// Ends the events channel and waits (at most `within`) for `run` to return.
     async fn finish(&mut self, within: Duration) {
         self.events.take();
@@ -591,4 +603,103 @@ async fn titles_never_logged() {
     // Not printing `log` on failure: it would carry the text this test says is absent.
     assert!(!log.contains("lantern-test"), "a title or text was logged");
     assert!(!log.contains("Synthetic title"), "a title was logged");
+}
+
+// --- The notification server restarting (review Important 1) ---------------------------------
+// A new server numbers its ids from 1 again: an id is only ever used with the server that
+// issued it.
+
+/// The reviewer's probe: a click on b's notification on the new server never comes out as
+/// a's pre-restart key, and a's later removal closes nothing on the new server.
+#[tokio::test]
+async fn server_restart_click_never_reaches_a_pre_restart_key() {
+    let mut rig = Rig::start(false).await;
+    rig.send(show("a", "old", PKG)).await;
+    assert_eq!(rig.notify_id(1).await, 1);
+    rig.restart_server().await;
+    rig.send(show("b", "new", PKG)).await;
+    let id = rig.notify_id(1).await;
+    assert_eq!(id, 1, "the new server numbers from 1 again");
+    emit_action(&rig.server, id, "default").await;
+    let click = rig.next_click().await;
+    assert_eq!(
+        (click.serial.as_str(), click.key.as_str()),
+        ("b", "new"),
+        "a click on b's notification"
+    );
+    rig.send(removed("a", "old")).await;
+    // Sync point: events are handled in order.
+    rig.send(show("b", "sync", PKG)).await;
+    rig.notify(2).await;
+    rig.drained().await;
+    assert!(
+        rig.closes().is_empty(),
+        "a pre-restart id reached the new server: {:?}",
+        rig.closes()
+    );
+}
+
+/// A removal or a session end for pre-restart keys, before anything else is shown, closes
+/// nothing on the new server.
+#[tokio::test]
+async fn removed_after_restart_closes_nothing() {
+    let mut rig = Rig::start(false).await;
+    rig.send(show("a", "k1", PKG)).await;
+    rig.send(show("a", "k2", PKG)).await;
+    rig.notify(2).await;
+    rig.restart_server().await;
+    rig.send(removed("a", "k1")).await;
+    rig.send(NotifEvent::SessionEnded { serial: "a".into() })
+        .await;
+    rig.send(show("b", "k1", PKG)).await;
+    match rig.notify(1).await {
+        Call::Notify { replaces, .. } => assert_eq!(replaces, 0),
+        _ => unreachable!(),
+    }
+    rig.drained().await;
+    assert!(
+        rig.closes().is_empty(),
+        "a pre-restart id reached the new server: {:?}",
+        rig.closes()
+    );
+}
+
+/// The first notification after the restart goes out new (`replaces_id` 0), even as an
+/// update of a key shown before; every other pre-restart key and token is forgotten.
+#[tokio::test]
+async fn first_notification_after_restart_is_new() {
+    let mut rig = Rig::start(false).await;
+    rig.send(show("a", "k1", PKG)).await;
+    rig.send(show("a", "k2", PKG)).await;
+    let (k1, k2) = (rig.notify_id(1).await, rig.notify_id(2).await);
+    // A token kept for k1 (synced by a click on k2, which takes no token).
+    emit_token(&rig.server, k1, "old-tok").await;
+    emit_action(&rig.server, k2, "default").await;
+    assert_eq!(rig.next_click().await.key, "k2");
+    rig.restart_server().await;
+    // An update of k2: the new server gets it as a new notification.
+    rig.send(show("a", "k2", PKG)).await;
+    let id = match rig.notify(1).await {
+        Call::Notify { id, replaces, .. } => {
+            assert_eq!(replaces, 0, "a pre-restart id as replaces_id");
+            id
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(id, k1, "the new server reuses the number");
+    emit_action(&rig.server, id, "default").await;
+    let click = rig.next_click().await;
+    assert_eq!(
+        (click.key.as_str(), click.token),
+        ("k2", None),
+        "k2's click, without k1's pre-restart token"
+    );
+    // k1 was forgotten: its update is new too.
+    rig.send(show("a", "k1", PKG)).await;
+    match rig.notify(2).await {
+        Call::Notify { replaces, .. } => assert_eq!(replaces, 0),
+        _ => unreachable!(),
+    }
+    rig.drained().await;
+    assert!(rig.closes().is_empty(), "{:?}", rig.closes());
 }

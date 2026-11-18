@@ -90,6 +90,8 @@ struct State {
     limiter: Limiter,
     /// Tokens of tracked ids only (so at most the table's size), with their arrival.
     tokens: HashMap<u32, (String, Instant)>,
+    /// The [`Notices::server_generation`] the table's ids belong to.
+    generation: u64,
 }
 
 impl State {
@@ -185,6 +187,7 @@ impl State {
                 origin: Some(&phone),
             })
             .await;
+        self.follow_server();
         if replaces != 0 && id != replaces {
             self.tokens.remove(&replaces);
         }
@@ -209,6 +212,22 @@ impl State {
             );
         }
         tracing::info!(serial, pkg, user, id, replaces, "phone notification shown");
+    }
+
+    /// After a `Notify`: if another server instance answered (a restart), every tracked id and
+    /// kept token belongs to the server that is gone. They are forgotten, not closed.
+    fn follow_server(&mut self) {
+        let generation = self.notices.server_generation();
+        if generation == self.generation {
+            return;
+        }
+        self.generation = generation;
+        let forgotten = self.table.take_all().len();
+        self.tokens.clear();
+        tracing::info!(
+            forgotten,
+            "the notification server restarted: earlier phone notifications forgotten"
+        );
     }
 
     async fn on_removed(&mut self, serial: &str, key: &str) {
@@ -321,8 +340,10 @@ pub async fn run(
             }
         }))
     };
+    let generation = notices.server_generation();
     let mut state = State {
         notices,
+        generation,
         table: Table::new(),
         limiter: Limiter::new(BURST, REFILL),
         tokens: HashMap::new(),

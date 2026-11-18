@@ -114,6 +114,19 @@ impl Rig {
         })
         .await;
     }
+
+    /// The notification server restarts (a new unique name, ids from 1 again); the rig reads
+    /// the new server's calls from now on.
+    async fn restart_server(&mut self) {
+        let old = self.server.take().expect("a server");
+        self.calls = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.server = Some(
+            self.bus
+                .restart_notes(old, self.calls.clone(), answers)
+                .await,
+        );
+    }
 }
 
 fn plugged(serial: &str, name: &str) -> ConnectEvent {
@@ -710,6 +723,46 @@ async fn activation_token_is_not_an_action() {
         rig.next_command().await,
         Command::Connect {
             serial: "dev".into(),
+            open: None
+        }
+    );
+}
+
+/// Review Important 1 (the same rule as the phone notifications): after a notification
+/// server restart, a notice id from the old server is never used with the new one. The
+/// first notice after it is new, a click on it is that phone's, and the other phone's
+/// pre-restart notice closes nothing on the new server.
+#[tokio::test]
+async fn server_restart_forgets_the_old_notices() {
+    let mut rig = Rig::start(true).await;
+    rig.send(plugged("a", "Pixel")).await;
+    rig.notify(1).await;
+    rig.send(plugged("b", "Other")).await;
+    rig.notify(2).await;
+    rig.restart_server().await;
+    rig.send(plugged("b", "Other")).await;
+    let id = match rig.notify(1).await {
+        Call::Notify { id, replaces, .. } => {
+            assert_eq!(replaces, 0, "a pre-restart id as replaces_id");
+            id
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(id, 1, "the new server numbers from 1 again");
+    rig.send(gone("a")).await;
+    // Sync point: events are handled in order.
+    rig.send(plugged("c", "Third")).await;
+    rig.notify(2).await;
+    assert!(
+        !rig.calls().iter().any(|c| matches!(c, Call::Close(_))),
+        "a pre-restart id reached the new server: {:?}",
+        rig.calls()
+    );
+    rig.click(id, "connect").await;
+    assert_eq!(
+        rig.next_command().await,
+        Command::Connect {
+            serial: "b".into(),
             open: None
         }
     );
