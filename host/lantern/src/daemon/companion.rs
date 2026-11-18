@@ -6,7 +6,9 @@
 //! `notifications` setting. Access changes go only through `cmd notification
 //! allow_listener|disallow_listener` (the `enabled_notification_listeners` setting is only
 //! read), are recorded in the device record (`notif_access`) before the phone is changed, and
-//! never fail or hold up a session past [`ACCESS_LIMIT`].
+//! never fail or hold up a session past [`ACCESS_LIMIT`]. Each connection reads the phone's
+//! list once and the setting decides ([`access_step`]); the record never decides whether a
+//! grant is tried, so no crash, timeout or reinstall can leave the access stuck off.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -240,7 +242,7 @@ pub struct Record {
     /// When it last became ready (unix seconds).
     pub connected_at: Option<u64>,
     /// Lantern granted the companion notification access (written before the grant, cleared
-    /// once a revoke is confirmed).
+    /// once a revoke is confirmed or a read shows the access gone with the setting off).
     pub notif_access: bool,
 }
 
@@ -530,39 +532,54 @@ pub fn listener_listed(list: &str) -> bool {
         .any(|entry| entry == LISTENER || entry == LISTENER_FULL)
 }
 
-/// What the access step does at a session start.
+/// What the access step does at a session start (the plan's Decision 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessStep {
+    /// Record true, `allow_listener`, read back.
     Grant,
+    /// Listed already but not recorded: write the record true, nothing on the phone.
+    Adopt,
+    /// `disallow_listener`, read back, then record false.
     Revoke,
+    /// Not listed but recorded: write the record false, nothing on the phone.
+    Forget,
+    /// The list could not be read with the setting on: nothing changes; "not confirmed".
+    Unknown,
     Nothing,
 }
 
 /// The access step for the `notifications` setting (`wanted`), the record's `notif_access`
-/// (`recorded`), whether the companion is installed (`companion`) and whether this connection
-/// installed it (`fresh_install`: `Install::Installed`, so any earlier access went with the old
-/// package). A recorded grant is not repeated otherwise (the user may have removed it on the
-/// phone).
+/// (`recorded`), whether the companion is installed (`companion`) and the connection's one
+/// tri-state read of the listener list (`listed`; `None` = unreadable). The setting decides:
+/// on and not listed grants, off and listed revokes. The record never decides whether a grant
+/// is tried; it only lets an unreadable list still be revoked, and is kept in step.
 pub fn access_step(
     wanted: bool,
     recorded: bool,
     companion: bool,
-    fresh_install: bool,
+    listed: Option<bool>,
 ) -> AccessStep {
-    if wanted && companion && (!recorded || fresh_install) {
-        AccessStep::Grant
-    } else if !wanted && recorded {
-        AccessStep::Revoke
-    } else {
-        AccessStep::Nothing
+    match (wanted, companion, listed, recorded) {
+        (true, false, _, _) => AccessStep::Nothing,
+        (true, true, Some(false), _) => AccessStep::Grant,
+        (true, true, Some(true), false) => AccessStep::Adopt,
+        (true, true, Some(true), true) => AccessStep::Nothing,
+        (true, true, None, _) => AccessStep::Unknown,
+        (false, _, Some(true), _) => AccessStep::Revoke,
+        (false, _, None, true) => AccessStep::Revoke,
+        (false, _, Some(false), true) => AccessStep::Forget,
+        (false, _, Some(false) | None, false) => AccessStep::Nothing,
     }
 }
 
-/// Reads `enabled_notification_listeners` (user 0): `Some(listed)` from a successful read,
-/// `None` when the read failed (adb error or non-zero exit), which counts as neither.
+/// Reads `enabled_notification_listeners` of user 0 (the user the commands target):
+/// `Some(listed)` from a successful read, `None` when the read failed (adb error or non-zero
+/// exit), which counts as neither.
 pub async fn read_listener_listed(adb: &Adb) -> Option<bool> {
     let args = [
         "settings",
+        "--user",
+        "0",
         "get",
         "secure",
         "enabled_notification_listeners",
@@ -600,9 +617,27 @@ async fn readback(adb: &Adb, listed: bool) -> bool {
     }
 }
 
+/// Why a `cmd notification` call did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmdError {
+    /// The command ran and reported a failure (non-zero exit or output): its first line.
+    Reported(String),
+    /// adb itself failed or timed out, so whether the command ran is unknown: its first line.
+    Adb(String),
+}
+
+impl CmdError {
+    /// The first line, for a log or a note.
+    pub fn line(&self) -> &str {
+        match self {
+            CmdError::Reported(line) | CmdError::Adb(line) => line,
+        }
+    }
+}
+
 /// `cmd notification allow_listener|disallow_listener <LISTENER> 0`. Success is exit 0 with no
-/// output; otherwise `Err` holds the output's first line (or the adb error).
-pub async fn listener_cmd(adb: &Adb, allow: bool) -> Result<(), String> {
+/// output.
+pub async fn listener_cmd(adb: &Adb, allow: bool) -> Result<(), CmdError> {
     let verb = if allow {
         "allow_listener"
     } else {
@@ -611,14 +646,17 @@ pub async fn listener_cmd(adb: &Adb, allow: bool) -> Result<(), String> {
     let args = ["cmd", "notification", verb, LISTENER, "0"];
     match adb.shell_output(&args, ADB_CALL_TIMEOUT).await {
         Ok(out) if out.success && out.text.trim().is_empty() => Ok(()),
-        Ok(out) => Err(out
-            .text
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("failed with no output")
-            .to_owned()),
-        Err(error) => Err(format!("{error:#}").lines().next().unwrap_or("").to_owned()),
+        Ok(out) => Err(CmdError::Reported(
+            out.text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("failed with no output")
+                .to_owned(),
+        )),
+        Err(error) => Err(CmdError::Adb(
+            format!("{error:#}").lines().next().unwrap_or("").to_owned(),
+        )),
     }
 }
 
@@ -628,7 +666,7 @@ pub async fn listener_cmd(adb: &Adb, allow: bool) -> Result<(), String> {
 pub async fn revoke_access(adb: &Adb) -> Result<(), String> {
     listener_cmd(adb, false)
         .await
-        .map_err(|line| format!("disallow_listener: {line}"))?;
+        .map_err(|error| format!("disallow_listener: {}", error.line()))?;
     if readback(adb, false).await {
         Ok(())
     } else {
@@ -653,6 +691,8 @@ pub struct Setup {
     notify: Notifier,
     /// Phones whose companion failure has been notified this run (once per phone).
     failure_notified: Mutex<HashSet<String>>,
+    /// The access step's bound ([`ACCESS_LIMIT`]; tests shorten it).
+    access_limit: Duration,
 }
 
 impl Setup {
@@ -665,7 +705,15 @@ impl Setup {
             state_dir,
             notify: Box::new(notify),
             failure_notified: Mutex::new(HashSet::new()),
+            access_limit: ACCESS_LIMIT,
         }
+    }
+
+    /// The same setup with the access step bounded by `limit` instead of [`ACCESS_LIMIT`] (for
+    /// tests of a hung adb, which then need not wait the real 5 s).
+    pub fn with_access_limit(mut self, limit: Duration) -> Self {
+        self.access_limit = limit;
+        self
     }
 
     /// The daemon's setup: `~/.local/state/lantern`, notifications through `notify-send`.
@@ -694,18 +742,19 @@ impl Setup {
     }
 
     /// Runs [`ensure`], records the device and its name, then runs the notification access
-    /// step for the `notifications` setting (see [`access_step`]); never fails the session
-    /// start. The first record for a serial notifies the user. A companion failure is logged in
-    /// full and notified (first line) once per phone per daemon run; the session then starts
-    /// without the companion.
+    /// step for the `notifications` setting (see [`access_step`]) within the access limit
+    /// ([`ACCESS_LIMIT`]); never fails the session start. The first record for a serial
+    /// notifies the user. A companion failure is logged in full and notified (first line) once
+    /// per phone per daemon run; the session then starts without the companion.
     pub async fn prepare(&self, adb: &Adb, notifications: bool) -> Prepared {
         let mut first_setup = false;
         let install = self.install(adb, notifications, &mut first_setup).await;
         let notif_note = match &self.state_dir {
             Some(state_dir) => {
                 let access = self.access(adb, state_dir, notifications, install, first_setup);
-                match tokio::time::timeout(ACCESS_LIMIT, access).await {
+                match tokio::time::timeout(self.access_limit, access).await {
                     Ok(note) => note,
+                    // The record stays as it stands: the next connection reads the phone again.
                     Err(_) => {
                         tracing::warn!(serial = adb.serial(), "notification access step timed out");
                         notifications.then(|| "notification access not confirmed".to_owned())
@@ -721,7 +770,8 @@ impl Setup {
         }
     }
 
-    /// The access step (see [`Self::prepare`]); returns the note for status.
+    /// The access step (see [`Self::prepare`]): one read of the listener list, then
+    /// [`access_step`]; returns the note for status.
     async fn access(
         &self,
         adb: &Adb,
@@ -731,14 +781,49 @@ impl Setup {
         first_setup: bool,
     ) -> Option<String> {
         let serial = adb.serial();
+        let companion = install.is_some();
+        if wanted && !companion {
+            // Nothing to grant to; the list is not read.
+            return Some("companion unavailable".to_owned());
+        }
         let recorded = read_record(state_dir, serial).is_some_and(|r| r.notif_access);
-        let fresh = install == Some(Install::Installed);
-        match access_step(wanted, recorded, install.is_some(), fresh) {
-            AccessStep::Nothing if wanted && install.is_none() => {
-                Some("companion unavailable".to_owned())
-            }
+        let listed = read_listener_listed(adb).await;
+        let step = access_step(wanted, recorded, companion, listed);
+        tracing::debug!(serial, ?step, recorded, ?listed, "notification access step");
+        match step {
             AccessStep::Nothing => None,
-            AccessStep::Grant => self.grant(adb, state_dir, recorded, first_setup).await,
+            AccessStep::Unknown => {
+                tracing::warn!(serial, "listener list unreadable; access unchanged");
+                Some("notification access not confirmed".to_owned())
+            }
+            AccessStep::Grant => self.grant(adb, state_dir, first_setup).await,
+            AccessStep::Adopt => {
+                match set_notif_access(state_dir, serial, true) {
+                    Ok(_) => {
+                        tracing::info!(serial, "notification access already granted; recorded");
+                        if !first_setup {
+                            self.notif_notice(state_dir, serial);
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        serial,
+                        error = format!("{error:#}"),
+                        "notification access granted but not recorded"
+                    ),
+                }
+                None
+            }
+            AccessStep::Forget => {
+                match set_notif_access(state_dir, serial, false) {
+                    Ok(_) => tracing::info!(serial, "notification access gone; record cleared"),
+                    Err(error) => tracing::warn!(
+                        serial,
+                        error = format!("{error:#}"),
+                        "notification access record not cleared"
+                    ),
+                }
+                None
+            }
             AccessStep::Revoke => {
                 match revoke_access(adb).await {
                     Ok(()) => match set_notif_access(state_dir, serial, false) {
@@ -749,7 +834,7 @@ impl Setup {
                             "notification access removed but not recorded"
                         ),
                     },
-                    // The record stays true: the next connection tries again.
+                    // The record stays as it is: the next connection reads the phone again.
                     Err(error) => tracing::warn!(
                         serial,
                         error,
@@ -761,19 +846,18 @@ impl Setup {
         }
     }
 
+    /// Shows [`notif_notice`] for `serial` (its recorded name, else the serial).
+    fn notif_notice(&self, state_dir: &Path, serial: &str) {
+        let name = device_name(state_dir, serial).unwrap_or_else(|| serial.to_owned());
+        let (summary, body) = notif_notice(&name);
+        (self.notify)(&summary, &body);
+    }
+
     /// Grants notification access: recorded first, then `allow_listener`, then read back. A
-    /// grant that turns `notif_access` false→true on a phone set up before this connection
-    /// shows [`notif_notice`] once confirmed (a first setup's notice already says it).
-    async fn grant(
-        &self,
-        adb: &Adb,
-        state_dir: &Path,
-        recorded: bool,
-        first_setup: bool,
-    ) -> Option<String> {
+    /// confirmed grant shows [`notif_notice`] unless this connection showed the setup notice
+    /// (which already says it).
+    async fn grant(&self, adb: &Adb, state_dir: &Path, first_setup: bool) -> Option<String> {
         let serial = adb.serial();
-        let notice = !recorded && !first_setup;
-        let already = read_listener_listed(adb).await == Some(true);
         if let Err(error) = set_notif_access(state_dir, serial, true) {
             // Not recorded, so the phone is not changed.
             tracing::warn!(
@@ -783,24 +867,29 @@ impl Setup {
             );
             return Some("notification access not granted: device record not written".to_owned());
         }
-        if !already {
-            if let Err(line) = listener_cmd(adb, true).await {
+        match listener_cmd(adb, true).await {
+            Ok(()) => {}
+            Err(CmdError::Reported(line)) => {
+                // A definite failure: the phone was not changed.
                 tracing::warn!(serial, error = line, "notification access not granted");
                 if let Err(error) = set_notif_access(state_dir, serial, false) {
                     tracing::warn!(serial, error = format!("{error:#}"), "device record");
                 }
                 return Some(format!("notification access not granted: {line}"));
             }
+            Err(CmdError::Adb(line)) => {
+                // It may have landed: the record stays; the next connection reads the phone.
+                tracing::warn!(serial, error = line, "notification access not confirmed");
+                return Some("notification access not confirmed".to_owned());
+            }
         }
         if !readback(adb, true).await {
             tracing::warn!(serial, "notification access not confirmed");
             return Some("notification access not confirmed".to_owned());
         }
-        tracing::info!(serial, already, "notification access granted");
-        if notice {
-            let name = device_name(state_dir, serial).unwrap_or_else(|| serial.to_owned());
-            let (summary, body) = notif_notice(&name);
-            (self.notify)(&summary, &body);
+        tracing::info!(serial, "notification access granted");
+        if !first_setup {
+            self.notif_notice(state_dir, serial);
         }
         None
     }
@@ -895,38 +984,49 @@ mod tests {
         );
     }
 
-    /// All 16 combinations: Grant iff wanted && companion && (!recorded || fresh_install);
-    /// Revoke iff !wanted && recorded; else Nothing.
+    /// All 24 combinations, row by row as the plan's Decision 3 table gives them. The record
+    /// never decides whether a grant is tried; the one read of the list does.
     #[test]
     fn access_step_table() {
         use AccessStep::*;
         let mut seen = 0;
         for wanted in [false, true] {
-            for recorded in [false, true] {
-                for companion in [false, true] {
-                    for fresh in [false, true] {
-                        let expected = match (wanted, recorded, companion, fresh) {
-                            (true, false, true, _) => Grant,
-                            (true, true, true, true) => Grant,
-                            (false, true, _, _) => Revoke,
-                            _ => Nothing,
+            for companion in [false, true] {
+                for listed in [None, Some(false), Some(true)] {
+                    for recorded in [false, true] {
+                        let expected = match (wanted, companion, listed, recorded) {
+                            (true, false, _, _) => Nothing,
+                            (true, true, Some(false), _) => Grant,
+                            (true, true, Some(true), false) => Adopt,
+                            (true, true, Some(true), true) => Nothing,
+                            (true, true, None, _) => Unknown,
+                            (false, _, Some(true), _) => Revoke,
+                            (false, _, None, true) => Revoke,
+                            (false, _, Some(false), true) => Forget,
+                            (false, _, Some(false) | None, false) => Nothing,
                         };
                         assert_eq!(
-                            access_step(wanted, recorded, companion, fresh),
+                            access_step(wanted, recorded, companion, listed),
                             expected,
-                            "wanted={wanted} recorded={recorded} companion={companion} fresh={fresh}"
+                            "wanted={wanted} companion={companion} listed={listed:?} \
+                             recorded={recorded}"
                         );
                         seen += 1;
                     }
                 }
             }
         }
-        assert_eq!(seen, 16);
-        // Spelled out: a recorded grant is not repeated, except after a fresh install.
-        assert_eq!(access_step(true, true, true, false), Nothing);
-        assert_eq!(access_step(true, true, true, true), Grant);
-        assert_eq!(access_step(true, false, false, true), Nothing);
-        assert_eq!(access_step(false, true, false, false), Revoke);
+        assert_eq!(seen, 24);
+        // Spelled out: a recorded grant that is gone from the phone is granted again, and a
+        // grant made by hand is adopted.
+        assert_eq!(access_step(true, true, true, Some(false)), Grant);
+        assert_eq!(access_step(true, false, true, Some(true)), Adopt);
+        assert_eq!(access_step(true, true, true, None), Unknown);
+        assert_eq!(access_step(true, false, false, Some(false)), Nothing);
+        assert_eq!(access_step(false, false, false, Some(true)), Revoke);
+        assert_eq!(access_step(false, true, true, None), Revoke);
+        assert_eq!(access_step(false, true, true, Some(false)), Forget);
+        assert_eq!(access_step(false, false, true, None), Nothing);
         assert_eq!(ACCESS_LIMIT, std::time::Duration::from_secs(5));
     }
 
