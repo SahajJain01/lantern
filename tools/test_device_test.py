@@ -973,3 +973,328 @@ class NotificationAccessItemFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- Plan 6 Task 6: phone notification items and the monitors' privacy filter ---------------
+
+_NOTIFY_LANTERN = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=12  Timestamp="x"
+  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
+  UniqueName=:1.55
+  MESSAGE "susssasa{sv}i" {
+          STRING "Lantern";
+          UINT32 0;
+          STRING "smartphone";
+          STRING "Connect your Xiaomi 11T Pro";
+          STRING "Settings is on your Xiaomi 11T Pro.";
+          ARRAY "s" {
+          };
+          ARRAY "{sv}" {
+          };
+          INT32 -1;
+  };
+
+"""
+
+_NOTIFY_PHONE = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=14  Timestamp="x"
+  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
+  UniqueName=:1.55
+  MESSAGE "susssasa{sv}i" {
+          STRING "Lantern test";
+          UINT32 21;
+          STRING "";
+          STRING "Lantern test lantern-test-1-1";
+          STRING "Synthetic text lantern-test-1-1 &lt;b&gt;&amp;";
+          ARRAY "s" {
+                  STRING "default";
+                  STRING "Open";
+          };
+          ARRAY "{sv}" {
+                  DICT_ENTRY "sv" {
+                          STRING "urgency";
+                          VARIANT "y" {
+                                  BYTE 1;
+                          };
+                  };
+                  DICT_ENTRY "sv" {
+                          STRING "desktop-entry";
+                          VARIANT "s" {
+                                  STRING "lantern.dev.lantern.companion";
+                          };
+                  };
+                  DICT_ENTRY "sv" {
+                          STRING "x-kde-origin-name";
+                          VARIANT "s" {
+                                  STRING "Xiaomi 11T Pro";
+                          };
+                  };
+          };
+          INT32 -1;
+  };
+
+"""
+
+_NOTIFY_FOREIGN = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=7  Timestamp="x"
+  Sender=:1.80  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
+  MESSAGE "susssasa{sv}i" {
+          STRING "Chat";
+          UINT32 0;
+          STRING "";
+          STRING "PRIVATE sender";
+          STRING "PRIVATE body";
+          ARRAY "s" {
+          };
+          ARRAY "{sv}" {
+          };
+          INT32 -1;
+  };
+
+"""
+
+_REPLY_FOREIGN_TEXT = """\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=50  ReplyCookie=9  Timestamp="x"
+  Sender=:1.20  Destination=:1.80
+  MESSAGE "ssss" {
+          STRING "PRIVATE server";
+          STRING "KDE";
+          STRING "1";
+          STRING "1.2";
+  };
+
+"""
+
+_REPLY_ID = """\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=41  ReplyCookie=14  Timestamp="x"
+  Sender=:1.20  Destination=:1.55
+  MESSAGE "u" {
+          UINT32 21;
+  };
+
+"""
+
+_CLOSE = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=15  Timestamp="x"
+  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=CloseNotification
+  MESSAGE "u" {
+          UINT32 21;
+  };
+
+"""
+
+_CLOSED_SIGNAL = """\u2023 Type=signal  Endian=l  Flags=1  Version=1 Cookie=60  Timestamp="x"
+  Sender=:1.20  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=NotificationClosed
+  MESSAGE "uu" {
+          UINT32 21;
+          UINT32 2;
+  };
+
+"""
+
+_ACTION_SIGNAL = """\u2023 Type=signal  Endian=l  Flags=1  Version=1 Cookie=61  Timestamp="x"
+  Sender=:1.20  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=ActionInvoked
+  MESSAGE "us" {
+          UINT32 21;
+          STRING "default";
+  };
+
+"""
+
+_MONITOR = (_NOTIFY_LANTERN + _NOTIFY_FOREIGN + _REPLY_FOREIGN_TEXT + _NOTIFY_PHONE + _REPLY_ID
+            + _CLOSE + _CLOSED_SIGNAL + _ACTION_SIGNAL)
+
+
+def _lines(text):
+    return io.StringIO(text)
+
+
+class NotificationItemsTests(unittest.TestCase):
+    """Items 40-42 and the privacy filter of the suite's bus monitors."""
+
+    def test_items_40_to_42(self):
+        self.assertEqual(dt.ITEMS[39:42], ["phone_notification_shows",
+                                           "notification_click_opens_its_app",
+                                           "notification_real_click"])
+        self.assertEqual(dt.MANUAL & set(dt.ITEMS[39:42]), {"notification_real_click"})
+        self.assertFalse(set(dt.ITEMS[39:42]) & (dt.PAIR | dt.EXPLICIT))
+
+    def test_watch_keeps_only_marked_blocks(self):
+        kept, dropped = dt.filter_monitor(_lines(_MONITOR),
+                                          lambda b: dt.keep_marked(b, "lantern-test-1-"))
+        text = "".join(kept)
+        self.assertNotIn("PRIVATE", text)
+        self.assertIn("Lantern test lantern-test-1-1", text)
+        self.assertNotIn("Connect your", text, "Lantern's own notices carry no marker")
+        # The id reply, the close, the signals: kept; the foreign Notify, its text reply and
+        # Lantern's own notice: dropped.
+        self.assertEqual(len(kept), 5, kept)
+        self.assertEqual(dropped, 3)
+        calls = dt.monitor_calls(text)
+        self.assertEqual([(c["member"], c["id"]) for c in calls],
+                         [("Notify", 21), ("CloseNotification", 21)])
+        self.assertEqual(dt.monitor_signals(text),
+                         [{"member": "NotificationClosed", "id": 21, "reason": 2},
+                          {"member": "ActionInvoked", "id": 21, "action": "default"}])
+
+    def test_notify_monitor_drops_foreign_notifies(self):
+        kept, dropped = dt.filter_monitor(_lines(_MONITOR), dt.keep_lantern)
+        text = "".join(kept)
+        self.assertNotIn("PRIVATE", text)
+        self.assertNotIn("Synthetic", text, "a phone notification's app_name isn't Lantern")
+        self.assertIn("Connect your Xiaomi 11T Pro", text)
+        self.assertEqual(dropped, 3)
+        self.assertEqual([c["summary"] for c in dt.monitor_calls(text) if c["member"] == "Notify"],
+                         ["Connect your Xiaomi 11T Pro"])
+
+    def test_textless_blocks(self):
+        for block in (_REPLY_ID, _CLOSE, _CLOSED_SIGNAL, _ACTION_SIGNAL):
+            self.assertTrue(dt.textless(block), block)
+        for block in (_NOTIFY_LANTERN, _NOTIFY_FOREIGN, _REPLY_FOREIGN_TEXT, _NOTIFY_PHONE):
+            self.assertFalse(dt.textless(block), block)
+        # A one-UINT32 body only: a reply carrying a string too is not text-free.
+        self.assertFalse(dt.textless(_REPLY_ID.replace("UINT32 21;", "UINT32 21;\n          STRING \"x\";")))
+
+    def test_monitor_streams_are_split_on_block_ends(self):
+        """A block counts once its closing `};` is read, so a waiter sees the last message
+        without the next one arriving."""
+        kept = []
+        watch = dt.BusWatch.__new__(dt.BusWatch)
+        watch.keep, watch.blocks, watch.dropped, watch.f = dt.keep_lantern, kept, 0, None
+        import threading
+        watch.lock = threading.Lock()
+        for block in dt.monitor_blocks(_lines(_NOTIFY_LANTERN)):
+            watch.take(block)
+        self.assertEqual(len(kept), 1)
+        self.assertIn("Connect your", kept[0])
+
+    def test_monitor_calls_reads_hints(self):
+        (call,) = [c for c in dt.monitor_calls(_NOTIFY_PHONE + _REPLY_ID) if c["member"] == "Notify"]
+        self.assertEqual(call["app"], "Lantern test")
+        self.assertEqual(call["icon"], "")
+        self.assertEqual(call["replaces"], 21)
+        self.assertEqual(call["id"], 21)
+        self.assertEqual(call["actions"], ["default", "Open"])
+        self.assertEqual(call["hints"], {"desktop-entry": "lantern.dev.lantern.companion",
+                                         "x-kde-origin-name": "Xiaomi 11T Pro"})
+        (lantern,) = dt.monitor_calls(_NOTIFY_LANTERN)
+        self.assertEqual((lantern["app"], lantern["hints"]), ("Lantern", {}))
+
+    def test_bus_strings_are_unescaped(self):
+        self.assertEqual(dt.unbus(r"a \"b\" \\ c"), 'a "b" \\ c')
+        self.assertEqual(dt.unbus("Synthetic ✓ &lt;b&gt;"), "Synthetic ✓ &lt;b&gt;")
+        self.assertEqual(dt.unbus(r"\342\234\223"), "✓")
+
+    def test_synthetic_texts(self):
+        title, text = dt.synthetic("lantern-test-9-3")
+        self.assertEqual(title, "Lantern test lantern-test-9-3")
+        self.assertEqual(text, "Synthetic text lantern-test-9-3 ✓ <b>&")
+        self.assertEqual(dt.markup_escaped(text), "Synthetic text lantern-test-9-3 ✓ &lt;b&gt;&amp;")
+        a, b = dt.new_marker(), dt.new_marker()
+        self.assertNotEqual(a, b)
+        for m in (a, b):
+            self.assertTrue(m.startswith(dt.MARK_PREFIX), m)
+            self.assertRegex(m, r"^[A-Za-z0-9._-]{1,64}$")
+
+    def test_test_notify_command_is_quoted_for_the_phone_shell(self):
+        import shlex
+        title, text = dt.synthetic("lantern-test-9-3")
+        cmd = dt.test_notify_command("post", 5, title, text, "lantern-test-9-3")
+        self.assertEqual(shlex.split(cmd), [
+            "am", "broadcast", "--user", "0", "-n", "dev.lantern.companion/.LinkReceiver",
+            "-a", "dev.lantern.companion.TEST_NOTIFY", "--es", "op", "post", "--es", "id", "5",
+            "--es", "title", title, "--es", "text", text, "--es", "marker", "lantern-test-9-3"])
+        self.assertEqual(shlex.split(dt.test_notify_command("cancel", 6))[-6:],
+                         ["--es", "op", "cancel", "--es", "id", "6"])
+
+    def test_post_granted_reads_user_0(self):
+        dump = """Packages:
+  Package [dev.lantern.companion] (abc):
+    User 0: ceDataInode=1 installed=true
+      runtime permissions:
+        android.permission.POST_NOTIFICATIONS: granted=true, flags=[ USER_SET ]
+    User 10: ceDataInode=2 installed=true
+      runtime permissions:
+        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ ]
+"""
+        self.assertIs(dt.post_granted(dump), True)
+        self.assertIs(dt.post_granted(dump.replace("granted=true", "granted=false")), False)
+        self.assertIs(dt.post_granted("Packages:\n  Package [dev.lantern.companion] (abc):\n"
+                                      "    User 0: installed=true\n"), False)
+        self.assertIsNone(dt.post_granted("Unable to find package: dev.lantern.companion\n"))
+
+    def test_post_permission_original_recorded_once(self):
+        state = dt.record_original({}, "20e9318", False)
+        self.assertEqual(state, {"post_notifications": {"20e9318": False}})
+        # A later item (granted by the first) never overwrites the original.
+        state = dt.record_original(state, "20e9318", True)
+        self.assertEqual(state["post_notifications"]["20e9318"], False)
+        state = dt.record_original(state, "ZD222LMDFV", True)
+        self.assertEqual(state["post_notifications"], {"20e9318": False, "ZD222LMDFV": True})
+        path = dt.suite_state_file()
+        self.assertTrue(str(path).startswith(SCRATCH), path)
+        self.assertNotIn("/lantern/", str(path), "never in lanternd's own state dir")
+
+    def test_post_permission_never_revokes(self):
+        """R8: no item revokes POST_NOTIFICATIONS (a revoke kills the companion's process)."""
+        text = (HERE / "device_test.py").read_text()
+        self.assertNotIn("pm revoke", text)
+        self.assertNotIn('"revoke"', text)
+        calls = []
+        dumps = iter(["User 0:\n  android.permission.POST_NOTIFICATIONS: granted=false\n",
+                      "User 0:\n  android.permission.POST_NOTIFICATIONS: granted=true\n"])
+
+        def adb(*args, serial=None, **kw):
+            calls.append(args)
+            return next(dumps) if args[:2] == ("shell", "dumpsys") else ""
+        with patched(dt, adb=adb):
+            self.assertIs(dt.post_permission("20e9318"), False)
+        self.assertIn(("shell", "pm", "grant", "--user", "0", dt.COMPANION,
+                       dt.POST_NOTIFICATIONS), calls)
+        recorded = json.loads(dt.suite_state_file().read_text())
+        self.assertEqual(recorded["post_notifications"]["20e9318"], False)
+
+    def test_item_42_steps_and_no_stdin(self):
+        self.assertEqual(dt.STEPS["notification_real_click"], [
+            "When a notification titled 'Lantern test …' pops up, click it once.",
+            "A second one follows: let its popup close by itself, then open the notification "
+            "history (bell in the tray) and click it there."])
+        plan = dt.manual_plan(["notification_real_click"])
+        self.assertEqual(plan[0], "[42] notification_real_click:")
+        self.assertIn("click it once", plan[1])
+        self.assertIn("history", plan[2])
+        self.assertNotIn("input(", (HERE / "device_test.py").read_text())
+
+    def test_notification_items_need_the_real_bus(self):
+        suite = dt.Suite.__new__(dt.Suite)
+        for n, name in ((40, "phone_notification_shows"), (41, "notification_click_opens_its_app"),
+                        (42, "notification_real_click")):
+            with patched(dt, NESTED=object(), MANUAL_RUN=True):
+                with self.assertRaises(dt.Fail) as refused:
+                    getattr(suite, name)()
+            msg = str(refused.exception)
+            self.assertIn(f"item {n}", msg)
+            self.assertIn("--nested", msg)
+            self.assertIn("real session bus", msg)
+
+    def test_item_42_needs_manual(self):
+        suite = dt.Suite.__new__(dt.Suite)
+        with patched(dt, NESTED=None, MANUAL_RUN=False):
+            with self.assertRaises(dt.Fail) as refused:
+                suite.notification_real_click()
+        self.assertIn("--manual", str(refused.exception))
+
+    def test_cleanup_cancels_before_the_test_screen_goes(self):
+        """Binding (5): his state first, each step guarded, cancels before the test screen."""
+        order = []
+        steps = dt.notif_cleanup_steps(
+            restore=[("restore settings.toml", lambda: order.append("settings"))],
+            windows=[("close the window", lambda: (_ for _ in ()).throw(RuntimeError("x")))],
+            ids=[1, 2],
+            cancel=lambda i: order.append(f"cancel {i}"),
+            screen_off=lambda: order.append("screen off"))
+        self.assertEqual([what for what, _ in steps][0], "restore settings.toml")
+        errors = dt.cleanup(False, *steps)
+        self.assertEqual(order, ["settings", "cancel 1", "cancel 2", "screen off"])
+        self.assertEqual(len(errors), 1)
+
+    def test_old_monitors_use_the_filter(self):
+        """Items 21 and 22 log through NotifyMonitor; no raw monitor Popen is left."""
+        text = (HERE / "device_test.py").read_text()
+        self.assertEqual(text.count('"busctl", "--user", "monitor"'), 1, "one monitor: BusWatch")
+        self.assertTrue(issubclass(dt.NotifyMonitor, dt.BusWatch))
+        self.assertTrue(issubclass(dt.NotifyWatch, dt.BusWatch))
