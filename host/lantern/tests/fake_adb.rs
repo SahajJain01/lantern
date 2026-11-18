@@ -1954,3 +1954,71 @@ fn set_notif_access_writes_through_the_record() {
     assert!(read_record(&state, "fake-serial").unwrap().notif_access);
     let _ = std::fs::remove_dir_all(&state);
 }
+
+/// The `notifications` setting reaches the helper's hello through `start` and
+/// `start_with_companion` (and `prepare` sees it too); on, the hello is the v1 hello.
+#[tokio::test]
+async fn notifications_setting_reaches_the_hello() {
+    fn keys(payload: &[u8]) -> serde_json::Map<String, serde_json::Value> {
+        let value: serde_json::Value = serde_json::from_slice(payload).unwrap();
+        value.as_object().unwrap().clone()
+    }
+    let off = HelloOpts {
+        notifications: false,
+        ..HelloOpts::default()
+    };
+    for (tag, opts) in [("on", HelloOpts::default()), ("off", off)] {
+        // start
+        let fake = FakeAdb::new(&format!("hello-{tag}"), "0");
+        let helper = answering_helper(&fake);
+        let session = tokio::time::timeout(Duration::from_secs(15), start(&fake.adb(), opts))
+            .await
+            .expect("start within 15 s")
+            .expect("start");
+        let (_socket, hello) = helper.await.unwrap();
+        session.close().await;
+        wait_dead(fake.helper_pid()).await;
+        let hello = keys(&hello);
+        if opts.notifications {
+            let mut names: Vec<&str> = hello.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["t", "token", "version"], "the v1 hello: {hello:?}");
+        } else {
+            assert_eq!(
+                hello["notifications"],
+                serde_json::json!(false),
+                "{hello:?}"
+            );
+        }
+
+        // start_with_companion: the hello and `prepare` (a granted phone is revoked when off).
+        let fake = FakeAdb::new(&format!("hello-comp-{tag}"), "0");
+        let state = state_dir(&format!("hello-comp-{tag}"));
+        set_up_phone(&fake, &state, serde_json::json!({"notif_access": true}));
+        fake.write("listeners", &format!("{OTHER}:{LISTENER_FULL}\n"));
+        let helper = answering_helper(&fake);
+        let (setup, _notes) = recording_setup(&state);
+        let session = tokio::time::timeout(
+            Duration::from_secs(15),
+            start_with_companion(&fake.adb(), &setup, opts),
+        )
+        .await
+        .expect("start within 15 s")
+        .expect("start_with_companion");
+        let (_socket, comp_hello) = helper.await.unwrap();
+        session.close().await;
+        wait_dead(fake.helper_pid()).await;
+        let comp_hello = keys(&comp_hello);
+        assert_eq!(
+            comp_hello.get("notifications"),
+            hello.get("notifications"),
+            "{tag}: {comp_hello:?}"
+        );
+        if opts.notifications {
+            assert!(fake.cmd_calls().is_empty(), "{:#?}", fake.calls());
+        } else {
+            assert_eq!(fake.cmd_calls(), [DISALLOW], "prepare saw the setting off");
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}
