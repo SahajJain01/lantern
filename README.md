@@ -5,13 +5,14 @@ Each app gets its own window, taskbar entry, Alt-Tab entry, launcher entry with 
 and remembered size. Each app also runs on its own virtual display on the phone, so Lantern
 doesn't mirror the phone's screen and the apps don't share one canvas. Close the window and the
 app quits on the phone. You type into the apps with the PC keyboard (any language, through the
-PC's input method), and text copied on either side can be pasted on the other.
+PC's input method), and text copied on either side can be pasted on the other. A connected
+phone's notifications show up as KDE notifications; clicking one opens that app's window.
 
 > **Status: pre-release (v0.1.0-alpha).** Lantern is a personal project. It is built and tested on
 > one setup: KDE Plasma 6 Wayland on Ubuntu 26.04 with an Intel GPU, plus a Xiaomi 11T Pro on
 > Android 17 (LineageOS 24) and a Motorola edge 50 pro on Android 16, over USB. Other phones,
-> Android versions, GPUs and desktops may not work. Audio, notifications and file drop are not
-> here yet; see the [Roadmap](#roadmap).
+> Android versions, GPUs and desktops may not work. Audio and file drop are not here yet; see
+> the [Roadmap](#roadmap).
 
 ## How it works
 
@@ -28,10 +29,11 @@ It creates one virtual display and hardware encoder per window, injects input, a
 clipboard. It borrows a few wrappers from [scrcpy](https://github.com/Genymobile/scrcpy) 5.0.1
 (Apache-2.0, vendored under `android/helper/vendor`). Next to it runs a small companion app,
 `dev.lantern.companion`, which lanternd installs: it lists the phone's launcher apps (with
-labels and icons, per profile) and provides the invisible Lantern keyboard that types PC text
-into apps. The helper hands the companion a private pipe pair through a shell-only content
-provider, after checking the companion's package, uid and signing certificate. The wire
-protocol is in [`docs/protocol.md`](docs/protocol.md).
+labels and icons, per profile), provides the invisible Lantern keyboard that types PC text
+into apps, and passes the phone's notifications on (a notification listener). The helper
+hands the companion a private pipe pair through a shell-only content provider, after checking
+the companion's package, uid and signing certificate. The wire protocol is in
+[`docs/protocol.md`](docs/protocol.md).
 
 ## Requirements
 
@@ -193,8 +195,9 @@ moved into this window and closing the window will quit it`.
 phone's windows, each with its phone; `companion` is omitted until known; `paused` means no
 phone is connected and you switched one off in Lantern;
 `phones` lists every phone Lantern knows or sees plugged in, with its `state`, `plugged`, `off`
-and `connected_at`). `lantern connect` and `lantern disconnect` print the same report (the state
-before the command) and exit 1 if lanternd isn't running or refuses. Without a serial they act on
+and `connected_at`, and for a connected phone `notifications`: `{"state":"ready"}`, or
+`"unavailable"` with a `msg` saying why, see [Phone notifications](#phone-notifications)).
+`lantern connect` and `lantern disconnect` print the same report (the state before the command) and exit 1 if lanternd isn't running or refuses. Without a serial they act on
 the only plugged-in phone; with several plugged in, name one (the error lists them). A serial
 lanternd doesn't know is refused, and so is any phone but `LANTERN_SERIAL`'s while that is set.
 A phone you switched off stays off, across unplugging and lanternd restarts, until you connect it
@@ -218,8 +221,9 @@ switchboard:
   note shows "Connecting…", "Reconnecting…", "Locked", "Removing Lantern…" or the companion's
   state, and **Unlock {phone}…** while it is locked (see below). "No phone plugged in" when there
   is none.
-- **Sync clipboard**, **Type with the Lantern keyboard (from the next connection)** and
-  **Connect phones when plugged in** (autoconnect): check items over the settings file below.
+- **Sync clipboard**, **Type with the Lantern keyboard (from the next connection)**,
+  **Connect phones when plugged in** (autoconnect) and **Show phone notifications**: check items
+  over the settings file below.
 - **Start Lantern at login**: whether `lanternd.service` is enabled (`systemctl --user
   enable|disable`); not stored in the settings file.
 - **Open settings folder**: `~/.config/lantern/` (the file is created with its defaults).
@@ -238,6 +242,7 @@ file or key means the default (on, except `autoconnect`); edits by hand apply wi
 clipboard_sync = true     # copy text between the PC and the phone; applies at once
 lantern_keyboard = true   # type through the Lantern keyboard; applies at the next connection
 autoconnect = false       # connect a phone as soon as it is plugged in (false: Lantern asks)
+notifications = true      # show a connected phone's notifications; off closes them at once
 ```
 
 With `lantern_keyboard = false` the session changes only stay-awake: the phone's keyboard settings
@@ -295,6 +300,47 @@ one phone's lock never affects another's.
 - Unlocking the phone by hand works too: the notification goes away once the phone reads
   unlocked (checked every 2 s). A phone with a swipe lock or none never sees any of this.
 
+## Phone notifications
+
+While a phone is connected, a notification posted on it shows on the PC as an ordinary KDE
+notification: its title as the summary, its text as the body, under the app's name and icon
+(from the app's Lantern menu entry on that phone, so Plasma groups it by app and its
+per-application notification settings apply; an app without an entry shows under the phone's
+name). An update of the same notification replaces the shown one.
+
+- **Which ones:** every app's, work-profile apps' included, except silent ones (low importance
+  or held back by the phone's Do Not Disturb), ongoing ones (calls, music, navigation), progress
+  bars, group summaries and the system's own. Only notifications posted or updated while the
+  phone is connected are shown, not what was already in the phone's shade when it connected.
+- **Not while you are in that app:** while the app's Lantern window on that phone has the
+  keyboard focus, its notifications are not shown on the PC.
+- **Click** (the notification or its **Open** button): Lantern brings that app's window on that
+  phone to the front, opening it if needed, and fires the notification's own action there (the
+  chat it points to, not just the app's home screen); the notification then goes away on the
+  phone. A click only ever acts on the phone the notification came from. On a PIN-locked phone,
+  an app whose window has to be opened asks for the PIN first (see above), and the
+  notification's own action is then not fired.
+- **Closing:** removed on the phone, it closes on the PC. Dismissing it on the PC leaves it on
+  the phone. When a phone's session ends (Disconnect, unplug, lanternd stopping) its
+  notifications on the PC close.
+- **Bursts:** at most 5 popups in a row per app, then one every 2 s; the rest are dropped (a
+  busy group chat or a reconnect can't flood the desktop).
+- **Switching it off:** uncheck **Show phone notifications** in the tray (`notifications =
+  false`). What is shown closes at once and nothing more shows; at the next connection the phone
+  stops sending them and Lantern takes its notification access back.
+- **Access:** the companion needs Android's notification access. Lantern grants it over adb
+  (`cmd notification allow_listener`) when a phone connects with the setting on, and says so
+  once: "Lantern set up your phone" mentions it for a new phone, and a phone set up before shows
+  "Lantern now shows your {phone}'s notifications here". The setting decides at every
+  connection: access you remove in the phone's own settings comes back the next time it
+  connects (with that notice again), so the tray row is the off switch. Remove / `lantern
+  undo-setup` take the access back. Other apps' notification access is never touched.
+- `lantern status` shows per phone whether its notifications reach the PC (`notifications`,
+  with the reason when they don't: switched off, companion unavailable, access not granted or
+  not confirmed).
+- Titles and texts are never logged, on either side (sizes and counts only). Android may give
+  Lantern a redacted text for one-time codes; Lantern shows what it gets.
+
 ## What it does to your phone
 
 While a phone is connected (see [Phones](#phones-connect-autoconnect): you connect it, or it
@@ -339,9 +385,18 @@ even if no window is open:
   the jars of other Lantern builds (`lantern-helper-*.jar` other than the current one). lanternd
   also adds one `adb forward` for the session and removes it when the session ends.
 - **The companion app `dev.lantern.companion` is installed** (and updated with `lantern`). It has
-  no launcher icon and requests no permissions (no network); it can see the launcher apps, and
-  only the shell (the helper) can reach its link. It writes no settings; the keyboard fallback
-  above is an input method switching itself back.
+  no launcher icon and no network permission; it can see the launcher apps, and only the shell
+  (the helper) can reach its link. It writes no settings; the keyboard fallback above is an
+  input method switching itself back. It declares `POST_NOTIFICATIONS` only for the acceptance
+  suite's test notifications; Lantern itself never grants it.
+- **Notification access for the companion** (while `notifications` is on, the default): lanternd
+  grants it over adb before a session starts (`cmd notification allow_listener
+  dev.lantern.companion/.Notifs 0`), which adds the companion's entry to `secure
+  enabled_notification_listeners`; every other entry stays as it was. It is not a per-session
+  change: it stays while the setting is on, and is taken back (`disallow_listener`) at the next
+  connection after you switch the setting off, and by Remove / `lantern undo-setup`. The
+  companion forwards notifications only while a session that asked for them is up, and only
+  over the helper's link; a click fires only the notification's own action.
 - **The clipboard is shared while a session runs** (unless `clipboard_sync = false`): a text
   copied on the PC becomes the phone's clipboard, and the other way round (never sensitive or
   password-manager clips).
@@ -380,8 +435,9 @@ companion and one notification per daemon run says so (details in `journalctl --
 about to retry a session); use the tray's "Remove Lantern from a phone…" then. It cannot see a lanternd on another runtime dir or another program using
 adb on the phone; stop those first. It restores any
 setting a dead session left changed, the keyboard included (only where the setting still holds
-Lantern's value), deletes Lantern's files from `/data/local/tmp`, uninstalls the companion,
-removes that phone's KDE menu entries, icons and folder (other phones' entries stay), and keeps
+Lantern's value), deletes Lantern's files from `/data/local/tmp`, takes the companion's
+notification access back (`disallow_listener`, other apps' entries untouched), uninstalls the
+companion, removes that phone's KDE menu entries, icons and folder (other phones' entries stay), and keeps
 the phone's record switched off (so it doesn't reconnect by itself; setting it up again shows
 "Lantern set up your phone" again). It prints one
 line per step and exits 0 only if every step succeeded. Without `--serial` it uses `$LANTERN_SERIAL`
@@ -394,14 +450,16 @@ reinstall or remove the companion with `adb uninstall dev.lantern.companion`).
 ## Acceptance test (real phone + KDE desktop)
 
 ```sh
-python3 tools/build.py install && python3 tools/device_test.py   # items 1–7, 9–13, 15–20, 22–23, 34, unattended
-python3 tools/device_test.py --manual                            # adds 8, 14, 21, 24–27, 33: cable pulls, PIN, Connect clicks
+python3 tools/build.py install && python3 tools/device_test.py   # items 1–7, 9–13, 15–20, 22–23, 34–38, 40–41, unattended
+python3 tools/device_test.py --manual                            # adds 8, 14, 21, 24–27, 33, 42: cable pulls, PIN, clicks
 python3 tools/device_test.py --pair --manual --only 28 29 30      # two phones at once (type the Motorola PIN if asked)
 python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
-python3 tools/device_test.py --only 12 13                        # some items, by number or name
+python3 tools/device_test.py --only 12 13                        # some items, by number or name (run in item order)
+python3 tools/device_test.py --only 39                           # explicit: Remove and set up the phone again
 python3 tools/device_test.py --nested                            # windows in a headless nested KWin
 python3 tools/device_test.py --signal=KILL                       # item 7 with SIGKILL
 python3 tools/device_test.py --state                             # status + phone readbacks
+python3 tools/device_test.py --restore-permissions               # after the run: undo the suite's POST_NOTIFICATIONS grants
 ```
 
 Items: 1 session on plug, 2 open, 3 second open focuses, 4 resize, 5 close quits, 6 app exit
@@ -421,8 +479,14 @@ live with a Settings window each, 29 the clipboard fans out across the PC and bo
 one phone's helper death and Disconnect leave the other alone, 31 a cable pull on one phone
 leaves the other alone (manual), 32 a lock on one phone leaves the other alone (manual, PIN),
 33 a replug keeps the app offered by "Connect your …" (manual: you replug and click Connect),
-34 a lanternd restart closes the notices it showed. `--pair` runs 28–32 with exactly two phones
-attached (`LANTERN_OTHER_SERIAL`, else the only other one) and puts both phones, both records
+34 a lanternd restart closes the notices it showed, 35 lanternd finds adb without it on `PATH`,
+36 a Lantern keyboard left in the phone's originals is cleaned, 37 a keyboard changed
+mid-session is logged, 38 notification access is granted and taken back when the setting is off,
+39 Remove takes the access back and connecting sets the phone up again (only when named in
+`--only`), 40 a test notification shows in KDE (replace, close, the focus rule, the setting off),
+41 a click opens its app's window and fires there (through a test-only click), 42 a real click on
+a popup and on one in the notification history (manual: you click). `--pair` runs 28–32 with
+exactly two phones attached (`LANTERN_OTHER_SERIAL`, else the only other one) and puts both phones, both records
 and the settings back afterwards. Manual items print every step up front, never read the
 keyboard, and wait on what the suite can see (adb, `lantern status`, the lanternd journal,
 logcat) for up to `LANTERN_MANUAL_WAIT` seconds (default 3600). The suite never drops the phone
@@ -437,11 +501,21 @@ expect to see restored; set `LANTERN_STAY_ON_RESTORED=<value>` to give the first
 `--signal=KILL` checks that systemd restarts a SIGKILLed lanternd and that the new session
 removes the dead daemon's forward. The test opens only `com.android.settings`,
 `org.lineageos.jelly` and the companion's test screen (an EditText enabled only during items 10,
-12, 13, 17, 21 and 22), briefly, and drives windows through the KWin scripting D-Bus. Items 13, 17, 21 and 22
+12, 13, 17, 21, 22, 29 and 40–42), briefly, and drives windows through the KWin scripting D-Bus. Items 13, 17, 21 and 22
 replace the PC clipboard and put its text back afterwards; items 17 and 18 save
 `settings.toml` and restore it (or remove it if it was absent); items 15 and 16 plant and remove
-a fake other phone's menu entry and device record. Windows get no frames while the Plasma session is
-locked, so the window items fail there; `--nested` runs them in a private headless KWin instead
+a fake other phone's menu entry and device record. Items 40–42 never use a real app's
+notifications: they post synthetic ones titled `Lantern test …` through the companion's test
+hook, which works only while its test screen is enabled, and grant the companion
+`POST_NOTIFICATIONS` for that (the original is recorded in
+`~/.local/state/lantern-device-test/state.json`; no item revokes it, because a revoke kills the
+companion's process mid-session). `--restore-permissions` puts it back at the end of a run, for
+phones attached and disconnected in Lantern (a connected phone is refused). Item 41 restarts
+lanternd with the test-only click seam `LANTERN_TEST_NOTIF_ANY_SENDER=1`, and items 24–26 and 33
+with `LANTERN_UNPLUG_GRACE_MS=0`; neither outlives a run (a killed run's leftover is removed by
+the next run's start). The suite's session-bus monitors keep only Lantern's own notices and the
+run's test notifications; other apps' notification texts are never stored. Windows get no
+frames while the Plasma session is locked, so the window items fail there; `--nested` runs them in a private headless KWin instead
 (the clipboard still goes through the real session).
 
 ## Layout
@@ -478,8 +552,17 @@ phone; unlock per phone with one PIN dialog at a time; a PIN-locked phone asks f
 soon as it connects; and the Plan 4b rough edges (a replug keeps an offered app, notices close
 when lanternd stops).
 
+Plan 5 (field fixes) is implemented, with its on-device acceptance still to do: lanternd finds
+adb without the login `PATH`, a Lantern keyboard left in a phone's journaled originals is
+cleaned, a keyboard changed mid-session is logged, and a probe for Ctrl shortcuts in Microsoft
+Windows App (with Linux scan codes on injected keys).
+
+Plan 6 (phone notifications) is implemented on top of Plan 5, with its on-device acceptance
+still to do: a connected phone's notifications in KDE under the app's name and icon, a click
+that opens that app's window and fires the notification there, the **Show phone notifications**
+setting, and notification access granted and taken back over adb.
+
 **Plan 4: integration (later)**
-- Phone notifications in KDE. Clicking one opens that app's window.
 - Drag and drop files from the PC to the phone, through Android share with a Downloads fallback.
 - Phone audio on the PC (one stream).
 - Gamepads, following whichever Lantern window is active.
@@ -501,7 +584,8 @@ Not yet verified:
 - typing through a real PC input method (ibus, fcitx5) and on a real (unlocked) Plasma desktop;
   so far the composition path ran through test hooks in a headless KWin;
 - a real password manager's secret hint (tested with a stand-in client, not KeePassXC);
-- third-party notification clicks;
+- phone notifications on a real phone and desktop (Plan 6's acceptance): a real click, a click
+  from Plasma's notification history, a work-profile app's notification;
 - app-initiated rotation on a real device;
 - long runs with 5–6 windows;
 - interactive play in games.

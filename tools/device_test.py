@@ -129,8 +129,8 @@ own steps, and so do items 25 and 26 and `two_phones` (--pair).
 Needs: lanternd installed as the systemd user unit (tools/build.py install), the phone
 (LANTERN_SERIAL, default 20e9318) authorized over USB, KWin's scripting D-Bus (qdbus6) and
 Klipper's D-Bus (items 13, 17, 21, 22). Opens only com.android.settings, org.lineageos.jelly and the
-companion's test screen (enabled only during items 10, 12, 13, 17, 21 and 22), each for a few
-seconds, and touches no other window. Items 13, 17, 21 and 22 save the PC clipboard's text and put it back
+companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29 and 40-42), each
+for a few seconds, and touches no other window. Items 13, 17, 21 and 22 save the PC clipboard's text and put it back
 afterwards; items 17 and 18 also save ~/.config/lantern/settings.toml and restore it (or remove it
 if it was absent); item 18 restarts lanternd with the keyboard off and back on; item 19
 disconnects the phone in Lantern for ~15 s and connects it again; item 20 does the same through
@@ -139,8 +139,9 @@ sets `autoconnect = true` in settings.toml (restored afterwards), has Sahaj repl
 twice and restarts lanternd; item 25 sets `autoconnect = false` (restored), has Sahaj replug
 the phone once and connects it through its tray row; item 26 disconnects the
 phone, refuses an open of Settings and has Sahaj click Connect on the "Connect your <phone>"
-notification (real desktop only), then closes the Settings window it opened. Items 21, 22, 25
-and 26 log the session bus's Notify calls to the log dir and print only matched summaries.
+notification (real desktop only), then closes the Settings window it opened. Items 21, 22,
+25-27 and 32-34 log the session bus's Notify calls to the log dir and print only matched
+summaries; items 40-42 log only their own synthetic notifications (see Privacy above).
 Prints one PASS/FAIL line per item; exits 1 if any item failed.
 
 The window items (2-6, 11-13, 17, 22) need frames from the compositor, which a locked Plasma session
