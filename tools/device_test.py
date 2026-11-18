@@ -151,6 +151,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -190,9 +191,21 @@ class Fail(Exception):
     pass
 
 
+class Abort(Fail):
+    """A Fail that ends a `wait_until` at once: an observed mistake the wait can never recover
+    from (he dismissed the notification instead of clicking it). A plain Fail inside a polled
+    predicate is a transient read (lanternd restarting, adb busy) and is polled again."""
+
+
 def check(cond, msg):
     if not cond:
         raise Fail(msg)
+
+
+def abort_if(cond, msg):
+    """Inside a polled predicate: ends the wait (and the item) at once when `cond` holds."""
+    if cond:
+        raise Abort(msg)
 
 
 def note(msg):
@@ -213,12 +226,15 @@ def adb(*args, timeout=20, serial=None):
 
 
 def wait_until(what, timeout, fn, interval=0.1):
-    """Polls fn until it returns a truthy value; returns (value, seconds)."""
+    """Polls fn until it returns a truthy value; returns (value, seconds). A Fail raised by fn
+    is retried until the timeout (it names the last one); an Abort ends the wait at once."""
     t0 = time.monotonic()
     last = None
     while True:
         try:
             last = fn()
+        except Abort:
+            raise
         except Fail as e:
             last = None
             err = e
@@ -405,6 +421,11 @@ def systemd_env():
     return env
 
 
+# Test-only switches of lanternd that the suite sets through `manager_env` and that must never
+# outlive a run: never a restore target, and removed by the preflight if a killed run left one.
+TEST_SEAMS = ("LANTERN_TEST_NOTIF_ANY_SENDER",)  # notifs::ANY_SENDER_ENV
+
+
 class manager_env:
     """Changes the systemd user environment (`set` values, `unset` names) and restarts
     lanternd; on exit puts every changed name back as it was (or unsets it) and restarts
@@ -416,7 +437,9 @@ class manager_env:
 
     def __enter__(self):
         env = systemd_env()
-        self.saved = {k: env.get(k) for k in [*self.set, *self.unset]}
+        # A test seam found set is a leftover of a killed run, never his: its original is
+        # always "unset", so it can't become a restore target.
+        self.saved = {k: None if k in TEST_SEAMS else env.get(k) for k in [*self.set, *self.unset]}
         try:
             if self.set:
                 systemctl("set-environment", *(f"{k}={v}" for k, v in self.set.items()))
@@ -888,7 +911,7 @@ def monitor_signals(text):
 # --- synthetic phone notifications (items 40-42) -------------------------------------------
 
 POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
-ANY_SENDER = "LANTERN_TEST_NOTIF_ANY_SENDER"  # notifs::ANY_SENDER_ENV
+ANY_SENDER = TEST_SEAMS[0]  # notifs::ANY_SENDER_ENV
 MARK_PREFIX = f"lantern-test-{os.getpid()}-"
 _MARKS = itertools.count(1)
 
@@ -899,9 +922,12 @@ def new_marker():
     return f"{MARK_PREFIX}{next(_MARKS)}"
 
 
-def synthetic(marker):
-    """(title, text) of a synthetic test notification: obviously not a real app's."""
-    return f"Lantern test {marker}", f"Synthetic text {marker} ✓ <b>&"
+def synthetic(marker, item=None):
+    """(title, text) of a synthetic test notification: obviously not a real app's. Item 42's
+    titles read `Lantern test 42 <marker>`, so the steps printed up front can name them apart
+    from items 40 and 41's (`Lantern test <marker>`)."""
+    title = f"Lantern test {item} {marker}" if item is not None else f"Lantern test {marker}"
+    return title, f"Synthetic text {marker} ✓ <b>&"
 
 
 def markup_escaped(text):
@@ -1028,6 +1054,36 @@ def wait_closed(mon, nid, timeout):
         c for c in mon.calls() if c["member"] == "CloseNotification" and c["id"] == nid],
         interval=0.2)
     note(f"CloseNotification({nid}) within {secs:.1f} s")
+
+
+def click_seen(signals, nid):
+    """How notification `nid`'s click stands in the bus-ordered `signals`: "clicked" once an
+    ActionInvoked for it is seen, "dismissed" when a NotificationClosed with reason 2 came
+    before any ActionInvoked (he closed it), else None. A close after the ActionInvoked is the
+    normal end of a click, whatever its reason."""
+    for x in signals:
+        if x["id"] != nid:
+            continue
+        if x["member"] == "ActionInvoked":
+            return "clicked"
+        if x["member"] == "NotificationClosed" and x["reason"] == 2:
+            return "dismissed"
+    return None
+
+
+def real_click_check(signals, nid, clicks, fired):
+    """Item 42 A's polled predicate: the displays `fired()` logged (`notif=<marker>`) once the
+    click was seen on the bus (ActionInvoked for `nid`), else None. Ends the item at once (Abort)
+    when he dismissed the notification before any click, or lanternd's journal (`clicks()`: (pkg,
+    token) pairs) shows a click for another package."""
+    seen = click_seen(signals, nid)
+    abort_if(seen == "dismissed", "the notification was dismissed (closed, reason 2) before "
+                                  "any click: click it, don't close it")
+    other = [c for c in clicks() if c[0] != COMPANION]
+    abort_if(other, f"a click for another package reached lanternd: {[c[0] for c in other]}")
+    if seen != "clicked":
+        return None
+    return fired() or None
 
 
 def click_action(nid):
@@ -4027,14 +4083,22 @@ class Suite:
 
     # --- Plan 6: phone notifications -------------------------------------------------------
 
-    def _notif_setup(self):
-        """The test screen enabled and POST_NOTIFICATIONS granted (original recorded), then the
-        companion's menu entry (the notification's desktop-entry) waited for."""
+    def _notif_setup(self, companion_timeout=30, interval=0.3):
+        """The companion ready on the current link (every new link resets the test screen, and
+        it comes up after the session's `ready`), then the test screen enabled and
+        POST_NOTIFICATIONS granted (original recorded), then the companion's menu entry (the
+        notification's desktop-entry) waited for, and the test screen checked still enabled."""
+        _, secs = wait_until("companion ready on the current link", companion_timeout,
+                             lambda: (s := status()).get("serial") == SERIAL
+                             and s.get("companion") == "ready", interval=interval)
+        note(f"companion ready ({secs:.1f} s)")
         test_activity(True)
         post_permission()
         _, secs = wait_until(f"menu entry for {COMPANION}", 60,
                              lambda: entry_for(SERIAL, COMPANION), interval=1)
         note(f"{COMPANION} has its menu entry ({secs:.1f} s)")
+        check(test_activity_listed(), "the test screen was disabled again after it was enabled "
+                                      "(a new companion link resets it); run the item again")
 
     def phone_notification_shows(self):
         """Item 40 (automatic, real session bus, SERIAL): a synthetic notification posted on the
@@ -4211,21 +4275,21 @@ class Suite:
 
                 # A: clicked at once.
                 ma = new_marker()
-                title_a, text_a = synthetic(ma)
+                title_a, text_a = synthetic(ma, item=42)
                 test_notify("post", 7, title_a, text_a, ma)
                 na = wait_notify(mon, title_a, 10)
-                ask(f"Click the notification '{title_a}' now (waiting up to {MANUAL_WAIT} s).")
-
-                def a_fired():
-                    dismissed = [x for x in mon.signals() if x["member"] == "NotificationClosed"
-                                 and x["id"] == na["id"] and x["reason"] == 2]
-                    check(not dismissed, "notification A was dismissed, not clicked")
-                    other = [c for c in clicks() if c[0] != COMPANION]
-                    check(not other, f"a click for another package reached lanternd: {other}")
-                    return notif_markers(since, ma)
-                ds, secs = wait_until(f"notif={ma} in logcat", MANUAL_WAIT, a_fired, interval=1)
+                ask(f"Click the notification '{title_a}' now, once: in its popup or, if the popup "
+                    f"has gone, in the notification history (bell in the tray). Leave the earlier "
+                    f"'Lantern test …' ones alone (waiting up to {MANUAL_WAIT} s).")
+                ds, secs = wait_until(
+                    f"the click on '{title_a}' and notif={ma} in logcat", MANUAL_WAIT,
+                    lambda: real_click_check(mon.signals(), na["id"], clicks,
+                                             lambda: notif_markers(since, ma)), interval=1)
                 d = ds[0]
-                note(f"A fired on display {d} {secs:.1f} s after it was shown")
+                note(f"A clicked and fired on display {d} {secs:.1f} s after it was shown")
+                closes = [x["reason"] for x in mon.signals()
+                          if x["member"] == "NotificationClosed" and x["id"] == na["id"]]
+                note(f"A's NotificationClosed reasons after the click (recorded): {closes}")
                 active = kwin(ACTIVE, "lantern_active")
                 check(active == [f"active={app_id_of(COMPANION)}"],
                       f"the active window is {active}, want {app_id_of(COMPANION)}")
@@ -4238,7 +4302,7 @@ class Suite:
                            lambda: not companion_windows(status()), interval=0.3)
                 # B: from the history, observed only.
                 mb = new_marker()
-                title_b, text_b = synthetic(mb)
+                title_b, text_b = synthetic(mb, item=42)
                 test_notify("post", 8, title_b, text_b, mb)
                 nb = wait_notify(mon, title_b, 10)
                 ask(f"Let '{title_b}' close by itself, then click it in the notification "
@@ -4370,9 +4434,13 @@ STEPS = {
         "On 'Xiaomi 11T Pro is plugged in', click Connect.",
     ],
     "notification_real_click": [
-        "When a notification titled 'Lantern test …' pops up, click it once.",
-        "A second one follows: let its popup close by itself, then open the notification "
-        "history (bell in the tray) and click it there.",
+        "Leave every 'Lantern test …' popup of items 40 and 41 alone: they close by themselves "
+        "(a click there makes those items fail).",
+        "Only when item 42 prints '>>> Click the notification 'Lantern test 42 …' now', click "
+        "that one notification once: in its popup or, if the popup has gone, in the "
+        "notification history (bell in the tray).",
+        "When it prints '>>> Let 'Lantern test 42 …' close by itself', wait until that popup "
+        "has gone, then open the notification history (bell in the tray) and click it there.",
     ],
 }
 
@@ -4413,6 +4481,33 @@ def desktop_locked():
     except Fail:
         pass
     return False
+
+
+def install_signal_handlers():
+    """SIGTERM and SIGHUP (a killed run, a closed terminal) unwind like Ctrl-C: every `finally`
+    runs, so the systemd user environment (LANTERN_SERIAL, a test seam) is put back."""
+    def unwind(signum, frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, unwind)
+
+
+def preflight():
+    """lanternd serves only SERIAL for the run, and no test seam a killed run left is active:
+    removes any (with a WARNING), sets LANTERN_SERIAL, restarts lanternd when either changed.
+    Returns LANTERN_SERIAL's previous value, which the run puts back at the end."""
+    env = systemd_env()
+    previous = env.get("LANTERN_SERIAL")
+    leftovers = [k for k in TEST_SEAMS if k in env]
+    if leftovers:
+        print(f"WARNING: removing {', '.join(leftovers)} from the systemd user environment "
+              "(left by an earlier run that was killed)", flush=True)
+        systemctl("unset-environment", *leftovers)
+    if previous != SERIAL:
+        systemctl("set-environment", f"LANTERN_SERIAL={SERIAL}")
+    if leftovers or previous != SERIAL:
+        systemctl("restart", UNIT)
+    return previous
 
 
 def main():
@@ -4478,12 +4573,11 @@ def main():
     results = []
     # Preflight: lanternd serves only this phone for the run (other phones plugged in are
     # ignored); the previous value is put back at the end.
+    install_signal_handlers()
     previous = systemd_env().get("LANTERN_SERIAL")
     try:
         # Inside the try: a failed set or restart is still put back by the `finally`.
-        if previous != SERIAL:
-            systemctl("set-environment", f"LANTERN_SERIAL={SERIAL}")
-            systemctl("restart", UNIT)
+        previous = preflight()
         print(f"lanternd LANTERN_SERIAL={SERIAL} for this run", flush=True)
         if args.nested:
             NESTED = Nested()

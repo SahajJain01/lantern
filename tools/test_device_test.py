@@ -1249,15 +1249,34 @@ class NotificationItemsTests(unittest.TestCase):
         self.assertEqual(recorded["post_notifications"]["20e9318"], False)
 
     def test_item_42_steps_and_no_stdin(self):
-        self.assertEqual(dt.STEPS["notification_real_click"], [
-            "When a notification titled 'Lantern test …' pops up, click it once.",
-            "A second one follows: let its popup close by itself, then open the notification "
-            "history (bell in the tray) and click it there."])
+        """B4: item 42's steps name its own notifications ('Lantern test 42 …'), tell him to
+        leave items 40 and 41's popups alone, and where to find one whose popup has gone."""
+        steps = dt.STEPS["notification_real_click"]
+        text = " ".join(steps)
+        self.assertIn("Lantern test 42", text)
+        self.assertIn("40 and 41", text)
+        self.assertIn("alone", text)
+        self.assertIn("bell", text)
+        self.assertIn("history", text)
+        for step in steps[1:]:  # every step that asks for a click names item 42's own title
+            self.assertIn("'Lantern test 42 …'", step)
+        self.assertNotIn("titled 'Lantern test …' pops up, click it", text,
+                         "a title items 40 and 41 use too")
         plan = dt.manual_plan(["notification_real_click"])
         self.assertEqual(plan[0], "[42] notification_real_click:")
-        self.assertIn("click it once", plan[1])
-        self.assertIn("history", plan[2])
+        self.assertEqual(len(plan), 1 + len(steps))
         self.assertNotIn("input(", (HERE / "device_test.py").read_text())
+
+    def test_item_42_titles_have_their_own_prefix(self):
+        """B4: only item 42's synthetic titles start with 'Lantern test 42 '."""
+        m = "lantern-test-9-3"
+        title, text = dt.synthetic(m, item=42)
+        self.assertEqual(title, f"Lantern test 42 {m}")
+        self.assertIn(m, text)
+        self.assertFalse(dt.synthetic(m)[0].startswith("Lantern test 42 "))
+        self.assertTrue(dt.keep_marked(_NOTIFY_PHONE.replace("Lantern test lantern-test-1-1",
+                                                             "Lantern test 42 lantern-test-1-1"),
+                                       "lantern-test-1-"))
 
     def test_notification_items_need_the_real_bus(self):
         suite = dt.Suite.__new__(dt.Suite)
@@ -1298,3 +1317,186 @@ class NotificationItemsTests(unittest.TestCase):
         self.assertEqual(text.count('"busctl", "--user", "monitor"'), 1, "one monitor: BusWatch")
         self.assertTrue(issubclass(dt.NotifyMonitor, dt.BusWatch))
         self.assertTrue(issubclass(dt.NotifyWatch, dt.BusWatch))
+
+
+# --- Task 6 fix round 1, group 1: B1-B4 -----------------------------------------------------
+
+def _sig(member, nid, reason=None, action="default"):
+    return ({"member": member, "id": nid, "reason": reason} if member == "NotificationClosed"
+            else {"member": member, "id": nid, "action": action})
+
+
+class FailFastTests(unittest.TestCase):
+    """B1: a polled check that must end the item at once does, and item 42 A's verdict."""
+
+    def test_wait_until_ends_at_once_on_abort(self):
+        import time as _t
+        t0 = _t.monotonic()
+        with self.assertRaises(dt.Abort) as cm:
+            dt.wait_until("x", 30, lambda: dt.abort_if(True, "stop now"), interval=0.01)
+        self.assertLess(_t.monotonic() - t0, 2)
+        self.assertIn("stop now", str(cm.exception))
+        self.assertTrue(issubclass(dt.Abort, dt.Fail), "an item failing on it is a FAIL")
+
+    def test_wait_until_still_retries_a_transient_fail(self):
+        seq = iter([dt.Fail("not up yet"), "ok"])
+
+        def poll():
+            v = next(seq)
+            if isinstance(v, Exception):
+                raise v
+            return v
+        self.assertEqual(dt.wait_until("x", 5, poll, interval=0.01)[0], "ok")
+
+    def run_a(self, signals, clicks=(), fired=()):
+        return dt.real_click_check(signals, 21, lambda: list(clicks), lambda: list(fired))
+
+    def test_a_passes_on_action_then_close_then_marker(self):
+        sig = [_sig("ActionInvoked", 21), _sig("NotificationClosed", 21, 2)]
+        self.assertEqual(self.run_a(sig, [(dt.COMPANION, "true")], ["7"]), ["7"])
+
+    def test_a_close_after_the_click_is_never_a_failure(self):
+        for reason in (1, 2, 3, 4):
+            sig = [_sig("ActionInvoked", 21), _sig("NotificationClosed", 21, reason)]
+            self.assertIsNone(self.run_a(sig), reason)  # marker not yet: keep waiting
+
+    def test_a_needs_the_click_and_the_marker(self):
+        self.assertIsNone(self.run_a([], fired=["7"]), "no ActionInvoked seen")
+        self.assertIsNone(self.run_a([_sig("ActionInvoked", 21)]), "no marker yet")
+        # Another notification's signals don't count.
+        self.assertIsNone(self.run_a([_sig("ActionInvoked", 22)], fired=["7"]))
+
+    def test_a_dismissed_before_any_click_fails_at_once(self):
+        with self.assertRaises(dt.Abort) as cm:
+            self.run_a([_sig("NotificationClosed", 21, 2), _sig("ActionInvoked", 21)],
+                       fired=["7"])
+        self.assertIn("dismissed", str(cm.exception))
+        # Another id's dismissal, or an expiry, is not this one dismissed.
+        self.assertIsNone(self.run_a([_sig("NotificationClosed", 22, 2)]))
+        self.assertIsNone(self.run_a([_sig("NotificationClosed", 21, 1)]))
+
+    def test_a_click_for_another_package_fails_at_once(self):
+        with self.assertRaises(dt.Abort) as cm:
+            self.run_a([_sig("ActionInvoked", 21)], clicks=[("org.example.other", "true")])
+        self.assertIn("another package", str(cm.exception))
+
+    def test_a_dismissal_ends_the_wait_at_once(self):
+        import time as _t
+        t0 = _t.monotonic()
+        with self.assertRaises(dt.Abort):
+            dt.wait_until("A", 30, lambda: self.run_a([_sig("NotificationClosed", 21, 2)]),
+                          interval=0.01)
+        self.assertLess(_t.monotonic() - t0, 2)
+
+
+class NotifSetupTests(unittest.TestCase):
+    """B2: the test screen is enabled only once the companion is ready on the current link,
+    and is checked again after the menu entry wait."""
+
+    def run_setup(self, statuses, listed):
+        calls = []
+        sts = iter(statuses)
+
+        def status():
+            st = next(sts)
+            calls.append(("status", st.get("companion")))
+            return st
+        with patched(dt, status=status,
+                     test_activity=lambda on, serial=None: calls.append(("screen", on)),
+                     post_permission=lambda serial=None: calls.append(("grant",)),
+                     entry_for=lambda *a, **k: ("p", {}),
+                     test_activity_listed=lambda serial=None: calls.append(("listed",)) or listed):
+            dt.Suite.__new__(dt.Suite)._notif_setup(companion_timeout=5, interval=0.01)
+        return calls
+
+    def test_screen_enabled_only_after_the_companion_is_ready(self):
+        s = dt.SERIAL
+        calls = self.run_setup([{"serial": s, "state": "ready"},
+                                {"serial": s, "state": "ready", "companion": "linking"},
+                                {"serial": s, "state": "ready", "companion": "ready"}], True)
+        first_screen = calls.index(("screen", True))
+        self.assertEqual(calls[first_screen - 1], ("status", "ready"))
+        self.assertEqual(calls[-1], ("listed",), "re-checked after the entry wait")
+
+    def test_screen_reset_by_a_new_link_fails(self):
+        s = dt.SERIAL
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_setup([{"serial": s, "state": "ready", "companion": "ready"}], False)
+        self.assertIn("test screen", str(cm.exception))
+
+
+class SeamTests(unittest.TestCase):
+    """B3: the click seam never outlives a run."""
+
+    def env_calls(self, env, **kw):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl):
+            with dt.manager_env(**kw):
+                pass
+        return calls
+
+    def test_a_leftover_seam_is_never_restored(self):
+        calls = self.env_calls({dt.ANY_SENDER: "1"}, set={dt.ANY_SENDER: "1"})
+        exit_calls = calls[calls.index(("restart", dt.UNIT)) + 1:]
+        self.assertIn(("unset-environment", dt.ANY_SENDER), exit_calls)
+        self.assertFalse([c for c in exit_calls if c[0] == "set-environment"], exit_calls)
+
+    def test_other_variables_found_set_are_put_back(self):
+        calls = self.env_calls({"PATH": "/x"}, set={"PATH": "/usr/bin:/bin"})
+        self.assertEqual(calls[-2:], [("set-environment", "PATH=/x"), ("restart", dt.UNIT)])
+
+    def test_preflight_removes_a_leftover_seam(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        out = io.StringIO()
+        env = {"LANTERN_SERIAL": dt.SERIAL, dt.ANY_SENDER: "1"}
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl), \
+                contextlib.redirect_stdout(out):
+            previous = dt.preflight()
+        self.assertEqual(previous, dt.SERIAL)
+        self.assertEqual(calls, [("unset-environment", dt.ANY_SENDER), ("restart", dt.UNIT)])
+        self.assertIn(dt.ANY_SENDER, out.getvalue())
+        self.assertIn("WARNING", out.getvalue())
+
+    def test_preflight_without_a_seam(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        with patched(dt, systemd_env=lambda: {}, systemctl=systemctl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(dt.preflight())
+        self.assertEqual(calls, [("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"),
+                                 ("restart", dt.UNIT)])
+        calls.clear()
+        with patched(dt, systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL}, systemctl=systemctl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.preflight()
+        self.assertEqual(calls, [])
+
+    def test_sigterm_and_sighup_unwind_like_an_exception(self):
+        import signal
+        saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            dt.install_signal_handlers()
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                unwound = []
+                with self.assertRaises(KeyboardInterrupt):
+                    try:
+                        os.kill(os.getpid(), sig)
+                        import time as _t
+                        _t.sleep(5)
+                    finally:
+                        unwound.append(sig)
+                self.assertEqual(unwound, [sig])
+        finally:
+            for s, h in saved.items():
+                signal.signal(s, h)
