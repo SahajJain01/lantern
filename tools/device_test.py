@@ -65,11 +65,13 @@ the item. The permission's original is recorded in the suite's state file
 ($XDG_STATE_HOME/lantern-device-test/state.json); no item revokes it (a revoke kills the
 companion's process): `--restore-permissions` does, at the end of the acceptance run, only on
 attached phones lanternd will not start a session on by itself (disconnected in the tray, i.e.
-`lantern status` lists them `off`, or lanternd not running), checked again right before each
-revoke; a corrupt state file or a failing `adb devices` touches nothing. Cleanup restores his
-settings first, then cancels each test notification, then disables the test screen, each step
-guarded; the suite's last cleanup cancels any test notification still posted (enabling the test
-screen again for it) and closes a window lanternd opened for a click. 40 checks the KDE
+`lantern status` lists them `off`, or lanternd not running, which it judges from two facts that
+must both hold: lanternd's socket under /run/user/<uid> does not answer, and no lanternd process
+of this user exists), checked again right before each revoke; a corrupt state file or a
+failing `adb devices` touches nothing. Cleanup restores his settings first, then cancels each
+test notification, then disables the test screen, each step guarded; the suite's last cleanup
+cancels any test notification still posted (enabling the test screen again for it) and closes
+a window lanternd opened for a click. 40 checks the KDE
 notification (texts, hints, the Open action), replace, close, the focus rule and
 `notifications = false`; 41 restarts lanternd with LANTERN_TEST_NOTIF_ANY_SENDER=1 and clicks
 with `busctl emit ActionInvoked`; 42 has Sahaj click one popup and one from the history
@@ -5229,7 +5231,9 @@ def main():
                     note(f"could not close Settings through KWin: {e}")
                 suite.settings.kill()
     finally:
-        with cleanup_block():
+        # final=True: a signal held from here on is dropped (the final cleanup is the last
+        # restore), so a passing run keeps its summary and exit code.
+        with cleanup_block(final=True):
             final_cleanup(items, previous, running)
 
     if not args.manual and not args.only:

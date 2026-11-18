@@ -2355,6 +2355,43 @@ class PinnedSerialTests(unittest.TestCase):
                 dt.final_cleanup([], dt.SERIAL, running=False)
         self.assertEqual(calls, [])
 
+    def test_a_signal_held_just_before_the_final_cleanup_is_dropped(self):
+        """R3-1, through `main`: a SIGTERM that arrives inside main's final cleanup block (here
+        just before `final_cleanup` begins) is dropped there. A passing run keeps its summary
+        line and exits 0, and the final cleanup ran once."""
+        import signal
+        finals = []
+        real_final = dt.final_cleanup
+
+        def final_cleanup(*a, **k):
+            self.assertGreater(dt.CLEANUP_DEPTH, 0, "main runs it inside a cleanup block")
+            os.kill(os.getpid(), signal.SIGTERM)  # held: a cleanup block is running
+            finals.append(a)
+            return real_final(*a, **k)
+
+        class FakeSuite:
+            settings = None
+
+            def session_starts_on_plug(suite):
+                pass
+        out = io.StringIO()
+        environ = {k: v for k, v in os.environ.items() if k != "LANTERN_TEST_NESTED"}
+        with suite_process(), mock.patch.object(
+                sys, "argv", ["device_test.py", "--only", "session_starts_on_plug"]), \
+                mock.patch.dict(os.environ, environ, clear=True):
+            sys.stdout = out
+            with patched(dt, Suite=FakeSuite, desktop_locked=lambda: False, MANUAL_RUN=False,
+                         KILL_SIGNAL=dt.KILL_SIGNAL, OTHER=dt.OTHER, NESTED=None,
+                         systemctl=lambda *a, check_rc=True: "active\n" if a[0] == "is-active"
+                         else "", systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL},
+                         final_cleanup=final_cleanup), patched(dt.Window, every=[]):
+                rc = dt.main()
+            self.assertIsNone(dt.HELD_SIGNAL)
+            self.assertEqual(dt.CLEANUP_DEPTH, 0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(finals), 1)
+        self.assertIn("1/1 PASS", out.getvalue())
+
 
 class RestorePermissionsRound3Tests(unittest.TestCase):
     """R2-2, R2-3, R2-4."""
