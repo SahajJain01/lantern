@@ -65,9 +65,12 @@ buttons, images, per-app mute, history, notifications of a phone that is not con
    command succeeded". The skill's rule "record before you change the phone" wins.
 2. **Remove disallows when the record says so *or* the phone's list holds Lantern's listener.**
    The listener is Lantern's own component, and it goes anyway.
-3. **A recorded grant is not re-granted.** If he removes the access on the phone, the listener
-   doesn't connect and status says `unavailable` ("notification access not granted"). Switching
-   the setting off and on again (two connections) grants it again.
+3. **A recorded grant is not re-granted, except after a fresh install.** If he removes the
+   access on the phone, the listener doesn't connect and status says `unavailable`
+   ("notification access not granted"). Switching the setting off and on again (two connections)
+   grants it again. When this connection installed the companion on a phone that had none
+   (`Install::Installed`), the access went with the old package, so a recorded grant is granted
+   again (controller ruling R7).
 4. **One-time notice:** every grant that turns `notif_access` false→true on a phone that was
    already set up shows "Lantern now shows your {name}'s notifications here". A first setup says
    it in the setup notice instead. There is no extra record key.
@@ -99,7 +102,8 @@ buttons, images, per-app mute, history, notifications of a phone that is not con
     can click with `busctl emit`. Unset, only the server that answered `Notify` counts.
 13. **Test notification:** the companion's DUMP-only `TEST_NOTIFY` broadcast posts one on channel
     `lantern-test`. It works only while the test screen is enabled. The companion declares
-    `POST_NOTIFICATIONS`, and the suite grants it only for its items and puts it back. The
+    `POST_NOTIFICATIONS`; the suite grants it for its items and the run sheet's final restore
+    puts it back (no item revokes it: a revoke kills the companion's process). The
     filter skips the companion's own notifications, except channel `lantern-test` while the test
     screen is enabled.
 14. **`HelloOpts`** replaces the `keyboard`/`screen_off` bool pair in `start`,
@@ -653,8 +657,11 @@ Reviewer risks:
       - `pub fn listener_listed(list: &str) -> bool`: `:`-split, trimmed, either form;
         `null`/empty → false.
     - `pub enum AccessStep { Grant, Revoke, Nothing }` and `pub fn access_step(wanted: bool,
-      recorded: bool, companion: bool) -> AccessStep`: Grant iff wanted && companion &&
-      !recorded; Revoke iff !wanted && recorded; else Nothing.
+      recorded: bool, companion: bool, fresh_install: bool) -> AccessStep`: Grant iff wanted &&
+      companion && (!recorded || fresh_install); Revoke iff !wanted && recorded; else Nothing.
+      `fresh_install` is true only when this `prepare`'s `ensure` returned `Install::Installed`
+      (Decision 3). A grant after a fresh install shows no one-time notice: the setup notice
+      already says it.
     - `pub struct Prepared { pub install: Option<Install>, pub notif_note: Option<String> }`;
       `Setup::prepare(&self, adb, notifications: bool) -> Prepared` runs the access step after
       `ensure`/`record_setup`/`record_name`, within `ACCESS_LIMIT = 5 s`.
@@ -710,7 +717,7 @@ Reviewer risks:
     - `listener_listed_reads_both_forms`:
       `a/b.C:dev.lantern.companion/dev.lantern.companion.Notifs` → true; the short form → true;
       `null` → false; `dev.lantern.companion/.NotifsX` → false.
-    - `access_step_table`: all 8 combinations.
+    - `access_step_table`: all 16 combinations.
     - `notif_access_roundtrips_keeping_keys`.
   - `tests/fake_adb.rs`. The script gains:
     - `cmd notification allow_listener|disallow_listener`: logs the call. `allow_fail` (file)
@@ -1077,8 +1084,11 @@ Reviewer risks:
       `NotifyMonitor`). They keep only blocks whose Notify `app_name` is `Lantern`, and blocks
       without text (id-only returns, `CloseNotification`, the signals).
     - `post_permission(serial)`: reads whether `POST_NOTIFICATIONS` is granted (`dumpsys
-      package dev.lantern.companion`), grants it with `pm grant`, and returns the original;
-      cleanup runs `pm revoke` only if it was not granted before.
+      package dev.lantern.companion`), grants it with `pm grant` when it isn't, and returns the
+      original. **No item revokes it** (controller ruling R8): revoking a runtime permission kills
+      the app's process, which would drop the companion mid-session. Each item records the
+      original in the suite's state file; the run sheet's final restore revokes it, only if it
+      was not granted before, after both phones are disconnected.
     - `test_notify(op, id, title=None, text=None, marker=None)`: the `TEST_NOTIFY` broadcast,
       result 1 required.
     - Synthetic texts: title `Lantern test <marker>`, text `Synthetic text <marker> ✓ <b>&`, with
@@ -1096,8 +1106,8 @@ Reviewer risks:
     6. Set `notifications = false` (settings saved; a hand edit reaches lanternd through the
        2 s settings poll): within 5 s a `CloseNotification` for id 3's notice; post id 4 → no
        Notify within 5 s.
-    7. Cleanup, guarded, in order: restore settings, cancel ids 1–4, disable the test screen,
-       restore the permission.
+    7. Cleanup, guarded, in order: restore settings, cancel ids 1–4, disable the test screen.
+       The permission stays granted (see `post_permission`).
   - **Item 41 `notification_click_opens_its_app`** (automatic, test seam):
     1. Use `manager_env(set={"LANTERN_TEST_NOTIF_ANY_SENDER": "1"})`, then `wait_ready`. Only
        then enable the test screen and grant POST_NOTIFICATIONS, and wait for
@@ -1115,11 +1125,13 @@ Reviewer risks:
        (`w.minimized = true`), so it holds no keyboard focus (a focused window rightly suppresses
        id 6 by the focus rule). Then post id 6 (M2) and click: `notif=M2 display=<same d>` and
        still one COMPANION window.
-    5. Cleanup: close the window, cancel 5/6, disable the test screen, restore the permission;
+    5. Cleanup: close the window, cancel 5/6, disable the test screen (the permission stays
+       granted, see `post_permission`);
        `manager_env` exit restores the environment and restarts lanternd, then `wait_ready`.
   - **Item 42 `notification_real_click`** (manual, real desktop; in `MANUAL` with its `STEPS`
     entry, so `manual_plan` prints them). Like items 40 and 41 it enables the test screen and
-    grants POST_NOTIFICATIONS first, and restores both in its cleanup. Steps printed up front:
+    grants POST_NOTIFICATIONS first, and disables the test screen in its cleanup (the
+    permission stays granted, see `post_permission`). Steps printed up front:
     1. "When a notification titled 'Lantern test …' pops up, click it once."
     2. "A second one follows: let its popup close by itself, then open the notification
        history (bell in the tray) and click it there."
@@ -1209,7 +1221,8 @@ Reviewer risks:
      - Start at login as recorded, `LANTERN_SERIAL` unset;
      - both phones' stay-awake, keyboard and enabled list as recorded;
      - each phone's on/off record as recorded;
-     - `POST_NOTIFICATIONS` as found;
+     - `POST_NOTIFICATIONS` as found: with both phones disconnected in Lantern, `pm revoke` it
+       on each phone where the suite's state file says it was not granted before;
      - both lists equal to step 1 plus at most the companion's entry (the setting is on).
 
      Tell him which phone is connected and that Lantern now shows his phones' notifications (the

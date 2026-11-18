@@ -203,6 +203,30 @@ Frames that carry `title`/`text` follow the secret-adjacent rules already in for
   setup and gone after Remove with the Motorola's other listeners unchanged; a work-profile
   notification on the Motorola.
 
+## Amendments from planning (2026-11-18)
+
+Where this differs from the text above, this section wins.
+
+- **The grant is recorded before the command runs** (`notif_access:true`, cleared if the command
+  fails), as for every other phone change. A crash in between leaves a record that only makes the
+  next Remove run a harmless `disallow_listener`.
+- **A recorded grant is not granted again**, so access he removes on the phone stays removed until
+  the setting is switched off and on. The exception is a connection that installs the companion
+  on a phone that had none: the access went with the old package, so it is granted again.
+- **Focus loss** reaches lanternd through a new host-only window message `blur` (never forwarded
+  to the phone). Until now a window reported only gaining focus.
+- **The notifications task has its own health probe** of the notification server; the existing one
+  runs only inside the connect prompt.
+- **Test hook:** the companion declares `POST_NOTIFICATIONS` and has a shell-only `TEST_NOTIFY`
+  broadcast that posts on channel `lantern-test`. It works only while the test screen is enabled,
+  and only that channel is exempt from "skip the companion's own". The device suite grants the
+  permission for its items; it is revoked at the end of the acceptance run, with the phones
+  disconnected, because a revoke kills the app's process.
+- **Access after Remove** is shown on the device by the setting-off item on the Motorola (the same
+  `disallow_listener` call, with its other listeners compared) and by Remove on the Xiaomi.
+- **Work-profile delivery** is observed passively during acceptance; nothing is posted into the
+  work profile.
+
 ## Spike S8 findings (binding for the plan)
 
 Measured 2026-11-18 (`docs/spikes/RESULTS.md`, "S8"; script `spikes/s8_notif.py`), Xiaomi
