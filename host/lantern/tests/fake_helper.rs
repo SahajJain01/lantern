@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use futures_util::stream::{self, StreamExt};
 use lantern::adb::{Adb, DeviceEvent};
-use lantern::daemon::session::{handshake, HandshakeError, SessionConn};
+use lantern::daemon::session::{handshake, HandshakeError, HelloOpts, SessionConn};
 use lantern::daemon::{run_loop, RetryPolicy};
 use lantern_proto::{read_frame_async, write_frame_async, Control, Frame, Kind};
 use tokio::net::{TcpListener, TcpStream};
@@ -77,7 +77,7 @@ async fn fake_helper_raw(payload: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>)
 async fn fake_handshake_error(reply: Control) -> String {
     let (port, helper) = fake_helper(reply).await;
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let error = handshake(stream, TOKEN, true, true)
+    let error = handshake(stream, TOKEN, HelloOpts::default())
         .await
         .unwrap_err()
         .to_string();
@@ -89,7 +89,9 @@ async fn fake_handshake_error(reply: Control) -> String {
 async fn session_handshake_against_fake_helper() {
     let (port, helper) = fake_helper(hello(1, "")).await;
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    handshake(stream, TOKEN, true, true).await.unwrap();
+    handshake(stream, TOKEN, HelloOpts::default())
+        .await
+        .unwrap();
     helper.await.unwrap();
 }
 
@@ -116,7 +118,9 @@ async fn session_handshake_rejects_token_in_echo() {
 async fn handshake_error(reply: Control) -> anyhow::Error {
     let (port, helper) = fake_helper(reply).await;
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let error = handshake(stream, TOKEN, true, true).await.unwrap_err();
+    let error = handshake(stream, TOKEN, HelloOpts::default())
+        .await
+        .unwrap_err();
     helper.await.unwrap();
     error
 }
@@ -164,7 +168,7 @@ async fn run_loop_against_raw(reply: Vec<u8>) -> (anyhow::Result<()>, usize) {
             async move {
                 let stream = TcpStream::connect(("127.0.0.1", port)).await?;
                 // Extra context on top, as callers may add: the type must survive it.
-                let stream = handshake(stream, TOKEN, true, true)
+                let stream = handshake(stream, TOKEN, HelloOpts::default())
                     .await
                     .map_err(|error| error.context("start session"))?;
                 Ok(SessionConn::attach(stream, Adb::new(serial), "sha"))
@@ -231,8 +235,7 @@ async fn session_notices_helper_death() {
     let stream = handshake(
         TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
         TOKEN,
-        true,
-        true,
+        HelloOpts::default(),
     )
     .await
     .unwrap();
@@ -308,7 +311,7 @@ async fn daemon_restarts_session_after_helper_death() {
             let ready_tx = ready_tx.clone();
             async move {
                 let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-                let stream = handshake(stream, TOKEN, true, true).await?;
+                let stream = handshake(stream, TOKEN, HelloOpts::default()).await?;
                 let _ = ready_tx.send(n).await;
                 Ok(SessionConn::attach(stream, Adb::new(serial), "sha"))
             }
@@ -379,7 +382,7 @@ async fn daemon_retries_failed_start_with_backoff() {
                     return Err(anyhow!("simulated start failure {attempt}"));
                 }
                 let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-                let stream = handshake(stream, TOKEN, true, true).await?;
+                let stream = handshake(stream, TOKEN, HelloOpts::default()).await?;
                 if let Some(tx) = ready_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
@@ -540,7 +543,9 @@ async fn java_helper_version_error_is_a_version_mismatch() {
     for reply in [JAVA_V2_MISMATCH, JAVA_LEGACY_MISMATCH] {
         let (port, helper) = fake_helper_raw(reply.as_bytes().to_vec()).await;
         let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let error = handshake(stream, TOKEN, true, true).await.unwrap_err();
+        let error = handshake(stream, TOKEN, HelloOpts::default())
+            .await
+            .unwrap_err();
         helper.await.unwrap();
         assert_eq!(
             HandshakeError::find(&error),

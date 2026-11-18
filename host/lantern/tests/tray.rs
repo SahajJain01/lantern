@@ -332,6 +332,7 @@ async fn registers_and_serves_layout() {
             (100, "Test Phone"),
             (4, ""),
             (5, "Sync clipboard"),
+            (17, "Show phone notifications"),
             (
                 6,
                 "Type with the Lantern keyboard (from the next connection)"

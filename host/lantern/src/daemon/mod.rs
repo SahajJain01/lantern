@@ -33,7 +33,7 @@ use crate::daemon::control::{
 };
 use crate::daemon::phones::{on_plug, OnPlug, Timing};
 use crate::daemon::runs::{PhoneRun, RunEvent, Runs};
-use crate::daemon::session::{start_with_companion, HandshakeError};
+use crate::daemon::session::{start_with_companion, HandshakeError, HelloOpts};
 use crate::notices::escape_markup;
 use crate::settings::{self, Settings, SettingsHandle};
 use crate::unlock::{self, LockEvent};
@@ -1542,13 +1542,12 @@ pub async fn run() -> Result<()> {
         connect_health,
         opener: opener(),
     };
-    // Read at each session start: a changed `lantern_keyboard` or `screen_off` applies from the
-    // next one.
+    // Read at each session start: a changed `lantern_keyboard`, `screen_off` or
+    // `notifications` applies from the next one.
     let starter = move |serial| {
         let setup = setup.clone();
-        let settings = session_settings.get();
-        let (keyboard, screen_off) = (settings.lantern_keyboard, settings.screen_off);
-        async move { start_with_companion(&Adb::new(serial), &setup, keyboard, screen_off).await }
+        let opts = HelloOpts::from_settings(&session_settings.get());
+        async move { start_with_companion(&Adb::new(serial), &setup, opts).await }
     };
     let result = serve_with(
         listener,

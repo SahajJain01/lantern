@@ -12,7 +12,7 @@ use lantern::adb::{Adb, DeviceEvent};
 use lantern::clipboard::{ClipHandle, PcClipboard, PcOffer};
 use lantern::daemon::catalog::{Catalog, Dirs};
 use lantern::daemon::ipc;
-use lantern::daemon::session::{handshake, SessionConn};
+use lantern::daemon::session::{handshake, HelloOpts, SessionConn};
 use lantern::daemon::{serve, serve_with, Parts, RetryPolicy};
 use lantern::settings::{Key, SettingsHandle};
 use lantern_proto::{
@@ -240,7 +240,7 @@ fn start_daemon_parts(port: Option<u16>, parts: Parts) -> Daemon {
     let starter = move |serial: String| async move {
         let port = port.expect("no phone in this test");
         let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-        let stream = handshake(stream, TOKEN, true, true).await?;
+        let stream = handshake(stream, TOKEN, HelloOpts::default()).await?;
         Ok(SessionConn::attach(stream, Adb::new(serial), "sha"))
     };
     let (stop, stop_rx) = oneshot::channel::<()>();
@@ -1883,7 +1883,7 @@ fn start_ctl_ports(
         async move {
             let port = port.ok_or_else(|| anyhow::anyhow!("no fake helper for {serial}"))?;
             let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-            let stream = handshake(stream, TOKEN, true, true).await?;
+            let stream = handshake(stream, TOKEN, HelloOpts::default()).await?;
             Ok(match slow {
                 Some(program) => {
                     SessionConn::attach(stream, Adb::with_program(program, serial), "sha")

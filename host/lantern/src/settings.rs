@@ -1,9 +1,10 @@
 //! `~/.config/lantern/settings.toml`: Lantern's user settings.
 //!
-//! The tray menu writes the file through [`set`]; hand edits are picked up by
+//! The tray menu writes the file through [`set`] (a click flips through
+//! [`SettingsHandle::toggle`]); hand edits are picked up by
 //! [`SettingsHandle::spawn_poll`] within [`POLL`]. Readers hold a `watch` of the typed values.
 //! - A missing file or key means the default (every setting on except `autoconnect` and
-//!   `screen_off`).
+//!   `screen_off`; `notifications` is on).
 //! - A known key with a wrong-typed value gets its default plus a warning; unknown keys are
 //!   ignored when reading and kept when writing.
 //! - A file that doesn't parse gives the defaults and is never overwritten: [`set`] refuses.
@@ -26,6 +27,7 @@ pub const HEADER: &str = "\
 # lantern_keyboard: type on the phone through the Lantern keyboard (true/false; applies at the next connection).
 # autoconnect: connect a phone as soon as it is plugged in (true/false; when false, Lantern asks each time).
 # screen_off: turn the phone's own screen off while it is connected (true/false; applies at the next connection).
+# notifications: show a connected phone's notifications here (true/false; off closes them at once; the phone stops sending them at the next connection).
 ";
 
 /// How often [`SettingsHandle::spawn_poll`] checks the file for hand edits.
@@ -41,6 +43,9 @@ pub struct Settings {
     pub autoconnect: bool,
     /// Turn the phone's own screen off while it is connected; applies at the next connection.
     pub screen_off: bool,
+    /// Show a connected phone's notifications; off closes them at once, and the phone stops
+    /// sending them (and Lantern takes its notification access back) at the next connection.
+    pub notifications: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +55,7 @@ impl Default for Settings {
             lantern_keyboard: true,
             autoconnect: false,
             screen_off: false,
+            notifications: true,
         }
     }
 }
@@ -60,14 +66,16 @@ pub enum Key {
     LanternKeyboard,
     Autoconnect,
     ScreenOff,
+    Notifications,
 }
 
 impl Key {
-    const ALL: [Key; 4] = [
+    const ALL: [Key; 5] = [
         Key::ClipboardSync,
         Key::LanternKeyboard,
         Key::Autoconnect,
         Key::ScreenOff,
+        Key::Notifications,
     ];
 
     /// The key's name in the file.
@@ -77,6 +85,7 @@ impl Key {
             Key::LanternKeyboard => "lantern_keyboard",
             Key::Autoconnect => "autoconnect",
             Key::ScreenOff => "screen_off",
+            Key::Notifications => "notifications",
         }
     }
 
@@ -86,6 +95,7 @@ impl Key {
             Key::LanternKeyboard => &mut settings.lantern_keyboard,
             Key::Autoconnect => &mut settings.autoconnect,
             Key::ScreenOff => &mut settings.screen_off,
+            Key::Notifications => &mut settings.notifications,
         }
     }
 
@@ -96,6 +106,7 @@ impl Key {
             Key::LanternKeyboard => settings.lantern_keyboard,
             Key::Autoconnect => settings.autoconnect,
             Key::ScreenOff => settings.screen_off,
+            Key::Notifications => settings.notifications,
         }
     }
 }
@@ -174,13 +185,20 @@ pub fn load(path: &Path) -> (Settings, Option<String>) {
 /// Sets `key` in the file at `path`, keeping every other key (comments other than [`HEADER`]
 /// are dropped). An absent file starts empty; one that doesn't parse is left as it is.
 pub fn set(path: &Path, key: Key, value: bool) -> Result<Settings> {
+    update(path, key, |_| value)
+}
+
+/// [`set`] with the new value computed from the one the file holds now (its default when
+/// absent or wrong-typed).
+fn update(path: &Path, key: Key, f: impl FnOnce(bool) -> bool) -> Result<Settings> {
     let mut table = match std::fs::read_to_string(path) {
         Ok(text) => parse_table(&text)
             .map_err(|error| anyhow!("settings.toml has an error: {error}; fix it first"))?,
         Err(error) if error.kind() == ErrorKind::NotFound => Table::new(),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    table.insert(key.name().to_owned(), Value::Boolean(value));
+    let current = key.get(&from_table(&table).0);
+    table.insert(key.name().to_owned(), Value::Boolean(f(current)));
     write(path, &table)?;
     Ok(from_table(&table).0)
 }
@@ -254,7 +272,8 @@ pub struct SettingsHandle {
     error: watch::Sender<Option<String>>,
     /// The file's stamp when [`Self::new`] loaded it.
     loaded: Option<(SystemTime, u64)>,
-    /// Held across [`Self::set`]: concurrent writes would share one temp file name.
+    /// Held across [`Self::set`] and [`Self::toggle`]: concurrent writes would share one temp
+    /// file name, and a flip must read and write in one step.
     writing: Arc<Mutex<()>>,
     /// [`Self::fixed`]: no file; [`Self::set`] only publishes.
     fixed: bool,
@@ -313,20 +332,38 @@ impl SettingsHandle {
     /// Writes `key` to the file ([`set`]) and publishes the result at once. Blocks on file IO
     /// (and on another thread's `set`).
     pub fn set(&self, key: Key, value: bool) -> Result<()> {
+        self.write_key(key, |_| value).map(|_| ())
+    }
+
+    /// Flips `key` in one read-modify-write under the handle's lock, so two quick clicks can't
+    /// both read the same value and lose a flip. The value flipped is the file's (a hand edit
+    /// the poll hasn't seen yet counts). Returns the new value, which is published at once.
+    pub fn toggle(&self, key: Key) -> Result<bool> {
+        self.write_key(key, |current| !current)
+    }
+
+    /// Sets `key` to `f(its current value)` under [`Self::writing`] and publishes the result.
+    fn write_key(&self, key: Key, f: impl FnOnce(bool) -> bool) -> Result<bool> {
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         if self.fixed {
-            self.tx.send_modify(|settings| *key.field(settings) = value);
-            return Ok(());
+            let mut value = false;
+            self.tx.send_modify(|settings| {
+                let field = key.field(settings);
+                *field = f(*field);
+                value = *field;
+            });
+            return Ok(value);
         }
         let Some(path) = &self.path else {
             bail!("no settings file (no config directory)");
         };
-        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
-        let settings = set(path, key, value)?;
+        let settings = update(path, key, f)?;
+        let value = key.get(&settings);
         tracing::info!(key = key.name(), value, "setting changed");
         self.tx.send_replace(settings);
         // The file parsed, so any earlier error is gone.
         self.error.send_if_modified(|error| error.take().is_some());
-        Ok(())
+        Ok(value)
     }
 
     /// Reloads the file whenever its mtime or length changes, checking every [`POLL`].
@@ -403,6 +440,7 @@ mod tests {
                 lantern_keyboard: true,
                 autoconnect: false,
                 screen_off: false,
+                notifications: true,
             }
         );
         let handle = SettingsHandle::new(Some(path.clone()));
@@ -488,6 +526,7 @@ mod tests {
                 lantern_keyboard: false,
                 autoconnect: false,
                 screen_off: false,
+                notifications: true,
             }
         );
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -499,6 +538,7 @@ mod tests {
                 lantern_keyboard: false,
                 autoconnect: false,
                 screen_off: false,
+                notifications: true,
             }
         );
         assert_eq!(parse("").unwrap(), (Settings::default(), vec![]));
@@ -571,6 +611,7 @@ mod tests {
                 lantern_keyboard: false,
                 autoconnect: false,
                 screen_off: false,
+                notifications: true,
             }
         );
         let text = std::fs::read_to_string(&path).unwrap();
@@ -672,6 +713,87 @@ mod tests {
             .unwrap();
         assert!(handle.error().is_some());
         poll.abort();
+    }
+
+    #[test]
+    fn notifications_defaults_on_and_roundtrips() {
+        assert!(Settings::default().notifications);
+        assert_eq!(Key::Notifications.name(), "notifications");
+        assert_eq!(Key::ALL.len(), 5);
+        assert!(parse("clipboard_sync = false\n").unwrap().0.notifications);
+        assert!(HEADER.contains(
+            "# notifications: show a connected phone's notifications here (true/false; off \
+             closes them at once; the phone stops sending them at the next connection).\n"
+        ));
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "future = 3\n").unwrap();
+        assert!(load(&path).0.notifications, "a missing key is on");
+        assert!(!set(&path, Key::Notifications, false).unwrap().notifications);
+        assert!(!load(&path).0.notifications);
+        let table = std::fs::read_to_string(&path)
+            .unwrap()
+            .parse::<Table>()
+            .unwrap();
+        assert_eq!(table.get("notifications"), Some(&Value::Boolean(false)));
+        assert_eq!(
+            table.get("future"),
+            Some(&Value::Integer(3)),
+            "unknown keys kept"
+        );
+        let (s, warnings) = parse("notifications = 1\n").unwrap();
+        assert!(s.notifications);
+        assert_eq!(
+            warnings,
+            vec!["notifications must be true or false; using true".to_owned()]
+        );
+        let fresh = scratch().join("lantern").join("settings.toml");
+        ensure_file(&fresh).unwrap();
+        let text = std::fs::read_to_string(&fresh).unwrap();
+        assert!(text.contains("notifications = true"), "{text}");
+    }
+
+    /// The folded race fix: a flip is one read-modify-write under the handle's lock, so two
+    /// quick clicks (here 2 x 50) never lose one.
+    #[test]
+    fn toggle_flips_under_the_lock() {
+        let path = scratch().join("lantern").join("settings.toml");
+        let handle = SettingsHandle::new(Some(path.clone()));
+        let original = handle.get().notifications;
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        handle.toggle(Key::Notifications).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(load(&path).0.notifications, original, "a flip was lost");
+        assert_eq!(handle.get().notifications, original);
+        // Each toggle returns the value now in the file (and published).
+        for expected in [!original, original, !original] {
+            let now = handle.toggle(Key::Notifications).unwrap();
+            assert_eq!(now, expected);
+            assert_eq!(load(&path).0.notifications, now);
+            assert_eq!(handle.get().notifications, now);
+        }
+        // It flips what the file holds, even before the poll saw a hand edit.
+        std::fs::write(&path, "screen_off = true\n").unwrap();
+        assert!(!handle.toggle(Key::ScreenOff).unwrap());
+        assert!(!load(&path).0.screen_off);
+        // A fixed handle flips its watch.
+        let fixed = SettingsHandle::fixed(Settings::default());
+        assert!(!fixed.toggle(Key::Notifications).unwrap());
+        assert!(!fixed.get().notifications);
+        assert!(SettingsHandle::new(None)
+            .toggle(Key::Notifications)
+            .is_err());
     }
 
     #[test]
