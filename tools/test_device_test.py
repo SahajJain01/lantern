@@ -633,9 +633,9 @@ class KeyboardItemsTests(unittest.TestCase):
 
     ID = "dev.lantern.companion/.LanternIme"
 
-    def test_items_36_and_37_are_last_and_automatic(self):
-        self.assertEqual(dt.ITEMS[35:], ["poisoned_ime_original_heals", "keyboard_change_is_logged"])
-        for name in dt.ITEMS[35:]:
+    def test_items_36_and_37_are_automatic(self):
+        self.assertEqual(dt.ITEMS[35:37], ["poisoned_ime_original_heals", "keyboard_change_is_logged"])
+        for name in dt.ITEMS[35:37]:
             self.assertNotIn(name, dt.MANUAL)
             self.assertNotIn(name, dt.PAIR)
             self.assertTrue(callable(getattr(dt.Suite, name, None)), name)
@@ -710,6 +710,81 @@ class KeyboardItemsTests(unittest.TestCase):
         session = base + ":" + self.ID
         self.assertNotEqual(dt.lantern_first(base), session)
         self.assertEqual(sorted(dt.lantern_first(base).split(":")), sorted(session.split(":")))
+
+
+class NotificationAccessItemsTests(unittest.TestCase):
+    """Items 38 and 39's pure helpers and guards (no adb, systemctl or lantern)."""
+
+    FULL = "dev.lantern.companion/dev.lantern.companion.Notifs"
+    SHORT = "dev.lantern.companion/.Notifs"
+
+    def test_items_38_and_39(self):
+        self.assertEqual(dt.ITEMS[37:39], ["notification_access_granted",
+                                           "remove_takes_access_back"])
+        for name in dt.ITEMS[37:39]:
+            self.assertNotIn(name, dt.MANUAL)
+            self.assertNotIn(name, dt.PAIR)
+            self.assertTrue(callable(getattr(dt.Suite, name, None)), name)
+        self.assertNotIn("notification_access_granted", dt.EXPLICIT)
+        self.assertIn("remove_takes_access_back", dt.EXPLICIT)
+        doc = dt.__doc__ or ""
+        self.assertIn("38 notification_access_granted", doc)
+        self.assertIn("39 remove_takes_access_back", doc)
+
+    def test_without_listener(self):
+        other = "a/b.C"
+        self.assertEqual(dt.without_listener(f"{other}:{self.FULL}:c/d.E"), f"{other}:c/d.E")
+        self.assertEqual(dt.without_listener(f"{self.SHORT}:{other}"), other)
+        self.assertEqual(dt.without_listener(f"c/d.E:{other}:{self.FULL}"), f"c/d.E:{other}")
+        self.assertEqual(dt.without_listener(self.FULL), "")
+        self.assertEqual(dt.without_listener("null"), "null")
+        self.assertEqual(dt.without_listener(f"{other}:{self.SHORT}X"), f"{other}:{self.SHORT}X")
+        self.assertTrue(dt.notif_listed(f"{other}:{self.FULL}"))
+        self.assertTrue(dt.notif_listed(f" {self.SHORT} \n"))
+        self.assertFalse(dt.notif_listed("null"))
+        self.assertFalse(dt.notif_listed(f"{self.SHORT}X"))
+
+    def test_same_list(self):
+        self.assertTrue(dt.same_list("", "null"))
+        self.assertTrue(dt.same_list("null", ""))
+        self.assertTrue(dt.same_list("a/b.C:c/d.E", "a/b.C:c/d.E\n"))
+        self.assertFalse(dt.same_list("a/b.C:c/d.E", "c/d.E:a/b.C"), "the order counts")
+        self.assertFalse(dt.same_list("a/b.C", ""))
+
+    def test_explicit_items_not_in_default_run(self):
+        for manual in (False, True):
+            self.assertNotIn("remove_takes_access_back", dt.default_items(manual, False))
+            self.assertIn("notification_access_granted", dt.default_items(manual, False))
+        self.assertEqual(dt.chosen_items(["39"]), ["remove_takes_access_back"])
+        self.assertEqual(dt.chosen_items(["remove_takes_access_back", "38"]),
+                         ["notification_access_granted", "remove_takes_access_back"])
+
+    def test_item_39_refuses_without_the_phone(self):
+        calls = []
+
+        def record(name):
+            def fn(*args, **kwargs):
+                calls.append((name, args))
+                raise AssertionError(f"item 39 went on to {name}{args}")
+            return fn
+        guards = dict(systemctl=record("systemctl"), lantern_cmd=record("lantern_cmd"),
+                      undo_setup=record("undo_setup"), adb=record("adb"),
+                      notif_listeners=record("notif_listeners"),
+                      lantern_connect_when_up=record("lantern_connect_when_up"))
+        with patched(dt, adb_state=lambda serial=None: "offline",
+                     phone_status=lambda serial=None: {"state": "ready"}, **guards), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(dt.Fail) as cm:
+                dt.Suite().remove_takes_access_back()
+        self.assertIn("offline", str(cm.exception))
+        self.assertEqual(calls, [])
+        # Attached but not served ready: refused as well.
+        with patched(dt, adb_state=lambda serial=None: "device",
+                     phone_status=lambda serial=None: {"state": "off"}, **guards), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(dt.Fail):
+                dt.Suite().remove_takes_access_back()
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

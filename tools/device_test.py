@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-37
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38
     python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
@@ -9,9 +9,10 @@
     python3 tools/device_test.py --manual --only 26                  # Plan 4b: Connect from a notice
     python3 tools/device_test.py --pair                              # Plan 4c: two phones (28-30)
     python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
+    python3 tools/device_test.py --only 39                           # explicit: undo + set up again
 
-Items (37; 24 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only with --pair,
-31 and 32 also with --manual):
+Items (39; 25 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only with --pair,
+31 and 32 also with --manual; 39 only when named in --only):
      1 session_starts_on_plug              11 title_is_label
      2 open_settings_creates_one_display   12 ime_unicode_text
      3 second_open_focuses                 13 clipboard_both_ways
@@ -39,7 +40,18 @@ Items (37; 24 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only 
                                            35 adb_found_without_path (restarts lanternd, PATH=/usr/bin:/bin)
                                            36 poisoned_ime_original_heals (Lantern keyboard pre-enabled)
                                            37 keyboard_change_is_logged (another keyboard mid-session)
-A full automatic run prints `24/24 PASS` when everything passes.
+                                           38 notification_access_granted (setting off and on)
+                                           39 remove_takes_access_back (explicit, --only 39)
+A full automatic run prints `25/25 PASS` when everything passes.
+
+Plan 6 items: 38 checks the companion's notification access is granted (listed in
+`enabled_notification_listeners`, `notif_access` in the record, status `notifications` ready),
+then sets `notifications = false` (settings.toml saved and restored), disconnects and connects
+SERIAL and checks the access was taken back with every other app's listener left as it was. 39 is
+EXPLICIT (never in a default run; name it in --only): with SERIAL attached and served `ready`
+(else it refuses before touching anything) it stops lanternd, runs `lantern undo-setup --serial
+SERIAL` (which takes the access back, uninstalls the companion and removes SERIAL's menu
+entries), starts lanternd and connects SERIAL, which sets the phone up again.
 
 Manual items never read stdin. Before any item runs, the suite prints every selected manual
 item's steps for Sahaj (he answers through chat, often minutes later, so he gets the whole
@@ -466,6 +478,55 @@ def other_phones():
         if len(parts) >= 2 and parts[1] == "device" and parts[0] != SERIAL:
             others.append(parts[0])
     return others
+
+
+NOTIF_LISTENER = "dev.lantern.companion/.Notifs"  # companion::LISTENER
+NOTIF_LISTENER_FULL = "dev.lantern.companion/dev.lantern.companion.Notifs"  # as the setting lists it
+
+
+def _listener_entries(text):
+    return [e.strip() for e in (text or "").strip().split(":")]
+
+
+def notif_listed(text):
+    """True if the `enabled_notification_listeners` value `text` holds the companion's listener
+    (either form); `null` and an empty value hold nothing."""
+    return any(e in (NOTIF_LISTENER, NOTIF_LISTENER_FULL) for e in _listener_entries(text))
+
+
+def without_listener(text):
+    """The `enabled_notification_listeners` value `text` with Lantern's entry (either form)
+    removed and every other entry kept, in order; `null` stays `null`."""
+    if (text or "").strip() == "null":
+        return "null"
+    return ":".join(e for e in _listener_entries(text)
+                    if e not in (NOTIF_LISTENER, NOTIF_LISTENER_FULL) and e)
+
+
+def same_list(a, b):
+    """Two `enabled_notification_listeners` values are the same list: byte-identical entries in
+    order, where an empty value equals `null` (S8: Android writes either for none)."""
+    def norm(text):
+        text = (text or "").strip()
+        return "" if text == "null" else text
+    return norm(a) == norm(b)
+
+
+def notif_listeners(serial=None):
+    """`serial`'s `enabled_notification_listeners` (user 0), as read now."""
+    return adb("shell", "settings", "get", "secure", "enabled_notification_listeners",
+               serial=serial).strip()
+
+
+def undo_setup(serial):
+    """`lantern undo-setup --serial <serial>` (lanternd must be stopped): its exit code and
+    output."""
+    try:
+        r = subprocess.run([LANTERN, "undo-setup", "--serial", serial], capture_output=True,
+                           text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        raise Fail("lantern undo-setup: no answer within 180 s")
+    return r.returncode, r.stdout + r.stderr
 
 
 def only_this_phone(item):
@@ -3476,6 +3537,120 @@ class Suite:
                     ("disable the test screen", lambda: test_activity(False)),
                     ("lanternd ready", lambda: wait_ready(15)))
 
+    def notification_access_granted(self):
+        """Item 38 (automatic, SERIAL): with `notifications` on, the companion's listener is
+        granted (listed, recorded `notif_access`, status `notifications` ready). With it off,
+        the next connection takes the access back: the list loses exactly Lantern's entry, the
+        other apps' entries byte-identical and in order, the record says false and status says
+        why. Cleanup puts settings.toml back and reconnects, which grants it again."""
+        # 1. Granted.
+        wait_ready(15)
+        before = notif_listeners()
+        check(notif_listed(before), "the companion's listener is not in "
+                                    "enabled_notification_listeners")
+        check(device_record().get("notif_access") is True,
+              f"record notif_access {device_record().get('notif_access')!r}, want true")
+        notifs, secs = wait_until("status notifications ready", 10, lambda: (
+            n := phone_status().get("notifications") or {}).get("state") == "ready" and n)
+        note(f"granted; status notifications ready within {secs:.1f} s; "
+             f"{len(_listener_entries(before))} listeners")
+        path = settings_file()
+        saved_file = path.read_bytes() if path.exists() else None
+        note(f"{path}: " + (f"saved ({len(saved_file)} bytes)" if saved_file is not None
+                            else "absent"))
+
+        def restore_file():
+            if saved_file is None:
+                path.unlink(missing_ok=True)
+                note(f"removed {path} (it was absent)")
+            else:
+                path.write_bytes(saved_file)
+                note(f"restored {path}")
+
+        def reconnect():
+            lantern_cmd("disconnect", SERIAL)
+            wait_until("phone restored", 10, lambda: restored(phone_state()), interval=0.2)
+            lantern_cmd("connect", SERIAL)
+            wait_ready(30)
+
+        ok = False
+        try:
+            # 2. Off, then a new connection.
+            edit_settings(saved_file, "notifications", "false")
+            time.sleep(3)  # lanternd's settings poll (2 s) sees it before the next start
+            reconnect()
+            # 3. Taken back: exactly Lantern's entry gone.
+            after = notif_listeners()
+            check(not notif_listed(after), "the companion's listener is still listed with "
+                                           "notifications off")
+            check(same_list(after, without_listener(before)),
+                  "the other apps' listeners changed (count "
+                  f"{len(_listener_entries(after))}, want "
+                  f"{len(_listener_entries(without_listener(before)))})")
+            check(device_record().get("notif_access") is False,
+                  f"record notif_access {device_record().get('notif_access')!r}, want false")
+            want = {"state": "unavailable", "msg": "notifications off in Lantern settings"}
+            st, _ = wait_until("status notifications off", 10,
+                               lambda: (n := phone_status().get("notifications")) == want and n)
+            note(f"taken back; status {json.dumps(st)}")
+            ok = True
+        finally:
+            # 4. The file first, then a new connection, which grants it again.
+            cleanup(ok, ("restore settings.toml", restore_file),
+                    ("settings poll", lambda: time.sleep(3)),
+                    ("reconnect", reconnect),
+                    ("granted again", lambda: wait_until(
+                        "listener granted again", 15, lambda: notif_listed(notif_listeners()),
+                        interval=0.5)))
+
+    def remove_takes_access_back(self):
+        """Item 39 (automatic, EXPLICIT: only with `--only 39`): undo-setup takes the
+        notification access back before it uninstalls the companion, and leaves every other
+        listener as it was; connecting again sets the phone up and grants it again. Refuses
+        before any change unless SERIAL is attached and served `ready`: undo-setup with the phone
+        absent would still remove its menu entries and switch its record off."""
+        # 0. Guard, before anything is changed.
+        state = adb_state()
+        check(state == "device", f"{SERIAL} is {state or 'not attached'} in adb devices; "
+                                 "item 39 needs it attached (nothing was changed)")
+        served = phone_status().get("state")
+        check(served == "ready", f"lanternd serves {SERIAL} as {served!r}, not ready; item 39 "
+                                 "needs it ready (nothing was changed)")
+        # 1. Granted now.
+        before = notif_listeners()
+        check(notif_listed(before), "the companion's listener is not granted before the undo")
+        ok = False
+        try:
+            # 2. Undo with lanternd stopped.
+            systemctl("stop", UNIT)
+            rc, out = undo_setup(SERIAL)
+            for line in out.splitlines():
+                note(f"undo-setup: {line}")
+            check(rc == 0, f"lantern undo-setup exited {rc}")
+            check("notifications: access removed" in out.splitlines(),
+                  "undo-setup did not say 'notifications: access removed'")
+            check("companion: uninstalled" in out.splitlines(),
+                  "undo-setup did not say 'companion: uninstalled'")
+            after = notif_listeners()
+            check(same_list(after, without_listener(before)),
+                  "undo-setup changed other listeners (count "
+                  f"{len(_listener_entries(after))}, want "
+                  f"{len(_listener_entries(without_listener(before)))})")
+            # 3. Set up again: lanternd started, SERIAL connected (undo switched it off).
+            systemctl("start", UNIT)
+            note(f"lantern connect {SERIAL}: {lantern_connect_when_up(SERIAL)}")
+            _, secs = wait_ready(90)
+            note(f"ready {secs:.1f} s after connect (companion reinstalled)")
+            wait_until("listener granted again", 15, lambda: notif_listed(notif_listeners()),
+                       interval=0.5)
+            ok = True
+        finally:
+            cleanup(ok, ("lanternd running", lambda: systemctl("is-active", UNIT,
+                                                                 check_rc=False).strip()
+                         == "active" or systemctl("start", UNIT)),
+                    (f"{SERIAL} connected", lambda: lantern_connect_when_up(SERIAL)),
+                    ("lanternd ready", lambda: wait_ready(90)))
+
 
 ITEMS = [
     "session_starts_on_plug",
@@ -3515,7 +3690,12 @@ ITEMS = [
     "adb_found_without_path",
     "poisoned_ime_original_heals",
     "keyboard_change_is_logged",
+    "notification_access_granted",
+    "remove_takes_access_back",
 ]
+# Run only when named in --only: they undo something the default run must not (39 removes and
+# re-sets up SERIAL).
+EXPLICIT = {"remove_takes_access_back"}
 # Need a person: pull the cable (8, 14, 24, 25, 31, 33), type the phone's PIN (21, 27, 32) or
 # click Connect (26, 33).
 MANUAL = {"usb_yank", "usb_yank_restores_keyboard", "unlock_prompt",
@@ -3579,6 +3759,18 @@ STEPS = {
 }
 
 
+def default_items(manual, pair):
+    """The items a run without --only selects: no EXPLICIT item, manual items only with
+    `manual`, and the PAIR items exactly when `pair`."""
+    return [i for i in ITEMS if (manual or i not in MANUAL) and i not in EXPLICIT
+            and (i in PAIR) == pair]
+
+
+def chosen_items(only):
+    """The items `--only` names (by number or name), in item order."""
+    return [i for n, i in enumerate(ITEMS, 1) if i in only or str(n) in only]
+
+
 def manual_plan(items):
     """The steps of every manual item in `items`: one header line per item, then its
     numbered steps. Non-manual items add nothing."""
@@ -3634,14 +3826,14 @@ def main():
         print(json.dumps({"status": st, "phone": phone_state()}, indent=1))
         return 0
     suite = Suite()
-    items = [i for i in ITEMS if (args.manual or i not in MANUAL) and (i in PAIR) == args.pair]
+    items = default_items(args.manual, args.pair)
     if args.only:
         unknown = [o for o in args.only if o not in ITEMS
                    and not (o.isdigit() and 1 <= int(o) <= len(ITEMS))]
         if unknown:
             ap.error(f"unknown items {unknown}; items: " +
                      ", ".join(f"{n} {i}" for n, i in enumerate(ITEMS, 1)))
-        chosen = [i for n, i in enumerate(ITEMS, 1) if i in args.only or str(n) in args.only]
+        chosen = chosen_items(args.only)
         dropped = [i for i in chosen if (i in PAIR) != args.pair]
         if dropped:
             ap.error(f"--only {', '.join(dropped)}: " +
@@ -3744,6 +3936,10 @@ def main():
     if not args.manual and not args.only:
         for name in sorted(MANUAL - (set(ITEMS) - PAIR if args.pair else PAIR), key=ITEMS.index):
             print(f"SKIP {ITEMS.index(name) + 1} {name} (needs a person: run with --manual)")
+    if not args.only and not args.pair:
+        for name in sorted(EXPLICIT, key=ITEMS.index):
+            print(f"SKIP {ITEMS.index(name) + 1} {name} (explicit: run with --only "
+                  f"{ITEMS.index(name) + 1})")
     print(f"{sum(results)}/{len(results)} PASS", flush=True)
     return 0 if all(results) else 1
 
