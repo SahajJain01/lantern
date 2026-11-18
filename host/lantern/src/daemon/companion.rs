@@ -8,11 +8,14 @@
 //! read), are recorded in the device record (`notif_access`) before the phone is changed, and
 //! never fail or hold up a session past [`ACCESS_LIMIT`]. Each connection reads the phone's
 //! list once and the setting decides ([`access_step`]); the record never decides whether a
-//! grant is tried, so no crash, timeout or reinstall can leave the access stuck off.
+//! grant is tried, so no crash, timeout or reinstall can leave the access stuck off. A grant
+//! keeps `notif_access` true only once the list was read back holding the listener; otherwise
+//! the record goes back to false, so a grant that lands late is adopted, with its one-time
+//! notice, at the next connection.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -674,6 +677,20 @@ pub async fn revoke_access(adb: &Adb) -> Result<(), String> {
     }
 }
 
+/// Writes `notif_access` back to false after a grant that was not read back listed (R15: the
+/// record is true only when the phone's list was read back holding the companion). Logs no
+/// phone text; a failed write is only logged.
+fn unconfirm_grant(state_dir: &Path, serial: &str) {
+    match set_notif_access(state_dir, serial, false) {
+        Ok(_) => tracing::info!(serial, "notification access not read back; record false"),
+        Err(error) => tracing::warn!(
+            serial,
+            error = format!("{error:#}"),
+            "notification access record not written back"
+        ),
+    }
+}
+
 /// What [`Setup::prepare`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
@@ -751,12 +768,27 @@ impl Setup {
         let install = self.install(adb, notifications, &mut first_setup).await;
         let notif_note = match &self.state_dir {
             Some(state_dir) => {
-                let access = self.access(adb, state_dir, notifications, install, first_setup);
+                // Set while a grant has written the record true and not yet read it back.
+                let granting = AtomicBool::new(false);
+                let access = self.access(
+                    adb,
+                    state_dir,
+                    notifications,
+                    install,
+                    first_setup,
+                    &granting,
+                );
                 match tokio::time::timeout(self.access_limit, access).await {
                     Ok(note) => note,
-                    // The record stays as it stands: the next connection reads the phone again.
                     Err(_) => {
                         tracing::warn!(serial = adb.serial(), "notification access step timed out");
+                        if granting.load(Ordering::SeqCst) {
+                            // R15: true only once read back listed. A grant that landed after
+                            // all is adopted (with the notice) at the next connection.
+                            unconfirm_grant(state_dir, adb.serial());
+                        }
+                        // Otherwise the record stays as it stands: the next connection reads
+                        // the phone again.
                         notifications.then(|| "notification access not confirmed".to_owned())
                     }
                 }
@@ -779,6 +811,7 @@ impl Setup {
         wanted: bool,
         install: Option<Install>,
         first_setup: bool,
+        granting: &AtomicBool,
     ) -> Option<String> {
         let serial = adb.serial();
         let companion = install.is_some();
@@ -796,7 +829,7 @@ impl Setup {
                 tracing::warn!(serial, "listener list unreadable; access unchanged");
                 Some("notification access not confirmed".to_owned())
             }
-            AccessStep::Grant => self.grant(adb, state_dir, first_setup).await,
+            AccessStep::Grant => self.grant(adb, state_dir, first_setup, granting).await,
             AccessStep::Adopt => {
                 match set_notif_access(state_dir, serial, true) {
                     Ok(_) => {
@@ -853,10 +886,19 @@ impl Setup {
         (self.notify)(&summary, &body);
     }
 
-    /// Grants notification access: recorded first, then `allow_listener`, then read back. A
-    /// confirmed grant shows [`notif_notice`] unless this connection showed the setup notice
-    /// (which already says it).
-    async fn grant(&self, adb: &Adb, state_dir: &Path, first_setup: bool) -> Option<String> {
+    /// Grants notification access: recorded first, then `allow_listener`, then read back. The
+    /// record stays true only when the read-back shows the listener (R15); otherwise it is
+    /// written back to false, so a grant that lands later is adopted with the notice at the
+    /// next connection. A confirmed grant shows [`notif_notice`] unless this connection showed
+    /// the setup notice (which already says it). `granting` is set while the record is true
+    /// but not yet confirmed (the caller's timeout writes it back then).
+    async fn grant(
+        &self,
+        adb: &Adb,
+        state_dir: &Path,
+        first_setup: bool,
+        granting: &AtomicBool,
+    ) -> Option<String> {
         let serial = adb.serial();
         if let Err(error) = set_notif_access(state_dir, serial, true) {
             // Not recorded, so the phone is not changed.
@@ -867,25 +909,30 @@ impl Setup {
             );
             return Some("notification access not granted: device record not written".to_owned());
         }
-        match listener_cmd(adb, true).await {
-            Ok(()) => {}
+        granting.store(true, Ordering::SeqCst);
+        let note = match listener_cmd(adb, true).await {
+            Ok(()) if readback(adb, true).await => None,
+            Ok(()) => {
+                tracing::warn!(serial, "notification access not confirmed");
+                Some("notification access not confirmed".to_owned())
+            }
             Err(CmdError::Reported(line)) => {
                 // A definite failure: the phone was not changed.
                 tracing::warn!(serial, error = line, "notification access not granted");
-                if let Err(error) = set_notif_access(state_dir, serial, false) {
-                    tracing::warn!(serial, error = format!("{error:#}"), "device record");
-                }
-                return Some(format!("notification access not granted: {line}"));
+                Some(format!("notification access not granted: {line}"))
             }
             Err(CmdError::Adb(line)) => {
-                // It may have landed: the record stays; the next connection reads the phone.
+                // It may have landed; the next connection reads the phone and adopts it.
                 tracing::warn!(serial, error = line, "notification access not confirmed");
-                return Some("notification access not confirmed".to_owned());
+                Some("notification access not confirmed".to_owned())
             }
+        };
+        if note.is_some() {
+            unconfirm_grant(state_dir, serial);
         }
-        if !readback(adb, true).await {
-            tracing::warn!(serial, "notification access not confirmed");
-            return Some("notification access not confirmed".to_owned());
+        granting.store(false, Ordering::SeqCst);
+        if note.is_some() {
+            return note; // no notice before it is confirmed
         }
         tracing::info!(serial, "notification access granted");
         if !first_setup {
@@ -1028,6 +1075,15 @@ mod tests {
         assert_eq!(access_step(false, true, true, Some(false)), Forget);
         assert_eq!(access_step(false, false, true, None), Nothing);
         assert_eq!(ACCESS_LIMIT, std::time::Duration::from_secs(5));
+    }
+
+    /// N1: the production access step is bounded at 5 s: `ACCESS_LIMIT` is 5 s and the setup
+    /// the daemon builds (`new`, which `desktop` uses) is bounded by it.
+    #[test]
+    fn production_access_limit_is_five_seconds() {
+        assert_eq!(ACCESS_LIMIT, Duration::from_secs(5));
+        assert_eq!(Setup::new(None, |_, _| {}).access_limit, ACCESS_LIMIT);
+        assert_eq!(Setup::desktop().access_limit, Duration::from_secs(5));
     }
 
     #[test]

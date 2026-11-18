@@ -898,6 +898,12 @@ async fn over_limit_count_is_logged_when_the_stretch_ends() {
     );
 }
 
+/// The token keep itself is pinned: an activation token is used for 30 s after it arrives.
+#[test]
+fn token_keep_is_thirty_seconds() {
+    assert_eq!(TOKEN_KEEP, Duration::from_secs(30));
+}
+
 /// #7: a token older than `TOKEN_KEEP` is not used (the paused clock moved, not slept).
 #[tokio::test]
 async fn token_older_than_keep_is_not_used() {

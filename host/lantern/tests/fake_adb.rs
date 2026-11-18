@@ -1537,7 +1537,8 @@ async fn failed_grant_does_not_fail_the_session() {
 }
 
 /// A hung `allow_listener` (adb never answers): the access step's limit ends it, the session
-/// still starts, the note says "not confirmed" and the record stays as it stands. The next
+/// still starts, the note says "not confirmed" and the record is written back to false (R15:
+/// true only when read back listed). The next
 /// connection with a working adb reads the phone again and grants. The limit is injected
 /// short, so no test waits the real 5 s.
 #[tokio::test]
@@ -1568,8 +1569,8 @@ async fn hung_grant_starts_the_session_within_the_limit_and_the_next_connection_
     );
     assert_eq!(fake.cmd_calls(), [ALLOW]);
     assert!(
-        notif_access(&state),
-        "recorded before the command; left as it stands"
+        !notif_access(&state),
+        "recorded before the command, never read back: written back to false (R15)"
     );
     assert!(notes.lock().unwrap().is_empty());
     let _socket = helper.await.unwrap();
@@ -1617,8 +1618,12 @@ async fn hung_revoke_returns_within_the_limit_and_the_next_connection_revokes() 
     let _ = std::fs::remove_dir_all(&state);
 }
 
+/// R15: `notif_access` is true only when the list was read back holding the companion. A grant
+/// whose read-back never confirms within the 3 s retry writes the record back to false; the next
+/// connection finds the listener listed with the record false, adopts it and shows the one-time
+/// notice, once.
 #[tokio::test]
-async fn unconfirmed_grant_keeps_the_flag() {
+async fn unconfirmed_grant_writes_the_record_back_and_the_next_connection_adopts_it() {
     let fake = FakeAdb::new("grant-lag", "0");
     let state = state_dir("grant-lag");
     set_up_phone(&fake, &state, serde_json::json!({}));
@@ -1632,12 +1637,29 @@ async fn unconfirmed_grant_keeps_the_flag() {
         prepared.notif_note.as_deref(),
         Some("notification access not confirmed")
     );
-    assert!(notif_access(&state), "the record stays true");
+    assert!(
+        !notif_access(&state),
+        "never read back: the record is written back to false"
+    );
     assert_eq!(fake.cmd_calls(), [ALLOW]);
     assert!(
         notes.lock().unwrap().is_empty(),
         "no notice before it is confirmed"
     );
+    // The grant landed late: the next connection reads it listed with the record false.
+    std::fs::remove_file(fake.dir.join("listener_lag")).unwrap();
+    let prepared = prepare(&setup, &fake, true).await;
+    assert_eq!(prepared.notif_note, None);
+    assert_eq!(
+        fake.cmd_calls(),
+        [ALLOW],
+        "adopted: nothing done on the phone"
+    );
+    assert!(notif_access(&state), "adopted: the record is true");
+    assert_eq!(*notes.lock().unwrap(), vec![notif_notice("Test Phone")]);
+    // Listed and recorded: no second notice.
+    prepare(&setup, &fake, true).await;
+    assert_eq!(notes.lock().unwrap().len(), 1, "the notice is sent once");
     let _ = std::fs::remove_dir_all(&state);
 }
 
