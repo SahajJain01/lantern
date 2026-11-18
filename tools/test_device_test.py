@@ -252,54 +252,26 @@ class DeviceTestSelfTests(unittest.TestCase):
                           "On 'Xiaomi 11T Pro is plugged in', click Connect."])
 
     def test_monitor_calls_pairs_notify_with_its_reply(self):
-        log = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=12  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  UniqueName=:1.55
-  MESSAGE "susssasa{sv}i" {
-          STRING "Lantern";
-          UINT32 0;
-          STRING "smartphone";
-          STRING "Connect your Xiaomi 11T Pro";
-          STRING "Settings is on your Xiaomi 11T Pro. Connect it to open Settings here.";
-          ARRAY "s" {
-                  STRING "connect";
-                  STRING "Connect";
-          };
-          ARRAY "{sv}" {
-          };
-          INT32 -1;
-  };
+        def notify(cookie, sender, app, summary, body, actions):
+            return {"type": "method_call", "cookie": cookie, "sender": sender,
+                    "destination": "org.freedesktop.Notifications",
+                    "path": "/org/freedesktop/Notifications",
+                    "interface": "org.freedesktop.Notifications", "member": "Notify",
+                    "payload": {"type": "susssasa{sv}i",
+                                "data": [app, 0, "", summary, body, actions, {}, -1]}}
 
-\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=7  Timestamp="x"
-  Sender=:1.80  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  MESSAGE "susssasa{sv}i" {
-          STRING "other";
-          UINT32 0;
-          STRING "";
-          STRING "Someone else";
-          STRING "";
-          ARRAY "s" {
-          };
-  };
-
-\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=40  ReplyCookie=7  Timestamp="x"
-  Sender=:1.20  Destination=:1.80
-  MESSAGE "u" {
-          UINT32 99;
-  };
-
-\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=41  ReplyCookie=12  Timestamp="x"
-  Sender=:1.20  Destination=:1.55
-  MESSAGE "u" {
-          UINT32 17;
-  };
-
-\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=13  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=CloseNotification
-  MESSAGE "u" {
-          UINT32 17;
-  };
-"""
+        def reply(cookie, reply_cookie, dest, nid):
+            return {"type": "method_return", "cookie": cookie, "reply_cookie": reply_cookie,
+                    "sender": ":1.20", "destination": dest, "payload": {"type": "u", "data": [nid]}}
+        log = [notify(12, ":1.55", "Lantern", "Connect your Xiaomi 11T Pro",
+                      "Settings is on your Xiaomi 11T Pro. Connect it to open Settings here.",
+                      ["connect", "Connect"]),
+               notify(7, ":1.80", "other", "Someone else", "", []),
+               reply(40, 7, ":1.80", 99),
+               reply(41, 12, ":1.55", 17),
+               {"type": "method_call", "cookie": 13, "sender": ":1.55",
+                "interface": "org.freedesktop.Notifications", "member": "CloseNotification",
+                "payload": {"type": "u", "data": [17]}}]
         calls = dt.monitor_calls(log)
         self.assertEqual([c["member"] for c in calls], ["Notify", "Notify", "CloseNotification"])
         self.assertEqual(calls[0]["summary"], "Connect your Xiaomi 11T Pro")
@@ -310,33 +282,17 @@ class DeviceTestSelfTests(unittest.TestCase):
         self.assertEqual(calls[1]["id"], 99)
         self.assertEqual(calls[2]["id"], 17)
         # A Notify whose reply isn't in the log yet has no id.
-        cut = log[:log.index("Cookie=41")]
-        self.assertIsNone(dt.monitor_calls(cut)[0]["id"])
+        self.assertIsNone(dt.monitor_calls(log[:3])[0]["id"])
 
     def test_monitor_calls_reads_header_keys_from_header_lines_only(self):
         """R10 (3): a body string that looks like header keys never redirects a call."""
-        log = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=12  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  UniqueName=:1.55
-  MESSAGE "susssasa{sv}i" {
-          STRING "Lantern";
-          UINT32 0;
-          STRING "smartphone";
-          STRING "A Cookie=99 Sender=:1.9 is plugged in";
-          STRING "Type=method_return Member=CloseNotification ReplyCookie=3";
-          ARRAY "s" {
-          };
-          ARRAY "{sv}" {
-          };
-          INT32 -1;
-  };
-
-\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=41  ReplyCookie=12  Timestamp="x"
-  Sender=:1.20  Destination=:1.55
-  MESSAGE "u" {
-          UINT32 17;
-  };
-"""
+        log = [{"type": "method_call", "cookie": 12, "sender": ":1.55",
+                "interface": "org.freedesktop.Notifications", "member": "Notify",
+                "payload": {"type": "susssasa{sv}i", "data": [
+                    "Lantern", 0, "smartphone", "A Cookie=99 Sender=:1.9 is plugged in",
+                    "Type=method_return Member=CloseNotification ReplyCookie=3", [], {}, -1]}},
+               {"type": "method_return", "cookie": 41, "reply_cookie": 12, "sender": ":1.20",
+                "destination": ":1.55", "payload": {"type": "u", "data": [17]}}]
         calls = dt.monitor_calls(log)
         self.assertEqual([c["member"] for c in calls], ["Notify"])
         self.assertEqual(calls[0]["summary"], "A Cookie=99 Sender=:1.9 is plugged in")
@@ -977,126 +933,57 @@ if __name__ == "__main__":
 
 # --- Plan 6 Task 6: phone notification items and the monitors' privacy filter ---------------
 
-_NOTIFY_LANTERN = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=12  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  UniqueName=:1.55
-  MESSAGE "susssasa{sv}i" {
-          STRING "Lantern";
-          UINT32 0;
-          STRING "smartphone";
-          STRING "Connect your Xiaomi 11T Pro";
-          STRING "Settings is on your Xiaomi 11T Pro.";
-          ARRAY "s" {
-          };
-          ARRAY "{sv}" {
-          };
-          INT32 -1;
-  };
+# `busctl monitor --json=short` lines, in the shape systemd 259's busctl printed for a probe on
+# a private dbus-daemon in scratch (a fake notification server, synthetic texts only).
 
-"""
+def _msg(**m):
+    return json.dumps(m, ensure_ascii=False) + "\n"
 
-_NOTIFY_PHONE = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=14  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  UniqueName=:1.55
-  MESSAGE "susssasa{sv}i" {
-          STRING "Lantern test";
-          UINT32 21;
-          STRING "";
-          STRING "Lantern test lantern-test-1-1";
-          STRING "Synthetic text lantern-test-1-1 &lt;b&gt;&amp;";
-          ARRAY "s" {
-                  STRING "default";
-                  STRING "Open";
-          };
-          ARRAY "{sv}" {
-                  DICT_ENTRY "sv" {
-                          STRING "urgency";
-                          VARIANT "y" {
-                                  BYTE 1;
-                          };
-                  };
-                  DICT_ENTRY "sv" {
-                          STRING "desktop-entry";
-                          VARIANT "s" {
-                                  STRING "lantern.dev.lantern.companion";
-                          };
-                  };
-                  DICT_ENTRY "sv" {
-                          STRING "x-kde-origin-name";
-                          VARIANT "s" {
-                                  STRING "Xiaomi 11T Pro";
-                          };
-                  };
-          };
-          INT32 -1;
-  };
 
-"""
+_NOTIFY_SIG = "susssasa{sv}i"
+_IFACE = dict(path="/org/freedesktop/Notifications", interface="org.freedesktop.Notifications")
 
-_NOTIFY_FOREIGN = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=7  Timestamp="x"
-  Sender=:1.80  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  MESSAGE "susssasa{sv}i" {
-          STRING "Chat";
-          UINT32 0;
-          STRING "";
-          STRING "PRIVATE sender";
-          STRING "PRIVATE body";
-          ARRAY "s" {
-          };
-          ARRAY "{sv}" {
-          };
-          INT32 -1;
-  };
-
-"""
-
-_REPLY_FOREIGN_TEXT = """\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=50  ReplyCookie=9  Timestamp="x"
-  Sender=:1.20  Destination=:1.80
-  MESSAGE "ssss" {
-          STRING "PRIVATE server";
-          STRING "KDE";
-          STRING "1";
-          STRING "1.2";
-  };
-
-"""
-
-_REPLY_ID = """\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=41  ReplyCookie=14  Timestamp="x"
-  Sender=:1.20  Destination=:1.55
-  MESSAGE "u" {
-          UINT32 21;
-  };
-
-"""
-
-_CLOSE = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=15  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=CloseNotification
-  MESSAGE "u" {
-          UINT32 21;
-  };
-
-"""
-
-_CLOSED_SIGNAL = """\u2023 Type=signal  Endian=l  Flags=1  Version=1 Cookie=60  Timestamp="x"
-  Sender=:1.20  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=NotificationClosed
-  MESSAGE "uu" {
-          UINT32 21;
-          UINT32 2;
-  };
-
-"""
-
-_ACTION_SIGNAL = """\u2023 Type=signal  Endian=l  Flags=1  Version=1 Cookie=61  Timestamp="x"
-  Sender=:1.20  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=ActionInvoked
-  MESSAGE "us" {
-          UINT32 21;
-          STRING "default";
-  };
-
-"""
+_NOTIFY_LANTERN = _msg(type="method_call", endian="l", flags=4, version=1, cookie=12,
+                       sender=":1.55", destination="org.freedesktop.Notifications", **_IFACE,
+                       member="Notify", payload={"type": _NOTIFY_SIG, "data": [
+                           "Lantern", 0, "smartphone", "Connect your Xiaomi 11T Pro",
+                           "Settings is on your Xiaomi 11T Pro.", [], {}, -1]})
+_NOTIFY_PHONE = _msg(type="method_call", endian="l", flags=4, version=1, cookie=14,
+                     sender=":1.55", destination="org.freedesktop.Notifications", **_IFACE,
+                     member="Notify", payload={"type": _NOTIFY_SIG, "data": [
+                         "Lantern test", 21, "", "Lantern test lantern-test-1-1",
+                         "Synthetic text lantern-test-1-1 ✓ &lt;b&gt;&amp;", ["default", "Open"],
+                         {"urgency": {"type": "y", "data": 1},
+                          "desktop-entry": {"type": "s", "data": "lantern.dev.lantern.companion"},
+                          "x-kde-origin-name": {"type": "s", "data": "Xiaomi 11T Pro"}}, -1]})
+# Another app's notification whose body is several lines, one of them a forged monitor header
+# and one a forged block end: the text format's splitter kept the part after them.
+_NOTIFY_FOREIGN = _msg(type="method_call", endian="l", flags=4, version=1, cookie=7,
+                       sender=":1.80", destination="org.freedesktop.Notifications", **_IFACE,
+                       member="Notify", payload={"type": _NOTIFY_SIG, "data": [
+                           "Chat", 0, "", 'PRIVATE "quoted" sender',
+                           "PRIVATE line one\n\u2023 Type=signal  Member=NotificationClosed\n"
+                           "  };\nPRIVATE tail", [], {"x-private": {"type": "s",
+                                                                    "data": "PRIVATE hint"}}, -1]})
+_REPLY_FOREIGN_TEXT = _msg(type="method_return", endian="l", flags=1, version=1, cookie=50,
+                           reply_cookie=9, sender=":1.20", destination=":1.80",
+                           payload={"type": "ssss", "data": ["PRIVATE server", "KDE", "1", "1.2"]})
+_REPLY_ID = _msg(type="method_return", endian="l", flags=1, version=1, cookie=41,
+                 reply_cookie=14, sender=":1.20", destination=":1.55",
+                 payload={"type": "u", "data": [21]})
+_CLOSE = _msg(type="method_call", endian="l", flags=4, version=1, cookie=15, sender=":1.55",
+              destination="org.freedesktop.Notifications", **_IFACE, member="CloseNotification",
+              payload={"type": "u", "data": [21]})
+_CLOSED_SIGNAL = _msg(type="signal", endian="l", flags=1, version=1, cookie=60, sender=":1.20",
+                      **_IFACE, member="NotificationClosed", payload={"type": "uu", "data": [21, 2]})
+_ACTION_SIGNAL = _msg(type="signal", endian="l", flags=1, version=1, cookie=61, sender=":1.20",
+                      **_IFACE, member="ActionInvoked", payload={"type": "us",
+                                                             "data": [21, "default"]})
+# A text line busctl may print (a warning) is not JSON: dropped.
+_NOT_JSON = "Monitoring bus message stream. PRIVATE\n"
 
 _MONITOR = (_NOTIFY_LANTERN + _NOTIFY_FOREIGN + _REPLY_FOREIGN_TEXT + _NOTIFY_PHONE + _REPLY_ID
-            + _CLOSE + _CLOSED_SIGNAL + _ACTION_SIGNAL)
+            + _CLOSE + _CLOSED_SIGNAL + _ACTION_SIGNAL + _NOT_JSON)
 
 
 def _lines(text):
@@ -1115,55 +1002,93 @@ class NotificationItemsTests(unittest.TestCase):
 
     def test_watch_keeps_only_marked_blocks(self):
         kept, dropped = dt.filter_monitor(_lines(_MONITOR),
-                                          lambda b: dt.keep_marked(b, "lantern-test-1-"))
-        text = "".join(kept)
+                                          lambda m: dt.keep_marked(m, "lantern-test-1-"))
+        text = json.dumps(kept, ensure_ascii=False)
         self.assertNotIn("PRIVATE", text)
         self.assertIn("Lantern test lantern-test-1-1", text)
         self.assertNotIn("Connect your", text, "Lantern's own notices carry no marker")
-        # The id reply, the close, the signals: kept; the foreign Notify, its text reply and
-        # Lantern's own notice: dropped.
-        self.assertEqual(len(kept), 5, kept)
-        self.assertEqual(dropped, 3)
-        calls = dt.monitor_calls(text)
+        # The marked Notify, the id reply, the close, the signals; the foreign Notify and
+        # Lantern's own notice as type and serial only; the foreign text reply and the non-JSON
+        # line dropped.
+        full = [m for m in kept if not m.get("redacted")]
+        self.assertEqual(len(full), 5, full)
+        self.assertEqual(sorted(m["cookie"] for m in kept if m.get("redacted")), [7, 12])
+        for m in kept:
+            if m.get("redacted"):
+                self.assertEqual(set(m), {"type", "member", "cookie", "redacted"})
+        self.assertEqual(dropped, 2)
+        calls = dt.monitor_calls(kept)
         self.assertEqual([(c["member"], c["id"]) for c in calls],
                          [("Notify", 21), ("CloseNotification", 21)])
-        self.assertEqual(dt.monitor_signals(text),
+        self.assertEqual(dt.monitor_signals(kept),
                          [{"member": "NotificationClosed", "id": 21, "reason": 2},
                           {"member": "ActionInvoked", "id": 21, "action": "default"}])
 
     def test_notify_monitor_drops_foreign_notifies(self):
         kept, dropped = dt.filter_monitor(_lines(_MONITOR), dt.keep_lantern)
-        text = "".join(kept)
+        text = json.dumps(kept, ensure_ascii=False)
         self.assertNotIn("PRIVATE", text)
         self.assertNotIn("Synthetic", text, "a phone notification's app_name isn't Lantern")
         self.assertIn("Connect your Xiaomi 11T Pro", text)
-        self.assertEqual(dropped, 3)
-        self.assertEqual([c["summary"] for c in dt.monitor_calls(text) if c["member"] == "Notify"],
+        self.assertEqual(dropped, 2)
+        self.assertEqual([c["summary"] for c in dt.monitor_calls(kept) if c["member"] == "Notify"],
                          ["Connect your Xiaomi 11T Pro"])
 
     def test_textless_blocks(self):
-        for block in (_REPLY_ID, _CLOSE, _CLOSED_SIGNAL, _ACTION_SIGNAL):
-            self.assertTrue(dt.textless(block), block)
-        for block in (_NOTIFY_LANTERN, _NOTIFY_FOREIGN, _REPLY_FOREIGN_TEXT, _NOTIFY_PHONE):
-            self.assertFalse(dt.textless(block), block)
-        # A one-UINT32 body only: a reply carrying a string too is not text-free.
-        self.assertFalse(dt.textless(_REPLY_ID.replace("UINT32 21;", "UINT32 21;\n          STRING \"x\";")))
+        for line in (_REPLY_ID, _CLOSE, _CLOSED_SIGNAL, _ACTION_SIGNAL):
+            self.assertTrue(dt.textless(json.loads(line)), line)
+        for line in (_NOTIFY_LANTERN, _NOTIFY_FOREIGN, _REPLY_FOREIGN_TEXT, _NOTIFY_PHONE):
+            self.assertFalse(dt.textless(json.loads(line)), line)
+        # Exact signatures only: a reply or a signal carrying a string too is not text-free.
+        reply = json.loads(_REPLY_ID)
+        self.assertFalse(dt.textless(dict(reply, payload={"type": "us", "data": [1, "x"]})))
+        closed = json.loads(_CLOSED_SIGNAL)
+        self.assertFalse(dt.textless(dict(closed, payload={"type": "uus", "data": [1, 2, "x"]})))
+        self.assertFalse(dt.textless(dict(closed, interface="org.example.Other")))
 
-    def test_monitor_streams_are_split_on_block_ends(self):
-        """A block counts once its closing `};` is read, so a waiter sees the last message
-        without the next one arriving."""
-        kept = []
-        watch = dt.BusWatch.__new__(dt.BusWatch)
-        watch.keep, watch.blocks, watch.dropped, watch.f = dt.keep_lantern, kept, 0, None
+    def test_forged_header_in_a_body_keeps_nothing_of_it(self):
+        """B6: another app's multi-line body carrying a forged monitor header and block end:
+        nothing of its text is kept, by either filter, in memory or in the log file."""
+        for keep in (dt.keep_lantern, lambda m: dt.keep_marked(m, "lantern-test-1-")):
+            watch, f = self.watch(keep)
+            for line in _lines(_NOTIFY_FOREIGN + _REPLY_FOREIGN_TEXT):
+                watch.take(line)
+            stored = json.dumps(watch.msgs) + f.getvalue()
+            self.assertNotIn("PRIVATE", stored)
+            self.assertNotIn("NotificationClosed", stored)
+            self.assertEqual(watch.msgs, [{"type": "method_call", "member": "Notify",
+                                           "cookie": 7, "redacted": True}])
+
+    def watch(self, keep):
         import threading
+        watch = dt.BusWatch.__new__(dt.BusWatch)
+        watch.keep, watch.msgs, watch.dropped = keep, [], 0
+        watch.f = io.StringIO()
         watch.lock = threading.Lock()
-        for block in dt.monitor_blocks(_lines(_NOTIFY_LANTERN)):
-            watch.take(block)
-        self.assertEqual(len(kept), 1)
-        self.assertIn("Connect your", kept[0])
+        return watch, watch.f
+
+    def test_monitor_writes_only_filtered_messages(self):
+        """B6: `take` filters before anything reaches the log file."""
+        watch, f = self.watch(dt.keep_lantern)
+        for line in _lines(_MONITOR):
+            watch.take(line)
+        written = f.getvalue()
+        self.assertNotIn("PRIVATE", written)
+        self.assertNotIn("Synthetic", written)
+        self.assertIn("Connect your Xiaomi 11T Pro", written)
+        self.assertEqual([json.loads(l) for l in written.splitlines()], watch.msgs)
+        self.assertEqual(watch.dropped, 2)
+
+    def test_monitor_reads_json(self):
+        """B5: the monitors run `busctl monitor --json=short`; no text parser is left."""
+        text = (HERE / "device_test.py").read_text()
+        self.assertIn('"busctl", "--user", "monitor", "--json=short"', text)
+        self.assertFalse(hasattr(dt, "monitor_blocks"))
+        self.assertFalse(hasattr(dt, "unbus"))
 
     def test_monitor_calls_reads_hints(self):
-        (call,) = [c for c in dt.monitor_calls(_NOTIFY_PHONE + _REPLY_ID) if c["member"] == "Notify"]
+        msgs = [json.loads(l) for l in (_NOTIFY_PHONE, _REPLY_ID)]
+        (call,) = [c for c in dt.monitor_calls(msgs) if c["member"] == "Notify"]
         self.assertEqual(call["app"], "Lantern test")
         self.assertEqual(call["icon"], "")
         self.assertEqual(call["replaces"], 21)
@@ -1171,13 +1096,13 @@ class NotificationItemsTests(unittest.TestCase):
         self.assertEqual(call["actions"], ["default", "Open"])
         self.assertEqual(call["hints"], {"desktop-entry": "lantern.dev.lantern.companion",
                                          "x-kde-origin-name": "Xiaomi 11T Pro"})
-        (lantern,) = dt.monitor_calls(_NOTIFY_LANTERN)
+        self.assertEqual(call["body"], "Synthetic text lantern-test-1-1 ✓ &lt;b&gt;&amp;")
+        (lantern,) = dt.monitor_calls([json.loads(_NOTIFY_LANTERN)])
         self.assertEqual((lantern["app"], lantern["hints"]), ("Lantern", {}))
-
-    def test_bus_strings_are_unescaped(self):
-        self.assertEqual(dt.unbus(r"a \"b\" \\ c"), 'a "b" \\ c')
-        self.assertEqual(dt.unbus("Synthetic ✓ &lt;b&gt;"), "Synthetic ✓ &lt;b&gt;")
-        self.assertEqual(dt.unbus(r"\342\234\223"), "✓")
+        # A reply to another sender's call with the same cookie is not this call's id.
+        other = dict(json.loads(_REPLY_ID), destination=":1.99")
+        (call,) = [c for c in dt.monitor_calls([json.loads(_NOTIFY_PHONE), other])]
+        self.assertIsNone(call["id"])
 
     def test_synthetic_texts(self):
         title, text = dt.synthetic("lantern-test-9-3")
@@ -1230,10 +1155,15 @@ class NotificationItemsTests(unittest.TestCase):
         self.assertNotIn("/lantern/", str(path), "never in lanternd's own state dir")
 
     def test_post_permission_never_revokes(self):
-        """R8: no item revokes POST_NOTIFICATIONS (a revoke kills the companion's process)."""
+        """R8: no item revokes POST_NOTIFICATIONS (a revoke kills the companion's process); only
+        the --restore-permissions command does."""
+        import inspect
         text = (HERE / "device_test.py").read_text()
-        self.assertNotIn("pm revoke", text)
-        self.assertNotIn('"revoke"', text)
+        self.assertEqual(text.count('"pm", "revoke"'), 1)
+        self.assertIn('"pm", "revoke"', inspect.getsource(dt.restore_permissions))
+        suite_text = text[text.index("\nclass Suite:"):text.index("\nITEMS = [")]
+        self.assertNotIn("restore_permissions", suite_text)
+        self.assertNotIn("revoke", suite_text)
         calls = []
         dumps = iter(["User 0:\n  android.permission.POST_NOTIFICATIONS: granted=false\n",
                       "User 0:\n  android.permission.POST_NOTIFICATIONS: granted=true\n"])
@@ -1247,6 +1177,25 @@ class NotificationItemsTests(unittest.TestCase):
                        dt.POST_NOTIFICATIONS), calls)
         recorded = json.loads(dt.suite_state_file().read_text())
         self.assertEqual(recorded["post_notifications"]["20e9318"], False)
+
+    def test_post_permission_records_before_it_grants(self):
+        """B6: the original is on disk before `pm grant` runs."""
+        serial = "selftest-b6"
+        at_grant = []
+        dumps = iter(["User 0:\n  android.permission.POST_NOTIFICATIONS: granted=false\n",
+                      "User 0:\n  android.permission.POST_NOTIFICATIONS: granted=true\n"])
+
+        def adb(*args, serial=None, **kw):
+            if "grant" in args:
+                try:
+                    state = json.loads(dt.suite_state_file().read_text())
+                except (OSError, ValueError):
+                    state = {}
+                at_grant.append(state.get("post_notifications", {}).get(serial))
+            return next(dumps) if args[:2] == ("shell", "dumpsys") else ""
+        with patched(dt, adb=adb), contextlib.redirect_stdout(io.StringIO()):
+            dt.post_permission(serial)
+        self.assertEqual(at_grant, [False])
 
     def test_item_42_steps_and_no_stdin(self):
         """B4: item 42's steps name its own notifications ('Lantern test 42 …'), tell him to
@@ -1274,9 +1223,9 @@ class NotificationItemsTests(unittest.TestCase):
         self.assertEqual(title, f"Lantern test 42 {m}")
         self.assertIn(m, text)
         self.assertFalse(dt.synthetic(m)[0].startswith("Lantern test 42 "))
-        self.assertTrue(dt.keep_marked(_NOTIFY_PHONE.replace("Lantern test lantern-test-1-1",
-                                                             "Lantern test 42 lantern-test-1-1"),
-                                       "lantern-test-1-"))
+        self.assertTrue(dt.keep_marked(json.loads(_NOTIFY_PHONE.replace(
+            "Lantern test lantern-test-1-1", "Lantern test 42 lantern-test-1-1")),
+            "lantern-test-1-"))
 
     def test_notification_items_need_the_real_bus(self):
         suite = dt.Suite.__new__(dt.Suite)
@@ -1315,6 +1264,7 @@ class NotificationItemsTests(unittest.TestCase):
         """Items 21 and 22 log through NotifyMonitor; no raw monitor Popen is left."""
         text = (HERE / "device_test.py").read_text()
         self.assertEqual(text.count('"busctl", "--user", "monitor"'), 1, "one monitor: BusWatch")
+        self.assertNotIn("monitor.text()", text)
         self.assertTrue(issubclass(dt.NotifyMonitor, dt.BusWatch))
         self.assertTrue(issubclass(dt.NotifyWatch, dt.BusWatch))
 
@@ -1500,3 +1450,181 @@ class SeamTests(unittest.TestCase):
         finally:
             for s, h in saved.items():
                 signal.signal(s, h)
+
+
+# --- Task 6 fix round 1, group 2: B7-B13 ----------------------------------------------------
+
+class RealClickRidersTests(unittest.TestCase):
+    """Item 42's waits and refusals (B7-B9), item 40's hold-back (B10)."""
+
+    def test_wait_active_polls_up_to_ten_seconds(self):
+        """B7: the app's window becoming active a moment after `notif=` is fine."""
+        seq = iter([["active=org.kde.dolphin"], ["active=lantern.x"]])
+        with patched(dt, kwin=lambda js, name: next(seq)):
+            self.assertEqual(dt.wait_active("lantern.x", interval=0.01), "lantern.x")
+        with patched(dt, kwin=lambda js, name: ["active=org.kde.dolphin"]):
+            with self.assertRaises(dt.Fail) as cm:
+                dt.wait_active("lantern.x", timeout=0.05, interval=0.01)
+        self.assertIn("org.kde.dolphin", str(cm.exception))
+        import inspect
+        self.assertEqual(inspect.signature(dt.wait_active).parameters["timeout"].default, 10)
+
+    def test_close_reasons_are_labelled(self):
+        """B8: 1 expired, 2 dismissed, 3 closed by a call, 4 undefined; split at the click."""
+        sig = [_sig("NotificationClosed", 21, 1), _sig("NotificationClosed", 22, 2),
+               _sig("ActionInvoked", 21), _sig("NotificationClosed", 21, 2),
+               _sig("NotificationClosed", 21, 3), _sig("NotificationClosed", 21, 4),
+               _sig("NotificationClosed", 21, 9)]
+        self.assertEqual(dt.close_reasons(sig, 21),
+                         (["expired"], ["dismissed", "closed by a call", "undefined", "reason 9"]))
+        self.assertEqual(dt.close_reasons([_sig("NotificationClosed", 21, 1)], 21),
+                         (["expired"], []))
+
+    def test_history_observation_ends_as_soon_as_known(self):
+        """B8: fired, dismissed before a click, or clicked with nothing fired for 30 s."""
+        obs = dt.history_observation
+        self.assertEqual(obs([], 21, fired=True, since_click=None), "fired")
+        self.assertEqual(obs([_sig("NotificationClosed", 21, 2)], 21, False, None),
+                         "dismissed before any click")
+        self.assertIsNone(obs([_sig("NotificationClosed", 21, 1)], 21, False, None))
+        self.assertIsNone(obs([_sig("ActionInvoked", 21)], 21, False, 5))
+        self.assertEqual(obs([_sig("ActionInvoked", 21)], 21, False, 31),
+                         "clicked, nothing fired within 30 s")
+        self.assertEqual(dt.HISTORY_WAIT, 600)
+
+    def test_item_42_refuses_a_locked_desktop_or_do_not_disturb(self):
+        """B9: refused up front, before anything changes on the phone."""
+        suite = dt.Suite.__new__(dt.Suite)
+        touched = []
+        for locked, dnd, want in ((True, False, "locked"), (False, True, "Do Not Disturb")):
+            with patched(dt, NESTED=None, MANUAL_RUN=True, desktop_locked=lambda: locked,
+                         do_not_disturb=lambda: dnd,
+                         wait_ready=lambda *a: touched.append("wait_ready"),
+                         test_activity=lambda *a, **k: touched.append("screen")):
+                with self.assertRaises(dt.Fail) as cm:
+                    suite.notification_real_click()
+            self.assertIn(want, str(cm.exception))
+        self.assertEqual(touched, [])
+
+    def test_do_not_disturb_reads_inhibited(self):
+        self.assertIs(dt.parse_inhibited("b true\n"), True)
+        self.assertIs(dt.parse_inhibited("b false\n"), False)
+        self.assertIsNone(dt.parse_inhibited(""))
+        self.assertIsNone(dt.parse_inhibited("Unknown property"))
+
+    def test_locked_desktop_warning_lists_40_to_42(self):
+        self.assertIn("40-42", dt.LOCKED_WARNING)
+
+    def test_never_notified_checks_every_kept_notify(self):
+        """B10: the hold-back check is made again once a later notification has arrived."""
+        class Mon:
+            def __init__(self, calls):
+                self._calls = calls
+
+            def calls(self):
+                return self._calls
+        late = Mon([{"member": "Notify", "summary": "Lantern test m-2"}])
+        with self.assertRaises(dt.Fail):
+            dt.never_notified(late, "m-2", "after id 3 arrived")
+        dt.never_notified(Mon([{"member": "Notify", "summary": "Lantern test m-3"}]), "m-2", "x")
+
+
+class CleanupRidersTests(unittest.TestCase):
+    """B11-B13."""
+
+    def setUp(self):
+        dt.POSTED.clear()
+
+    def test_posted_ids_are_tracked(self):
+        out = iter(["Broadcast completed: result=1", "Broadcast completed: result=1",
+                    "Broadcast completed: result=0"])
+        with patched(dt, adb=lambda *a, **k: next(out)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.test_notify("post", 5, "t", "x", "m")
+            self.assertEqual(dt.POSTED[dt.SERIAL], {5})
+            dt.test_notify("cancel", 5)
+            self.assertEqual(dt.POSTED[dt.SERIAL], set())
+            dt.POSTED[dt.SERIAL].add(6)
+            with self.assertRaises(dt.Fail):
+                dt.test_notify("cancel", 6)  # refused: still listed
+        self.assertEqual(dt.POSTED[dt.SERIAL], {6})
+
+    def test_final_cleanup_cancels_before_the_screen_goes(self):
+        """B11: leftovers cancelled with the screen enabled, then it is disabled; what could
+        not be removed is reported."""
+        order = []
+
+        def cancel(i):
+            order.append(f"cancel {i}")
+            if i == 6:
+                raise dt.Fail("refused")
+        left = dt.final_notif_cleanup({5, 6}, enable=lambda: order.append("screen on"),
+                                      cancel=cancel, disable=lambda: order.append("screen off"))
+        self.assertEqual(order, ["screen on", "cancel 5", "cancel 6", "screen off"])
+        self.assertEqual(left, [6])
+        order.clear()
+        self.assertEqual(dt.final_notif_cleanup(set(), lambda: order.append("on"), cancel,
+                                                lambda: order.append("off")), [])
+        self.assertEqual(order, ["off"], "nothing left: only the screen disabled")
+        order.clear()
+
+        def no_screen():
+            raise dt.Fail("phone gone")
+        self.assertEqual(dt.final_notif_cleanup({5}, no_screen, cancel,
+                                                lambda: order.append("off")), [5])
+        self.assertEqual(order, ["off"])
+
+    def test_restore_permissions_plan(self):
+        """B12: revoke only where it was not granted before, only attached and not connected."""
+        plan = dt.permission_plan({"A": False, "B": True, "C": False, "D": False},
+                                  attached={"A", "B", "C"}, connected={"C"})
+        self.assertEqual(plan, [("A", "revoke"), ("B", "clear"), ("C", "refuse"), ("D", "absent")])
+
+    def run_restore(self, state, attached, connected):
+        calls = []
+        path = dt.suite_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state))
+
+        def adb(*args, serial=None, **kw):
+            calls.append((serial, args))
+            return ""
+        out = io.StringIO()
+        with patched(dt, adb=adb, adb_state=lambda s=None: "device" if s in attached else None,
+                     serves=lambda s: s in connected), contextlib.redirect_stdout(out):
+            rc = dt.restore_permissions()
+        return rc, calls, out.getvalue(), json.loads(path.read_text())
+
+    def test_restore_permissions_command(self):
+        rc, calls, out, after = self.run_restore(
+            {"post_notifications": {"A": False, "B": True, "C": False}, "other": 1},
+            attached={"A", "B", "C"}, connected={"C"})
+        self.assertEqual(calls, [("A", ("shell", "pm", "revoke", "--user", "0", dt.COMPANION,
+                                        dt.POST_NOTIFICATIONS))])
+        self.assertEqual(after, {"post_notifications": {"C": False}, "other": 1})
+        self.assertIn(str(dt.suite_state_file()), out)
+        self.assertIn("C", out)
+        self.assertIn("connected", out)
+        self.assertEqual(rc, 1, "a refused phone is not done")
+        rc, calls, out, after = self.run_restore({}, attached=set(), connected=set())
+        self.assertEqual((rc, calls), (0, []))
+        self.assertIn(str(dt.suite_state_file()), out)
+
+    def test_each_item_has_its_own_watch_log(self):
+        names = {dt.NotifyWatch(dt.MARK_PREFIX, str(n)).log.name for n in (40, 41, 42)}
+        self.assertEqual(len(names), 3)
+
+    def test_click_window_pids(self):
+        procs = {
+            101: [dt.LANTERN, "open", "--phone", "S1", "--", dt.COMPANION],
+            102: [dt.LANTERN, "open", "--phone", "S1", "--", "com.android.settings"],
+            103: [dt.LANTERN, "daemon"],
+            104: ["/usr/bin/vim", "open", dt.COMPANION],
+            105: ["/home/x/.local/bin/lantern", "open", "--phone", "S1", "--user", "10", "--",
+                  dt.COMPANION],
+        }
+        self.assertEqual(dt.click_window_pids(procs, "S1"), [101, 105])
+        self.assertEqual(dt.click_window_pids(procs, "S2"), [])
+
+    def test_manual_help_lists_the_current_items(self):
+        self.assertEqual(dt.manual_numbers(), "8, 14, 21, 24-27, 31-33, 42")

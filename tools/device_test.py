@@ -10,6 +10,7 @@
     python3 tools/device_test.py --pair                              # Plan 4c: two phones (28-30)
     python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
     python3 tools/device_test.py --only 39                           # explicit: undo + set up again
+    python3 tools/device_test.py --restore-permissions               # end of acceptance: undo grants
 
 Items (42; 27 automatic, 8, 14, 21, 24-27, 33 and 42 only with --manual; 28-32 only with --pair,
 31 and 32 also with --manual; 39 only when named in --only):
@@ -57,19 +58,28 @@ SERIAL` (which takes the access back, uninstalls the companion and removes SERIA
 entries), starts lanternd and connects SERIAL, which sets the phone up again.
 
 Items 40-42 (phone notifications; real session bus and desktop, they refuse --nested) post
-synthetic notifications (`Lantern test <marker>`, marker `lantern-test-<pid>-<n>`) through the
-companion's shell-only TEST_NOTIFY, with its test screen enabled and POST_NOTIFICATIONS granted
-for the item. The permission's original is recorded in the suite's state file
+synthetic notifications (`Lantern test <marker>`, item 42 `Lantern test 42 <marker>`, marker
+`lantern-test-<pid>-<n>`) through the companion's shell-only TEST_NOTIFY, with its test screen
+enabled (once the companion is ready on the current link) and POST_NOTIFICATIONS granted for
+the item. The permission's original is recorded in the suite's state file
 ($XDG_STATE_HOME/lantern-device-test/state.json); no item revokes it (a revoke kills the
-companion's process), the run sheet's final restore does. Cleanup restores his settings first,
-then cancels each test notification, then disables the test screen, each step guarded. 40
-checks the KDE notification (texts, hints, the Open action), replace, close, the focus rule and
-`notifications = false`; 41 restarts lanternd with LANTERN_TEST_NOTIF_ANY_SENDER=1 and clicks
-with `busctl emit ActionInvoked`; 42 has Sahaj click one popup and one from the history.
+companion's process): `--restore-permissions` does, at the end of the acceptance run, for phones
+attached and not connected in Lantern. Cleanup restores his settings first, then cancels each
+test notification, then disables the test screen, each step guarded; the suite's last cleanup
+cancels any test notification still posted (enabling the test screen again for it) and closes a
+window lanternd opened for a click. 40 checks the KDE notification (texts, hints, the Open
+action), replace, close, the focus rule and `notifications = false`; 41 restarts lanternd with
+LANTERN_TEST_NOTIF_ANY_SENDER=1 and clicks with `busctl emit ActionInvoked`; 42 has Sahaj click
+one popup and one from the history (refused on a locked desktop or with Do Not Disturb on). The
+click seam never outlives a run: the preflight removes a leftover one, and SIGTERM/SIGHUP unwind
+like Ctrl-C so every environment change is put back.
 
-Privacy: every session-bus monitor of the suite stores only Lantern's own notices (Notify
-app_name `Lantern`) or blocks carrying the run's marker, plus text-free blocks (the id reply,
-CloseNotification, the signals). Other apps' notification texts are never kept or written.
+Privacy: every session-bus monitor of the suite reads `busctl monitor --json=short` and stores
+only Lantern's own notices (Notify app_name `Lantern`) or the run's synthetic notifications (by
+their marker), plus text-free messages (the id reply, CloseNotification, the signals, each with
+its exact signature); any other Notify is stored as its type and serial only, and every other
+message or non-JSON line is dropped before anything is written. Other apps' notification texts
+are never kept or written.
 
 Manual items never read stdin. Before any item runs, the suite prints every selected manual
 item's steps for Sahaj (he answers through chat, often minutes later, so he gets the whole
@@ -664,135 +674,135 @@ def wait_back_on_adb(serial=None):
 
 # --- the session bus's notification traffic, filtered for privacy ---------------------------
 #
-# `busctl monitor` sees every app's notifications. The suite stores (in memory and in LOG_DIR)
-# only the blocks a filter keeps: Lantern's own notices or a block carrying the run's synthetic
-# marker, plus the text-free ones (the Notify id reply, CloseNotification, the signals). Every
-# other block, i.e. any other app's summary or body, is dropped as it is read.
+# `busctl monitor --json=short` sees every app's notifications, one JSON object per message.
+# The suite stores (in memory and in LOG_DIR) only what a filter keeps: Lantern's own notices
+# or the run's synthetic notifications (by their marker), plus the text-free messages (the
+# Notify id reply, CloseNotification, the signals). Any other Notify is kept as its type and
+# serial only; every other message, and any line that is not JSON, is dropped as it is read.
 
-NOTIFY_SIGNALS = ("NotificationClosed", "ActionInvoked", "ActivationToken")
-
-
-def _header(block):
-    """The header keys of one `busctl monitor` block, read from the lines before MESSAGE only
-    (a body string that reads `Cookie=…` or `Member=…` must never redirect a call)."""
-    header = []
-    for line in block.splitlines():
-        if line.lstrip().startswith("MESSAGE"):
-            break
-        header.append(line)
-    return dict(re.findall(r"\b(Type|Cookie|ReplyCookie|Sender|Destination|Member)=(\S+)",
-                           "\n".join(header)))
+NOTIFY_IFACE = "org.freedesktop.Notifications"
+NOTIFY_SIG = "susssasa{sv}i"
+# (type, member) of each text-free message the monitors keep, with its exact signature.
+TEXTLESS = {("signal", "NotificationClosed"): "uu", ("signal", "ActionInvoked"): "us",
+            ("signal", "ActivationToken"): "us", ("method_call", "CloseNotification"): "u"}
 
 
-def _body_values(block):
-    """The value lines of a block's MESSAGE (without the closing `};`)."""
-    lines = block.splitlines()
-    for i, line in enumerate(lines):
-        if line.lstrip().startswith("MESSAGE"):
-            body = [l.strip() for l in lines[i + 1:] if l.strip()]
-            return body[:-1] if body and body[-1] == "};" else body
-    return []
+def parse_monitor_line(line):
+    """One `busctl monitor --json=short` line as a dict, None when it is not a JSON object."""
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        return None
+    return msg if isinstance(msg, dict) else None
 
 
-def textless(block):
-    """A block that can carry no notification text: a NotificationClosed / ActionInvoked /
-    ActivationToken signal, a CloseNotification call, or a method_return whose body is one
-    UINT32 (the Notify reply: the id)."""
-    head = _header(block)
-    kind, member = head.get("Type"), head.get("Member")
-    if kind == "signal":
-        return member in NOTIFY_SIGNALS
-    if kind == "method_call":
-        return member == "CloseNotification"
+def _payload(msg):
+    p = msg.get("payload")
+    return (p.get("type"), p.get("data")) if isinstance(p, dict) else (None, None)
+
+
+def textless(msg):
+    """A message that can carry no notification text: a NotificationClosed / ActionInvoked /
+    ActivationToken signal or a CloseNotification call of the notification interface, with its
+    exact signature, or a method_return whose body is one UINT32 (the Notify reply: the id)."""
+    kind, member = msg.get("type"), msg.get("member")
+    sig, data = _payload(msg)
+    if (kind, member) in TEXTLESS:
+        return msg.get("interface") == NOTIFY_IFACE and sig == TEXTLESS[(kind, member)]
     if kind == "method_return":
-        values = _body_values(block)
-        return len(values) == 1 and re.fullmatch(r"UINT32 \d+;", values[0]) is not None
+        return sig == "u" and isinstance(data, list) and len(data) == 1
     return False
 
 
-def notify_app(block):
-    """The app_name of a Notify call block, else None."""
-    head = _header(block)
-    if head.get("Type") != "method_call" or head.get("Member") != "Notify":
+def notify_args(msg):
+    """The arguments of a Notify call (app, replaces, icon, summary, body, actions, hints,
+    timeout), else None."""
+    if (msg.get("type"), msg.get("member"), msg.get("interface")) != (
+            "method_call", "Notify", NOTIFY_IFACE):
         return None
-    m = re.search(_STRING, block)
-    return m.group(1) if m else None
+    sig, data = _payload(msg)
+    if sig != NOTIFY_SIG or not isinstance(data, list) or len(data) != 8:
+        return None
+    return data
 
 
-def keep_lantern(block):
-    """NotifyMonitor's filter: Lantern's own notices (app_name `Lantern`) and text-free blocks."""
-    return textless(block) or notify_app(block) == "Lantern"
+def keep_lantern(msg):
+    """NotifyMonitor's filter: Lantern's own notices (app_name `Lantern`) and text-free ones."""
+    args = notify_args(msg)
+    return textless(msg) or (args is not None and args[0] == "Lantern")
 
 
-def keep_marked(block, marker):
-    """NotifyWatch's filter: blocks carrying the run's synthetic `marker`, and text-free ones."""
-    return textless(block) or marker in block
+def keep_marked(msg, marker):
+    """NotifyWatch's filter: the run's synthetic notifications (`marker` in the summary) and
+    text-free messages."""
+    args = notify_args(msg)
+    return textless(msg) or (args is not None and isinstance(args[3], str) and marker in args[3])
 
 
-def monitor_blocks(lines):
-    """Splits `busctl monitor` output (an iterable of lines) into message blocks. A block ends
-    at its closing `  };` (so the last one counts without waiting for the next) or where the
-    next one (`‣`) starts; whitespace between blocks is skipped."""
-    block = []
-    for line in lines:
-        if line.startswith("\u2023") and block:
-            if "".join(block).strip():
-                yield "".join(block)
-            block = []
-        block.append(line)
-        if line.rstrip("\n") == "  };":
-            yield "".join(block)
-            block = []
-    if "".join(block).strip():
-        yield "".join(block)
+def monitor_filter(msg, keep):
+    """What is stored of one parsed monitor message: the message when `keep` accepts it, a
+    Notify that it doesn't as its type and serial only, anything else nothing (None)."""
+    if keep(msg):
+        return msg
+    if msg.get("type") == "method_call" and msg.get("member") == "Notify":
+        return {"type": "method_call", "member": "Notify", "cookie": msg.get("cookie"),
+                "redacted": True}
+    return None
 
 
 def filter_monitor(lines, keep):
-    """(kept blocks, number dropped) of `busctl monitor` output under `keep`."""
+    """(stored messages, number dropped) of `busctl monitor --json=short` output under `keep`."""
     kept, dropped = [], 0
-    for block in monitor_blocks(lines):
-        if keep(block):
-            kept.append(block)
-        else:
+    for line in lines:
+        msg = parse_monitor_line(line)
+        stored = monitor_filter(msg, keep) if msg is not None else None
+        if stored is None:
             dropped += 1
+        else:
+            kept.append(stored)
     return kept, dropped
 
 
 class BusWatch:
-    """`busctl --user monitor org.freedesktop.Notifications` read line by line in a thread
-    while open. Only blocks `keep` accepts are kept, in memory and in
-    LOG_DIR/notifications-<tag>.log; every other block is never stored."""
+    """`busctl --user monitor --json=short org.freedesktop.Notifications` read line by line in
+    a thread while open. Each line is filtered (`monitor_filter`) before it is stored, in memory
+    and in LOG_DIR/notifications-<tag>.log; nothing else is ever stored."""
 
     def __init__(self, tag, keep):
         self.log = LOG_DIR / f"notifications-{tag}.log"
         self.keep = keep
-        self.blocks = []
+        self.msgs = []
         self.dropped = 0
         self.lock = threading.Lock()
         self.f = self.p = self.thread = None
 
     def __enter__(self):
         self.f = open(self.log, "w")
-        self.p = subprocess.Popen(["busctl", "--user", "monitor", "org.freedesktop.Notifications"],
+        self.p = subprocess.Popen(["busctl", "--user", "monitor", "--json=short",
+                                   "org.freedesktop.Notifications"],
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                  errors="replace", bufsize=1)
+                                  encoding="utf-8", errors="replace", bufsize=1)
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
         time.sleep(1)  # the monitor is subscribed
         return self
 
     def _read(self):
-        for block in monitor_blocks(self.p.stdout):
-            self.take(block)
+        for line in self.p.stdout:
+            self.take(line)
 
-    def take(self, block):
+    def take(self, line):
+        """Filters one raw monitor line; only what the filter stores reaches memory or the
+        log file."""
+        msg = parse_monitor_line(line)
+        stored = monitor_filter(msg, self.keep) if msg is not None else None
         with self.lock:
-            if not self.keep(block):
+            if stored is None:
                 self.dropped += 1
                 return
-            self.blocks.append(block)
+            self.msgs.append(stored)
             if self.f:
-                self.f.write(block)
+                self.f.write(json.dumps(stored, ensure_ascii=False) + "\n")
                 self.f.flush()
 
     def __exit__(self, *exc):
@@ -805,13 +815,13 @@ class BusWatch:
         with self.lock:
             self.f.close()
             self.f = None
-        note(f"{self.log.name}: kept {len(self.blocks)} blocks, dropped {self.dropped} "
+        note(f"{self.log.name}: kept {len(self.msgs)} messages, dropped {self.dropped} "
              "(other apps' traffic)")
         return False
 
-    def text(self):
+    def messages(self):
         with self.lock:
-            return "".join(self.blocks)
+            return list(self.msgs)
 
     def notifies(self):
         """Every kept Notify call so far as (summary, actions)."""
@@ -821,16 +831,16 @@ class BusWatch:
         return [n for n in self.notifies()[since:] if n[0] == summary]
 
     def calls(self):
-        """`monitor_calls` of the kept blocks so far."""
-        return monitor_calls(self.text())
+        """`monitor_calls` of the kept messages so far."""
+        return monitor_calls(self.messages())
 
     def signals(self):
-        """`monitor_signals` of the kept blocks so far."""
-        return monitor_signals(self.text())
+        """`monitor_signals` of the kept messages so far."""
+        return monitor_signals(self.messages())
 
 
 class NotifyMonitor(BusWatch):
-    """Lantern's own notices (Notify app_name `Lantern`) and the text-free blocks, into
+    """Lantern's own notices (Notify app_name `Lantern`) and the text-free messages, into
     LOG_DIR/notifications-<tag>.log. Callers print only the summaries they match."""
 
     def __init__(self, tag):
@@ -838,73 +848,53 @@ class NotifyMonitor(BusWatch):
 
 
 class NotifyWatch(BusWatch):
-    """Phone notification items: the blocks carrying `marker` (the run's synthetic notifications
-    are titled `Lantern test <marker…>`) and the text-free ones."""
+    """Phone notification items: the run's synthetic notifications (their summary carries
+    `marker`) and the text-free messages, into LOG_DIR/notifications-watch-<item>.log."""
 
-    def __init__(self, marker):
-        super().__init__(f"watch-{marker.strip('-')}", lambda block: keep_marked(block, marker))
-
-
-_STRING = r'STRING "((?:[^"\\]|\\.)*)";'
+    def __init__(self, marker, item):
+        super().__init__(f"watch-{item}", lambda msg: keep_marked(msg, marker))
 
 
-def unbus(text):
-    """A `busctl monitor` STRING's text with its C escapes (`\\"`, `\\\\`, octal UTF-8 bytes)
-    decoded."""
-    return codecs.escape_decode(text.encode())[0].decode(errors="replace")
-
-
-def monitor_calls(text):
-    """The Notify and CloseNotification calls in a `busctl monitor` log, in order: dicts with
-    `member`; a Notify has `app`, `icon`, `replaces`, `summary`, `body`, `actions`, `hints`
-    (its string hints) and `id` (the server's reply, None until its method_return is in the
-    log); a CloseNotification has `id`."""
+def monitor_calls(msgs):
+    """The Notify and CloseNotification calls among stored monitor messages, in order: dicts
+    with `member`; a Notify has `app`, `icon`, `replaces`, `summary`, `body`, `actions`, `hints`
+    (its string hints) and `id` (the server's reply, None until its method_return is stored); a
+    CloseNotification has `id`. A Notify kept as type and serial only is not listed."""
     calls, pending = [], {}
-    for block in text.split("\u2023"):
-        head = _header(block)
-        kind, member = head.get("Type"), head.get("Member")
-        if kind == "method_call" and member == "Notify":
-            strings = re.findall(_STRING, block)
-            arr = re.search(r'ARRAY "s" \{(.*?)\};', block, re.S)
-            if len(strings) < 4:
-                continue
-            replaces = re.search(r"UINT32 (\d+);", block)
-            hints = dict(re.findall(r'DICT_ENTRY "sv" \{\s*' + _STRING + r'\s*VARIANT "s" \{\s*'
-                                    + _STRING, block))
-            call = {"member": "Notify", "app": strings[0], "icon": strings[1],
-                    "replaces": int(replaces.group(1)) if replaces else None,
-                    "summary": strings[2], "body": strings[3],
-                    "actions": re.findall(_STRING, arr.group(1)) if arr else [],
-                    "hints": hints, "id": None}
+    for msg in msgs:
+        args = notify_args(msg)
+        sig, data = _payload(msg)
+        if args is not None:
+            app, replaces, icon, summary, body, actions, hints, _ = args
+            call = {"member": "Notify", "app": app, "icon": icon, "replaces": replaces,
+                    "summary": summary, "body": body,
+                    "actions": [a for a in actions if isinstance(a, str)],
+                    "hints": {k: v.get("data") for k, v in (hints or {}).items()
+                              if isinstance(v, dict) and v.get("type") == "s"},
+                    "id": None}
             calls.append(call)
-            pending[(head.get("Sender"), head.get("Cookie"))] = call
-        elif kind == "method_call" and member == "CloseNotification":
-            m = re.search(r"UINT32 (\d+);", block)
-            if m:
-                calls.append({"member": "CloseNotification", "id": int(m.group(1))})
-        elif kind == "method_return":
-            call = pending.pop((head.get("Destination"), head.get("ReplyCookie")), None)
-            m = re.search(r"UINT32 (\d+);", block)
-            if call is not None and m:
-                call["id"] = int(m.group(1))
+            pending[(msg.get("sender"), msg.get("cookie"))] = call
+        elif msg.get("member") == "CloseNotification" and textless(msg):
+            calls.append({"member": "CloseNotification", "id": data[0]})
+        elif msg.get("type") == "method_return" and textless(msg):
+            call = pending.pop((msg.get("destination"), msg.get("reply_cookie")), None)
+            if call is not None:
+                call["id"] = data[0]
     return calls
 
 
-def monitor_signals(text):
-    """The NotificationClosed (`id`, `reason`) and ActionInvoked (`id`, `action`) signals in a
-    `busctl monitor` log, in order."""
+def monitor_signals(msgs):
+    """The NotificationClosed (`id`, `reason`) and ActionInvoked (`id`, `action`) signals among
+    stored monitor messages, in bus order."""
     out = []
-    for block in text.split("\u2023"):
-        head = _header(block)
-        if head.get("Type") != "signal":
+    for msg in msgs:
+        if msg.get("type") != "signal" or not textless(msg):
             continue
-        member = head.get("Member")
-        ids = [int(n) for n in re.findall(r"UINT32 (\d+);", block)]
-        if member == "NotificationClosed" and len(ids) == 2:
-            out.append({"member": member, "id": ids[0], "reason": ids[1]})
-        elif member == "ActionInvoked" and ids:
-            m = re.search(_STRING, block)
-            out.append({"member": member, "id": ids[0], "action": m.group(1) if m else None})
+        _, data = _payload(msg)
+        if msg["member"] == "NotificationClosed":
+            out.append({"member": "NotificationClosed", "id": data[0], "reason": data[1]})
+        elif msg["member"] == "ActionInvoked":
+            out.append({"member": "ActionInvoked", "id": data[0], "action": data[1]})
     return out
 
 
@@ -945,12 +935,91 @@ def test_notify_command(op, nid, title=None, text=None, marker=None):
     return " ".join(shlex.quote(a) for a in args)
 
 
+# {serial: ids} of the suite's test notifications posted and not yet cancelled: the final
+# cleanup cancels whatever an item's own cleanup could not.
+POSTED = {}
+
+
 def test_notify(op, nid, title=None, text=None, marker=None, serial=None):
     """Posts or cancels test notification `nid` (only while the test screen is enabled);
-    result 1 required."""
+    result 1 required. Tracked in POSTED (a post counts before it is sent, a cancel once it is
+    accepted)."""
+    ids = POSTED.setdefault(serial or SERIAL, set())
+    if op == "post":
+        ids.add(nid)
     out = adb("shell", test_notify_command(op, nid, title, text, marker), serial=serial)
     check("result=1" in out, f"TEST_NOTIFY {op} id={nid} refused: {out.strip()}")
+    if op == "cancel":
+        ids.discard(nid)
     note(f"test notification {op} id={nid}")
+
+
+def final_notif_cleanup(ids, enable, cancel, disable):
+    """The suite's last cleanup of the test screen: test notifications still posted (`ids`,
+    e.g. a cancel refused after a new link reset the test screen) are cancelled with the test
+    screen enabled again, then the test screen is disabled, each step guarded. Returns the ids
+    it could not remove."""
+    left = sorted(ids)
+    if left:
+        try:
+            enable()
+        except Exception as e:
+            print(f"WARNING: could not enable the test screen to cancel {left}: {e}", flush=True)
+        else:
+            for i in list(left):
+                try:
+                    cancel(i)
+                    left.remove(i)
+                except Exception as e:
+                    print(f"WARNING: could not cancel test notification {i}: {e}", flush=True)
+    try:
+        disable()
+    except Exception as e:
+        print(f"WARNING: could not disable the companion's test screen: {e}", flush=True)
+    return left
+
+
+def proc_cmdlines():
+    """{pid: argv} of the processes /proc lets us read."""
+    procs = {}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                argv = (d / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            procs[int(d.name)] = [a.decode(errors="replace") for a in argv if a]
+    return procs
+
+
+def click_window_pids(procs, serial):
+    """The `lantern open --phone <serial> … <companion>` processes in `procs` ({pid: argv}):
+    the windows lanternd's opener started for a notification click (not in Window.every)."""
+    found = []
+    for pid, argv in sorted(procs.items()):
+        if (len(argv) >= 4 and Path(argv[0]).name == "lantern" and argv[1] == "open"
+                and argv[-1] == COMPANION and "--phone" in argv
+                and argv[argv.index("--phone") + 1:argv.index("--phone") + 2] == [serial]):
+            found.append(pid)
+    return found
+
+
+def close_click_windows():
+    """The suite's last cleanup after items 41-42: the companion window lanternd opened for a
+    click is closed through KWin, and any such `lantern open` still running is terminated."""
+    try:
+        if companion_windows(status()):
+            kwin_on(COMPANION, CLOSE, "lantern_close")
+            wait_until("the companion's window gone", 10,
+                       lambda: not companion_windows(status()), interval=0.3)
+    except Exception as e:
+        print(f"WARNING: could not close the companion's window through KWin: {e}", flush=True)
+    for pid in click_window_pids(proc_cmdlines(), SERIAL):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            print(f"stopped a click-opened companion window (pid {pid})", flush=True)
+        except OSError as e:
+            print(f"WARNING: could not stop pid {pid}: {e}", flush=True)
 
 
 def post_granted(dumpsys_text):
@@ -1035,18 +1104,23 @@ def wait_notify(mon, summary, timeout, body_has=None):
     its id, within `timeout`."""
     def found():
         return next((c for c in mon.calls() if c["member"] == "Notify"
-                     and unbus(c["summary"]) == summary and c["id"] is not None
+                     and c["summary"] == summary and c["id"] is not None
                      and (body_has is None or body_has in c["body"])), None)
     call, secs = wait_until(f"Notify {summary!r}", timeout, found, interval=0.2)
     note(f"Notify id={call['id']} replaces={call['replaces']} within {secs:.1f} s")
     return call
 
 
+def never_notified(mon, marker, when):
+    """No kept Notify so far carries `marker` (`when` says at which point it was checked)."""
+    got = [c for c in mon.calls() if c["member"] == "Notify" and marker in c["summary"]]
+    check(not got, f"a Notify for {marker} arrived ({when})")
+
+
 def assert_no_notify(mon, marker, quiet):
     """No Notify carrying `marker` for `quiet` seconds."""
     time.sleep(quiet)
-    got = [c for c in mon.calls() if c["member"] == "Notify" and marker in c["summary"]]
-    check(not got, f"a Notify for {marker} arrived within {quiet} s")
+    never_notified(mon, marker, f"within {quiet} s")
 
 
 def wait_closed(mon, nid, timeout):
@@ -1084,6 +1158,76 @@ def real_click_check(signals, nid, clicks, fired):
     if seen != "clicked":
         return None
     return fired() or None
+
+
+CLOSE_REASONS = {1: "expired", 2: "dismissed", 3: "closed by a call", 4: "undefined"}
+HISTORY_WAIT = 600  # s: item 42 B waits at most this long for its observation
+FIRE_GRACE = 30  # s: after a click seen on the bus, how long item 42 B waits for `notif=`
+
+
+def close_reasons(signals, nid):
+    """Notification `nid`'s NotificationClosed reasons, labelled, split at its first
+    ActionInvoked: (before the click, after it)."""
+    before, after, clicked = [], [], False
+    for x in signals:
+        if x["id"] != nid:
+            continue
+        if x["member"] == "ActionInvoked":
+            clicked = True
+        elif x["member"] == "NotificationClosed":
+            label = CLOSE_REASONS.get(x["reason"], f"reason {x['reason']}")
+            (after if clicked else before).append(label)
+    return before, after
+
+
+def history_observation(signals, nid, fired, since_click):
+    """Item 42 B's observation once it is known, else None: "fired" (its `notif=` logged),
+    "dismissed before any click", or "clicked, nothing fired within FIRE_GRACE s" (`since_click`:
+    seconds since its ActionInvoked was first seen, None before)."""
+    if fired:
+        return "fired"
+    seen = click_seen(signals, nid)
+    if seen == "dismissed":
+        return "dismissed before any click"
+    if seen == "clicked" and since_click is not None and since_click > FIRE_GRACE:
+        return f"clicked, nothing fired within {FIRE_GRACE} s"
+    return None
+
+
+def wait_active(app_id, timeout=10, interval=0.5):
+    """Waits (up to `timeout` s) until KWin's active window is `app_id`: a window activated with
+    a click's token can trail the click's `notif=` line."""
+    seen = []
+
+    def active():
+        out = kwin(ACTIVE, "lantern_active")
+        seen[:] = out
+        return out == [f"active={app_id}"] and app_id
+    try:
+        got, secs = wait_until(f"the active window {app_id}", timeout, active, interval=interval)
+    except Abort:
+        raise
+    except Fail as e:
+        raise Fail(f"{e}; the active window is {seen}") from None
+    note(f"active window {app_id} ({secs:.1f} s)")
+    return got
+
+
+def parse_inhibited(out):
+    """`busctl get-property … Inhibited` output: True/False, None when unreadable."""
+    m = re.match(r"\s*b (true|false)\s*$", out or "")
+    return (m.group(1) == "true") if m else None
+
+
+def do_not_disturb():
+    """Whether the notification server inhibits popups (Do Not Disturb): True/False, None when
+    the property can't be read (a server without it)."""
+    try:
+        return parse_inhibited(sh("busctl", "--user", "get-property", NOTIFY_IFACE,
+                                  "/org/freedesktop/Notifications", NOTIFY_IFACE, "Inhibited",
+                                  timeout=10, check_rc=False))
+    except (Fail, OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def click_action(nid):
@@ -2774,9 +2918,9 @@ class Suite:
         monitor = NotifyMonitor("21").__enter__()
 
         def summaries():
-            text = monitor.text()
-            return re.findall(r'STRING "((?:Unlock your|That PIN didn\'t unlock|Couldn\'t unlock) '
-                              r'[^"]*)";', text)
+            return [c["summary"] for c in monitor.calls() if c["member"] == "Notify"
+                    and re.match(r"(Unlock your|That PIN didn't unlock|Couldn't unlock) ",
+                                 c["summary"])]
 
         def notified(prefix, before):
             got = [x for x in summaries()[before:] if x.startswith(prefix)]
@@ -2883,7 +3027,8 @@ class Suite:
             at_up = [m for _, m in logcat_since(restarted, ["lantern"])
                      if m.startswith("lock: phone locked")]
             check(not at_up, f"helper lock lines at session-up on a swipe phone: {at_up}")
-            at_up_notes = re.findall(r'STRING "(Unlock [^"]*)";', monitor.text())
+            at_up_notes = [c["summary"] for c in monitor.calls()
+                           if c["member"] == "Notify" and c["summary"].startswith("Unlock ")]
             check(not at_up_notes, f"unlock notifications at session-up: {at_up_notes}")
             note("session-up: no lock line, no Unlock notification for 10 s after ready")
             # 2. Copy on the PC and on the phone (item 13's path; it restores the clipboard).
@@ -2897,9 +3042,9 @@ class Suite:
         journal = [l for l in sh("journalctl", "--user", "-u", UNIT, "--since", journal_since,
                                  "--no-pager").splitlines() if "phone locked" in l]
         check(not journal, f"lanternd logged a lock: {journal}")
-        unlock_notes = re.findall(r'STRING "((?:Unlock your|That PIN didn\'t unlock|'
-                                  r'Couldn\'t unlock) [^"]*)";',
-                                  monitor.text())
+        unlock_notes = [c["summary"] for c in monitor.calls() if c["member"] == "Notify"
+                        and re.match(r"(Unlock your|That PIN didn't unlock|Couldn't unlock) ",
+                                     c["summary"])]
         check(not unlock_notes, f"unlock notifications on a swipe phone: {unlock_notes}")
         note("no lock line, no 'phone locked', no Unlock notification")
         # 4. lanternd's view: the tray (its bus name is taken now, after any restart).
@@ -4126,13 +4271,13 @@ class Suite:
         try:
             self._notif_setup()
             app_id, name = app_id_of(COMPANION), device_name()
-            with NotifyWatch(MARK_PREFIX) as mon:
+            with NotifyWatch(MARK_PREFIX, "40") as mon:
                 # 2. Shown with the app's identity.
                 m1 = new_marker()
                 title, text = synthetic(m1)
                 test_notify("post", 1, title, text, m1)
                 n1 = wait_notify(mon, title, 10)
-                check(unbus(n1["body"]) == markup_escaped(text), "the body is not the escaped text")
+                check(n1["body"] == markup_escaped(text), "the body is not the escaped text")
                 check(n1["hints"].get("desktop-entry") == app_id,
                       f"desktop-entry {n1['hints'].get('desktop-entry')!r}, want {app_id!r}")
                 check(n1["hints"].get("x-kde-origin-name") == name,
@@ -4163,12 +4308,15 @@ class Suite:
                 title3, text3 = synthetic(m3)
                 test_notify("post", 3, title3, text3, m3)
                 n3 = wait_notify(mon, title3, 10)
+                # id 3 went the same path after id 2: id 2 was held back, not just slow.
+                never_notified(mon, m2, "by the time id 3 was shown")
                 # 6. Switched off: what is shown closes, nothing more shows.
                 edit_settings(saved_file, "notifications", "false")
                 wait_closed(mon, n3["id"], 5)
                 m4 = new_marker()
                 test_notify("post", 4, *synthetic(m4), m4)
                 assert_no_notify(mon, m4, 5)
+                never_notified(mon, m4, "at the end of the item")
                 note("notifications off: closed and none shown")
             ok = True
         finally:
@@ -4196,7 +4344,7 @@ class Suite:
                 # Every new link resets the test screen: enable it only after the restart.
                 try:
                     self._notif_setup()
-                    with NotifyWatch(MARK_PREFIX) as mon:
+                    with NotifyWatch(MARK_PREFIX, "41") as mon:
                         check(not companion_windows(status()), "a companion window is open")
                         # 2. No window: click.
                         since = phone_now()
@@ -4250,14 +4398,22 @@ class Suite:
         reaches lanternd (journal `phone notification clicked … token=<bool>`), fires on the
         phone (`notif=<MA>`) and leaves the companion's window active. B: its popup expires into
         the history and is clicked there; the `NotificationClosed` reasons before the click and
-        whether `notif=<MB>` arrives are printed as observations, not asserted."""
+        whether `notif=<MB>` arrives are printed as observations, not asserted. Refused up front
+        on a locked desktop or with Do Not Disturb on (no popup would show)."""
         real_bus_only(42)
         check(MANUAL_RUN, "item 42 needs Sahaj to click: run it with --manual")
+        check(not desktop_locked(), "item 42: the Plasma session is locked, so no notification "
+                                    "popup shows; unlock it first")
+        dnd = do_not_disturb()
+        check(dnd is not True, "item 42: Do Not Disturb is on, so no notification popup shows; "
+                               "switch it off first")
+        if dnd is None:
+            note("Do Not Disturb: unreadable, not checked")
         wait_ready(15)
         ok = False
         try:
             self._notif_setup()
-            with NotifyWatch(MARK_PREFIX) as mon:
+            with NotifyWatch(MARK_PREFIX, "42") as mon:
                 since = phone_now()
                 journal_since = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -4287,12 +4443,9 @@ class Suite:
                                              lambda: notif_markers(since, ma)), interval=1)
                 d = ds[0]
                 note(f"A clicked and fired on display {d} {secs:.1f} s after it was shown")
-                closes = [x["reason"] for x in mon.signals()
-                          if x["member"] == "NotificationClosed" and x["id"] == na["id"]]
-                note(f"A's NotificationClosed reasons after the click (recorded): {closes}")
-                active = kwin(ACTIVE, "lantern_active")
-                check(active == [f"active={app_id_of(COMPANION)}"],
-                      f"the active window is {active}, want {app_id_of(COMPANION)}")
+                before, after = close_reasons(mon.signals(), na["id"])
+                note(f"A's close reasons: before the click {before}, after it {after} (recorded)")
+                wait_active(app_id_of(COMPANION))
                 mine = [c for c in clicks() if c[0] == COMPANION]
                 check(mine, "no 'phone notification clicked' line in lanternd's journal")
                 note(f"journal: click carried a token: {mine[-1][1]}")
@@ -4306,16 +4459,24 @@ class Suite:
                 test_notify("post", 8, title_b, text_b, mb)
                 nb = wait_notify(mon, title_b, 10)
                 ask(f"Let '{title_b}' close by itself, then click it in the notification "
-                    f"history (waiting up to {MANUAL_WAIT} s).")
+                    f"history (bell in the tray) (waiting up to {HISTORY_WAIT} s).")
+                clicked_at = []
+
+                def b_observed():
+                    signals = mon.signals()
+                    if click_seen(signals, nb["id"]) == "clicked" and not clicked_at:
+                        clicked_at.append(time.monotonic())
+                    return history_observation(
+                        signals, nb["id"], fired=bool(notif_markers(since, mb)),
+                        since_click=time.monotonic() - clicked_at[0] if clicked_at else None)
                 try:
-                    _, secs = wait_until(f"notif={mb} in logcat", MANUAL_WAIT,
-                                         lambda: notif_markers(since, mb), interval=1)
-                    note(f"observation: B from the history fired ({secs:.1f} s)")
+                    seen, secs = wait_until(f"an observation of '{title_b}'", HISTORY_WAIT,
+                                            b_observed, interval=1)
+                    note(f"observation: B {seen} ({secs:.1f} s)")
                 except Fail:
-                    note("observation: B from the history never fired")
-                reasons = [x["reason"] for x in mon.signals()
-                           if x["member"] == "NotificationClosed" and x["id"] == nb["id"]]
-                note(f"observation: NotificationClosed reasons for B: {reasons}")
+                    note(f"observation: B neither clicked nor dismissed within {HISTORY_WAIT} s")
+                before, after = close_reasons(mon.signals(), nb["id"])
+                note(f"observation: B's close reasons before the click {before}, after it {after}")
             ok = True
         finally:
             def close_window():
@@ -4483,6 +4644,89 @@ def desktop_locked():
     return False
 
 
+def permission_plan(originals, attached, connected):
+    """--restore-permissions: per recorded phone (in order) what to do: "revoke" (not granted
+    before), "clear" (granted before: leave it, drop the entry), "refuse" (connected in Lantern:
+    touch nothing), "absent" (not attached: leave the entry)."""
+    plan = []
+    for serial, granted in originals.items():
+        if serial not in attached:
+            plan.append((serial, "absent"))
+        elif serial in connected:
+            plan.append((serial, "refuse"))
+        else:
+            plan.append((serial, "clear" if granted else "revoke"))
+    return plan
+
+
+def restore_permissions():
+    """--restore-permissions (the run sheet's final restore): puts back POST_NOTIFICATIONS as
+    the suite's state file recorded it before the first grant. For each recorded phone that is
+    attached and not connected in Lantern: revokes it only where it was not granted before, then
+    clears the phone's entry. A connected phone is refused (nothing touched); revoking kills the
+    companion's process, which would drop its session. Returns 0 when every entry was done."""
+    path = suite_state_file()
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    originals = dict(state.get("post_notifications", {}))
+    print(f"suite state file: {path}", flush=True)
+    print(f"POST_NOTIFICATIONS originals recorded: {len(originals)}" + "".join(
+        f"\n  {s}: {'granted' if g else 'not granted'} before the suite" for s, g in
+        originals.items()), flush=True)
+    attached = {s for s in originals if adb_state(s) == "device"}
+    connected = {s for s in attached if serves(s)}
+    rc, changed = 0, False
+    for serial, action in permission_plan(originals, attached, connected):
+        if action == "absent":
+            print(f"{serial}: not attached; entry kept", flush=True)
+            rc = 1
+            continue
+        if action == "refuse":
+            print(f"{serial}: REFUSED: connected in Lantern (a revoke kills the companion); "
+                  "disconnect it first. Nothing touched.", flush=True)
+            rc = 1
+            continue
+        if action == "revoke":
+            try:
+                adb("shell", "pm", "revoke", "--user", "0", COMPANION, POST_NOTIFICATIONS,
+                    serial=serial)
+            except Exception as e:
+                print(f"{serial}: revoke failed: {e}; entry kept", flush=True)
+                rc = 1
+                continue
+            print(f"{serial}: {POST_NOTIFICATIONS} revoked (not granted before)", flush=True)
+        else:
+            print(f"{serial}: granted before; left granted", flush=True)
+        del originals[serial]
+        changed = True
+    if changed:
+        state["post_notifications"] = originals
+        path.write_text(json.dumps(state, indent=1) + "\n")
+        print(f"entries left: {len(originals)}", flush=True)
+    return rc
+
+
+def manual_numbers():
+    """The MANUAL items' numbers as ranges, e.g. `8, 14, 24-27`."""
+    nums = sorted(ITEMS.index(i) + 1 for i in MANUAL)
+    out, start = [], None
+    for k, n in enumerate(nums):
+        if start is None:
+            start = n
+        if k + 1 == len(nums) or nums[k + 1] != n + 1:
+            out.append(str(start) if start == n else f"{start}-{n}")
+            start = None
+    return ", ".join(out)
+
+
+LOCKED_WARNING = ("WARNING: the Plasma session is locked; windows get no frames, so the window "
+                  "items (4-6, 12, 13, 17, 22, 28-32) cannot pass, and items 40-42 get no "
+                  "notification popups (42 refuses). Unlock it or use --nested (40-42 refuse "
+                  "--nested).")
+
+
 def install_signal_handlers():
     """SIGTERM and SIGHUP (a killed run, a closed terminal) unwind like Ctrl-C: every `finally`
     runs, so the systemd user environment (LANTERN_SERIAL, a test seam) is put back."""
@@ -4514,8 +4758,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manual", action="store_true",
-                    help="also run items 8, 14, 21, 24-27, 31-33 (USB unplug/replug, "
-                         "typing the PIN, clicking Connect; prompts)")
+                    help=f"also run items {manual_numbers()} (31-32 with --pair; USB "
+                         "unplug/replug, typing the PIN, clicking Connect or a notification)")
+    ap.add_argument("--restore-permissions", action="store_true",
+                    help="revoke the companion's POST_NOTIFICATIONS where the suite granted it "
+                         "(phones attached and not connected in Lantern), then exit")
     ap.add_argument("--state", action="store_true", help="print phone state + status and exit")
     ap.add_argument("--only", nargs="*", help="run only these items (numbers or names)")
     ap.add_argument("--nested", action="store_true",
@@ -4531,6 +4778,8 @@ def main():
     global KILL_SIGNAL, NESTED, MANUAL_RUN, OTHER
     KILL_SIGNAL = args.signal
     MANUAL_RUN = args.manual
+    if args.restore_permissions:
+        return restore_permissions()
     if args.state:
         try:
             st = status()
@@ -4568,8 +4817,7 @@ def main():
         for line in plan:
             print(f"  {line}", flush=True)
     if not args.nested and desktop_locked():
-        print("WARNING: the Plasma session is locked; windows get no frames, so the window items "
-              "(4-6, 12, 13, 17, 22, 28-32) cannot pass. Unlock it or use --nested.", flush=True)
+        print(LOCKED_WARNING, flush=True)
     results = []
     # Preflight: lanternd serves only this phone for the run (other phones plugged in are
     # ignored); the previous value is put back at the end.
@@ -4620,14 +4868,22 @@ def main():
             except Exception as e:
                 print(f"WARNING: nested KWin stop failed: {e}", flush=True)
                 shutil.rmtree(NESTED.home, ignore_errors=True)
+        if not NESTED and {"notification_click_opens_its_app",
+                           "notification_real_click"} & set(items):
+            close_click_windows()
         if {"catalogue_tracks_phone", "ime_unicode_text", "clipboard_both_ways",
             "clipboard_setting_off", "unlock_prompt", "swipe_phone_never_prompts",
             "phone_notification_shows", "notification_click_opens_its_app",
             "notification_real_click"} & set(items):
-            try:  # the test screen is never left enabled
-                test_activity(False)
-            except Exception as e:
-                print(f"WARNING: could not disable the companion's test screen: {e}", flush=True)
+            # The test screen is never left enabled; the suite's own test notifications are
+            # cancelled first (only possible while it is enabled).
+            left = final_notif_cleanup(POSTED.get(SERIAL, set()),
+                                       enable=lambda: test_activity(True),
+                                       cancel=lambda i: test_notify("cancel", i),
+                                       disable=lambda: test_activity(False))
+            if left:
+                print(f"WARNING: test notification(s) {left} could not be removed from "
+                      f"{SERIAL}'s notification shade", flush=True)
         if "clipboard_fans_out" in items and OTHER:
             for phone in (SERIAL, OTHER):
                 try:  # item 29 opens both phones' test screens
