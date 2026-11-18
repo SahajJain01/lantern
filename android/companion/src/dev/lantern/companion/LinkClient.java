@@ -40,6 +40,9 @@ public final class LinkClient {
 
         /** {@code sync}: send the full app catalogue (the helper's daemon session is up). */
         void sync();
+
+        /** {@code notif_sync}: start forwarding notifications on this link ({@link Notifs}). */
+        void notifSync();
     }
 
     private final DataInputStream in;
@@ -97,7 +100,10 @@ public final class LinkClient {
         }
     }
 
-    /** Reads until EOF, handing {@code ime_prev}, {@code ime} and {@code sync} to {@code h}; anything else is dropped. */
+    /**
+     * Reads until EOF, handing {@code ime_prev}, {@code ime}, {@code sync} and {@code notif_sync}
+     * to {@code h}; anything else is dropped.
+     */
     public void run(Handler h) throws IOException {
         while (true) {
             Proto.Frame f = Proto.read(in);
@@ -127,6 +133,9 @@ public final class LinkClient {
                         break;
                     case "sync":
                         h.sync();
+                        break;
+                    case "notif_sync":
+                        h.notifSync();
                         break;
                     default:
                         log.accept("link: unexpected " + m.t + " dropped");

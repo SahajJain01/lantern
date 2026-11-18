@@ -5,6 +5,7 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import dev.lantern.helper.Control;
+import dev.lantern.helper.Msg;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -48,6 +49,15 @@ final class Link {
         t.start();
     }
 
+    /**
+     * Sends {@code m} on this link if it is linked. False when not linked or on a write failure.
+     * {@link Notifs} uses it for the link its gate synced.
+     */
+    boolean send(Msg m) {
+        LinkClient c = client;
+        return c != null && c.send(m);
+    }
+
     /** The linked client, or null. */
     static synchronized LinkClient current() {
         return running == null ? null : running.client;
@@ -74,6 +84,10 @@ final class Link {
             c.handshake(token);
             client = c;
             linked = true;
+            // Notifications go only to a link that asked for them (notif_sync); a new link starts
+            // with an empty key table.
+            Notifs.TABLE.clear();
+            Notifs.GATE.linkUp(this);
             // A new session within the grace keeps its keyboard, and the previous session's
             // ime_prev is marked stale (this session sends its own if it selects the Lantern IME;
             // the persisted copy stays the restore target until then).
@@ -119,6 +133,12 @@ final class Link {
                     Log.i(TAG, "sync: sending the app catalogue");
                     cat.requestSync();
                 }
+
+                @Override
+                public void notifSync() {
+                    Log.i(TAG, "notif_sync: forwarding notifications on this link");
+                    Notifs.syncRequested(Link.this);
+                }
             });
             Log.i(TAG, "link closed by the helper");
         } catch (IOException | RuntimeException e) {
@@ -126,6 +146,7 @@ final class Link {
                 Log.w(TAG, "link failed: " + e);
             }
         } finally {
+            Notifs.GATE.linkDown(this); // only closes the gate if this is still the current link
             if (catalog != null) {
                 catalog.close();
             }
