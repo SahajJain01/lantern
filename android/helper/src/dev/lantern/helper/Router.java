@@ -78,6 +78,8 @@ public final class Router {
     private volatile boolean keyboardWanted = true;
     /** The hello's {@code screen_off} (absent means true); set before the session starter runs. */
     private volatile boolean screenOffWanted = true;
+    /** The hello's {@code notifications} (absent means true); set before the session starter runs. */
+    private volatile boolean notificationsWanted = true;
     private volatile boolean stopping;
     private volatile Runnable onSessionUp = () -> { };
     private volatile Extras extras = NO_EXTRAS;
@@ -111,6 +113,14 @@ public final class Router {
          * frames, so a {@code locked{reason:"open"}} sent from here precedes them.
          */
         default void openFailed(int win) {
+        }
+
+        /**
+         * {@code notif_open{key, win}} for a live window: open notification {@code key} (already
+         * checked by {@link Proto#validNotifKey}) on that window's {@code display}. Called on the
+         * control thread, so it must not block. The default ignores it.
+         */
+        default void notifOpen(int display, String key) {
         }
     }
 
@@ -164,6 +174,14 @@ public final class Router {
      */
     public boolean screenOffWanted() {
         return screenOffWanted;
+    }
+
+    /**
+     * Whether lanternd wants the phone's notifications for this session (the hello's optional
+     * {@code notifications}, true when absent). Valid from the session starter on.
+     */
+    public boolean notificationsWanted() {
+        return notificationsWanted;
     }
 
     /**
@@ -310,6 +328,11 @@ public final class Router {
             throw new ProtocolError("hello.screen_off: want boolean, got " + screenOff);
         }
         screenOffWanted = screenOff == null || (Boolean) screenOff;
+        Object notifications = m.fields().get("notifications");
+        if (notifications != null && !(notifications instanceof Boolean)) {
+            throw new ProtocolError("hello.notifications: want boolean, got " + notifications);
+        }
+        notificationsWanted = notifications == null || (Boolean) notifications;
         try {
             session = sessionStarter.call();
         } catch (Exception e) {
@@ -372,6 +395,9 @@ public final class Router {
                     return true;
                 case "unlock":
                     unlock(m);
+                    return true;
+                case "notif_open":
+                    notifOpen(m);
                     return true;
                 default:
                     throw new ProtocolError(m.t + " is not valid on stream 0");
@@ -594,6 +620,34 @@ public final class Router {
             // The class only: a careless message could quote the PIN.
             log.accept("router: unlock handler failed: " + e.getClass().getName());
             java.util.Arrays.fill(pin, '\0');
+        }
+    }
+
+    /**
+     * {@code notif_open{key, win}} on stream 0 (a click on the PC). A key that is not
+     * {@link Proto#validNotifKey} is the protocol error {@code "bad notif_open"}, which never names
+     * the value; {@code win} out of range is a protocol error too. An unknown or closing window is
+     * logged and ignored. Otherwise {@link Extras#notifOpen} gets the window's display; whether
+     * the click may start anything (notifications on, companion linked) is the handler's call. A
+     * throwing handler is logged by class only. Never logs the key.
+     */
+    private void notifOpen(Msg m) throws ProtocolError {
+        Object k = m.fields().get("key");
+        if (!(k instanceof String) || !Proto.validNotifKey((String) k)) {
+            throw new ProtocolError("bad notif_open");
+        }
+        String key = (String) k;
+        int win = range(m, "win", 1, Integer.MAX_VALUE);
+        Win wn = live(win, "notif_open");
+        if (wn == null) {
+            return;
+        }
+        int display = wn.handle.displayId();
+        log.accept("router: notif_open win=" + win + " display=" + display);
+        try {
+            extras.notifOpen(display, key);
+        } catch (RuntimeException e) {
+            log.accept("router: notif_open handler failed: " + e.getClass().getName());
         }
     }
 

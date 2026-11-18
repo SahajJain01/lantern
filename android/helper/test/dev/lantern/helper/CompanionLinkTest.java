@@ -440,6 +440,184 @@ public final class CompanionLinkTest {
         };
     }
 
+    static final String KEY = "0123456789abcdef0123456789abcdef";
+
+    /** A companion notif as JSON; {@code tail} is appended inside the object (e.g. ",\"silent\":true"). */
+    static String notif(String key, String pkg, String user, String title, String text, String when, String tail) {
+        return "{\"t\":\"notif\",\"key\":" + key + ",\"pkg\":" + pkg + ",\"user\":" + user + ",\"title\":" + title
+            + ",\"text\":" + text + ",\"when\":" + when + tail + "}";
+    }
+
+    static String q(String s) {
+        return "\"" + s + "\"";
+    }
+
+    /** Links a companion and starts notifications on it: it reads notif_sync. */
+    static Companion notifLinked(Rig r) throws Exception {
+        Companion c = linked(r);
+        r.link.startNotifs();
+        Msg s = c.read();
+        eq("notif_sync", s == null ? null : s.t, "notif_sync on startNotifs");
+        eq("[]", s.fields().keySet().toString(), "notif_sync has no fields");
+        return c;
+    }
+
+    static void notifRelayedRebuilt() throws Exception {
+        try (Rig r = new Rig(); Companion c = notifLinked(r)) {
+            c.send(notif(q(KEY), q("org.example.chat"), "10", q("Synthetic title"), q("lantern-test text"), "1700000000000",
+                ",\"silent\":false,\"extra\":\"x\""));
+            Msg a = r.toDaemon.poll(2, TimeUnit.SECONDS);
+            check(a != null, "notif relayed");
+            eq("notif", a.t, "t");
+            eq("[key, pkg, user, title, text, when]", a.fields().keySet().toString(), "fields: no extra, no silent:false");
+            eq(KEY, a.str("key"), "key");
+            eq("org.example.chat", a.str("pkg"), "pkg");
+            eq(10L, a.num("user"), "user");
+            check("Synthetic title".equals(a.fields().get("title")), "title kept");
+            check("lantern-test text".equals(a.fields().get("text")), "text kept");
+            eq(1700000000000L, a.num("when"), "when");
+            c.send(notif(q(KEY), q("org.example.chat"), "0", q(""), q(""), "0", ",\"silent\":true"));
+            Msg b = r.toDaemon.poll(2, TimeUnit.SECONDS);
+            check(b != null, "silent notif relayed");
+            eq("[key, pkg, user, title, text, when, silent]", b.fields().keySet().toString(), "silent kept when true");
+            eq(Boolean.TRUE, b.fields().get("silent"), "silent");
+            c.send("{\"t\":\"notif_removed\",\"key\":\"" + KEY + "\",\"pkg\":\"x\"}");
+            Msg d = r.toDaemon.poll(2, TimeUnit.SECONDS);
+            check(d != null, "notif_removed relayed");
+            eq("notif_removed", d.t, "t");
+            eq("[key]", d.fields().keySet().toString(), "notif_removed rebuilt with the key only");
+            check(r.link.alive(), "still linked");
+            synchronized (r.logs) {
+                for (String l : r.logs) {
+                    check(!l.contains("Synthetic") && !l.contains("lantern-test"), "a log line carries the text");
+                }
+            }
+        }
+    }
+
+    static void malformedNotifDroppedWithoutText() throws Exception {
+        String title = "Synthetic title";
+        String overTitle = title + new String(new char[Proto.MAX_NOTIF_TITLE - title.length() + 1]).replace('\0', 'x');
+        String text = "lantern-test text";
+        String overText = text + new String(new char[Proto.MAX_NOTIF_TEXT - text.length() + 1]).replace('\0', 'y');
+        String longPkg = new String(new char[256]).replace('\0', 'p');
+        String[][] bad = {
+            {"title", notif(q(KEY), q("org.example"), "0", q(overTitle), q(text), "1", "")},
+            {"text", notif(q(KEY), q("org.example"), "0", q(title), q(overText), "1", "")},
+            {"key", notif(q("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"), q("org.example"), "0", q(title), q(text), "1", "")},
+            {"key", notif(q(KEY.toUpperCase()), q("org.example"), "0", q(title), q(text), "1", "")},
+            {"key", notif("7", q("org.example"), "0", q(title), q(text), "1", "")},
+            {"pkg", notif(q(KEY), q("org.exa mple"), "0", q(title), q(text), "1", "")},
+            {"pkg", notif(q(KEY), q("org/example"), "0", q(title), q(text), "1", "")},
+            {"pkg", notif(q(KEY), q(""), "0", q(title), q(text), "1", "")},
+            {"pkg", notif(q(KEY), q(longPkg), "0", q(title), q(text), "1", "")},
+            {"pkg", notif(q(KEY), "5", "0", q(title), q(text), "1", "")},
+            {"user", notif(q(KEY), q("org.example"), "-1", q(title), q(text), "1", "")},
+            {"user", notif(q(KEY), q("org.example"), "2147483648", q(title), q(text), "1", "")},
+            {"user", notif(q(KEY), q("org.example"), q("0"), q(title), q(text), "1", "")},
+            {"title", notif(q(KEY), q("org.example"), "0", "true", q(text), "1", "")},
+            {"text", notif(q(KEY), q("org.example"), "0", q(title), "3", "1", "")},
+            {"when", notif(q(KEY), q("org.example"), "0", q(title), q(text), "-1", "")},
+            {"when", notif(q(KEY), q("org.example"), "0", q(title), q(text), q("1"), "")},
+        };
+        try (Rig r = new Rig(); Companion c = notifLinked(r)) {
+            for (String[] b : bad) {
+                c.send(b[1]);
+            }
+            c.send("{\"t\":\"notif_removed\",\"key\":\"nope\"}");
+            // Exactly at the caps is fine (the companion cuts to them).
+            String maxTitle = title + new String(new char[Proto.MAX_NOTIF_TITLE - title.length()]).replace('\0', 'x');
+            String maxText = text + new String(new char[Proto.MAX_NOTIF_TEXT - text.length()]).replace('\0', 'y');
+            String maxPkg = new String(new char[255]).replace('\0', 'p');
+            c.send(notif(q(KEY), q(maxPkg), "2147483647", q(maxTitle), q(maxText), "0", ""));
+            Msg m = r.toDaemon.poll(2, TimeUnit.SECONDS);
+            check(m != null && "notif".equals(m.t), "only the well-formed notif is relayed");
+            eq(maxPkg, m.str("pkg"), "the at-cap one");
+            check(r.toDaemon.poll(100, TimeUnit.MILLISECONDS) == null, "nothing else");
+            check(r.link.alive(), "a malformed notif does not drop the link");
+            List<String> logs;
+            synchronized (r.logs) {
+                logs = new ArrayList<>(r.logs);
+            }
+            for (String l : logs) {
+                check(!l.contains("Synthetic") && !l.contains("lantern-test") && !l.contains("xxxx") && !l.contains("yyyy")
+                    && !l.contains("ZZZ") && !l.contains("0123456789"), "a log line carries a value: " + l.length() + " chars");
+            }
+            for (String[] b : bad) {
+                check(logs.contains("companion: malformed notif dropped: " + b[0]), "logged by field: " + b[0]);
+            }
+            check(logs.contains("companion: malformed notif_removed dropped: key"), "notif_removed logged by field");
+        }
+    }
+
+    static void notifReadyBecomesNotifState() throws Exception {
+        try (Rig r = new Rig(); Companion c = notifLinked(r)) {
+            c.send("{\"t\":\"notif_ready\",\"ok\":true}");
+            Msg a = r.toDaemon.poll(2, TimeUnit.SECONDS);
+            check(a != null, "notif_state relayed");
+            eq("notif_state", a.t, "never relayed as notif_ready");
+            eq("ready", a.str("state"), "state");
+            eq("[state]", a.fields().keySet().toString(), "ready has no msg");
+            c.send("{\"t\":\"notif_ready\",\"ok\":false,\"msg\":\"notification access not granted\"}");
+            Msg b = r.toDaemon.poll(2, TimeUnit.SECONDS);
+            check(b != null, "unavailable relayed");
+            eq("notif_state", b.t, "t");
+            eq("unavailable", b.str("state"), "state");
+            eq("notification access not granted", b.str("msg"), "the companion's msg");
+            c.send("{\"t\":\"notif_ready\",\"ok\":false}");
+            Msg d = r.toDaemon.poll(2, TimeUnit.SECONDS);
+            check(d != null, "unavailable without msg relayed");
+            eq("notification access not granted", d.str("msg"), "the default msg");
+            c.send("{\"t\":\"notif_ready\",\"ok\":\"yes\"}");
+            check(r.toDaemon.poll(100, TimeUnit.MILLISECONDS) == null, "a non-boolean ok is dropped");
+            check(r.link.alive(), "still linked");
+        }
+    }
+
+    /** Before startNotifs (session not up, or notifications off) nothing notification-related is relayed or sent. */
+    static void notifDroppedBeforeStartNotifs() throws Exception {
+        try (Rig r = new Rig(); Companion c = linked(r)) {
+            c.send(notif(q(KEY), q("org.example"), "0", q("Synthetic title"), q("lantern-test text"), "1", ""));
+            c.send("{\"t\":\"notif_removed\",\"key\":\"" + KEY + "\"}");
+            c.send("{\"t\":\"notif_ready\",\"ok\":true}");
+            c.send("{\"t\":\"apps_end\",\"count\":0}"); // a marker that is relayed
+            Msg m = r.toDaemon.poll(2, TimeUnit.SECONDS);
+            eq("apps_end", m == null ? null : m.t, "only the marker is relayed");
+            check(r.toDaemon.poll(100, TimeUnit.MILLISECONDS) == null, "nothing else");
+            check(r.link.send(Msg.of("ime").put("op", "finish").put("text", "")), "marker to the companion");
+            eq("ime", c.read().t, "no notif_sync was sent before startNotifs");
+            synchronized (r.logs) {
+                for (String l : r.logs) {
+                    check(!l.contains("Synthetic") && !l.contains("lantern-test"), "a log line carries the text");
+                }
+            }
+        }
+    }
+
+    /** startNotifs reaches the linked companion now and every later link after its greeting. */
+    static void startNotifsReachesALaterLink() throws Exception {
+        try (Rig r = new Rig()) {
+            r.link.setPrevIme("k");
+            r.link.startSync();
+            r.link.startNotifs(); // before any companion links
+            try (Companion a = linked(r)) {
+                eq("ime_prev", a.read().t, "ime_prev first");
+                eq("sync", a.read().t, "then sync");
+                eq("notif_sync", a.read().t, "then notif_sync");
+                try (Companion b = new Companion(r.listener)) {
+                    b.hello(TOKEN);
+                    b.expectHelloReply();
+                    eq("ime_prev", b.read().t, "a later link: ime_prev");
+                    eq("sync", b.read().t, "then sync");
+                    eq("notif_sync", b.read().t, "then notif_sync");
+                    b.send("{\"t\":\"notif_ready\",\"ok\":true}");
+                    Msg m = r.toDaemon.poll(2, TimeUnit.SECONDS);
+                    eq("notif_state", m == null ? null : m.t, "the later link's notif_ready is relayed");
+                }
+            }
+        }
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -470,6 +648,11 @@ public final class CompanionLinkTest {
             {"linkLossIsNotAlive", (Case) CompanionLinkTest::linkLossIsNotAlive},
             {"undrainedPeerDoesNotBlockClose", (Case) CompanionLinkTest::undrainedPeerDoesNotBlockClose},
             {"handoffListenerQueuesAndCloses", (Case) CompanionLinkTest::handoffListenerQueuesAndCloses},
+            {"notifRelayedRebuilt", (Case) CompanionLinkTest::notifRelayedRebuilt},
+            {"malformedNotifDroppedWithoutText", (Case) CompanionLinkTest::malformedNotifDroppedWithoutText},
+            {"notifReadyBecomesNotifState", (Case) CompanionLinkTest::notifReadyBecomesNotifState},
+            {"notifDroppedBeforeStartNotifs", (Case) CompanionLinkTest::notifDroppedBeforeStartNotifs},
+            {"startNotifsReachesALaterLink", (Case) CompanionLinkTest::startNotifsReachesALaterLink},
         };
         int failed = 0;
         for (Object[] c : cases) {

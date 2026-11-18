@@ -212,6 +212,14 @@ public final class Main {
             }, phoneClip::write, phoneClip::writeHeld, lockState, lockWatch::onLocked);
             lockWatch.onUnlocked = () -> phoneClip.post(clipSync::unlocked);
             lockWatch.onClosed = clipSync::dropHeld;
+            // Notifications (Plan 6): a click on the PC (notif_open) starts the companion's
+            // trampoline on the window's display, off the control thread, only while the hello
+            // wants notifications and the verified companion link is up.
+            java.util.concurrent.ExecutorService notifOpenExec = NotifRelay.Opener.executor(NotifRelay.OPEN_QUEUE);
+            NotifRelay.Opener notifOpener = new NotifRelay.Opener(router::notificationsWanted, () -> {
+                CompanionLink l = companionRef[0];
+                return l != null && l.alive();
+            }, DeviceTrampoline::start, notifOpenExec, Droid::log);
             router.setExtras(new Router.Extras() {
                 @Override
                 public void ime(int display, String op, String text) {
@@ -277,6 +285,11 @@ public final class Main {
                         lockWatch.onLocked("open");
                     }
                 }
+
+                @Override
+                public void notifOpen(int display, String key) {
+                    notifOpener.open(display, key);
+                }
             });
             router.setLabels((pkg, user) -> {
                 CompanionLink l = companionRef[0];
@@ -291,6 +304,21 @@ public final class Main {
                 if (l != null) {
                     l.startSync();
                 }
+                // Notifications: off in Lantern's settings or no companion yet is said at once.
+                // Otherwise (and for a companion that links after the connect wait) the
+                // companion's notif_ready, sent in answer to notif_sync, decides. Only from here,
+                // after the hello reply, so nothing of them waits in the pre-session buffer. The
+                // keyboard-less fallback session is the same: notifications need only the link.
+                boolean notifs = router.notificationsWanted();
+                Msg notifState = NotifRelay.sessionUpState(notifs, linked[0]);
+                if (notifState != null) {
+                    router.sendSession(notifState);
+                }
+                if (!notifs) {
+                    Droid.log("serve: notifications off in Lantern settings");
+                } else if (l != null) {
+                    l.startNotifs();
+                }
                 // Only changes sync: nothing is pushed at session start.
                 phoneClip.start(clipSync);
                 // A PIN-locked phone asks for its PIN now rather than at the first copy or open.
@@ -301,6 +329,7 @@ public final class Main {
                 router.run();
             } finally {
                 lockWatch.close();
+                notifOpenExec.shutdownNow();
                 imeSender.shutdownNow();
                 kbdCheckExec.shutdownNow();
                 phoneClip.close();
@@ -371,12 +400,15 @@ public final class Main {
         try {
             HandoffListener listener = new HandoffListener();
             DeviceCompanion.Handoff handoff = new DeviceCompanion.Handoff(listener);
-            CompanionLink link = new CompanionLink(listener, handoff, Control.CODEC, DeviceCompanion.hex(16), m -> {
+            // The link codec also reads the link-only types (notif_ready).
+            java.util.function.Consumer<Msg> toDaemon = m -> {
                 Router r = routerRef[0];
                 if (r != null) {
                     r.sendSession(m);
                 }
-            }, Droid::log, DeviceUsers::managed);
+            };
+            CompanionLink link = new CompanionLink(listener, handoff, Control.codec(Msg.LINK_TYPES),
+                DeviceCompanion.hex(16), toDaemon, Droid::log, DeviceUsers::managed);
             linkRef[0] = link;
             closeRef[0] = () -> {
                 link.close();
