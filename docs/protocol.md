@@ -283,7 +283,11 @@ comes back as `notif_open`.
   `"unavailable"` with a `msg` (`"notifications off in Lantern settings"`, `"companion
   unavailable"`, `"notification access not granted"`). It never fails or delays a session.
   lanternd shows the last one in `status_report.phones[].notifications` (`{state, msg?}`, absent
-  when unknown).
+  when unknown). The helper sends `"companion unavailable"` at session up when no companion
+  link is up at that moment (also one lost between the connect wait and the session-up hook).
+  Once notifications have started, each loss of the current companion link sends
+  `notif_state{state:"unavailable", msg:"companion unavailable"}` once, and the next link's
+  `notif_ready` makes it `"ready"` again.
 - `key` is an opaque id the companion makes per Android notification: exactly
   `NOTIF_KEY_LEN = 32` characters of `[0-9a-f]` (`lantern_proto::valid_notif_key`,
   `Proto.validNotifKey`). No tag or package is in it.
@@ -351,9 +355,10 @@ A second test-only command posts synthetic notifications for the device suite (i
 no test depends on, fires or cancels anything of a real app: `am broadcast --user 0 -n
 dev.lantern.companion/.LinkReceiver -a dev.lantern.companion.TEST_NOTIFY --es op post|cancel --es
 id <1-6 digits> [--es title T --es text X --es marker M]` (result 1 = done, 2 = malformed or
-refused). It works only while `TestActivity` is enabled. `post` needs the companion's
-`POST_NOTIFICATIONS` (declared in its manifest, granted only by the suite) and posts on the
-channel `lantern-test`; its click opens `TestActivity` with the extra `notif=M`, which logs
+refused). `post` works only while `TestActivity` is enabled; `cancel` always works, so a killed
+run's leftover test notification can be cancelled with the test screen off. `post` needs the
+companion's `POST_NOTIFICATIONS` (declared in its manifest, granted only by the suite) and
+posts on the channel `lantern-test`; its click opens `TestActivity` with the extra `notif=M`, which logs
 `notif=<M> display=<d>` (tag `LanternTest`). `M` is `[A-Za-z0-9._-]{1,64}`; the suite uses
 `lantern-test-<pid>-<n>` and titles that start with `Lantern test`. The companion logs the
 op and id, never the title or text.
@@ -463,7 +468,10 @@ Notifications on the link:
   and only notifications posted or updated after that (nothing already in the shade). It answers
   `notif_ready{ok}` (with `msg` when not connected) on each `notif_sync`, and sends
   `notif_ready{ok:true}` again when the listener connects later. A listener that disconnects
-  mid-session sends nothing; its notifications simply stop.
+  mid-session sends nothing; its notifications simply stop. The helper turns `notif_ready` into
+  `notif_state`, and itself reports `notif_state` unavailable ("companion unavailable") once per
+  loss of the current companion link while notifications are wanted; a `notif_ready` from a link
+  that is no longer current is dropped.
 - Filter (true = skip, spike S8): ongoing, `FLAG_GROUP_SUMMARY`, a progress bar, importance set
   and below default, suspended, not matching the interruption filter (Do Not Disturb),
   `FLAG_LOCAL_ONLY`, a user id below 0 (system notifications), and the companion's own, except
@@ -471,15 +479,20 @@ Notifications on the link:
   carries its user (`user: 10`).
 - Each forwarded notification gets its opaque `key` (the first 16 bytes of SHA-256 of a
   per-process random salt and Android's key, as hex). The companion keeps key → the live
-  `StatusBarNotification`, at most 256 per link, oldest dropped first. Title and text are cut to
-  the caps on a character boundary. An alert-once update goes as `silent:true`.
+  `StatusBarNotification`, at most 256 per link, oldest dropped first; a key dropped at the cap
+  also gets its `notif_removed`, so the PC closes it too. When the current link goes down, the
+  whole table (keys, texts, intents) is dropped at once. Title and text are cut to the caps on a
+  character boundary. An alert-once update goes as `silent:true`.
 - The click: on `notif_open{key, win}` the helper starts the companion's trampoline activity
   `dev.lantern.companion/.NotifOpen` on window `win`'s display with the string extra `key` (and
-  nothing else). `NotifOpen` (DUMP-only, `Theme.NoDisplay`, no history or recents entry) checks
-  that the launching uid is the shell's (or root's), that a synced link exists and that it holds
-  `key`; it then sends the notification's own `contentIntent` with
-  `setLaunchDisplayId(<its display>)` and the background-start mode allowed, cancels the
-  notification on the phone (so `notif_removed` flows back) and finishes. A notification
+  nothing else). Right before the start (on its own thread, after any queue wait) it checks
+  again that notifications are wanted, a companion is linked and that display still belongs to an
+  open window; otherwise it starts nothing (`notif: notif_open ignored: …`). `NotifOpen`
+  (DUMP-only, `Theme.NoDisplay`, no history or recents entry) checks that the launching uid is
+  the shell's (or root's), that a synced link exists and that it holds `key`; it then sends the
+  notification's own `contentIntent` with `setLaunchDisplayId(<its display>)` and the
+  background-start mode allowed, cancels the notification on the phone (so `notif_removed` flows
+  back) and finishes. A notification
   without a content intent is only cancelled; a key it doesn't hold does nothing. The helper
   treats a malformed key from lanternd as a protocol error (lanternd checks keys before
   sending); a well-formed key the companion no longer holds is ignored. The send gives no
@@ -800,7 +813,7 @@ lanternd reads the phone's `enabled_notification_listeners` (user 0) once and le
 | setting | companion | listener listed | record `notif_access` | step |
 |---|---|---|---|---|
 | on | missing | any | any | nothing (status: `companion unavailable`) |
-| on | installed | no | any | grant: record true, `cmd notification allow_listener dev.lantern.companion/.Notifs 0`, read back |
+| on | installed | no | any | grant: record true, `cmd notification allow_listener dev.lantern.companion/.Notifs 0`, read back; the record stays true only when the read-back lists the listener, else it goes back to false |
 | on | installed | yes | false | adopt: record true (nothing on the phone) |
 | on | installed | yes | true | nothing |
 | on | installed | unreadable | any | nothing (status: `notification access not confirmed`) |
@@ -814,10 +827,20 @@ lanternd reads the phone's `enabled_notification_listeners` (user 0) once and le
   notifications" is the off switch. The record is written before a grant and lets Remove revoke
   without a read.
 - Read-back: every 250 ms for up to 3 s. The whole step is bounded by 5 s and never fails or
-  holds up the session. A refused grant puts the record back to false and gives status
-  `notification access not granted: <first line>`; an adb error, a read-back that doesn't
-  confirm, or the 5 s limit gives `notification access not confirmed` and leaves the record as
-  it is (the next connection reads the phone again).
+  holds up the session.
+- A grant keeps `notif_access` true only once the read-back lists the listener. Every other way
+  out of a grant writes the record back to false (under the record lock, so his `off`/`live`
+  choice in the same record is kept): a refused command (status `notification access not
+  granted: <first line>`), an adb error, a read-back that doesn't confirm, the 5 s limit (status
+  `notification access not confirmed` for these three), and a session start dropped part-way
+  through the grant (the phone going offline, Disconnect, lanternd stopping). If the grant landed
+  after all, the next connection finds the phone listed with the record false, adopts it and
+  shows the notice below; if not, it grants again. The
+  one gap: a lanternd crash between the record write and the read-back leaves the record true
+  unconfirmed; the next connection still makes the phone match the setting, only the notice
+  can be missed.
+- The 5 s limit cutting a read or a revoke leaves the record as it is (the next connection reads
+  the phone again).
 - A confirmed grant or an adopt on a phone that was already set up shows "Lantern now shows your
   <phone>'s notifications here" (body: the tray row to switch it off). A first setup says it in
   "Lantern set up your phone" instead.

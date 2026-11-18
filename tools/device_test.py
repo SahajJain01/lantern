@@ -135,7 +135,7 @@ own steps, and so do items 25 and 26 and `two_phones` (--pair).
 Needs: lanternd installed as the systemd user unit (tools/build.py install), the phone
 (LANTERN_SERIAL, default 20e9318) authorized over USB, KWin's scripting D-Bus (qdbus6) and
 Klipper's D-Bus (items 13, 17, 21, 22). Opens only com.android.settings, org.lineageos.jelly and the
-companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29 and 40-42), each
+companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29, 37 and 40-42), each
 for a few seconds, and touches no other window. Items 13, 17, 21 and 22 save the PC clipboard's text and put it back
 afterwards; items 17 and 18 also save ~/.config/lantern/settings.toml and restore it (or remove it
 if it was absent); item 18 restarts lanternd with the keyboard off and back on; item 19
@@ -952,7 +952,7 @@ POSTED = {}
 
 
 def test_notify(op, nid, title=None, text=None, marker=None, serial=None):
-    """Posts or cancels test notification `nid` (only while the test screen is enabled);
+    """Posts (only while the test screen is enabled) or cancels (always) test notification `nid`;
     result 1 required. Tracked in POSTED (a post counts before it is sent, a cancel once it is
     accepted)."""
     ids = POSTED.setdefault(serial or SERIAL, set())

@@ -338,8 +338,12 @@ name). An update of the same notification replaces the shown one.
 - `lantern status` shows per phone whether its notifications reach the PC (`notifications`,
   with the reason when they don't: switched off, companion unavailable, access not granted or
   not confirmed).
-- Titles and texts are never logged, on either side (sizes and counts only). Android may give
-  Lantern a redacted text for one-time codes; Lantern shows what it gets.
+- **What Lantern reads** from each notification: its title, its text, the app's package, the
+  profile user (0, or 10 for a work-profile app) and the post time. That is all that crosses the
+  cable. It lives only in memory (the companion's and lanternd's) while the notification is
+  shown, and none of it is ever written to disk on the PC or the phone. Titles and texts are
+  never logged, on either side (sizes and counts only; the lanternd journal names the package).
+  Android may give Lantern a redacted text for one-time codes; Lantern shows what it gets.
 
 ## What it does to your phone
 
@@ -396,7 +400,10 @@ even if no window is open:
   change: it stays while the setting is on, and is taken back (`disallow_listener`) at the next
   connection after you switch the setting off, and by Remove / `lantern undo-setup`. The
   companion forwards notifications only while a session that asked for them is up, and only
-  over the helper's link; a click fires only the notification's own action.
+  over the helper's link; a click fires only the notification's own action. It reads each
+  notification's title, text, package, profile user and post time, keeps them in memory only
+  while the link is up, and writes none of it to disk (see
+  [Phone notifications](#phone-notifications)).
 - **The clipboard is shared while a session runs** (unless `clipboard_sync = false`): a text
   copied on the PC becomes the phone's clipboard, and the other way round (never sensitive or
   password-manager clips).
@@ -501,16 +508,19 @@ expect to see restored; set `LANTERN_STAY_ON_RESTORED=<value>` to give the first
 `--signal=KILL` checks that systemd restarts a SIGKILLed lanternd and that the new session
 removes the dead daemon's forward. The test opens only `com.android.settings`,
 `org.lineageos.jelly` and the companion's test screen (an EditText enabled only during items 10,
-12, 13, 17, 21, 22, 29 and 40–42), briefly, and drives windows through the KWin scripting D-Bus. Items 13, 17, 21 and 22
+12, 13, 17, 21, 22, 29, 37 and 40–42), briefly, and drives windows through the KWin scripting D-Bus. Items 13, 17, 21 and 22
 replace the PC clipboard and put its text back afterwards; items 17 and 18 save
 `settings.toml` and restore it (or remove it if it was absent); items 15 and 16 plant and remove
 a fake other phone's menu entry and device record. Items 40–42 never use a real app's
 notifications: they post synthetic ones titled `Lantern test …` through the companion's test
-hook, which works only while its test screen is enabled, and grant the companion
-`POST_NOTIFICATIONS` for that (the original is recorded in
+hook, which posts only while its test screen is enabled (a cancel works without it), and
+grant the companion `POST_NOTIFICATIONS` for that (the original is recorded in
 `~/.local/state/lantern-device-test/state.json`; no item revokes it, because a revoke kills the
-companion's process mid-session). `--restore-permissions` puts it back at the end of a run, for
-phones attached and disconnected in Lantern (a connected phone is refused). Item 41 restarts
+companion's process mid-session). `--restore-permissions` puts it back at the end of a run,
+only on attached phones that `lantern status` lists as switched off in Lantern (`off`), or with
+lanternd not running; any other state, or an unreadable status, is refused with nothing
+touched, and the state is checked again right before each revoke. A state file it can't read
+exits 1 with nothing touched. Item 41 restarts
 lanternd with the test-only click seam `LANTERN_TEST_NOTIF_ANY_SENDER=1`, and items 24–26 and 33
 with `LANTERN_UNPLUG_GRACE_MS=0`; neither outlives a run (a killed run's leftover is removed by
 the next run's start). The suite's session-bus monitors keep only Lantern's own notices and the
