@@ -53,9 +53,14 @@ public final class CompanionLinkTest {
 
         /** Hands the helper's end of a fresh connection to {@code l}. */
         Companion(HandoffListener l) throws IOException {
+            this(l, CompanionLinkTest::conn);
+        }
+
+        /** As above, with the helper's end wrapped by {@code wrap}. */
+        Companion(HandoffListener l, java.util.function.Function<Socket, CompanionLink.Conn> wrap) throws IOException {
             try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
                 s = new Socket(InetAddress.getLoopbackAddress(), ss.getLocalPort());
-                l.offer(conn(ss.accept()));
+                l.offer(wrap.apply(ss.accept()));
             }
             s.setSoTimeout(3000);
             in = new DataInputStream(s.getInputStream());
@@ -682,6 +687,83 @@ public final class CompanionLinkTest {
         c.close();
     }
 
+    /**
+     * {@link #conn} whose close is ignored while {@code hold} is set: a replaced link whose reader
+     * still has a frame to process after the new link became current.
+     */
+    static CompanionLink.Conn lingering(Socket s, java.util.concurrent.atomic.AtomicBoolean hold) {
+        CompanionLink.Conn c = conn(s);
+        return new CompanionLink.Conn() {
+            @Override
+            public InputStream in() throws IOException {
+                return c.in();
+            }
+
+            @Override
+            public OutputStream out() throws IOException {
+                return c.out();
+            }
+
+            @Override
+            public void close() throws IOException {
+                if (!hold.get()) {
+                    c.close();
+                }
+            }
+        };
+    }
+
+    /**
+     * R12 (m3): a {@code notif_ready} from a link that is no longer current is dropped; only the
+     * current link's says ready.
+     */
+    static void staleLinksNotifReadyIsDropped() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean hold = new java.util.concurrent.atomic.AtomicBoolean(true);
+        try (Rig r = new Rig()) {
+            Companion[] first = {null};
+            r.onBroadcast = () -> {
+                try {
+                    first[0] = new Companion(r.listener, s -> lingering(s, hold));
+                    first[0].hello(TOKEN);
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+            };
+            check(r.link.connect(3000), "first link");
+            Companion a = first[0];
+            try {
+                a.expectHelloReply();
+                r.link.startNotifs();
+                eq("notif_sync", a.read().t, "notif_sync on the first link");
+                try (Companion b = new Companion(r.listener)) {
+                    b.hello(TOKEN);
+                    b.expectHelloReply();
+                    // Written after b became current.
+                    eq("notif_sync", b.read().t, "notif_sync on the new link");
+                    a.send("{\"t\":\"notif_ready\",\"ok\":true}");
+                    // a's reader handles its frames in order: once this one is logged, the
+                    // notif_ready before it has been decided.
+                    a.send("{\"t\":\"lantern-test-marker\"}");
+                    long end = System.currentTimeMillis() + 2000;
+                    while (!r.logs.contains("companion: unexpected lantern-test-marker dropped")) {
+                        check(System.currentTimeMillis() < end, "the stale link's frames were read: " + r.logs);
+                        Thread.sleep(10);
+                    }
+                    check(r.logs.contains("companion: notif_ready ok=true"), "the stale notif_ready was read");
+                    for (Msg m; (m = r.toDaemon.poll()) != null; ) {
+                        check(!m.t.equals("notif_state"), "the stale link's notif_ready was relayed");
+                    }
+                    b.send("{\"t\":\"notif_ready\",\"ok\":true}");
+                    Msg ready = nextState(r);
+                    eq("ready", ready == null ? null : ready.str("state"), "the current link's notif_ready");
+                }
+            } finally {
+                hold.set(false);
+                a.close();
+            }
+        }
+    }
+
     /** startNotifs says whether a link was up when it was set (the hook says unavailable when not). */
     static void startNotifsReportsWhetherLinked() throws Exception {
         try (Rig r = new Rig()) {
@@ -733,6 +815,7 @@ public final class CompanionLinkTest {
             {"linkLossWithoutNotifsOrOnCloseSaysNothing",
                 (Case) CompanionLinkTest::linkLossWithoutNotifsOrOnCloseSaysNothing},
             {"startNotifsReportsWhetherLinked", (Case) CompanionLinkTest::startNotifsReportsWhetherLinked},
+            {"staleLinksNotifReadyIsDropped", (Case) CompanionLinkTest::staleLinksNotifReadyIsDropped},
         };
         int failed = 0;
         for (Object[] c : cases) {

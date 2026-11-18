@@ -1663,6 +1663,167 @@ async fn unconfirmed_grant_writes_the_record_back_and_the_next_connection_adopts
     let _ = std::fs::remove_dir_all(&state);
 }
 
+/// Drives `setup.prepare` (setting on) until its grant is in the read-back (the fake logged
+/// `allow_listener` and a read after it), runs `in_flight` there, then drops the future, as
+/// `cancel_start` drops a start on device offline, Disconnect, a switch to another phone or
+/// lanternd stopping. Waits on the call log, never a fixed time; panics if `prepare` finishes
+/// first.
+async fn drop_prepare_mid_readback(setup: &Setup, fake: &FakeAdb, in_flight: impl FnOnce()) {
+    let adb = fake.adb();
+    let mut fut = Box::pin(setup.prepare(&adb, true));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            prepared = &mut fut => {
+                panic!("prepare finished before the drop: {:?}", prepared.notif_note)
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                let calls = fake.calls();
+                let in_readback = position(&calls, |c| c == ALLOW)
+                    .is_some_and(|allow| calls[allow + 1..].iter().any(|c| c == READ));
+                if in_readback {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no read-back: {calls:#?}");
+            }
+        }
+    }
+    in_flight();
+    drop(fut);
+}
+
+/// I1 (R15 on every way out of the grant): a start dropped while the grant is in its read-back
+/// writes the record back to false; the next connection, with the listener listed, adopts it
+/// and shows the notice, once.
+#[tokio::test]
+async fn grant_dropped_mid_readback_writes_the_record_back_and_the_next_connection_adopts_it() {
+    let fake = FakeAdb::new("grant-drop", "0");
+    let state = state_dir("grant-drop");
+    set_up_phone(&fake, &state, serde_json::json!({}));
+    fake.write("listeners", &format!("{OTHER}\n"));
+    fake.write("listener_lag", "100");
+    let (setup, notes) = recording_setup(&state);
+    drop_prepare_mid_readback(&setup, &fake, || {
+        assert!(notif_access(&state), "recorded before the command");
+    })
+    .await;
+    assert!(
+        !notif_access(&state),
+        "dropped before the read-back confirmed: written back to false (R15)"
+    );
+    assert_eq!(fake.cmd_calls(), [ALLOW]);
+    assert!(
+        notes.lock().unwrap().is_empty(),
+        "no notice before it is confirmed"
+    );
+    // The grant landed: the next connection reads it listed with the record false.
+    std::fs::remove_file(fake.dir.join("listener_lag")).unwrap();
+    let prepared = prepare(&setup, &fake, true).await;
+    assert_eq!(prepared.notif_note, None);
+    assert_eq!(
+        fake.cmd_calls(),
+        [ALLOW],
+        "adopted: nothing done on the phone"
+    );
+    assert!(notif_access(&state), "adopted: the record is true");
+    assert_eq!(*notes.lock().unwrap(), vec![notif_notice("Test Phone")]);
+    // Listed and recorded: no second notice.
+    prepare(&setup, &fake, true).await;
+    assert_eq!(notes.lock().unwrap().len(), 1, "the notice is sent once");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// The adb-error way out of a grant (m3): `allow_listener` hangs past adb's own call timeout
+/// inside a longer access limit, so adb itself fails (whether the command ran is unknown). The
+/// record is written back to false, the note says "not confirmed", no notice is shown, and the
+/// next connection reads the phone again. Once `allow_listener` has started, the clock is
+/// paused, so the 10 s call timeout runs out at once.
+#[tokio::test]
+async fn adb_error_on_the_grant_writes_the_record_back() {
+    use lantern::adb::ADB_CALL_TIMEOUT;
+    let fake = FakeAdb::new("grant-adb-error", "0");
+    let state = state_dir("grant-adb-error");
+    set_up_phone(&fake, &state, serde_json::json!({}));
+    fake.write("listeners", &format!("{OTHER}\n"));
+    fake.write("allow_hang", "");
+    let limit = ADB_CALL_TIMEOUT + Duration::from_secs(5);
+    let (setup, notes) = recording_setup(&state);
+    let setup = setup.with_access_limit(limit);
+    let adb = fake.adb();
+    let mut fut = Box::pin(setup.prepare(&adb, true));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            prepared = &mut fut => {
+                panic!("prepare finished before allow_listener: {:?}", prepared.notif_note)
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if fake.cmd_calls() == [ALLOW] {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no allow_listener: {:#?}", fake.calls());
+            }
+        }
+    }
+    assert!(notif_access(&state), "recorded before the command");
+    tokio::time::pause();
+    let t0 = Instant::now();
+    let prepared = fut.await;
+    let waited = t0.elapsed();
+    tokio::time::resume();
+    assert!(
+        waited < limit,
+        "adb's call timeout ended it, not the access limit: {waited:?}"
+    );
+    assert_eq!(
+        prepared.notif_note.as_deref(),
+        Some("notification access not confirmed")
+    );
+    assert!(
+        !notif_access(&state),
+        "adb error: written back to false (R15)"
+    );
+    assert!(notes.lock().unwrap().is_empty());
+    // The next connection, adb working: the phone is read again and granted, with the notice.
+    std::fs::remove_file(fake.dir.join("allow_hang")).unwrap();
+    let prepared = prepare(&setup, &fake, true).await;
+    assert_eq!(prepared.notif_note, None);
+    assert_eq!(fake.cmd_calls(), [ALLOW, ALLOW]);
+    assert!(notif_access(&state));
+    assert_eq!(*notes.lock().unwrap(), vec![notif_notice("Test Phone")]);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// I1: the guard's write-back goes through the record lock's read-modify-write, so his
+/// per-phone `off` choice written (by the run loop's writer) while the grant was in flight
+/// survives it, as does every other key.
+#[tokio::test]
+async fn off_written_while_a_grant_is_in_flight_survives_the_write_back() {
+    let fake = FakeAdb::new("grant-drop-off", "0");
+    let state = state_dir("grant-drop-off");
+    set_up_phone(&fake, &state, serde_json::json!({"x_synthetic": 7}));
+    fake.write("listeners", &format!("{OTHER}\n"));
+    fake.write("listener_lag", "100");
+    let (setup, _notes) = recording_setup(&state);
+    drop_prepare_mid_readback(&setup, &fake, || {
+        assert!(notif_access(&state), "recorded before the command");
+        assert!(companion::set_off(&state, "fake-serial", true).unwrap());
+    })
+    .await;
+    let record = read_record(&state, "fake-serial").unwrap();
+    assert!(!record.notif_access, "written back to false (R15)");
+    assert!(record.off, "the off choice survives the write-back");
+    assert!(record.companion);
+    assert_eq!(record.since, Some(42));
+    assert_eq!(record.name.as_deref(), Some("Test Phone"));
+    let raw: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(companion::record_path(&state, "fake-serial")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(raw["x_synthetic"], serde_json::json!(7), "{raw}");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
 #[tokio::test]
 async fn setting_off_revokes_at_the_next_connection() {
     let fake = FakeAdb::new("revoke", "0");
