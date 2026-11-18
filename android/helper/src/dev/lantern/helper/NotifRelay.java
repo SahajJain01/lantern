@@ -8,6 +8,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 
 /**
  * The helper's notification decisions (docs/protocol.md, "Notifications"), pure Java so they run
@@ -110,6 +111,7 @@ final class NotifRelay {
     static final class Opener {
         private final BooleanSupplier wanted;
         private final BooleanSupplier linked;
+        private final IntPredicate displayOpen;
         private final Starter starter;
         private final Executor exec;
         private final Consumer<String> log;
@@ -126,18 +128,21 @@ final class NotifRelay {
         /**
          * @param wanted the hello's {@code notifications}
          * @param linked whether the verified companion link is up now
+         * @param displayOpen whether a display still belongs to an open window (any thread)
          * @param exec runs the starts (on the device {@link #executor}{@code (OPEN_QUEUE)})
          */
-        Opener(BooleanSupplier wanted, BooleanSupplier linked, Starter starter, Executor exec, Consumer<String> log) {
+        Opener(BooleanSupplier wanted, BooleanSupplier linked, IntPredicate displayOpen, Starter starter, Executor exec,
+                Consumer<String> log) {
             this.wanted = wanted;
             this.linked = linked;
+            this.displayOpen = displayOpen;
             this.starter = starter;
             this.exec = exec;
             this.log = log;
         }
 
         void open(int display, String key) {
-            if (!allowed()) {
+            if (!allowed(display)) {
                 return;
             }
             Trampoline t;
@@ -149,8 +154,8 @@ final class NotifRelay {
             }
             try {
                 exec.execute(() -> {
-                    if (!allowed()) {
-                        return; // the session's state changed while the click waited
+                    if (!allowed(display)) {
+                        return; // the session's state or the window changed while the click waited
                     }
                     try {
                         starter.start(t);
@@ -164,13 +169,18 @@ final class NotifRelay {
             }
         }
 
-        private boolean allowed() {
+        private boolean allowed(int display) {
             if (!wanted.getAsBoolean()) {
                 log.accept("notif: notif_open ignored: notifications off");
                 return false;
             }
             if (!linked.getAsBoolean()) {
                 log.accept("notif: notif_open ignored: companion unavailable");
+                return false;
+            }
+            if (!displayOpen.test(display)) {
+                // The window on that display closed: start nothing (R12).
+                log.accept("notif: notif_open ignored: window closed display=" + display);
                 return false;
             }
             return true;

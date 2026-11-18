@@ -618,6 +618,81 @@ public final class CompanionLinkTest {
         }
     }
 
+    /** The next notif_state relayed to lanternd within 2 s, or null. */
+    static Msg nextState(Rig r) throws InterruptedException {
+        long end = System.currentTimeMillis() + 2000;
+        while (System.currentTimeMillis() < end) {
+            Msg m = r.toDaemon.poll(50, TimeUnit.MILLISECONDS);
+            if (m != null && m.t.equals("notif_state")) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * R12: losing the companion link while notifications are wanted tells lanternd
+     * {@code notif_state unavailable "companion unavailable"}, once per loss; a new link's
+     * {@code notif_ready} says ready again, and its own loss is told again.
+     */
+    static void linkLossWhileNotifsWantedSaysUnavailableOnce() throws Exception {
+        try (Rig r = new Rig()) {
+            Companion a = notifLinked(r);
+            a.send("{\"t\":\"notif_ready\",\"ok\":true}");
+            Msg ready = nextState(r);
+            eq("ready", ready == null ? null : ready.str("state"), "ready first");
+            a.close();
+            Msg lost = nextState(r);
+            check(lost != null, "notif_state after the link loss");
+            eq("unavailable", lost.str("state"), "state");
+            eq(NotifRelay.NO_COMPANION, lost.str("msg"), "msg");
+            eq("[state, msg]", lost.fields().keySet().toString(), "fields");
+            check(r.toDaemon.poll(200, TimeUnit.MILLISECONDS) == null, "once per loss");
+            try (Companion b = new Companion(r.listener)) {
+                b.hello(TOKEN);
+                b.expectHelloReply();
+                eq("notif_sync", b.read().t, "the new link gets notif_sync");
+                b.send("{\"t\":\"notif_ready\",\"ok\":true}");
+                Msg again = nextState(r);
+                eq("ready", again == null ? null : again.str("state"), "ready again on the new link");
+                b.close();
+                Msg lost2 = nextState(r);
+                eq(NotifRelay.NO_COMPANION, lost2 == null ? null : lost2.str("msg"), "the second loss is told too");
+                check(r.toDaemon.poll(200, TimeUnit.MILLISECONDS) == null, "once for the second loss");
+            }
+        }
+    }
+
+    /** Without startNotifs (notifications off, or the session not up) a link loss tells nothing; nor does close(). */
+    static void linkLossWithoutNotifsOrOnCloseSaysNothing() throws Exception {
+        try (Rig r = new Rig()) {
+            Companion a = linked(r);
+            a.close();
+            long end = System.currentTimeMillis() + 2000;
+            while (r.link.alive() && System.currentTimeMillis() < end) {
+                Thread.sleep(10);
+            }
+            check(!r.link.alive(), "lost");
+            check(r.toDaemon.poll(200, TimeUnit.MILLISECONDS) == null, "nothing told without notifications");
+        }
+        Rig r = new Rig();
+        Companion c = notifLinked(r);
+        r.close(); // session teardown, not a loss
+        check(r.toDaemon.poll(300, TimeUnit.MILLISECONDS) == null, "nothing told on close");
+        c.close();
+    }
+
+    /** startNotifs says whether a link was up when it was set (the hook says unavailable when not). */
+    static void startNotifsReportsWhetherLinked() throws Exception {
+        try (Rig r = new Rig()) {
+            check(!r.link.startNotifs(), "no link yet");
+        }
+        try (Rig r = new Rig(); Companion c = linked(r)) {
+            check(r.link.startNotifs(), "linked");
+            eq("notif_sync", c.read().t, "notif_sync sent");
+        }
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -653,6 +728,11 @@ public final class CompanionLinkTest {
             {"notifReadyBecomesNotifState", (Case) CompanionLinkTest::notifReadyBecomesNotifState},
             {"notifDroppedBeforeStartNotifs", (Case) CompanionLinkTest::notifDroppedBeforeStartNotifs},
             {"startNotifsReachesALaterLink", (Case) CompanionLinkTest::startNotifsReachesALaterLink},
+            {"linkLossWhileNotifsWantedSaysUnavailableOnce",
+                (Case) CompanionLinkTest::linkLossWhileNotifsWantedSaysUnavailableOnce},
+            {"linkLossWithoutNotifsOrOnCloseSaysNothing",
+                (Case) CompanionLinkTest::linkLossWithoutNotifsOrOnCloseSaysNothing},
+            {"startNotifsReportsWhetherLinked", (Case) CompanionLinkTest::startNotifsReportsWhetherLinked},
         };
         int failed = 0;
         for (Object[] c : cases) {

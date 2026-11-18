@@ -68,12 +68,15 @@ public final class NotifRelayTest {
     static final class OpenerRig {
         final AtomicBoolean wanted = new AtomicBoolean(true);
         final AtomicBoolean linked = new AtomicBoolean(true);
+        /** Displays that belong to an open window (all of them unless a test says otherwise). */
+        final java.util.Set<Integer> closedDisplays = java.util.concurrent.ConcurrentHashMap.newKeySet();
         final List<String> started = Collections.synchronizedList(new ArrayList<>());
         final List<String> logs = Collections.synchronizedList(new ArrayList<>());
         final NotifRelay.Opener opener;
 
         OpenerRig(java.util.concurrent.Executor exec, NotifRelay.Starter starter) {
-            opener = new NotifRelay.Opener(wanted::get, linked::get, starter, exec, logs::add);
+            opener = new NotifRelay.Opener(wanted::get, linked::get, d -> !closedDisplays.contains(d), starter, exec,
+                logs::add);
         }
     }
 
@@ -124,6 +127,26 @@ public final class NotifRelayTest {
         List<String> logs = new ArrayList<>(r.logs);
         check(logs.contains("notif: notif_open ignored: companion unavailable"), "logged: " + logs);
         check(logs.contains("notif: notif_open ignored: notifications off"), "logged: " + logs);
+    }
+
+    /** R12: a window closed between queueing and the start gets no start; other windows still do. */
+    static void openerSkipsAWindowClosedWhileQueued() throws Exception {
+        List<Runnable> queued = new ArrayList<>();
+        OpenerRig r = recording(queued::add);
+        r.opener.open(42, KEY);
+        r.opener.open(43, KEY);
+        eq(2, queued.size(), "both queued while their windows were open");
+        r.closedDisplays.add(42); // window on display 42 closed meanwhile
+        queued.get(0).run();
+        queued.get(1).run();
+        eq(Collections.singletonList("43 " + KEY), new ArrayList<>(r.started), "only the still-open window's start");
+        List<String> logs = new ArrayList<>(r.logs);
+        check(logs.contains("notif: notif_open ignored: window closed display=42"), "logged: " + logs);
+        for (String l : logs) {
+            check(!l.contains(KEY), "a log line carries the key");
+        }
+        r.opener.open(42, KEY); // a click arriving for a closed window: nothing queued either
+        eq(2, queued.size(), "not queued");
     }
 
     /** One worker with a queue of {@link NotifRelay#OPEN_QUEUE}; when full, a click is discarded and logged. */
@@ -204,6 +227,7 @@ public final class NotifRelayTest {
             {"trampolineSpec", (Case) NotifRelayTest::trampolineSpec},
             {"openerGates", (Case) NotifRelayTest::openerGates},
             {"openerRechecksBeforeStart", (Case) NotifRelayTest::openerRechecksBeforeStart},
+            {"openerSkipsAWindowClosedWhileQueued", (Case) NotifRelayTest::openerSkipsAWindowClosedWhileQueued},
             {"openerQueueDiscardsWhenFull", (Case) NotifRelayTest::openerQueueDiscardsWhenFull},
             {"openerStartFailureLoggedByClass", (Case) NotifRelayTest::openerStartFailureLoggedByClass},
         };

@@ -121,6 +121,12 @@ public final class CompanionLink implements Closeable {
     private final Consumer<Msg> toDaemon;
     private final Consumer<String> log;
     private final Object lock = new Object();
+    /**
+     * Orders the {@code notif_state}s this link sends lanternd: a lost link's "companion
+     * unavailable" and the current link's relayed {@code notif_ready}. Taken before {@link #lock},
+     * never by {@link #startNotifs} (it runs in the session-up hook, under the router's session lock).
+     */
+    private final Object stateLock = new Object();
     private final Set<Peer> pending = new HashSet<>();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "lantern-companion-timer");
@@ -188,8 +194,11 @@ public final class CompanionLink implements Closeable {
      * and only when the hello did not switch notifications off. Until then, {@code notif},
      * {@code notif_removed} and {@code notif_ready} from the companion are dropped, so nothing of
      * them reaches lanternd before the hello reply or in a session that doesn't want them.
+     * Returns whether a link was up as they started (the hook then says "companion unavailable"
+     * itself when not); from here on, the loss of the current link is told to lanternd as
+     * {@code notif_state unavailable} once per loss.
      */
-    public void startNotifs() {
+    public boolean startNotifs() {
         Peer p;
         synchronized (lock) {
             notifsWanted = true;
@@ -198,6 +207,7 @@ public final class CompanionLink implements Closeable {
         if (p != null) {
             p.write(Msg.of("notif_sync")); // outside the lock: a jammed companion blocks only this caller
         }
+        return p != null;
     }
 
     /**
@@ -407,10 +417,21 @@ public final class CompanionLink implements Closeable {
             readLoop(p);
         } finally {
             boolean lost;
-            synchronized (lock) {
-                lost = current == p;
-                if (lost) {
-                    current = null;
+            // Under stateLock: this loss's notif_state goes out before a newer link's notif_ready.
+            synchronized (stateLock) {
+                boolean tell;
+                synchronized (lock) {
+                    lost = current == p;
+                    if (lost) {
+                        current = null;
+                    }
+                    // Not on close(): that is the session ending, not a loss (current is null then).
+                    tell = lost && notifsWanted && !closed;
+                }
+                if (tell) {
+                    // Once per loss (only the current link's loss counts); a new link's
+                    // notif_ready says ready again (R12).
+                    relay(NotifRelay.sessionUpState(true, false), "notif_state");
                 }
             }
             p.close();
@@ -608,6 +629,15 @@ public final class CompanionLink implements Closeable {
         });
     }
 
+    /** Hands {@code out} to lanternd; a failure is logged by class only. */
+    private void relay(Msg out, String what) {
+        try {
+            toDaemon.accept(out);
+        } catch (RuntimeException e) {
+            log.accept("companion: relay of " + what + " failed: " + e.getClass().getName());
+        }
+    }
+
     private void readLoop(Peer p) {
         try {
             while (true) {
@@ -633,16 +663,27 @@ public final class CompanionLink implements Closeable {
                     log.accept("companion: " + m.t + " before notif_sync dropped");
                     continue;
                 }
-                if (RELAYED.contains(m.t) || m.t.equals("notif_ready")) {
-                    Msg out = m.t.equals("notif_ready") ? notifState(m) : relayable(m);
+                if (m.t.equals("notif_ready")) {
+                    Msg out = notifState(m);
                     if (out == null) {
                         continue;
                     }
-                    try {
-                        toDaemon.accept(out);
-                    } catch (RuntimeException e) {
-                        log.accept("companion: relay of " + m.t + " failed: " + e.getClass().getName());
+                    // Ordered with a lost link's "companion unavailable" (serve's finally); only
+                    // the current link's state counts.
+                    synchronized (stateLock) {
+                        synchronized (lock) {
+                            if (current != p) {
+                                continue;
+                            }
+                        }
+                        relay(out, m.t);
                     }
+                } else if (RELAYED.contains(m.t)) {
+                    Msg out = relayable(m);
+                    if (out == null) {
+                        continue;
+                    }
+                    relay(out, m.t);
                 } else {
                     log.accept("companion: unexpected " + m.t + " dropped"); // never log fields (clip text)
                 }

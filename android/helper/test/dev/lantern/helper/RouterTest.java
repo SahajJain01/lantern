@@ -1064,6 +1064,23 @@ public final class RouterTest {
         }
     }
 
+    /** R12: displayOpen answers whether an open (not closing) window shows on a display. */
+    static void displayOpenFollowsTheWindows() throws Exception {
+        Router[] self = {null};
+        try (Rig r = new Rig(rt -> self[0] = rt)) {
+            r.hello();
+            check(!self[0].displayOpen(42), "no window yet");
+            r.open(32);
+            check(self[0].displayOpen(42), "win 32's display");
+            check(!self[0].displayOpen(43), "another display");
+            r.send(32, "{\"t\":\"close\"}");
+            eq("closed", r.control(32).t, "closed");
+            check(!self[0].displayOpen(42), "closed window's display");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
     /** An unknown, closed or closing window is ignored: no error frame, and the session goes on. */
     static void notifOpenForUnknownWindowIgnored() throws Exception {
         List<String> got = Collections.synchronizedList(new ArrayList<>());
@@ -1241,6 +1258,7 @@ public final class RouterTest {
             {"helloNotificationsParsed", (Case) RouterTest::helloNotificationsParsed},
             {"notifOpenGoesToItsWindowsDisplay", (Case) RouterTest::notifOpenGoesToItsWindowsDisplay},
             {"notifOpenForUnknownWindowIgnored", (Case) RouterTest::notifOpenForUnknownWindowIgnored},
+            {"displayOpenFollowsTheWindows", (Case) RouterTest::displayOpenFollowsTheWindows},
             {"notifOpenHandlerThrowIsLoggedByClass", (Case) RouterTest::notifOpenHandlerThrowIsLoggedByClass},
             {"notifOpenBadKeyIsProtocolErrorWithoutValue", (Case) RouterTest::notifOpenBadKeyIsProtocolErrorWithoutValue},
             {"notifOpenOnWindowStreamIsProtocolError", (Case) RouterTest::notifOpenOnWindowStreamIsProtocolError},
