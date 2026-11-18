@@ -17,7 +17,7 @@ Raw evidence (recordings, logs, private settings snapshots) is in gitignored `sp
 | 2 Locked phone | **Partial** | Only after the phone is woken: normal flags → keyguard clock (1 frame); ALWAYS_UNLOCKED → live app. Asleep → no frames. Wake → keyguard → panel-off, and >8 s, untested |
 | 4 Focus routing | **Routing pass; latency not isolated** | `setFocusedTask` and tap both routed 20/20 per flag set. `setFocusedDisplay` **not tested** (probe bug). Not tested with ALWAYS_UNLOCKED |
 | 5 Hidden IME | **Partial pass** | Unicode commit + compose exact through one input connection. Policy effect on rebind/visibility untested (no rebind happened). Restore wrote the setting back after 5 s; actual bound IME not checked |
-| 3 Notification click → display | **Weak pass** | Own PendingIntent, sender in foreground, new task forced — the easy case. Background listener firing another app's intent is untested |
+| 3 Notification click → display | **Weak pass** | Own PendingIntent, sender in foreground, new task forced — the easy case. Background listener firing another app's intent: see S8 (blocked from the listener; works through a trampoline) |
 | 7 App compatibility | **No refusals seen** | 5/5 launchable apps rendered (2 games at splash/updating screens) |
 
 ### Design impact
@@ -217,6 +217,52 @@ survives the recreation.
 Test setup: the PC's Plasma session was locked, so the window got no frame callbacks there. The
 run used a nested `kwin_wayland --virtual` (text-input-v3 present) and the `focus` debug step,
 because that compositor gives the window no keyboard focus.
+
+## S8 Notifications in the background (2026-11-18)
+
+Driver `spikes/s8_notif.py` (phases `moto`, `xiaomi-grant`, `xiaomi-bg`, `xiaomi-kill`, `xiaomi-click`,
+`xiaomi-5d`, `xiaomi-cleanup`, `check`), probe `dev.lantern.probe` (listener, two trampolines) and a
+second throwaway package `dev.lantern.probe.other` (own signer, target SDK 36) that posts notifications
+whose `contentIntent` opens its own activity with a `link` extra. Raw run: `spikes/raw/s8_1794963*`
+(git-ignored). Xiaomi `20e9318` (Android 17, swipe keyguard) got the full run; the Motorola
+`ZD222LMDFV` (Android 16, PIN, work profile) only install, grant, read, revoke, uninstall, while locked
+and dozing. Latencies are phone-clock (`logcat -v epoch`) from a mark logged just before the adb command,
+so they include the `am broadcast` round trip unless marked "app-side".
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Shell grant | **Works, no UI, on both phones.** `cmd notification allow_listener dev.lantern.probe/.ProbeNls 0` prints nothing and binds the listener of a **never-launched** app (`stopped=true notLaunched=true` before, both false after the bind). No restricted-settings flag: adb install has installer `null`, `packageSource=1`, and `appops get … ACCESS_RESTRICTED_SETTINGS` shows no entry. Connect: Xiaomi 420 ms; Motorola ~1.9 s (host vs phone clock). The setting is written asynchronously (a read right after the command still showed the old value on both phones). Entries are kept and the list is re-joined in ascending `String.hashCode` order (ArraySet): the Motorola's five entries kept their order and the probe went 5th of 6. `disallow_listener` unbinds (`onDestroy`) and the Motorola's list was byte-identical afterwards; Xiaomi returned to its empty value. The probe stays in the service's "Has user set" record after `disallow` until the package is uninstalled |
+| 2 | Background delivery | **Yes**, with no probe activity on any display. Xiaomi dozing with keyguard showing: posted 609–716 ms, removed 347–380 ms (reason 8 = app cancel), n=3; app-side `notify()` → `onNotificationPosted` 204–216 ms (n=12). Forced deep idle (`dumpsys deviceidle force-idle`, unforced after): 541–607 / 379–387 ms. Shell `cmd notification post` (pkg `com.android.shell`): posted 571 ms. `am kill`: no effect (bound process, same pid), delivery fine. `pm install -r`: grant kept, rebound 677 ms after the install command started. `am force-stop`: grant kept, rebound by itself in 492 ms |
+| 3 | Fields | All readable: key, package, user (`getUser().hashCode()`, `getIdentifier()` is not in the SDK stubs), title/text, `when`, ongoing, clearable, group-summary flag, category, progress extras, `contentIntent != null`, ranking importance, `isSuspended`, `matchesInterruptionFilter`, channel id; `Ranking.hasSensitiveContent()` only by reflection. Active at connect: Xiaomi 2 (both user -1, both ongoing, 1 below default importance, 0 summary/progress/no-intent); Motorola 5 (user 0: 2, user -1: 3; ongoing 2, below default 2, no content intent 1, not clearable 2, summary/progress 0). The predicate below skips 2/2 and 3/5 |
+| 4 | Work profile | **Inconclusive.** No user-10 notification was active (listener and `dumpsys notification` both: user 0: 2, user -1: 3). `dumpsys device_policy` has no permitted-notification-listener entry for either admin (AOSP prints the field only when it is set, so no restriction is recorded) |
+| 5a | Listener sends | **Blocked**, all three option sets: sender `MODE_BACKGROUND_ACTIVITY_START_ALLOWED`, sender `ALLOW_ALWAYS`, sender ALLOWED + creator ALLOWED. `Background activity launch blocked! … realCallingPackage: dev.lantern.probe; realCallingUidHasVisibleActivity: false; realCallingUidProcState: BOUND_FOREGROUND_SERVICE; … balAllowedByPiSender: BSP.ALLOW_BAL; resultIfPiSenderAllowsBal: BAL_BLOCK` → `(BAL_BLOCK) result code=102`. `PendingIntent.send` raises nothing and `OnFinished` reports code 0 |
+| 5b | Trampoline | **Works.** Shell `am start --display D -n dev.lantern.probe/.Trampoline --es key K` (`BAL_ALLOW_PERMISSION`); the trampoline sends with `launchDisplayId=D` + sender ALLOWED → `(BAL_ALLOW_VISIBLE_WINDOW [realCaller]) result code=0`. Target resumed on D in a new task with its extra, 4–34 ms after the trampoline's `onCreate`. Same for `Theme.NoDisplay` and `Theme.Translucent.NoTitleBar`. The trampoline's own task was gone within 3.5 s and never appeared in recents (only the target app's task did) |
+| 5c | Target already on D | Same task reused, `onNewIntent` with the new extra, stays on D (intent flags `NEW_TASK|CLEAR_TOP|SINGLE_TOP`, standard launch mode) |
+| 5d | Target only on display 0 | The existing task is **moved to D**: `onNewIntent` with the extra arrives while still on display 0, then a configuration change reports display D; `dumpsys` shows the task on D 0.5 s later (2/2 runs) |
+| 5e | Options | Sender `setPendingIntentBackgroundActivityStartMode(MODE_BACKGROUND_ACTIVITY_START_ALLOWED)` is **required** (unset → `BAL_BLOCK`, logged "Without BAL hardening this activity start would be allowed"). No creator option is needed |
+| 6 | Clearing | The notification **stays** after the trampoline click (auto-cancel is SystemUI's job). `cancelNotification(key)` from the listener removed the other package's notification (reason 10, listener cancel) and the shell's |
+| 7 | One-time code | Real text delivered on the Xiaomi: marker and full length (57) intact, `hasSensitiveContent=false`. Android 17 has `cmd notification redact_otp_from_untrusted_listeners` (not touched), so other builds may redact. Not testable on the Motorola (no posting there) |
+| 8 | Locked PIN phone | Motorola locked (`deviceLocked=1`, dozing): the listener connected and all 5 active notifications had non-zero title and text lengths |
+| 9 | Reboot survival | **Unverified** (no reboots allowed) |
+
+**Proposed filter** ("skip silent, ongoing and progress"): skip when `sbn.isOngoing()` ‖
+`flags & FLAG_GROUP_SUMMARY` ‖ `extras.getInt(EXTRA_PROGRESS_MAX) > 0` ‖
+`extras.getBoolean(EXTRA_PROGRESS_INDETERMINATE)` ‖ (`ranking.getImportance() != IMPORTANCE_UNSPECIFIED`
+&& `< IMPORTANCE_DEFAULT`) ‖ `ranking.isSuspended()` ‖ `!ranking.matchesInterruptionFilter()`.
+On the test package it kept chat, OTP and no-intent posts and skipped progress, ongoing, silent
+(importance 2) and group summary.
+
+**Trampoline that worked:** exported activity guarded by `android:permission="android.permission.DUMP"`,
+`android:theme="@android:style/Theme.NoDisplay"`, `excludeFromRecents="true"`, `noHistory="true"`,
+`taskAffinity=""`, `resizeableActivity="true"`; in `onCreate`: `ActivityOptions.makeBasic()
+.setLaunchDisplayId(getDisplay().getDisplayId())
+.setPendingIntentBackgroundActivityStartMode(MODE_BACKGROUND_ACTIVITY_START_ALLOWED)`,
+`pi.send(ctx, 0, null, onFinished, handler, null, opts.toBundle())`, `finish()`.
+
+Phone state afterwards: both phones' `enabled_notification_listeners`, `stay_on_while_plugged_in`,
+`default_input_method` and `enabled_input_methods` byte-identical to before; probe packages
+uninstalled; no spike file in `/data/local/tmp`; no `LanternProbe` display. The Xiaomi left USB (`usb 1-1: USB disconnect`, kernel log 07:56:58) right after these checks had passed; it did not re-enumerate, so a re-check after replug is outstanding. The Xiaomi was woken and its
+swipe keyguard dismissed for the click phase and was left awake (no sleep key sent).
 
 ## Not verified (needs Sahaj or a later test)
 

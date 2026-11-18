@@ -22,8 +22,18 @@ public class CmdReceiver extends BroadcastReceiver {
                     nm.notify(1,new Notification.Builder(c,"probe").setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Lantern test").setContentText("Probe notification — local only").setContentIntent(pi).build());
                     break;
                 }
-                case "keys":for(String key:ProbeNls.notifications.keySet())ProbeLog.event("notification_key","key",key,"pkg",ProbeNls.notifications.get(key).getPackageName());break;
-                case "fire":if(ProbeNls.instance==null)throw new IllegalStateException("listener not connected");ProbeNls.instance.fire(i.getStringExtra("key"),i.getIntExtra("display",-1));break;
+                case "keys":for(String key:ProbeNls.notifications.keySet()){String p=ProbeNls.notifications.get(key).getPackageName();if(ProbeNls.own(p))ProbeLog.event("notification_key","key",key,"pkg",p);}break;
+                case "fire":{
+                    // S3 called this with display only (BAL allowed, immediate). S8 adds mode and delay_ms:
+                    // the delay lets this broadcast finish first, so the send runs from the bound listener alone.
+                    if(ProbeNls.instance==null)throw new IllegalStateException("listener not connected");
+                    int display=i.getIntExtra("display",-1);
+                    if(display<=0)throw new IllegalArgumentException("positive probe display required");
+                    ProbeNls.instance.fireLater(i.getStringExtra("key"),display,i.getIntExtra("mode",android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED),i.getIntExtra("delay_ms",0));
+                    break;
+                }
+                case "cancel":if(ProbeNls.instance==null)throw new IllegalStateException("listener not connected");ProbeNls.instance.cancel(i.getStringExtra("key"));break;
+                case "dump":if(ProbeNls.instance==null)throw new IllegalStateException("listener not connected");ProbeNls.instance.dump();break;
                 case "commit":case "compose":case "finish_compose":{
                     if(ProbeIme.instance==null)throw new IllegalStateException("IME not running");
                     String text=i.hasExtra("text64") ? new String(Base64.decode(i.getStringExtra("text64"),Base64.DEFAULT),StandardCharsets.UTF_8) : i.getStringExtra("text");

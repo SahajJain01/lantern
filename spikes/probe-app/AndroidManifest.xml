@@ -12,6 +12,13 @@
       <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>
       <meta-data android:name="android.view.im" android:resource="@xml/ime"/>
     </service>
+    <!-- S8 trampolines: shell-only (DUMP), started on a Lantern display, send a notification's intent there and finish. -->
+    <activity android:name=".Trampoline" android:exported="true" android:permission="android.permission.DUMP"
+        android:theme="@android:style/Theme.NoDisplay" android:excludeFromRecents="true" android:noHistory="true"
+        android:taskAffinity="" android:resizeableActivity="true"/>
+    <activity android:name=".TrampolineTranslucent" android:exported="true" android:permission="android.permission.DUMP"
+        android:theme="@android:style/Theme.Translucent.NoTitleBar" android:excludeFromRecents="true" android:noHistory="true"
+        android:taskAffinity="" android:resizeableActivity="true"/>
     <service android:name=".ProbeNls" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" android:exported="true">
       <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
     </service>
