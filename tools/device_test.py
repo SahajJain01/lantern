@@ -71,8 +71,9 @@ window lanternd opened for a click. 40 checks the KDE notification (texts, hints
 action), replace, close, the focus rule and `notifications = false`; 41 restarts lanternd with
 LANTERN_TEST_NOTIF_ANY_SENDER=1 and clicks with `busctl emit ActionInvoked`; 42 has Sahaj click
 one popup and one from the history (refused on a locked desktop or with Do Not Disturb on). The
-click seam never outlives a run: the preflight removes a leftover one, and SIGTERM/SIGHUP unwind
-like Ctrl-C so every environment change is put back.
+test seams (the click seam, and the unplug grace of 0 that items 24-26 and 33 set) never outlive
+a run: a value found set is never treated as an original, the preflight removes a leftover one
+(and says so), and SIGTERM/SIGHUP unwind like Ctrl-C so every environment change is put back.
 
 Privacy: every session-bus monitor of the suite reads `busctl monitor --json=short` and stores
 only Lantern's own notices (Notify app_name `Lantern`) or the run's synthetic notifications (by
@@ -433,7 +434,10 @@ def systemd_env():
 
 # Test-only switches of lanternd that the suite sets through `manager_env` and that must never
 # outlive a run: never a restore target, and removed by the preflight if a killed run left one.
-TEST_SEAMS = ("LANTERN_TEST_NOTIF_ANY_SENDER",)  # notifs::ANY_SENDER_ENV
+# The click seam (item 41) comes first (ANY_SENDER); items 24-26 and 33 set the unplug grace to 0,
+# which left behind would make a loose cable re-prompt (R19).
+TEST_SEAMS = ("LANTERN_TEST_NOTIF_ANY_SENDER",  # notifs::ANY_SENDER_ENV
+              "LANTERN_UNPLUG_GRACE_MS")
 
 
 class manager_env:

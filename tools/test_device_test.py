@@ -1432,6 +1432,53 @@ class SeamTests(unittest.TestCase):
             dt.preflight()
         self.assertEqual(calls, [])
 
+    # R19: the unplug grace items 24-26 and 33 set to 0 is a test seam too.
+    GRACE = "LANTERN_UNPLUG_GRACE_MS"
+
+    def test_unplug_grace_is_a_test_seam(self):
+        self.assertIn(self.GRACE, dt.TEST_SEAMS)
+        self.assertEqual(dt.ANY_SENDER, "LANTERN_TEST_NOTIF_ANY_SENDER")
+
+    def test_a_leftover_unplug_grace_is_never_restored(self):
+        calls = self.env_calls({self.GRACE: "0", "LANTERN_SERIAL": dt.SERIAL},
+                               set={self.GRACE: "0"}, unset=["LANTERN_SERIAL"])
+        exit_calls = calls[calls.index(("restart", dt.UNIT)) + 1:]
+        self.assertIn(("unset-environment", self.GRACE), exit_calls)
+        self.assertIn(("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"), exit_calls)
+        self.assertFalse([c for c in exit_calls if c[0] == "set-environment"
+                          and c[1].startswith(self.GRACE + "=")], exit_calls)
+
+    def test_preflight_removes_a_leftover_unplug_grace(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        out = io.StringIO()
+        env = {"LANTERN_SERIAL": dt.SERIAL, self.GRACE: "0"}
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl), \
+                contextlib.redirect_stdout(out):
+            previous = dt.preflight()
+        self.assertEqual(previous, dt.SERIAL)
+        self.assertEqual(calls, [("unset-environment", self.GRACE), ("restart", dt.UNIT)])
+        self.assertIn(self.GRACE, out.getvalue())
+        self.assertIn("WARNING", out.getvalue())
+
+    def test_preflight_removes_both_leftover_seams_with_one_restart(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        env = {dt.ANY_SENDER: "1", self.GRACE: "0"}
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(dt.preflight())
+        self.assertEqual(calls[0][0], "unset-environment")
+        self.assertEqual(sorted(calls[0][1:]), sorted([dt.ANY_SENDER, self.GRACE]))
+        self.assertEqual(calls[1:], [("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"),
+                                     ("restart", dt.UNIT)])
+
     def test_sigterm_and_sighup_unwind_like_an_exception(self):
         import signal
         saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
