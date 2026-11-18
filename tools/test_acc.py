@@ -1055,6 +1055,27 @@ class AccTests(unittest.TestCase):
             self.assertIn(f"{M}: SET OFF", last["restore-flags"][1])
             self.assertEqual(last["unit"][0], 0, last["unit"][1])
 
+    def test_every_acc_command_in_the_run_sheet_parses(self):
+        text = (HERE.parent / "docs/HANDOFF.md").read_text()
+        sheet = text[text.index("### Plan 5 + Plan 6 device acceptance"):
+                     text.index("### Plan 4c device acceptance")]
+        cmds = [c for c in re.findall(r"python3 tools/acc\.py --dir \S+ ([^`\n]+)", sheet)
+                if not c.startswith("<")]  # the intro's `<subcommand>`
+        self.assertGreater(len(cmds), 40)
+        ap = acc.parser()
+        for c in cmds:
+            argv = c.split()
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    ap.parse_args(argv)
+                except SystemExit:
+                    self.fail(f"the sheet's `acc {c}` does not parse")
+        for step in self.SHEET_A:
+            if step != "QUIT":
+                self.assertIn(" ".join(step), " ".join(" ".join(c.split()) for c in cmds),
+                              f"the sheet lacks `{' '.join(step)}`")
+        self.assertNotIn(".hermes", sheet)
+
 
 if __name__ == "__main__":
     unittest.main()
