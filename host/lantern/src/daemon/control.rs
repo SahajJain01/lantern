@@ -62,6 +62,7 @@ impl PhoneView {
             plugged: self.plugged,
             off: self.off,
             connected_at,
+            notifications: None,
         }
     }
 }
@@ -206,6 +207,7 @@ mod tests {
                 plugged: true,
                 off: true,
                 connected_at: Some(7),
+                notifications: None,
             }
         );
     }

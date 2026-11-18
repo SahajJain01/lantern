@@ -67,6 +67,7 @@ mod tests {
             plugged: state != PhoneState::Unplugged,
             off: state == PhoneState::Off,
             connected_at,
+            notifications: None,
         }
     }
 

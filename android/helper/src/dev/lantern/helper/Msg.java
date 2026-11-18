@@ -21,7 +21,24 @@ public final class Msg {
     public static final Set<String> TYPES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
         "hello", "open", "opened", "resize", "resized", "focus", "close", "closed", "error", "bye",
         "app", "apps_end", "app_removed", "companion", "clip", "ime",
-        "locked", "unlocked", "unlock", "unlock_result")));
+        "locked", "unlocked", "unlock", "unlock_result",
+        "notif", "notif_removed", "notif_open", "notif_state")));
+
+    /**
+     * Link-only types: they travel between the helper and the companion, never to lanternd
+     * (docs/protocol.md, "Companion link"). The host-only {@code blur} is in neither set.
+     */
+    public static final Set<String> LINK_ONLY = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        "ime_prev", "sync", "notif_sync", "notif_ready")));
+
+    /** Every {@code t} on the companion link: {@link #TYPES} plus {@link #LINK_ONLY}. */
+    public static final Set<String> LINK_TYPES;
+
+    static {
+        Set<String> s = new HashSet<>(TYPES);
+        s.addAll(LINK_ONLY);
+        LINK_TYPES = Collections.unmodifiableSet(s);
+    }
 
     public final String t;
     private final Map<String, Object> fields = new LinkedHashMap<>();

@@ -110,6 +110,7 @@ impl FakeHelper {
                         token: String::new(),
                         keyboard: true,
                         screen_off: true,
+                        notifications: true,
                     },
                 );
                 write_frame_async(&mut wr, &reply).await.unwrap();
@@ -3395,6 +3396,7 @@ async fn status_lists_every_phone() {
                 plugged: true,
                 off: false,
                 connected_at,
+                notifications: None,
             },
             PhoneReport {
                 serial: "b".into(),
@@ -3403,6 +3405,7 @@ async fn status_lists_every_phone() {
                 plugged: true,
                 off: false,
                 connected_at: None,
+                notifications: None,
             },
             PhoneReport {
                 serial: "old".into(),
@@ -3411,6 +3414,7 @@ async fn status_lists_every_phone() {
                 plugged: false,
                 off: true,
                 connected_at: None,
+                notifications: None,
             },
         ]
     );
@@ -4863,6 +4867,7 @@ impl DeafHelper {
                         token: String::new(),
                         keyboard: true,
                         screen_off: true,
+                        notifications: true,
                     },
                 );
                 write_frame_async(&mut socket, &reply).await.unwrap();

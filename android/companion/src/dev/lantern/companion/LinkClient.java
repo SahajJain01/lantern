@@ -12,9 +12,6 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -25,16 +22,10 @@ import java.util.function.Consumer;
  */
 public final class LinkClient {
     /** Link-only types: they travel between the helper and the companion, never to lanternd. */
-    static final Set<String> LINK_ONLY = Collections.unmodifiableSet(new HashSet<>(Arrays.asList("ime_prev", "sync")));
+    static final Set<String> LINK_ONLY = Msg.LINK_ONLY;
 
     /** Every {@code t} the companion accepts from the helper's codec. */
-    static final Set<String> LINK_TYPES;
-
-    static {
-        Set<String> s = new HashSet<>(Msg.TYPES);
-        s.addAll(LINK_ONLY);
-        LINK_TYPES = Collections.unmodifiableSet(s);
-    }
+    static final Set<String> LINK_TYPES = Msg.LINK_TYPES;
 
     /** What the helper sends over the link. Called on the link thread. */
     public interface Handler {

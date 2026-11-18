@@ -35,7 +35,7 @@ JSON objects tagged by `"t"` (snake_case). Example:
 
 | `t` | fields |
 |---|---|
-| `hello` | `version: u32`, `token: string`, optional `keyboard: bool`, optional `screen_off: bool` (each absent = true; lanternd → helper only) |
+| `hello` | `version: u32`, `token: string`, optional `keyboard: bool`, optional `screen_off: bool`, optional `notifications: bool` (each absent = true; lanternd → helper only) |
 | `open` | `pkg: string`, `user: u32` (Android user/profile id, `0..=i32::MAX`), `w: u32`, `h: u32`, `dpi: u32`, optional `activation_token: string`, optional `phone: string` (window → daemon only) |
 | `opened` | `display: i32`, `task: i32`, `codec: string`, `w: u32`, `h: u32`, optional `moved: bool` (absent = false), optional `label: string` (the app's launcher label), optional `work: bool` (absent = false; the app runs in a work profile) |
 | `resize` | `w: u32`, `h: u32`, `dpi: u32` |
@@ -55,6 +55,11 @@ JSON objects tagged by `"t"` (snake_case). Example:
 | `unlocked` | none. Helper → daemon, stream 0 |
 | `unlock` | `pin: string` (4–16 ASCII digits). Daemon → helper, stream 0. Never logged, no golden vector |
 | `unlock_result` | `ok: bool`, optional `reason: string` (values under "Lock rules"). Helper → daemon, stream 0 |
+| `notif` | `key: string` (32 lowercase hex), `pkg: string`, `user: u32`, `title: string`, `text: string`, `when: u64` (ms since the epoch), optional `silent: bool` (absent = false). Helper → daemon, stream 0. Title and text never logged |
+| `notif_removed` | `key: string`. Helper → daemon, stream 0 |
+| `notif_open` | `key: string`, `win: u32` (the window whose display the notification's intent opens on). Daemon → helper, stream 0 |
+| `notif_state` | `state`: one of `"ready"`, `"unavailable"`; optional `msg: string`. Helper → daemon, stream 0 |
+| `blur` | none. Host-only: window → daemon on the window's stream `N`; lanternd never forwards it |
 
 ## Session rules (phone helper)
 
@@ -120,7 +125,12 @@ v1. Plan 4b adds nothing on the helper side: only the host-only optional `open.p
 `daemon.serial` and `status_report.phones`, each omitted when absent, so every existing message
 keeps its bytes (the golden vectors are unchanged). Plan 4c adds only the `locked.reason` value
 `"session"` (see "Lock rules"); every existing golden vector keeps its bytes, and
-`control_locked_session.bin` is the one new vector.
+`control_locked_session.bin` is the one new vector. Plan 6 adds the stream-0 types `notif`,
+`notif_removed`, `notif_open` and `notif_state`, the optional `hello.notifications` (omitted when
+true), the host-only `blur` and the optional host-only `status_report.phones[].notifications`, all
+within v1 (see "Notifications"). Every existing golden vector keeps its bytes; the six new ones
+are `control_notif`, `control_notif_removed`, `control_notif_open`, `control_notif_state`,
+`control_hello_notifications_off` and `control_blur`.
 
 ## Text, clipboard, catalogue rules
 
@@ -258,6 +268,43 @@ A work profile's own `deviceLocked` line is ignored.
   when done. No golden vector holds an `unlock`. `locked`, `unlocked` and `unlock_result` from
   lanternd, and `unlock` on a window stream, are protocol errors.
 
+## Notifications
+
+A connected phone's notifications reach the PC as `notif`/`notif_removed`, and a click on the PC
+comes back as `notif_open`.
+
+- Stream 0 only: `notif`, `notif_removed` and `notif_state` go helper → lanternd, `notif_open`
+  lanternd → helper.
+- `hello.notifications:false` (lanternd's `notifications` setting off) means the session forwards
+  no notification; `true` is omitted, so that `hello` keeps its v1 bytes and an absent field
+  means on. The session then reports
+  `notif_state{state:"unavailable", msg:"notifications off in Lantern settings"}`.
+- `notif_state` says whether the phone's notifications reach the PC: `"ready"`, or
+  `"unavailable"` with a `msg` (`"notifications off in Lantern settings"`, `"companion
+  unavailable"`, `"notification access not granted"`). It never fails or delays a session.
+  lanternd shows the last one in `status_report.phones[].notifications` (`{state, msg?}`, absent
+  when unknown).
+- `key` is an opaque id the companion makes per Android notification: exactly
+  `NOTIF_KEY_LEN = 32` characters of `[0-9a-f]` (`lantern_proto::valid_notif_key`,
+  `Proto.validNotifKey`). No tag or package is in it.
+- Caps, in UTF-8 bytes of the JSON string value (before escaping), the same constants on both
+  sides: `title` at most `MAX_NOTIF_TITLE = 1 << 10` (1 KiB), `text` at most
+  `MAX_NOTIF_TEXT = 1 << 12` (4 KiB). The companion cuts longer ones on a character boundary;
+  the helper and lanternd enforce the same caps.
+- `when` is the notification's post time in ms since the epoch. `silent:true` marks an update
+  that must not alert again (alert-once); it is omitted when false.
+- `notif_open{key, win}`: open notification `key` on window `win`'s display. The phone fires only
+  the intent the notification itself holds; nothing in the message chooses an intent, package or
+  component.
+- `blur` is host-only: a window sends it to lanternd on its own stream when it loses the
+  keyboard focus (it sends `focus` when it gains it). lanternd never forwards it, and it is not a
+  helper type.
+- Titles and texts are never logged, on either side: no log line, journal, logcat, error message,
+  panic or `Debug` output holds them, only sizes and counts (with `key`, `pkg`, `user`). The Rust
+  `Control::Notif` holds them as `NotifText`, whose `Debug` prints `NotifText(<n> bytes)`. A
+  decode error of a frame that may carry them is reported by size only (`Control::decode`; the
+  Java side never logs a parser's message for them).
+
 ## Companion link (helper ↔ companion)
 
 The helper talks to the companion app (`dev.lantern.companion`, shipped inside `lantern` with the
@@ -308,8 +355,12 @@ Messages on the link:
 | helper → companion | `ime` | `op`, `text`, as above (the helper forwards a window's `ime`), plus the link-only `display: u32`, the Android display of the window it was typed in |
 | helper → companion | `ime_prev` | `id: string`: the keyboard to restore if the link is lost (the session journal's original `default_input_method`, or `""`) |
 | helper → companion | `sync` | none: send the full app catalogue now |
+| helper → companion | `notif_sync` | none: start forwarding notifications on this link (only when `hello.notifications` is not false) |
+| companion → helper | `notif`, `notif_removed` | as above; the helper checks and rebuilds them, then relays them to lanternd on stream 0 |
+| companion → helper | `notif_ready` | `ok: bool`, optional `msg: string`: whether the companion's notification listener is connected; the helper turns it into `notif_state` |
 
-`ime_prev` and `sync` are link-only: they never travel between the helper and lanternd. So is
+`ime_prev`, `sync`, `notif_sync` and `notif_ready` are link-only (`Msg.LINK_ONLY`): they never
+travel between the helper and lanternd. So is
 `ime.display`: lanternd's `ime` (v1) has no `display`; the helper adds it, from the window's
 stream, only on the link. The
 helper sends `ime_prev` once the session's journal exists, and again to a newly linked companion.

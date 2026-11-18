@@ -502,6 +502,8 @@ pub async fn handshake(
         token: token.to_owned(),
         keyboard,
         screen_off,
+        // Task 4 threads the `notifications` setting through; until then it is on (omitted).
+        notifications: true,
     };
     write_frame_async(
         &mut stream,
@@ -630,6 +632,7 @@ mod tests {
                 token: String::new(),
                 keyboard: true,
                 screen_off: true,
+                notifications: true,
             };
             write_frame_async(
                 &mut s,

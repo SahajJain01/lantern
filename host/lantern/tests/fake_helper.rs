@@ -56,6 +56,7 @@ fn hello(version: u32, token: &str) -> Control {
         token: token.to_owned(),
         keyboard: true,
         screen_off: true,
+        notifications: true,
     }
 }
 

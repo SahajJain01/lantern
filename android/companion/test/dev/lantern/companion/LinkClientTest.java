@@ -215,7 +215,9 @@ public final class LinkClientTest {
             check(!Msg.TYPES.contains(t), t + " is never a daemon type");
         }
         check(LinkClient.LINK_TYPES.containsAll(Msg.TYPES), "link types include every v1 type");
-        eq(Msg.TYPES.size() + 2, LinkClient.LINK_TYPES.size(), "exactly two link-only types");
+        // Plan 6 adds notif_sync and notif_ready (ProtoTest.linkTypesAddLinkOnly checks the set).
+        eq(Msg.TYPES.size() + Msg.LINK_ONLY.size(), LinkClient.LINK_TYPES.size(), "TYPES + LINK_ONLY");
+        check(LinkClient.LINK_ONLY == Msg.LINK_ONLY && LinkClient.LINK_TYPES == Msg.LINK_TYPES, "aliases of Msg's sets");
     }
 
     static void validatesLinkCall() {
