@@ -210,9 +210,12 @@ Where this differs from the text above, this section wins.
 - **The grant is recorded before the command runs** (`notif_access:true`, cleared if the command
   fails), as for every other phone change. A crash in between leaves a record that only makes the
   next Remove run a harmless `disallow_listener`.
-- **A recorded grant is not granted again**, so access he removes on the phone stays removed until
-  the setting is switched off and on. The exception is a connection that installs the companion
-  on a phone that had none: the access went with the old package, so it is granted again.
+- **The setting decides, at every connection.** Each connection reads the phone's listener list
+  once: setting on and not listed → grant; setting off and listed → revoke. The record only says
+  whether Lantern has told him (the one-time notice) and lets Remove revoke without a read. No
+  crash, timeout or companion reinstall can leave access stuck off. Access he removes on the
+  phone itself comes back at the next connection, with the notice shown again; the tray row is
+  the off switch.
 - **Focus loss** reaches lanternd through a new host-only window message `blur` (never forwarded
   to the phone). Until now a window reported only gaining focus.
 - **The notifications task has its own health probe** of the notification server; the existing one

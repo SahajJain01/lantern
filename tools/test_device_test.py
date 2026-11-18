@@ -780,11 +780,195 @@ class NotificationAccessItemsTests(unittest.TestCase):
         self.assertEqual(calls, [])
         # Attached but not served ready: refused as well.
         with patched(dt, adb_state=lambda serial=None: "device",
+                     settle=lambda serial=None, timeout=45: {},
                      phone_status=lambda serial=None: {"state": "off"}, **guards), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(dt.Fail):
                 dt.Suite().remove_takes_access_back()
         self.assertEqual(calls, [])
+
+
+class NotificationAccessItemFlowTests(unittest.TestCase):
+    """Items 38 and 39 driven end to end against fakes: every door to adb, systemctl, lantern
+    and the clock is replaced, and the module stays sealed (A1-A4, A7)."""
+
+    OTHER = "a/b.C"
+    FULL = "dev.lantern.companion/dev.lantern.companion.Notifs"
+
+    def setUp(self):
+        self.calls = []
+        self.granted = True
+        self.listed_others = self.OTHER
+        self.restores = True
+        self.connect_fails = False
+        settings = dt.settings_file()
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text("screen_off = false\n")
+        self.settings = settings
+
+    def tearDown(self):
+        self.settings.unlink(missing_ok=True)
+
+    # --- fakes ---------------------------------------------------------------------------
+    def listeners(self, serial=None):
+        self.calls.append("read listeners")
+        return f"{self.listed_others}:{self.FULL}" if self.granted else self.listed_others
+
+    def connect(self):
+        self.calls.append("connect")
+        if self.connect_fails:
+            raise dt.Fail("lantern connect -> 1: synthetic")
+        self.granted = "notifications = false" not in self.settings.read_text()
+        return "{}"
+
+    def lantern_cmd(self, cmd, serial=None):
+        if cmd == "connect":
+            return self.connect()
+        self.calls.append(cmd)
+        return "{}"
+
+    def wait_until(self, what, timeout, fn, interval=0.1):
+        value = fn()
+        if not value:
+            raise dt.Fail(f"{what}: not within {timeout} s")
+        return value, 0.0
+
+    def phone_status(self, serial=None):
+        if self.granted:
+            return {"state": "ready", "notifications": {"state": "ready"}}
+        return {"state": "ready", "notifications": {
+            "state": "unavailable", "msg": "notifications off in Lantern settings"}}
+
+    def run_38(self, **over):
+        fakes = dict(
+            baseline=lambda serial=None: self.calls.append("baseline") or {},
+            wait_ready=lambda timeout=10: self.calls.append("wait_ready") or ({}, 0.0),
+            notif_listeners=self.listeners,
+            device_record=lambda serial=None: {"notif_access": self.granted},
+            phone_status=self.phone_status,
+            phone_state=lambda serial=None: {},
+            restored=lambda st, serial=None: self.restores,
+            lantern_cmd=self.lantern_cmd,
+            lantern_connect_when_up=lambda serial=None: self.connect(),
+            wait_until=self.wait_until,
+            time=types.SimpleNamespace(sleep=lambda s: None, monotonic=lambda: 0.0))
+        fakes.update(over)
+        with patched(dt, **fakes), contextlib.redirect_stdout(io.StringIO()):
+            dt.Suite().notification_access_granted()
+
+    # --- item 38 -------------------------------------------------------------------------
+    def test_item_38_reads_the_baseline_before_it_disconnects(self):
+        self.run_38()
+        self.assertLess(self.calls.index("baseline"), self.calls.index("disconnect"))
+        self.assertEqual(self.settings.read_text(), "screen_off = false\n")
+        self.assertTrue(self.granted)
+
+    def test_item_38_cleanup_connects_even_when_the_restore_wait_failed(self):
+        self.restores = False
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_38()
+        msg = str(cm.exception)
+        # The body failed waiting; cleanup still restored the file and ran Connect.
+        self.assertIn("phone restored", msg)
+        self.assertEqual(self.settings.read_text(), "screen_off = false\n")
+        last_disconnect = len(self.calls) - 1 - self.calls[::-1].index("disconnect")
+        self.assertIn("connect", self.calls[last_disconnect:])
+        self.assertTrue(self.granted, "his choice and the grant are back")
+        self.assertIn("not restored", msg)
+
+    def test_item_38_names_what_could_not_be_restored(self):
+        def failing_connect(serial=None):
+            self.calls.append("connect")
+            raise dt.Fail("lantern connect -> 1: synthetic")
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_38(lantern_connect_when_up=failing_connect)
+        msg = str(cm.exception)
+        self.assertIn(f"{dt.SERIAL} connected", msg)
+        self.assertIn("synthetic", msg)
+        # Every later restore step still ran.
+        self.assertEqual(self.settings.read_text(), "screen_off = false\n")
+
+    def test_item_38_checks_the_other_listeners_after_cleanup(self):
+        def connect_changing_others(serial=None):
+            self.connect()
+            if self.granted:
+                self.listed_others = "x/y.Z"  # another app's entry changed by the re-grant
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_38(lantern_connect_when_up=connect_changing_others)
+        self.assertIn("other apps' listeners", str(cm.exception))
+
+    def test_item_38_checks_the_record_after_cleanup(self):
+        connects = []
+
+        def counting_connect(serial=None):
+            connects.append(1)
+            return self.connect()
+        # The record never says granted again after cleanup's reconnect.
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_38(lantern_connect_when_up=counting_connect,
+                        device_record=lambda serial=None: {
+                            "notif_access": self.granted and not connects})
+        self.assertIn("notif_access", str(cm.exception))
+
+    # --- item 39 -------------------------------------------------------------------------
+    def run_39(self, adb_states, status_states, **over):
+        adb_states, status_states = list(adb_states), list(status_states)
+
+        def adb_state(serial=None):
+            self.calls.append("adb_state")
+            return adb_states.pop(0) if len(adb_states) > 1 else adb_states[0]
+
+        def phone_status(serial=None):
+            self.calls.append("phone_status")
+            return {"state": status_states[0]}
+
+        def settle(serial=None, timeout=45):
+            self.calls.append("settle")
+            if len(status_states) > 1:
+                status_states.pop(0)
+            return {}
+
+        def systemctl(*args, check_rc=True):
+            self.calls.append("systemctl " + " ".join(args))
+            return "active\n" if args[0] == "is-active" else ""
+
+        def undo(serial):
+            self.calls.append("undo_setup")
+            return 0, "notifications: access removed\ncompanion: uninstalled\n"
+        fakes = dict(adb_state=adb_state, phone_status=phone_status, settle=settle,
+                     systemctl=systemctl, undo_setup=undo, notif_listeners=self.listeners,
+                     lantern_connect_when_up=lambda serial=None: self.calls.append("connect"),
+                     wait_ready=lambda timeout=10: self.calls.append("wait_ready") or ({}, 0),
+                     wait_until=self.wait_until, lantern_cmd=self.lantern_cmd)
+        fakes.update(over)
+        with patched(dt, **fakes), contextlib.redirect_stdout(io.StringIO()):
+            dt.Suite().remove_takes_access_back()
+
+    def test_item_39_waits_for_ready_after_the_setup_restart(self):
+        # Right after the preflight's restart the phone is still starting; settled, it is ready.
+        listeners = iter([f"{self.OTHER}:{self.FULL}", self.OTHER, f"{self.OTHER}:{self.FULL}"])
+        self.run_39(["device"], ["starting", "ready"],
+                    notif_listeners=lambda serial=None: next(listeners))
+        self.assertLess(self.calls.index("settle"), self.calls.index("phone_status"))
+        self.assertIn("undo_setup", self.calls)
+
+    def test_item_39_refuses_while_not_ready_after_settling(self):
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_39(["device"], ["retrying"])
+        self.assertIn("nothing was changed", str(cm.exception))
+        self.assertFalse([c for c in self.calls if c.startswith("systemctl")
+                          or c in ("undo_setup", "read listeners")], self.calls)
+
+    def test_item_39_rechecks_the_phone_right_before_undo(self):
+        # Attached at the guard, gone once lanternd was stopped: undo-setup never runs, and
+        # cleanup starts lanternd and connects again.
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_39(["device", "offline"], ["ready"])
+        self.assertIn("offline", str(cm.exception))
+        self.assertNotIn("undo_setup", self.calls)
+        stop = self.calls.index(f"systemctl stop {dt.UNIT}")
+        self.assertGreater(len([c for c in self.calls[stop:] if c == "adb_state"]), 0)
+        self.assertIn("connect", self.calls[stop:])
 
 
 if __name__ == "__main__":

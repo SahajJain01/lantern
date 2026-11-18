@@ -65,12 +65,12 @@ buttons, images, per-app mute, history, notifications of a phone that is not con
    command succeeded". The skill's rule "record before you change the phone" wins.
 2. **Remove disallows when the record says so *or* the phone's list holds Lantern's listener.**
    The listener is Lantern's own component, and it goes anyway.
-3. **A recorded grant is not re-granted, except after a fresh install.** If he removes the
-   access on the phone, the listener doesn't connect and status says `unavailable`
-   ("notification access not granted"). Switching the setting off and on again (two connections)
-   grants it again. When this connection installed the companion on a phone that had none
-   (`Install::Installed`), the access went with the old package, so a recorded grant is granted
-   again (controller ruling R7).
+3. **The setting decides, at every connection** (controller ruling R14, which replaces the
+   earlier "a recorded grant is not re-granted" and R7/R13). Each connection reads the phone's
+   listener list once. Setting on and not listed → grant; setting off and listed → revoke. The
+   record `notif_access` no longer decides whether a grant is tried, so no crash, timeout or
+   reinstall can leave access stuck off. Access he removes on the phone itself comes back at the
+   next connection, with the notice of Decision 4 shown again; the tray row is the off switch.
 4. **One-time notice:** every grant that turns `notif_access` false→true on a phone that was
    already set up shows "Lantern now shows your {name}'s notifications here". A first setup says
    it in the setup notice instead. There is no extra record key.
@@ -656,30 +656,46 @@ Reviewer risks:
         "dev.lantern.companion/dev.lantern.companion.Notifs"`.
       - `pub fn listener_listed(list: &str) -> bool`: `:`-split, trimmed, either form;
         `null`/empty → false.
-    - `pub enum AccessStep { Grant, Revoke, Nothing }` and `pub fn access_step(wanted: bool,
-      recorded: bool, companion: bool, fresh_install: bool) -> AccessStep`: Grant iff wanted &&
-      companion && (!recorded || fresh_install); Revoke iff !wanted && recorded; else Nothing.
-      `fresh_install` is true only when this `prepare`'s `ensure` returned `Install::Installed`
-      (Decision 3). A grant after a fresh install shows no one-time notice: the setup notice
-      already says it.
+    - `pub enum AccessStep { Grant, Adopt, Revoke, Forget, Unknown, Nothing }` and `pub fn
+      access_step(wanted: bool, recorded: bool, companion: bool, listed: Option<bool>) ->
+      AccessStep`, a pure table over the one tri-state read of the list (`None` = unreadable),
+      Decision 3:
+
+      | wanted | companion | listed | recorded | step |
+      |---|---|---|---|---|
+      | yes | no | any | any | `Nothing`, note `companion unavailable` |
+      | yes | yes | `Some(false)` | any | `Grant` |
+      | yes | yes | `Some(true)` | false | `Adopt`: write the record true, nothing on the phone |
+      | yes | yes | `Some(true)` | true | `Nothing` |
+      | yes | yes | `None` | any | `Unknown`: nothing changes, note `notification access not confirmed` |
+      | no | any | `Some(true)` | any | `Revoke` |
+      | no | any | `None` | true | `Revoke` (the command is idempotent) |
+      | no | any | `Some(false)` | true | `Forget`: write the record false, nothing on the phone |
+      | no | any | `Some(false)` or `None` | false | `Nothing` |
+
+      The one-time notice (Decision 4) is shown after a confirmed `Grant` and after an `Adopt`,
+      unless this same connection showed the setup notice.
     - `pub struct Prepared { pub install: Option<Install>, pub notif_note: Option<String> }`;
       `Setup::prepare(&self, adb, notifications: bool) -> Prepared` runs the access step after
       `ensure`/`record_setup`/`record_name`, within `ACCESS_LIMIT = 5 s`.
+    - The list is read once with `settings --user 0 get secure enabled_notification_listeners`
+      (the commands target user 0; the read must too).
     - Grant:
-      1. Read `settings get secure enabled_notification_listeners`. If it is already listed,
-         record true and go to step 4.
-      2. `set_notif_access(true)`.
-      3. Run `cmd notification allow_listener dev.lantern.companion/.Notifs 0`. Success = exit
-         0 and empty output. On failure: `set_notif_access(false)`, note `notification access
-         not granted: <first output line>`.
-      4. Read back every 250 ms for up to 3 s. Listed → no note, and the notice (Decision 4);
-         not listed → note `notification access not confirmed` (the record stays true).
+      1. `set_notif_access(true)`.
+      2. Run `cmd notification allow_listener dev.lantern.companion/.Notifs 0`. Success = exit
+         0 and empty output. On a definite failure (the command ran and reported one):
+         `set_notif_access(false)`, note `notification access not granted: <first output line>`.
+      3. Read back every 250 ms for up to 3 s. Listed → no note, and the notice (Decision 4);
+         not listed → note `notification access not confirmed` (the record stays true; the next
+         connection reads the phone again).
     - Revoke: run `disallow_listener`, read back until it is absent (same bound), then
       `set_notif_access(false)`. If the command fails or it isn't confirmed, the record stays
       true (retried next connection) and the failure is only logged.
     - Reads are tri-state: a failed `settings get` (adb error, non-zero exit) counts as neither
       listed nor absent; only a successful read moves the record.
-    - The whole step timing out counts as unconfirmed. With the setting on and no companion
+    - The whole step timing out (5 s, also with a hung adb) gives the note `notification access
+      not confirmed` and leaves the record as it stands; nothing is rolled back, because the next
+      connection reads the phone again. With the setting on and no companion
       (`ensure` failed) it does Nothing, with note `companion unavailable` (`access_step`
       already gives Grant only with the companion; Revoke doesn't need it).
     - Notices:
@@ -717,7 +733,7 @@ Reviewer risks:
     - `listener_listed_reads_both_forms`:
       `a/b.C:dev.lantern.companion/dev.lantern.companion.Notifs` → true; the short form → true;
       `null` → false; `dev.lantern.companion/.NotifsX` → false.
-    - `access_step_table`: all 16 combinations.
+    - `access_step_table`: every row of the table above, all 24 input combinations.
     - `notif_access_roundtrips_keeping_keys`.
   - `tests/fake_adb.rs`. The script gains:
     - `cmd notification allow_listener|disallow_listener`: logs the call. `allow_fail` (file)

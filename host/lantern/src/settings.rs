@@ -597,6 +597,27 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
+    /// `SettingsHandle::toggle` on a file that doesn't parse refuses like `set`: the file is
+    /// not overwritten and the published value does not move.
+    #[test]
+    fn toggle_refuses_an_unparseable_file() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let bytes = b"notifications = \n";
+        std::fs::write(&path, bytes).unwrap();
+        let handle = SettingsHandle::new(Some(path.clone()));
+        let before = handle.get();
+        let refused = handle.toggle(Key::Notifications).unwrap_err();
+        let msg = format!("{refused:#}");
+        assert!(
+            msg.starts_with("settings.toml has an error: ") && msg.ends_with("; fix it first"),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(handle.get(), before);
+    }
+
     #[test]
     fn set_keeps_unknown_keys() {
         let dir = scratch();

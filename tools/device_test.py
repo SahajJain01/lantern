@@ -513,9 +513,10 @@ def same_list(a, b):
 
 
 def notif_listeners(serial=None):
-    """`serial`'s `enabled_notification_listeners` (user 0), as read now."""
-    return adb("shell", "settings", "get", "secure", "enabled_notification_listeners",
-               serial=serial).strip()
+    """`serial`'s `enabled_notification_listeners` of user 0 (the user lanternd's `cmd
+    notification` calls target), as read now."""
+    return adb("shell", "settings", "--user", "0", "get", "secure",
+               "enabled_notification_listeners", serial=serial).strip()
 
 
 def undo_setup(serial):
@@ -1155,7 +1156,7 @@ def reselect_lantern_ime(base_ime):
 def cleanup(ok, *steps):
     """Runs every (what, fn) cleanup step even if an earlier one fails. If the item itself
     failed (`ok` false) the step errors are only noted, so they never mask its real failure;
-    otherwise the first one is raised."""
+    otherwise the first one is raised. Returns the step errors (empty when all ran)."""
     errors = []
     for what, fn in steps:
         try:
@@ -1165,6 +1166,7 @@ def cleanup(ok, *steps):
             note(f"cleanup failed: {errors[-1]}")
     if ok and errors:
         raise Fail("cleanup: " + "; ".join(errors))
+    return errors
 
 
 def session_panel():
@@ -3542,12 +3544,18 @@ class Suite:
         granted (listed, recorded `notif_access`, status `notifications` ready). With it off,
         the next connection takes the access back: the list loses exactly Lantern's entry, the
         other apps' entries byte-identical and in order, the record says false and status says
-        why. Cleanup puts settings.toml back and reconnects, which grants it again."""
+        why. Cleanup puts settings.toml back and reconnects, which grants it again; each of its
+        steps is guarded, Connect runs whatever happened before it (his per-phone choice), and
+        the item fails naming anything that could not be put back."""
+        # The phone's own values first, before anything is disconnected (a later read could
+        # take a broken restore as the baseline).
+        baseline()
         # 1. Granted.
         wait_ready(15)
         before = notif_listeners()
         check(notif_listed(before), "the companion's listener is not in "
                                     "enabled_notification_listeners")
+        others = without_listener(before)
         check(device_record().get("notif_access") is True,
               f"record notif_access {device_record().get('notif_access')!r}, want true")
         notifs, secs = wait_until("status notifications ready", 10, lambda: (
@@ -3567,26 +3575,44 @@ class Suite:
                 path.write_bytes(saved_file)
                 note(f"restored {path}")
 
-        def reconnect():
+        def disconnect():
             lantern_cmd("disconnect", SERIAL)
-            wait_until("phone restored", 10, lambda: restored(phone_state()), interval=0.2)
+            wait_until("phone restored after disconnect", 20,
+                       lambda: restored(phone_state()), interval=0.2)
+
+        def connect():
             lantern_cmd("connect", SERIAL)
             wait_ready(30)
+
+        def granted_again():
+            wait_until("listener granted again", 15, lambda: notif_listed(notif_listeners()),
+                       interval=0.5)
+
+        def recorded_again():
+            got = device_record().get("notif_access")
+            check(got is True, f"record notif_access {got!r} after the reconnect, want true")
+
+        def others_kept():
+            now = without_listener(notif_listeners())
+            check(same_list(now, others), "the other apps' listeners differ from the start "
+                  f"(count {len(_listener_entries(now))}, want "
+                  f"{len(_listener_entries(others))})")
 
         ok = False
         try:
             # 2. Off, then a new connection.
             edit_settings(saved_file, "notifications", "false")
             time.sleep(3)  # lanternd's settings poll (2 s) sees it before the next start
-            reconnect()
+            disconnect()
+            connect()
             # 3. Taken back: exactly Lantern's entry gone.
             after = notif_listeners()
             check(not notif_listed(after), "the companion's listener is still listed with "
                                            "notifications off")
-            check(same_list(after, without_listener(before)),
+            check(same_list(after, others),
                   "the other apps' listeners changed (count "
                   f"{len(_listener_entries(after))}, want "
-                  f"{len(_listener_entries(without_listener(before)))})")
+                  f"{len(_listener_entries(others))})")
             check(device_record().get("notif_access") is False,
                   f"record notif_access {device_record().get('notif_access')!r}, want false")
             want = {"state": "unavailable", "msg": "notifications off in Lantern settings"}
@@ -3595,24 +3621,36 @@ class Suite:
             note(f"taken back; status {json.dumps(st)}")
             ok = True
         finally:
-            # 4. The file first, then a new connection, which grants it again.
-            cleanup(ok, ("restore settings.toml", restore_file),
-                    ("settings poll", lambda: time.sleep(3)),
-                    ("reconnect", reconnect),
-                    ("granted again", lambda: wait_until(
-                        "listener granted again", 15, lambda: notif_listed(notif_listeners()),
-                        interval=0.5)))
+            # 4. The file first, then a new connection, which grants it again. Connect is its
+            # own step, so it runs even when the disconnect or its wait failed.
+            errors = cleanup(ok, ("restore settings.toml", restore_file),
+                             ("settings poll", lambda: time.sleep(3)),
+                             ("disconnect", disconnect),
+                             (f"{SERIAL} connected", lambda: (
+                                 lantern_connect_when_up(SERIAL), wait_ready(30))),
+                             ("notification access granted again", granted_again),
+                             ("record notif_access true again", recorded_again),
+                             ("other apps' listeners as at the start", others_kept))
+            failed = sys.exc_info()[1]
+            if errors and failed is not None:
+                raise Fail(f"{failed}; and not restored: {'; '.join(errors)}")
 
     def remove_takes_access_back(self):
         """Item 39 (automatic, EXPLICIT: only with `--only 39`): undo-setup takes the
         notification access back before it uninstalls the companion, and leaves every other
         listener as it was; connecting again sets the phone up and grants it again. Refuses
-        before any change unless SERIAL is attached and served `ready`: undo-setup with the phone
-        absent would still remove its menu entries and switch its record off."""
+        before any change unless SERIAL is attached and, once lanternd has settled after the
+        run's setup restart, served `ready`; and again right before undo-setup, unless SERIAL is
+        still attached: undo-setup with the phone absent would still remove its menu entries and
+        switch its record off."""
         # 0. Guard, before anything is changed.
         state = adb_state()
         check(state == "device", f"{SERIAL} is {state or 'not attached'} in adb devices; "
                                  "item 39 needs it attached (nothing was changed)")
+        try:
+            settle(SERIAL)
+        except Fail as e:
+            raise Fail(f"{e}; item 39 needs {SERIAL} served ready (nothing was changed)")
         served = phone_status().get("state")
         check(served == "ready", f"lanternd serves {SERIAL} as {served!r}, not ready; item 39 "
                                  "needs it ready (nothing was changed)")
@@ -3621,8 +3659,11 @@ class Suite:
         check(notif_listed(before), "the companion's listener is not granted before the undo")
         ok = False
         try:
-            # 2. Undo with lanternd stopped.
+            # 2. Undo with lanternd stopped; the phone checked again right before it.
             systemctl("stop", UNIT)
+            state = adb_state()
+            check(state == "device", f"{SERIAL} is {state or 'not attached'} in adb devices "
+                                     "after lanternd stopped; undo-setup not run")
             rc, out = undo_setup(SERIAL)
             for line in out.splitlines():
                 note(f"undo-setup: {line}")

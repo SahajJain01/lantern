@@ -457,6 +457,37 @@ async fn toggle_writes_settings() {
     .await;
 }
 
+/// Row 17 writes `notifications`, and only that key.
+#[tokio::test(flavor = "multi_thread")]
+async fn toggle_row_17_writes_notifications() {
+    let tray = Tray::start().await;
+    let path = tray.settings_path.clone();
+    let read = move || -> Option<lantern::settings::Settings> {
+        let text = std::fs::read_to_string(&path).ok()?;
+        lantern::settings::parse(&text).ok().map(|(s, _)| s)
+    };
+    tray.click(17).await;
+    let r = read.clone();
+    let after = wait_for("notifications = false", Duration::from_secs(5), || {
+        r().filter(|s| !s.notifications)
+    })
+    .await;
+    assert_eq!(
+        after,
+        lantern::settings::Settings {
+            notifications: false,
+            ..Default::default()
+        },
+        "row 17 changed another key"
+    );
+    tray.click(17).await;
+    let r = read;
+    wait_for("notifications = true", Duration::from_secs(5), || {
+        r().filter(|s| s.notifications).map(|_| ())
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn view_change_emits_layout_updated() {
     let tray = Tray::start().await;

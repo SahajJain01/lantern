@@ -31,11 +31,12 @@ use tokio::time::Instant;
 /// printed, exit 0 only for `Success`; absent = `Success`), `uninstall_fail` (present = `pm
 /// uninstall` fails) and `forget_fail` (present = the helper's `--forget` fails).
 ///
-/// Notification access files: `listeners` (what `settings get secure
+/// Notification access files: `listeners` (what `settings --user 0 get secure
 /// enabled_notification_listeners` prints; absent = `null`), `listener_lag` (how many more reads
 /// still print the list as it was before the last `cmd notification` call), `settings_fail`
 /// (present = that read fails), `allow_fail` / `disallow_fail` (present = `cmd notification
-/// allow_listener` / `disallow_listener` prints `Error: synthetic failure` and exits 1) and
+/// allow_listener` / `disallow_listener` prints `Error: synthetic failure` and exits 1),
+/// `allow_hang` / `disallow_hang` (present = that call hangs, changing nothing) and
 /// `record_path` (a file `allow_listener` copies to `record_at_allow` before it changes
 /// anything). Each successful call adds or removes Lantern's entry (full form) in `listeners`,
 /// keeping the other entries in order.
@@ -73,7 +74,7 @@ case "$1" in
         esac
         exit 0 ;;
       settings)
-        if [ "$4" = secure ]; then
+        if [ "$3 $4 $5 $6" = "--user 0 get secure" ]; then
           if [ -f "$d/settings_fail" ]; then echo 'error: closed' >&2; exit 1; fi
           lag=$(cat "$d/listener_lag" 2>/dev/null || echo 0)
           if [ "$lag" -gt 0 ] && [ -f "$d/listeners_old" ]; then
@@ -85,6 +86,7 @@ case "$1" in
         cat "$d/device_name" 2>/dev/null || echo null; exit 0 ;;
       cmd)
         case "$4" in allow_listener|disallow_listener) ;; *) exit 0 ;; esac
+        if [ -f "$d/${4%_listener}_hang" ]; then exec sleep 30; fi
         if [ -f "$d/${4%_listener}_fail" ]; then echo 'Error: synthetic failure'; exit 1; fi
         if [ "$4" = allow_listener ] && [ -f "$d/record_path" ]; then
           cp "$(cat "$d/record_path")" "$d/record_at_allow"
@@ -1308,7 +1310,8 @@ const ALLOW: &str =
     "-s fake-serial shell cmd notification allow_listener dev.lantern.companion/.Notifs 0";
 const DISALLOW: &str =
     "-s fake-serial shell cmd notification disallow_listener dev.lantern.companion/.Notifs 0";
-const READ: &str = "-s fake-serial shell settings get secure enabled_notification_listeners";
+const READ: &str =
+    "-s fake-serial shell settings --user 0 get secure enabled_notification_listeners";
 /// Another app's listener, which every access change must leave in place.
 const OTHER: &str = "com.example.other/com.example.other.Listener";
 
@@ -1345,6 +1348,50 @@ fn set_up_phone(fake: &FakeAdb, state: &Path, extra: serde_json::Value) {
 
 fn notif_access(state: &Path) -> bool {
     read_record(state, "fake-serial").unwrap().notif_access
+}
+
+/// `setup.prepare`, bounded: a hung access step must never hold a test.
+async fn prepare(setup: &Setup, fake: &FakeAdb, notifications: bool) -> companion::Prepared {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        setup.prepare(&fake.adb(), notifications),
+    )
+    .await
+    .expect("prepare within 15 s")
+}
+
+/// A fake helper behind `fake`'s forward that answers one hello; yields the hello it read.
+fn answering_helper(fake: &FakeAdb) -> tokio::task::JoinHandle<(tokio::net::TcpStream, Vec<u8>)> {
+    use lantern_proto::{read_frame_async, write_frame_async, Control, Frame, Kind};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fake.write(
+        "forward_port",
+        &listener.local_addr().unwrap().port().to_string(),
+    );
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let hello = read_frame_async(&mut s).await.unwrap().unwrap();
+        let reply = Control::Hello {
+            version: 1,
+            token: String::new(),
+            keyboard: true,
+            screen_off: true,
+            notifications: true,
+        };
+        write_frame_async(
+            &mut s,
+            &Frame {
+                kind: Kind::Control,
+                stream: 0,
+                payload: reply.encode(),
+            },
+        )
+        .await
+        .unwrap();
+        (s, hello.payload)
+    })
 }
 
 #[tokio::test]
@@ -1406,18 +1453,31 @@ async fn grant_is_recorded_before_the_command_and_confirmed() {
     let _ = std::fs::remove_dir_all(&fresh_state);
 }
 
-/// An already listed listener (granted by hand) is recorded without a command.
+/// Listed but not recorded (granted by hand, or a grant whose result was lost): adopted, the
+/// record written true with nothing done on the phone, and the notice shown once.
 #[tokio::test]
-async fn already_listed_is_recorded_without_a_command() {
+async fn listed_but_not_recorded_is_adopted_with_the_notice() {
     let fake = FakeAdb::new("listed", "0");
     let state = state_dir("listed");
     set_up_phone(&fake, &state, serde_json::json!({}));
     fake.write("listeners", &format!("{LISTENER}:{OTHER}\n"));
-    let (setup, _notes) = recording_setup(&state);
-    let prepared = setup.prepare(&fake.adb(), true).await;
+    let (setup, notes) = recording_setup(&state);
+    let prepared = prepare(&setup, &fake, true).await;
     assert_eq!(prepared.notif_note, None);
     assert!(fake.cmd_calls().is_empty(), "{:#?}", fake.calls());
     assert!(notif_access(&state));
+    assert_eq!(fake.listeners(), format!("{LISTENER}:{OTHER}"));
+    assert_eq!(*notes.lock().unwrap(), vec![notif_notice("Test Phone")]);
+    // Listed and recorded: nothing, and no second notice.
+    let reads = fake.calls().iter().filter(|c| *c == READ).count();
+    prepare(&setup, &fake, true).await;
+    assert_eq!(
+        fake.calls().iter().filter(|c| *c == READ).count(),
+        reads + 1,
+        "one read"
+    );
+    assert!(fake.cmd_calls().is_empty());
+    assert_eq!(notes.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -1449,39 +1509,11 @@ async fn failed_grant_clears_the_flag_and_notes_why() {
 /// note to the session instead of failing it.
 #[tokio::test]
 async fn failed_grant_does_not_fail_the_session() {
-    use lantern_proto::{read_frame_async, write_frame_async, Control, Frame, Kind};
     let fake = FakeAdb::new("grant-session", "0");
     let state = state_dir("grant-session");
     set_up_phone(&fake, &state, serde_json::json!({}));
     fake.write("allow_fail", "");
-    // A fake helper behind the forward that answers the hello.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    fake.write(
-        "forward_port",
-        &listener.local_addr().unwrap().port().to_string(),
-    );
-    let helper = tokio::spawn(async move {
-        let (mut s, _) = listener.accept().await.unwrap();
-        let _hello = read_frame_async(&mut s).await.unwrap().unwrap();
-        let reply = Control::Hello {
-            version: 1,
-            token: String::new(),
-            keyboard: true,
-            screen_off: true,
-            notifications: true,
-        };
-        write_frame_async(
-            &mut s,
-            &Frame {
-                kind: Kind::Control,
-                stream: 0,
-                payload: reply.encode(),
-            },
-        )
-        .await
-        .unwrap();
-        s
-    });
+    let helper = answering_helper(&fake);
     let (setup, _notes) = recording_setup(&state);
     let session = tokio::time::timeout(
         Duration::from_secs(15),
@@ -1501,6 +1533,87 @@ async fn failed_grant_does_not_fail_the_session() {
     let _socket = helper.await.unwrap();
     session.close().await;
     wait_dead(fake.helper_pid()).await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// A hung `allow_listener` (adb never answers): the access step's limit ends it, the session
+/// still starts, the note says "not confirmed" and the record stays as it stands. The next
+/// connection with a working adb reads the phone again and grants. The limit is injected
+/// short, so no test waits the real 5 s.
+#[tokio::test]
+async fn hung_grant_starts_the_session_within_the_limit_and_the_next_connection_grants() {
+    let fake = FakeAdb::new("grant-hang", "0");
+    let state = state_dir("grant-hang");
+    set_up_phone(&fake, &state, serde_json::json!({}));
+    fake.write("listeners", &format!("{OTHER}\n"));
+    fake.write("allow_hang", "");
+    let helper = answering_helper(&fake);
+    let limit = Duration::from_millis(800);
+    let (setup, notes) = recording_setup(&state);
+    let setup = setup.with_access_limit(limit);
+    let t0 = Instant::now();
+    let session = tokio::time::timeout(
+        Duration::from_secs(15),
+        start_with_companion(&fake.adb(), &setup, HelloOpts::default()),
+    )
+    .await
+    .expect("start within 15 s")
+    .expect("a hung grant never fails the session");
+    let elapsed = t0.elapsed();
+    assert!(elapsed >= limit, "the hang was waited out: {elapsed:?}");
+    assert!(elapsed < limit + Duration::from_secs(3), "{elapsed:?}");
+    assert_eq!(
+        session.notif_note.as_deref(),
+        Some("notification access not confirmed")
+    );
+    assert_eq!(fake.cmd_calls(), [ALLOW]);
+    assert!(
+        notif_access(&state),
+        "recorded before the command; left as it stands"
+    );
+    assert!(notes.lock().unwrap().is_empty());
+    let _socket = helper.await.unwrap();
+    session.close().await;
+    wait_dead(fake.helper_pid()).await;
+    // The next connection, adb working: the phone is read again and granted, with the notice.
+    std::fs::remove_file(fake.dir.join("allow_hang")).unwrap();
+    let prepared = prepare(&setup, &fake, true).await;
+    assert_eq!(prepared.notif_note, None);
+    assert_eq!(fake.cmd_calls(), [ALLOW, ALLOW]);
+    assert_eq!(fake.listeners(), format!("{OTHER}:{LISTENER_FULL}"));
+    assert!(notif_access(&state));
+    assert_eq!(*notes.lock().unwrap(), vec![notif_notice("Test Phone")]);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// A hung `disallow_listener`: bounded by the limit, the record stays true, and the next
+/// connection revokes.
+#[tokio::test]
+async fn hung_revoke_returns_within_the_limit_and_the_next_connection_revokes() {
+    let fake = FakeAdb::new("revoke-hang", "0");
+    let state = state_dir("revoke-hang");
+    set_up_phone(&fake, &state, serde_json::json!({"notif_access": true}));
+    fake.write("listeners", &format!("{OTHER}:{LISTENER_FULL}\n"));
+    fake.write("disallow_hang", "");
+    let limit = Duration::from_millis(800);
+    let (setup, _notes) = recording_setup(&state);
+    let setup = setup.with_access_limit(limit);
+    let t0 = Instant::now();
+    let prepared = prepare(&setup, &fake, false).await;
+    let elapsed = t0.elapsed();
+    assert!(elapsed >= limit, "{elapsed:?}");
+    assert!(elapsed < limit + Duration::from_secs(3), "{elapsed:?}");
+    assert_eq!(
+        prepared.notif_note, None,
+        "the setting is off: status says so"
+    );
+    assert_eq!(fake.cmd_calls(), [DISALLOW]);
+    assert!(notif_access(&state), "not confirmed: the record stays true");
+    std::fs::remove_file(fake.dir.join("disallow_hang")).unwrap();
+    prepare(&setup, &fake, false).await;
+    assert_eq!(fake.cmd_calls(), [DISALLOW, DISALLOW]);
+    assert_eq!(fake.listeners(), OTHER);
+    assert!(!notif_access(&state));
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -1566,8 +1679,9 @@ async fn unreadable_list_never_moves_the_record() {
     assert!(t0.elapsed() < Duration::from_millis(5500));
     assert_eq!(fake.cmd_calls(), [DISALLOW]);
     assert!(notif_access(&state), "unconfirmed: the record stays true");
-    // A failing disallow keeps it too.
+    // A failing disallow keeps it too (the phone still lists it).
     std::fs::remove_file(fake.dir.join("settings_fail")).unwrap();
+    fake.write("listeners", &format!("{LISTENER_FULL}\n"));
     fake.write("disallow_fail", "");
     setup.prepare(&fake.adb(), false).await;
     assert_eq!(fake.cmd_calls(), [DISALLOW, DISALLOW]);
@@ -1575,42 +1689,147 @@ async fn unreadable_list_never_moves_the_record() {
     let _ = std::fs::remove_dir_all(&state);
 }
 
+/// Recorded true but gone from the phone (removed there by hand, or a grant that never
+/// landed): the setting decides, so it is granted again, with the notice.
 #[tokio::test]
-async fn recorded_grant_is_not_repeated() {
+async fn recorded_but_not_listed_is_granted_again_with_the_notice() {
     let fake = FakeAdb::new("recorded", "0");
     let state = state_dir("recorded");
     set_up_phone(&fake, &state, serde_json::json!({"notif_access": true}));
-    // Even with the access removed on the phone (Decision 3).
     fake.write("listeners", &format!("{OTHER}\n"));
     let (setup, notes) = recording_setup(&state);
-    let prepared = setup.prepare(&fake.adb(), true).await;
+    let prepared = prepare(&setup, &fake, true).await;
     assert_eq!(prepared.notif_note, None);
-    assert!(fake.cmd_calls().is_empty(), "{:#?}", fake.calls());
+    assert_eq!(fake.cmd_calls(), [ALLOW]);
+    assert_eq!(fake.listeners(), format!("{OTHER}:{LISTENER_FULL}"));
     assert!(notif_access(&state));
-    assert!(notes.lock().unwrap().is_empty());
+    assert_eq!(*notes.lock().unwrap(), vec![notif_notice("Test Phone")]);
     let _ = std::fs::remove_dir_all(&state);
 }
 
-/// R7: a connection that freshly installed the companion grants a recorded grant again (the
-/// access went with the old package).
+/// A connection that installs the companion on a phone Lantern set up and that still says so
+/// (the companion was removed by hand): no setup notice is shown, so the confirmed grant shows
+/// the notifications notice.
 #[tokio::test]
-async fn fresh_install_grants_a_recorded_grant_again() {
+async fn fresh_install_on_a_recorded_phone_grants_with_the_notice() {
     let fake = FakeAdb::new("regrant", "0");
     let state = state_dir("regrant");
     set_up_phone(&fake, &state, serde_json::json!({"notif_access": true}));
     std::fs::remove_file(fake.dir.join("pm_path")).unwrap(); // not installed
     let (setup, notes) = recording_setup(&state);
-    let prepared = setup.prepare(&fake.adb(), true).await;
+    let prepared = prepare(&setup, &fake, true).await;
     assert_eq!(prepared.install, Some(Install::Installed));
     assert_eq!(prepared.notif_note, None);
     assert_eq!(fake.cmd_calls(), [ALLOW]);
     assert!(notif_access(&state));
-    // Recorded already: not a false-to-true grant, so no notice.
-    assert!(
-        notes.lock().unwrap().is_empty(),
-        "{:#?}",
-        notes.lock().unwrap()
+    assert_eq!(*notes.lock().unwrap(), vec![notif_notice("Test Phone")]);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// A fresh install on a phone set up before and then undone (its record kept, switched off):
+/// this connection shows the setup notice, which already mentions notifications, and nothing
+/// else.
+#[tokio::test]
+async fn fresh_install_on_a_phone_set_up_before_shows_the_setup_notice_only() {
+    let fake = FakeAdb::new("resetup", "0");
+    let state = state_dir("resetup");
+    set_up_phone(
+        &fake,
+        &state,
+        serde_json::json!({"companion": false, "off": true, "notif_access": false}),
     );
+    std::fs::remove_file(fake.dir.join("pm_path")).unwrap(); // undone: not installed
+    let (setup, notes) = recording_setup(&state);
+    let prepared = prepare(&setup, &fake, true).await;
+    assert_eq!(prepared.install, Some(Install::Installed));
+    assert_eq!(prepared.notif_note, None);
+    assert_eq!(fake.cmd_calls(), [ALLOW]);
+    assert!(notif_access(&state));
+    let notes = notes.lock().unwrap().clone();
+    assert_eq!(notes.len(), 1, "{notes:#?}");
+    assert_eq!(notes[0].0, "Lantern set up your phone");
+    assert!(
+        notes[0]
+            .1
+            .contains("It can also show the phone's notifications here"),
+        "{notes:#?}"
+    );
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Off then on again: the revoke clears the record, and the next grant tells him again.
+#[tokio::test]
+async fn off_and_on_again_shows_the_notice_again() {
+    let fake = FakeAdb::new("offon", "0");
+    let state = state_dir("offon");
+    set_up_phone(&fake, &state, serde_json::json!({}));
+    fake.write("listeners", &format!("{OTHER}\n"));
+    let (setup, notes) = recording_setup(&state);
+    prepare(&setup, &fake, true).await;
+    assert_eq!(notes.lock().unwrap().len(), 1);
+    prepare(&setup, &fake, false).await;
+    assert!(!notif_access(&state));
+    assert_eq!(fake.listeners(), OTHER);
+    assert_eq!(notes.lock().unwrap().len(), 1, "a revoke tells nothing");
+    prepare(&setup, &fake, true).await;
+    assert!(notif_access(&state));
+    assert_eq!(fake.cmd_calls(), [ALLOW, DISALLOW, ALLOW]);
+    let notice = notif_notice("Test Phone");
+    assert_eq!(*notes.lock().unwrap(), vec![notice.clone(), notice]);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Setting on, list unreadable: nothing changes on the phone or in the record, and the note
+/// says the access is not confirmed.
+#[tokio::test]
+async fn unreadable_list_with_the_setting_on_changes_nothing() {
+    for recorded in [false, true] {
+        let fake = FakeAdb::new("grant-unread", "0");
+        let state = state_dir("grant-unread");
+        set_up_phone(&fake, &state, serde_json::json!({"notif_access": recorded}));
+        fake.write("settings_fail", "");
+        let (setup, notes) = recording_setup(&state);
+        let prepared = prepare(&setup, &fake, true).await;
+        assert_eq!(
+            prepared.notif_note.as_deref(),
+            Some("notification access not confirmed")
+        );
+        assert!(fake.cmd_calls().is_empty(), "{:#?}", fake.calls());
+        assert_eq!(notif_access(&state), recorded);
+        assert!(notes.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}
+
+/// Setting off, not listed, recorded true (removed on the phone): the record is cleared with
+/// nothing done on the phone.
+#[tokio::test]
+async fn off_and_not_listed_forgets_the_record() {
+    let fake = FakeAdb::new("forget", "0");
+    let state = state_dir("forget");
+    set_up_phone(&fake, &state, serde_json::json!({"notif_access": true}));
+    fake.write("listeners", &format!("{OTHER}\n"));
+    let (setup, _notes) = recording_setup(&state);
+    let prepared = prepare(&setup, &fake, false).await;
+    assert_eq!(prepared.notif_note, None);
+    assert!(fake.cmd_calls().is_empty(), "{:#?}", fake.calls());
+    assert!(!notif_access(&state));
+    assert_eq!(fake.listeners(), OTHER);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Setting off and listed though not recorded (a grant whose result was lost): revoked.
+#[tokio::test]
+async fn off_and_listed_unrecorded_is_revoked() {
+    let fake = FakeAdb::new("revoke-unrec", "0");
+    let state = state_dir("revoke-unrec");
+    set_up_phone(&fake, &state, serde_json::json!({}));
+    fake.write("listeners", &format!("{OTHER}:{LISTENER}\n"));
+    let (setup, _notes) = recording_setup(&state);
+    prepare(&setup, &fake, false).await;
+    assert_eq!(fake.cmd_calls(), [DISALLOW]);
+    assert_eq!(fake.listeners(), OTHER);
+    assert!(!notif_access(&state));
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -1734,4 +1953,72 @@ fn set_notif_access_writes_through_the_record() {
     assert!(set_notif_access(&state, "fake-serial", true).unwrap());
     assert!(read_record(&state, "fake-serial").unwrap().notif_access);
     let _ = std::fs::remove_dir_all(&state);
+}
+
+/// The `notifications` setting reaches the helper's hello through `start` and
+/// `start_with_companion` (and `prepare` sees it too); on, the hello is the v1 hello.
+#[tokio::test]
+async fn notifications_setting_reaches_the_hello() {
+    fn keys(payload: &[u8]) -> serde_json::Map<String, serde_json::Value> {
+        let value: serde_json::Value = serde_json::from_slice(payload).unwrap();
+        value.as_object().unwrap().clone()
+    }
+    let off = HelloOpts {
+        notifications: false,
+        ..HelloOpts::default()
+    };
+    for (tag, opts) in [("on", HelloOpts::default()), ("off", off)] {
+        // start
+        let fake = FakeAdb::new(&format!("hello-{tag}"), "0");
+        let helper = answering_helper(&fake);
+        let session = tokio::time::timeout(Duration::from_secs(15), start(&fake.adb(), opts))
+            .await
+            .expect("start within 15 s")
+            .expect("start");
+        let (_socket, hello) = helper.await.unwrap();
+        session.close().await;
+        wait_dead(fake.helper_pid()).await;
+        let hello = keys(&hello);
+        if opts.notifications {
+            let mut names: Vec<&str> = hello.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["t", "token", "version"], "the v1 hello: {hello:?}");
+        } else {
+            assert_eq!(
+                hello["notifications"],
+                serde_json::json!(false),
+                "{hello:?}"
+            );
+        }
+
+        // start_with_companion: the hello and `prepare` (a granted phone is revoked when off).
+        let fake = FakeAdb::new(&format!("hello-comp-{tag}"), "0");
+        let state = state_dir(&format!("hello-comp-{tag}"));
+        set_up_phone(&fake, &state, serde_json::json!({"notif_access": true}));
+        fake.write("listeners", &format!("{OTHER}:{LISTENER_FULL}\n"));
+        let helper = answering_helper(&fake);
+        let (setup, _notes) = recording_setup(&state);
+        let session = tokio::time::timeout(
+            Duration::from_secs(15),
+            start_with_companion(&fake.adb(), &setup, opts),
+        )
+        .await
+        .expect("start within 15 s")
+        .expect("start_with_companion");
+        let (_socket, comp_hello) = helper.await.unwrap();
+        session.close().await;
+        wait_dead(fake.helper_pid()).await;
+        let comp_hello = keys(&comp_hello);
+        assert_eq!(
+            comp_hello.get("notifications"),
+            hello.get("notifications"),
+            "{tag}: {comp_hello:?}"
+        );
+        if opts.notifications {
+            assert!(fake.cmd_calls().is_empty(), "{:#?}", fake.calls());
+        } else {
+            assert_eq!(fake.cmd_calls(), [DISALLOW], "prepare saw the setting off");
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
 }
