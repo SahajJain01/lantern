@@ -5,8 +5,9 @@
 > **Standing instruction for execution:** device steps are DEFERRED to one acceptance run with
 > Sahaj at the end (Task 7). Implementers write and run every host test, the helper and companion
 > builds and the suite's self-tests. They also write each task's `device_test.py` items. They run
-> no `build.py install`, no `device_test.py`, no `adb` and nothing against a phone or the real
-> lanternd. They report each device step as DEFERRED, never as done.
+> no `build.py install`, no `device_test.py`, no `adb` (the one exception is the fingerprint
+> check's read-only `adb devices`) and nothing against a phone or the real lanternd. They report
+> each device step as DEFERRED, never as done.
 
 **Goal:** a notification posted on a connected phone shows as an ordinary KDE notification under
 the app's name and icon. It closes when it goes away on the phone or the session ends. A click
@@ -111,8 +112,9 @@ buttons, images, per-app mute, history, notifications of a phone that is not con
 - Phones: Xiaomi 11T Pro `20e9318` (swipe, Android 17), Motorola edge 50 pro `ZD222LMDFV` (PIN,
   Android 16, work profile user 10). No root.
 - **Protocol stays v1.** Only new message types and optional fields omitted when absent. Every
-  existing golden file keeps its bytes (`git diff --stat host/proto/golden` lists only the six
-  new files). Each new message has its own golden vector, tested in Rust and Java.
+  existing golden file keeps its bytes (`git status --porcelain host/proto/golden` lists only the
+  six new files, as `??`, and no modified one; `git diff` never shows untracked files). Each new
+  message has its own golden vector, tested in Rust and Java.
 - **Device steps are deferred** (see the standing instruction above). Device items follow the
   manual-item rules: print every step up front, never read stdin, wait on observed state up to
   `LANTERN_MANUAL_WAIT` (default 3600 s), fail at once on an observable operator mistake, and
@@ -122,7 +124,12 @@ buttons, images, per-app mute, history, notifications of a phone that is not con
   suite, process argument or `Debug` output, on any side. Log key/pkg/user, sizes and counts
   only, as for `ime`/`clip`. Decode errors of frames that may carry them are logged by size
   (`Control::decode` already does this; Java: never `e.getMessage()` of a `Msg.str` on a notif
-  field). Test fixtures use obviously synthetic text ("Synthetic title", "lantern-test-…").
+  field). Java: never concatenate a `Msg` into a log line or exception (`Msg.toString()` prints
+  every field), and log exceptions on these paths by class name only. The helper's stdout lines
+  reach lanternd's journal (`lantern::helper`, debug), so a helper log line is a journal line.
+  Phone notifications go to D-Bus directly, never through `notify-send` (its summary and body are
+  process arguments). Test fixtures use obviously synthetic text ("Synthetic title",
+  "lantern-test-…").
 - **Access changes go only through** `cmd notification allow_listener|disallow_listener
   dev.lantern.companion/.Notifs 0`. They are never written with `settings put`, are recorded in
   the device record under its flock, and never fail a session or delay it past 5 s.
@@ -210,6 +217,7 @@ buttons, images, per-app mute, history, notifications of a phone that is not con
 ```
 host/proto/src/lib.rs, host/proto/tests/golden.rs, host/proto/golden/*.bin (6 new)   T1
 android/helper/src/dev/lantern/helper/{Msg,Proto}.java, test/.../ProtoTest.java      T1
+android/companion/src/dev/lantern/companion/LinkClient.java (LINK_ONLY alias)        T1
 android/companion/AndroidManifest.xml                                                T2
 android/companion/src/dev/lantern/companion/{Notifs,NotifRules,NotifTable,NotifGate,NotifOpen}.java  T2 NEW
 android/companion/src/dev/lantern/companion/{Link,LinkClient,LinkReceiver,TestActivity}.java         T2
@@ -217,11 +225,13 @@ android/companion/test/dev/lantern/companion/{NotifRulesTest,NotifTableTest,Noti
 android/helper/src/dev/lantern/helper/{Router,CompanionLink,Main}.java                T3
 android/helper/src/dev/lantern/helper/{NotifRelay,DeviceTrampoline}.java              T3 NEW
 host/lantern/src/{settings.rs,tray/menu.rs,tray/mod.rs,undo.rs}                       T4
-host/lantern/src/daemon/{session.rs,companion.rs,mod.rs}                              T4
-host/lantern/src/{notices.rs,connect.rs,unlock.rs,lib.rs,test_log.rs}                 T5
+host/lantern/src/daemon/{session.rs,companion.rs,mod.rs,ipc.rs (stub)}                T4
+host/lantern/tests/{fake_adb.rs,fake_helper.rs,ipc.rs,tray.rs}                        T4
+host/lantern/src/{notices.rs,connect.rs,unlock.rs,lib.rs,test_log.rs,adb_locate_tests.rs} T5
 host/lantern/src/notifs/{mod.rs,table.rs}                                             T5 NEW
 host/lantern/tests/{common/mod.rs,connect.rs,unlock.rs,notifs.rs}                     T5
 host/lantern/src/daemon/{ipc.rs,ipc_notif_tests.rs,mod.rs,control.rs,catalog.rs}      T6
+host/lantern/src/tray/{menu.rs,mod.rs}, tests/{tray.rs,unlock.rs} (`PhoneView {`)     T6
 host/lantern/src/window/{mod.rs,input.rs}                                             T6
 tools/device_test.py, tools/test_device_test.py                                       T4, T6, T7
 README.md, docs/protocol.md, docs/HANDOFF.md                                          T1 (protocol), T7
@@ -254,8 +264,9 @@ Commits: one per task, with the message given in the task. Use the repo identity
   `host/` (find them with `grep -rn 'Control::Hello {\|PhoneReport {' host`)
 - Modify: `android/helper/src/dev/lantern/helper/Msg.java`, `Proto.java`,
   `android/helper/test/dev/lantern/helper/ProtoTest.java`,
-  `android/companion/src/dev/lantern/companion/LinkClient.java` (its `LINK_ONLY` becomes
-  `Msg.LINK_ONLY`)
+  `android/companion/src/dev/lantern/companion/LinkClient.java` (its `LINK_ONLY` and
+  `LINK_TYPES` become aliases: `static final Set<String> LINK_ONLY = Msg.LINK_ONLY`, `LINK_TYPES =
+  Msg.LINK_TYPES`; `Link.java` keeps using `LinkClient.LINK_TYPES`)
 - Modify: `docs/protocol.md` (control table rows, a "Notifications" section, link table rows)
 
 **Interfaces (Produces):**
@@ -294,8 +305,9 @@ Commits: one per task, with the message given in the task. Use the repo identity
   - `public static final Set<String> LINK_ONLY` = `ime_prev`, `sync`, `notif_sync`,
     `notif_ready`.
   - `public static final Set<String> LINK_TYPES` = `TYPES` ∪ `LINK_ONLY`.
-- Java `Proto`: `MAX_NOTIF_TITLE = 1 << 10`, `MAX_NOTIF_TEXT = 1 << 12`, `NOTIF_KEY_LEN = 32`,
-  `static boolean validNotifKey(String k)`.
+- Java `Proto` (all `public`: the companion, in another package, uses them):
+  `public static final int MAX_NOTIF_TITLE = 1 << 10`, `MAX_NOTIF_TEXT = 1 << 12`,
+  `NOTIF_KEY_LEN = 32`, `public static boolean validNotifKey(String k)` (null → false).
 - Golden values (stream 0 unless noted; `K` = `0123456789abcdef0123456789abcdef`):
   - `control_notif`:
     `{"t":"notif","key":K,"pkg":"com.example.chat","user":0,"title":"Synthetic title","text":"Synthetic text ✓ <b>&","when":1794960000000}`
@@ -304,7 +316,8 @@ Commits: one per task, with the message given in the task. Use the repo identity
   - `control_notif_open`: `{"t":"notif_open","key":K,"win":3}`.
   - `control_notif_state`:
     `{"t":"notif_state","state":"unavailable","msg":"notification access not granted"}`.
-  - `control_hello_notifications_off`:
+  - `control_hello_notifications_off`: `Hello { version: 1, token: "t", keyboard: true,
+    screen_off: true, notifications: false }` =
     `{"t":"hello","version":1,"token":"t","notifications":false}`.
   - `control_blur`, stream 1: `{"t":"blur"}`.
 
@@ -344,8 +357,8 @@ Commits: one per task, with the message given in the task. Use the repo identity
   - link rows for `notif_sync`, `notif`, `notif_removed`, `notif_ready{ok: bool, msg?}`;
   - "Plan 6 adds …" in the additions paragraph.
 - [ ] **Step 4:** Run the host tests, clippy, fmt and `python3 tools/build.py all`. Expected:
-  PASS. `git diff --stat host/proto/golden` lists only the six new files, and the fingerprint
-  check is clean.
+  PASS. `git status --porcelain host/proto/golden` lists only the six new files (`??`), and the
+  fingerprint check is clean.
 - [ ] **Step 5:** Commit with `feat(proto): notif, notif_removed, notif_open, notif_state, hello.notifications and the host-only blur (v1, additive)`.
 
 Reviewer risks: every existing golden keeps its bytes. `NotifText`'s `Debug` really hides the text
@@ -377,13 +390,14 @@ Reviewer risks: every existing golden keeps its bytes. `NotifText`'s `Debug` rea
       android:resizeableActivity="true"/>`.
     - `LinkReceiver` gains action `dev.lantern.companion.TEST_NOTIFY`.
   - `NotifRules` (pure, host-tested):
-    - `static final class Facts { boolean ongoing, groupSummary; int progressMax; boolean
-      progressIndeterminate; int importance; boolean suspended, matchesFilter; int user; String
-      pkg, channel; }` (`importance` is `IMPORTANCE_UNSPECIFIED = -1000` when the ranking has
-      none).
+    - `static final class Facts { boolean ongoing, groupSummary, localOnly; int progressMax;
+      boolean progressIndeterminate; int importance; boolean suspended, matchesFilter; int user;
+      String pkg, channel; }` (`importance` is `IMPORTANCE_UNSPECIFIED = -1000` when the ranking
+      has none; `localOnly` = `FLAG_LOCAL_ONLY`, which the design's filter lists).
     - `static boolean skip(Facts f, boolean testScreenEnabled)`. True when any of these holds:
       - the S8 predicate: ongoing ‖ groupSummary ‖ progressMax > 0 ‖ progressIndeterminate ‖
         (importance != -1000 && importance < 3) ‖ suspended ‖ !matchesFilter;
+      - `localOnly` (design, "Filter");
       - `user < 0`;
       - `pkg` is `dev.lantern.companion` and it isn't (`testScreenEnabled` &&
         `"lantern-test".equals(channel)`).
@@ -424,9 +438,11 @@ Reviewer risks: every existing golden keeps its bytes. `NotifText`'s `Debug` rea
     - `static StatusBarNotification lookup(String key)`.
     - `static void cancel(String key)`: `cancelNotification(sbn.getKey())` on the live
       instance, then the entry is removed and `notif_removed` sent.
-    - Logs only counts, pkg and user.
-  - `Link.run`: `NotifGate.linkUp(this)` after the handshake, `linkDown(this)` in `finally`;
-    `Notifs.TABLE.clear()` on each new link.
+    - Logs only counts, pkg and user; an exception in these callbacks is caught and logged by
+      class name only.
+  - `Link.run`: `Notifs.GATE.linkUp(this)` after the handshake, `Notifs.GATE.linkDown(this)` in
+    `finally`; `Notifs.TABLE.clear()` on each new link. Its handler's `notifSync()` calls
+    `Notifs.syncRequested(this)`.
   - `NotifOpen extends Activity`, `onCreate`, always `finish()`:
     - it refuses unless `LinkClient.callerAllowed(getLaunchedFromUid())` and the gate allows.
       Log `notif_open refused: caller uid <n>` / `…: no synced link`.
@@ -438,7 +454,7 @@ Reviewer risks: every existing golden keeps its bytes. `NotifText`'s `Debug` rea
     - A `PendingIntent.CanceledException` is logged by class and still cancels.
   - `LinkReceiver` `TEST_NOTIFY`, extras `op`=`post|cancel` and `id` (decimal ≤ 6 digits),
     plus for post `title`, `text` and `marker`:
-    - result 2 (logged, nothing posted) unless the test screen is enabled or an extra is
+    - result 2 (logged, nothing posted) when the test screen is not enabled or an extra is
       malformed;
     - post: channel `lantern-test` (created `IMPORTANCE_DEFAULT`, name "Lantern test"), tag
       `lantern-test`, icon `android.R.drawable.stat_notify_chat`, auto-cancel. Its
@@ -454,7 +470,7 @@ Reviewer risks: every existing golden keeps its bytes. `NotifText`'s `Debug` rea
     - `skipMatchesSpikeS8`, one case per S8 class:
       - forwarded: chat (importance 3), otp, no-intent, unspecified importance;
       - skipped: progress (max 100), indeterminate, ongoing, silent (importance 2), group
-        summary, suspended, DND-filtered, user -1;
+        summary, suspended, DND-filtered, local-only, user -1;
       - the companion's own: skipped; channel `lantern-test` forwarded only with
         `testScreenEnabled`.
     - `cutKeepsWholeCharacters`: `"a"` + 600×`"✓"` at 1024 gives ≤ 1024 bytes that decode
@@ -546,7 +562,9 @@ except on a synced link. The filter matches S8 exactly.
   - `Main`:
     - the helper's `CompanionLink` uses `Control.codec(Msg.LINK_TYPES)`;
     - `onSessionUp` sends `NotifRelay.sessionUpState(router.notificationsWanted(), linked[0])`
-      when non-null, and calls `startNotifs()` when wanted && linked;
+      when non-null, and calls `startNotifs()` when wanted and `companionRef[0] != null` (as it
+      calls `startSync()`): a companion that links after the 3 s connect wait then still gets
+      `notif_sync`, and its `notif_ready` replaces the `companion unavailable` state;
     - `Extras.notifOpen` runs `DeviceTrampoline.start` on a daemon thread `lantern-notif-open`
       (queue 4, discards when full), only while `notificationsWanted()` and the companion link
       is alive;
@@ -556,7 +574,8 @@ except on a synced link. The filter matches S8 exactly.
   - `RouterTest`:
     - `helloNotificationsParsed`: absent → true; `false` → false; `"no"` → a protocol error
       naming `hello.notifications`.
-    - `notifOpenGoesToItsWindowsDisplay`: a fake factory window with display 42 →
+    - `notifOpenGoesToItsWindowsDisplay`: open win 32 (the test's `FakeHandle.displayId()` is
+      `10 + win`, so display 42), then `notif_open{K, win:32}` on stream 0 →
       `extras.notifOpen(42, K)`.
     - `notifOpenForUnknownWindowIgnored`: no error frame, and a later `open` still works.
     - `notifOpenBadKeyIsProtocolErrorWithoutValue`: key `"ZZZ…"`, and the final error doesn't
@@ -590,9 +609,12 @@ Reviewer risks:
 **Files:**
 - Modify: `host/lantern/src/settings.rs`, `tray/menu.rs`, `tray/mod.rs`
 - Modify: `host/lantern/src/daemon/session.rs` (`HelloOpts`), `daemon/mod.rs` (starter),
-  `daemon/companion.rs` (record, access, notices), `host/lantern/src/undo.rs`
-- Test: settings/menu/session/companion/undo unit tests; `tests/fake_adb.rs`, `tests/tray.rs`,
-  `tests/cli.rs` (`Settings {` literals)
+  `daemon/companion.rs` (record, access, notices), `daemon/ipc.rs` (the `set_access_note`
+  stub), `host/lantern/src/undo.rs`
+- Test: settings/menu/session/companion/undo unit tests; `tests/fake_adb.rs` (script, access and
+  undo tests, `start`/`start_with_companion`/`prepare` calls), `tests/fake_helper.rs` and
+  `tests/ipc.rs` (`start`/`handshake` calls), `tests/tray.rs` (label list). `Settings {` literals
+  are in `settings.rs`, `tray/menu.rs` and `tests/ipc.rs`.
 - Modify: `tools/device_test.py` (items 38, 39), `tools/test_device_test.py`
 
 **Interfaces:**
@@ -601,22 +623,25 @@ Reviewer risks:
   - Settings:
     - `Settings.notifications: bool` (default true) and `Key::Notifications` (`"notifications"`,
       `Key::ALL` length 5);
-    - `HEADER` line `# notifications = true   # show phone notifications here (the phone side
-      follows from the next connection)`.
+    - a `HEADER` line in the existing `# key: …` style: `# notifications: show a connected
+      phone's notifications here (true/false; off closes them at once; the phone stops sending
+      them at the next connection).`
   - `SettingsHandle::toggle(&self, key: Key) -> Result<bool>`: one read-modify-write under the
     handle's lock (folded minor). It returns the new value, and the tray's `toggle` uses it for
     every row.
   - Tray:
     - `Action::ToggleNotifications`;
-    - `Item::Check { id: 17, text: "Show phone notifications", on: settings.notifications }`
-      right after row 5.
+    - `Item::Check { id: 17, text: "Show phone notifications", on: settings.notifications,
+      action: Action::ToggleNotifications }` right after row 5; the `toggle(shared,
+      Key::Notifications)` arm in `tray/mod.rs`.
   - `session::HelloOpts`:
     - `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct HelloOpts { pub keyboard: bool,
       pub screen_off: bool, pub notifications: bool }`; `Default` is all true (the v1 hello);
     - `HelloOpts::from_settings(&Settings)`;
     - `start(adb, opts)`, `start_with_companion(adb, setup, opts)`, `handshake(stream, token,
       opts)`.
-  - `SessionConn.notif_note: Option<String>`, set with `with_notif_note`.
+  - `pub notif_note: Option<String>` on `SessionConn` (`None` from `attach`), set with `pub fn
+    with_notif_note(self, note: Option<String>) -> Self`.
     `start_with_companion` runs `prepare(adb, opts.notifications)`, then `start(adb, opts)`,
     and returns the session `.with_notif_note(prepared.notif_note)`.
   - `daemon::companion`:
@@ -645,15 +670,19 @@ Reviewer risks:
     - Revoke: run `disallow_listener`, read back until it is absent (same bound), then
       `set_notif_access(false)`. If the command fails or it isn't confirmed, the record stays
       true (retried next connection) and the failure is only logged.
-    - The whole step timing out counts as unconfirmed. Without the companion (`ensure` failed)
-      it does Nothing, with note `companion unavailable`.
+    - Reads are tri-state: a failed `settings get` (adb error, non-zero exit) counts as neither
+      listed nor absent; only a successful read moves the record.
+    - The whole step timing out counts as unconfirmed. With the setting on and no companion
+      (`ensure` failed) it does Nothing, with note `companion unavailable` (`access_step`
+      already gives Grant only with the companion; Revoke doesn't need it).
     - Notices:
       - `setup_body(serial, notifications: bool)`: when true, it adds `It can also show the
         phone's notifications here: switch that off with "Show phone notifications" in
         Lantern's tray menu.`
       - `pub fn notif_notice(name: &str) -> (String, String)` = (`Lantern now shows your
         {name}'s notifications here`, `Switch it off with "Show phone notifications" in
-        Lantern's tray menu.`). The summary is plain; the body has no name.
+        Lantern's tray menu.`). The summary is plain; the body has no name. `name` is the
+        record's name, else the serial; it is shown through `Setup`'s notifier.
   - `undo::run_steps`: a new step between `helper --forget` and `companion`:
     - When `read_record(..).notif_access` or `listener_listed(<current list>)`: disallow, then
       read back. Prints `notifications: access removed` or `notifications: FAILED: …` (a
@@ -663,7 +692,8 @@ Reviewer risks:
       the module doc's step list.
   - `daemon::run`'s starter: `HelloOpts::from_settings(&session_settings.get())`. The run loop
     calls `hub.set_access_note(serial, session.notif_note.clone())` right after `session_up`.
-    Hub's side is Task 6; until then add `Hub::set_access_note` as a stored no-op field.
+    Hub's side is Task 6; until then add `pub fn set_access_note(&mut self, serial: &str, note:
+    Option<String>)` to `Hub`, storing the note per serial and read by nothing yet.
 
 - [ ] **Step 1: Failing tests**
   - `settings.rs`:
@@ -687,7 +717,13 @@ Reviewer risks:
       prints `Error: synthetic failure` and exits 1. `allow_listener` copies the file named in
       `record_path` to `record_at_allow`. Each call updates `listeners`.
     - `settings get secure enabled_notification_listeners`: prints `listeners` (absent →
-      `null`). `listener_lag` = how many reads still show the old list.
+      `null`). `listener_lag` = how many reads still show the old list. The script's existing
+      `settings)` arm answers every `settings` call with `device_name`, so split it on `$4`:
+      `global` keeps the `device_name` answer, `secure` gets this one.
+
+    Existing `prepare` callers (the `setup_*` tests in `tests/fake_adb.rs`, the unit tests in
+    `companion.rs`) pass `notifications: false` with no recorded grant, so `access_step` is
+    `Nothing`: their adb call logs and timings stay as they are.
 
     The tests:
     - `grant_is_recorded_before_the_command_and_confirmed`: `record_at_allow` has
@@ -718,14 +754,19 @@ Reviewer risks:
     2. Save settings.toml. Set `notifications = false`. Run `lantern disconnect SERIAL`, wait
        `restored`, `lantern connect SERIAL`, `wait_ready`.
     3. The list no longer has the companion and equals the earlier list with exactly that entry
-       removed: the other entries are byte-identical, in order (`without_listener`). The record
+       removed: the other entries are byte-identical, in order (`without_listener`; compared
+       with `same_list`, which treats an empty list and `null` as equal, as S8 found). The record
        is `notif_access: false`. Status `notifications` is `{"state":"unavailable","msg":
        "notifications off in Lantern settings"}`.
     4. Cleanup (each step guarded): restore settings.toml, reconnect, wait for the grant to be
        listed again.
     Run on the Motorola too (Task 7).
-  - **Item 39 `remove_takes_access_back`** (automatic but EXPLICIT: runs only when named in
-    `--only`, never in the default run; it removes and re-sets up SERIAL):
+  - **Item 39 `remove_takes_access_back`** (automatic but EXPLICIT: in a new `EXPLICIT` set that
+    the default selection in `main` skips, so it runs only when named in `--only`; it removes and
+    re-sets up SERIAL):
+    0. Guard, before any change: refuse (FAIL, nothing touched) unless `adb_state()` is `device`
+       and lanternd serves SERIAL `ready`. Undo-setup with the phone absent would still remove
+       SERIAL's menu entries and switch its record off.
     1. Record the list L1 (granted).
     2. `systemctl --user stop lanternd`, then `lantern undo-setup --serial SERIAL`. The output
        has `notifications: access removed` and `companion: uninstalled`, and the list equals
@@ -735,8 +776,10 @@ Reviewer risks:
     Cleanup guarded: lanternd running, SERIAL connected.
   - `test_device_test.py`:
     - `test_without_listener` (removes only Lantern's entry in either form; keeps the order;
-      `null` stays `null`);
+      `null` stays `null`) and `same_list` (`""` equals `null`);
     - `test_explicit_items_not_in_default_run` (39 is selected only by `--only`);
+    - `test_item_39_refuses_without_the_phone` (the guard raises before any `systemctl`/`lantern`
+      call, with `adb_state` patched to `offline`);
     - the docstring lists 38 and 39.
 - [ ] **Step 6:** Commit with `feat: notifications setting and tray row, hello.notifications, notification access grant/revoke recorded per phone; undo-setup takes it back; SettingsHandle::toggle`.
 
@@ -751,8 +794,10 @@ Reviewer risks:
 
 **Files:**
 - Modify: `host/lantern/src/notices.rs`, `connect.rs`, `unlock.rs` (signal API), `lib.rs`
+  (`pub mod notifs;` for `tests/notifs.rs`, and `#[cfg(test)] pub(crate) mod test_log;`),
+  `adb_locate_tests.rs` (its `capture` module goes; its tests use `crate::test_log`)
 - Create: `host/lantern/src/test_log.rs` (moved from the `capture` module in
-  `adb_locate_tests.rs`, `#[cfg(test)] pub(crate) mod test_log;`),
+  `adb_locate_tests.rs`),
   `host/lantern/src/notifs/mod.rs`, `host/lantern/src/notifs/table.rs`
 - Modify: `host/lantern/tests/common/mod.rs` (fake server: app name, hints, signals; a
   `capture` module), `tests/connect.rs`, `tests/unlock.rs`
@@ -857,7 +902,7 @@ Reviewer risks:
     - `pub mod capture` (the same global-subscriber pattern).
   - `notifs/table.rs` units:
     - `limiter_burst_then_refill` (injected `Instant`s: 5 admitted, the 6th not; +2 s one
-      more);
+      more; `take_dropped` then returns 1 and resets to 0);
     - `limiter_is_per_phone_pkg_user`;
     - `table_evicts_oldest_past_256`;
     - `by_id_and_forget_id`;
@@ -871,8 +916,9 @@ Reviewer risks:
     - `update_replaces_by_id`, `removed_closes`.
     - `session_end_closes_only_that_phone`.
     - `setting_off_closes_all_and_drops_new`: a `watch` flip.
-    - `burst_of_twenty_shows_five_then_one_per_refill`: 5 `Notify` within 1 s; one more after
-      2.1 s.
+    - `burst_of_twenty_shows_five_then_one_per_refill`: 20 new keys of one pkg at once →
+      exactly 5 `Notify` within 1 s; 2.1 s later a 21st key → one more `Notify` (the dropped
+      count of 15 is `limiter_burst_then_refill`'s `take_dropped` check, not a log capture).
     - `silent_update_replaces_tracked_and_drops_untracked`.
     - `dismissed_forgets_expired_keeps`: reason 2 then `Removed` → no `Close`; reason 1 then
       `Removed` → `Close(id)`.
@@ -908,7 +954,9 @@ Reviewer risks:
 
 **Files:**
 - Modify: `host/lantern/src/daemon/ipc.rs`, `daemon/mod.rs`, `daemon/control.rs`,
-  `daemon/catalog.rs`, `window/mod.rs`, `window/input.rs`
+  `daemon/catalog.rs`, `window/mod.rs`, `window/input.rs`; every `PhoneView {` literal (`grep -rn
+  'PhoneView {' src tests`: `control.rs`, `daemon/mod.rs`, `tray/menu.rs`, `tray/mod.rs`,
+  `tests/tray.rs`, `tests/ipc.rs`, `tests/unlock.rs`) and the `Opener` closure in `tests/ipc.rs`
 - Create: `host/lantern/src/daemon/ipc_notif_tests.rs` (`#[path]` module like
   `ipc_phones_tests.rs`)
 - Test: `tests/ipc.rs` (run loop); `window/input.rs` units
@@ -928,8 +976,10 @@ Reviewer risks:
     - `pub fn notifications(&self, serial: &str) -> Option<(CompanionState, Option<String>)>`:
       the helper's last `notif_state`. When it is `unavailable` and an access note exists, the
       note replaces its msg; `ready` ignores the note.
-    - `focused: Option<u32>`: set by a client's `focus` (still forwarded) and cleared by its
-      `blur` (consumed, never forwarded, never a protocol error) or by `release`.
+    - `focused: Option<u32>`: set by a client's `focus` (still forwarded) and cleared by a
+      `blur` from that same window (consumed, never forwarded, never a protocol error) or by its
+      `release`. A `blur` from another window leaves it alone: window B's `focus` can reach the
+      hub before window A's `blur`.
   - `Hub`, helper frames:
     - `notif` from a live link:
       - Dropped (debug log of key/pkg/user and sizes only; the session lives) when the key is
@@ -944,7 +994,9 @@ Reviewer risks:
     when `self.phones(pkg, user)` lists `serial`.
   - Clicks:
     ```rust
+    // in daemon::ipc
     pub const CLICK_WAIT: Duration = Duration::from_secs(10);
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ClickOutcome { Sent { win: u32 }, Open, Waiting, Dropped(&'static str) }
     pub async fn notif_click(&mut self, click: NotifClick) -> Result<ClickOutcome, HelperWedged>;
     ```
@@ -981,7 +1033,7 @@ Reviewer risks:
   - `invalid_notif_dropped_session_lives`: bad key, a 1025-byte title, `user` 2^31, pkg `"a b"`.
     No event, the link stays up, and `crate::test_log` holds no title.
   - `focused_app_is_not_shown`: A's window for pkg sends `focus` → A/pkg is dropped and B/pkg
-    shown; after `blur`, A/pkg is shown.
+    shown; a `blur` from another window keeps it dropped; after its own `blur`, A/pkg is shown.
   - `blur_never_reaches_the_helper`: A's helper queue gets `focus`, never `blur`; the client
     isn't dropped.
   - `notif_state_and_note_in_status`: `status().phones[..].notifications` follows the merge
@@ -1015,12 +1067,15 @@ Reviewer risks:
   - Shared helpers:
     - `NotifyWatch(marker)`: `busctl --user monitor org.freedesktop.Notifications` read line by
       line in a thread. Only blocks that contain `marker`, are `NotificationClosed`/
-      `ActionInvoked`/`ActivationToken` signals, or are `CloseNotification` calls or returns
-      are kept, in memory, and written to LOG_DIR. Every other block (his own notifications)
-      is never stored.
+      `ActionInvoked`/`ActivationToken` signals, are `CloseNotification` calls, or are
+      `method_return`s whose body is one `UINT32` (the Notify reply that `monitor_calls` needs
+      for the id) are kept, in memory, and written to LOG_DIR. Every other block (his own
+      notifications) is never stored.
     - `monitor_calls` gains `app` and `hints` (string hints) for Notify.
-    - `NotifyMonitor` (items 21, 22, 25, 26, 34) is changed the same way: it keeps only
-      blocks whose Notify `app_name` is `Lantern`, and blocks without text.
+    - Every other monitor of the suite is changed the same way: `NotifyMonitor` (items 25, 26,
+      27, 32, 33, 34) and the raw `busctl monitor` Popens of items 21 and 22 (move those onto
+      `NotifyMonitor`). They keep only blocks whose Notify `app_name` is `Lantern`, and blocks
+      without text (id-only returns, `CloseNotification`, the signals).
     - `post_permission(serial)`: reads whether `POST_NOTIFICATIONS` is granted (`dumpsys
       package dev.lantern.companion`), grants it with `pm grant`, and returns the original;
       cleanup runs `pm revoke` only if it was not granted before.
@@ -1038,12 +1093,17 @@ Reviewer risks:
     4. Cancel id 1: `CloseNotification(id)` within 5 s.
     5. Open a `Window` on COMPANION with debug steps `focus` and post id 2: no Notify within 5
        s. Close the window, post id 3: a Notify.
-    6. Set `notifications = false` (settings saved): within 3 s a `CloseNotification` for id
-       3's notice; post id 4 → no Notify within 5 s.
+    6. Set `notifications = false` (settings saved; a hand edit reaches lanternd through the
+       2 s settings poll): within 5 s a `CloseNotification` for id 3's notice; post id 4 → no
+       Notify within 5 s.
     7. Cleanup, guarded, in order: restore settings, cancel ids 1–4, disable the test screen,
        restore the permission.
   - **Item 41 `notification_click_opens_its_app`** (automatic, test seam):
-    1. Use `manager_env(set={"LANTERN_TEST_NOTIF_ANY_SENDER": "1"})`, then `wait_ready`.
+    1. Use `manager_env(set={"LANTERN_TEST_NOTIF_ANY_SENDER": "1"})`, then `wait_ready`. Only
+       then enable the test screen and grant POST_NOTIFICATIONS, and wait for
+       `entry_for(SERIAL, COMPANION)`: every new link resets the test screen
+       (`Link.run` → `LinkReceiver.resetTestActivity`), so enabling it before the restart is
+       undone.
     2. No window open. Post id 5 with marker M1. Take its id from Notify. `busctl --user emit
        /org/freedesktop/Notifications org.freedesktop.Notifications ActionInvoked us -- <id>
        default`.
@@ -1051,11 +1111,15 @@ Reviewer risks:
        notif=M1 display=<d>` appears with `d` in `display_ids()` and `d != 0`. A
        `CloseNotification(<id>)` follows within 5 s (the companion cancelled it, and
        `notif_removed` came back).
-    4. With that window open, post id 6 (M2) and click: `notif=M2 display=<same d>` and still
-       one COMPANION window.
+    4. With that window open, minimize it with a KWin script on `app_id_of(COMPANION)`
+       (`w.minimized = true`), so it holds no keyboard focus (a focused window rightly suppresses
+       id 6 by the focus rule). Then post id 6 (M2) and click: `notif=M2 display=<same d>` and
+       still one COMPANION window.
     5. Cleanup: close the window, cancel 5/6, disable the test screen, restore the permission;
        `manager_env` exit restores the environment and restarts lanternd, then `wait_ready`.
-  - **Item 42 `notification_real_click`** (manual, real desktop). Steps printed up front:
+  - **Item 42 `notification_real_click`** (manual, real desktop; in `MANUAL` with its `STEPS`
+    entry, so `manual_plan` prints them). Like items 40 and 41 it enables the test screen and
+    grants POST_NOTIFICATIONS first, and restores both in its cleanup. Steps printed up front:
     1. "When a notification titled 'Lantern test …' pops up, click it once."
     2. "A second one follows: let its popup close by itself, then open the notification
        history (bell in the tray) and click it there."
@@ -1066,6 +1130,9 @@ Reviewer risks:
       read the journal's `phone notification clicked … token=<bool>`. Fail at once if a
       `NotificationClosed(idA, 2)` arrives first ("dismissed, not clicked") or the journal
       shows a click for another pkg.
+    - Close A's COMPANION window (`kwin_on(COMPANION, CLOSE, …)`) and wait until `lantern
+      status` lists none: A's click focused it, and a focused window suppresses B by the focus
+      rule.
     - Post B (MB). Record every `NotificationClosed` reason for idB before the click, and
       whether `notif=MB` arrives within MANUAL_WAIT. Print both as observations. The item
       passes on A alone; B is reported, not asserted.
@@ -1115,8 +1182,9 @@ Reviewer risks:
        pre-Lantern lists);
      - ask if `lantern status` shows windows he is using.
   2. **Install** the Plan 6 build (it contains Plan 5): `python3 tools/build.py install`.
-     Journal: a grant per phone at its next session; the Xiaomi (set up before this build) gets
-     "Lantern now shows your Xiaomi 11T Pro's notifications here" once.
+     Journal: a grant per phone at its next session; each phone set up before this build gets
+     "Lantern now shows your <name>'s notifications here" once, at its first session (the
+     Xiaomi now, the Motorola at step 3's heal or step 4).
   3. **Plan 5 steps 2–8 as written** (Motorola heal evidence; Pass A; undo-setup after `adb
      kill-server` with lanternd running; Pass B `--pair --manual --only 28 29 30 31`; the Ctrl
      probe and Decision 10; item 26). Pass A now also runs 38, 40 and 41: expect every
@@ -1158,7 +1226,10 @@ Reviewer risks:
   - whether the system drops a listener entry by itself when the companion is uninstalled (item
     39 runs `disallow` first anyway);
   - work-profile delivery;
-  - the grant after a phone reboot (not run: reboots are disruptive).
+  - the grant after a phone reboot (the design lists it as an acceptance item; a reboot runs
+    only with Sahaj's explicit OK, so it is an optional sheet step at the end, Xiaomi only:
+    reboot, wait for adb and `lantern status` ready, read the list, the record and status
+    `notifications`; skipped and recorded as unverified without his OK).
 - [ ] **Step 4:** Run the full host tests, `python3 tools/build.py all`, the suite self-tests and
   syntax check. Expected: PASS, fingerprint clean.
 - [ ] **Step 5:** Commit with `docs: Plan 6 notifications, decisions and the joined Plan 5 + Plan 6 acceptance run sheet`.
