@@ -17,7 +17,7 @@ use anyhow::{bail, Result};
 use futures_core::Stream;
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
-use ipc::{HelperWedged, Hub};
+use ipc::{ClickOutcome, HelperWedged, Hub};
 use lantern_proto::PhoneState;
 use session::{Inbound, SessionConn};
 use tokio::net::UnixListener;
@@ -35,6 +35,7 @@ use crate::daemon::phones::{on_plug, OnPlug, Timing};
 use crate::daemon::runs::{PhoneRun, RunEvent, Runs};
 use crate::daemon::session::{start_with_companion, HandshakeError, HelloOpts};
 use crate::notices::escape_markup;
+use crate::notifs::{NotifClick, NotifEvent};
 use crate::settings::{self, Settings, SettingsHandle};
 use crate::unlock::{self, LockEvent};
 
@@ -309,8 +310,13 @@ pub struct Parts {
     /// only while they do (else the window gets the old error and shows its own notice). `None`
     /// with `connect_events` set: always offered.
     pub connect_health: Option<crate::connect::Health>,
-    /// Opens the app of a connect-and-open request once its phone is ready.
+    /// Opens the app of a connect-and-open request once its phone is ready, and the app of a
+    /// phone notification click that has no window yet.
     pub opener: Option<Opener>,
+    /// Gets the phone notifications (`try_send`: a full channel drops one).
+    pub notif_events: Option<mpsc::Sender<NotifEvent>>,
+    /// Clicks on shown phone notifications.
+    pub notif_clicks: Option<mpsc::Receiver<NotifClick>>,
 }
 
 /// The parts of [`Parts`] the run loop itself uses.
@@ -328,6 +334,7 @@ struct Controls {
     timing: Timing,
     connect_events: Option<mpsc::Sender<ConnectEvent>>,
     opener: Option<Opener>,
+    notif_clicks: Option<mpsc::Receiver<NotifClick>>,
 }
 
 /// [`serve`] with the daemon's optional [`Parts`].
@@ -362,8 +369,13 @@ where
         connect_events,
         connect_health,
         opener,
+        notif_events,
+        notif_clicks,
     } = parts;
     let mut hub = Hub::new(Some(listener));
+    if let Some(events) = notif_events {
+        hub.set_notif_events(events);
+    }
     hub.set_state_dir(state_dir.clone());
     if connect_events.is_some() {
         hub.set_connect_events(connect_health);
@@ -394,6 +406,7 @@ where
         timing,
         connect_events,
         opener,
+        notif_clicks,
     };
     let path = hub.socket_path();
     let result = drive(
@@ -699,6 +712,7 @@ where
         timing,
         connect_events,
         opener,
+        mut notif_clicks,
     } = controls;
     let mut names = NameCache {
         names,
@@ -1014,7 +1028,7 @@ where
                         if until > Instant::now() {
                             tracing::info!(serial, pkg, user, "opening the requested app");
                             if let Some(opener) = &opener {
-                                opener(&serial, &pkg, user);
+                                opener(&serial, &pkg, user, None);
                             }
                         } else {
                             tracing::info!(serial, pkg, "connect-and-open request expired");
@@ -1073,6 +1087,33 @@ where
                     None => {
                         tracing::debug!("unlock channel closed");
                         unlock = None;
+                    }
+                }
+            }
+            click = async { notif_clicks.as_mut().expect("guarded").recv().await }, if notif_clicks.is_some() => {
+                match click {
+                    // Only the phone and session it came from; nothing connects or changes a
+                    // phone's state.
+                    Some(click) => {
+                        let (serial, pkg, user) = (click.serial.clone(), click.pkg.clone(), click.user);
+                        let token = click.token.clone();
+                        match hub.notif_click(click).await {
+                            Ok(ClickOutcome::Open) => {
+                                tracing::info!(serial, pkg, user, "phone notification click: opening its app");
+                                if let Some(opener) = &opener {
+                                    opener(&serial, &pkg, user, token.as_deref());
+                                }
+                            }
+                            Ok(ClickOutcome::Dropped(why)) => {
+                                tracing::info!(serial, pkg, user, why, "phone notification click dropped");
+                            }
+                            Ok(ClickOutcome::Sent { .. } | ClickOutcome::Waiting) => {}
+                            Err(wedged) => wedged_ends(&runs, wedged, &mut ended),
+                        }
+                    }
+                    None => {
+                        tracing::debug!("notification click channel closed");
+                        notif_clicks = None;
                     }
                 }
             }
@@ -1172,7 +1213,7 @@ where
                     let plugged = table.plugged(&serial);
                     let open = match (open, &opener, ready) {
                         (Some((pkg, user)), Some(opener), true) => {
-                            opener(&serial, &pkg, user);
+                            opener(&serial, &pkg, user, None);
                             None
                         }
                         (open, _, _) => open,
@@ -1363,23 +1404,38 @@ fn opener() -> Option<Opener> {
             return None;
         }
     };
-    Some(Arc::new(move |serial: &str, pkg: &str, user: u32| {
-        let exe = exe.clone();
-        let args = unlock::reopen_args(pkg, user, Some(serial));
-        let pkg = pkg.to_owned();
-        tokio::spawn(async move {
-            // desktop::spawn's systemctl lookup blocks: keep it off the async workers.
-            let spawned =
-                tokio::task::spawn_blocking(move || crate::desktop::spawn(&exe, &args)).await;
-            match spawned {
-                Ok(Ok(mut child)) => {
-                    let _ = child.wait().await;
+    Some(Arc::new(
+        move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
+            let exe = exe.clone();
+            let args = unlock::reopen_args(pkg, user, Some(serial));
+            let pkg = pkg.to_owned();
+            let token = token.map(str::to_owned);
+            tokio::spawn(async move {
+                // desktop::command's systemctl lookup blocks: keep it off the async workers.
+                let spawned = tokio::task::spawn_blocking(move || {
+                    let mut command = crate::desktop::command(&exe, &args);
+                    // The window passes it on to KWin; it is never logged or an argument.
+                    match &token {
+                        Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),
+                        None => command.env_remove("XDG_ACTIVATION_TOKEN"),
+                    };
+                    tokio::process::Command::from(command)
+                        .kill_on_drop(false)
+                        .spawn()
+                })
+                .await;
+                match spawned {
+                    Ok(Ok(mut child)) => {
+                        let _ = child.wait().await;
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, pkg, "could not open the requested app")
+                    }
+                    Err(error) => tracing::warn!(%error, pkg, "open task failed"),
                 }
-                Ok(Err(error)) => tracing::warn!(%error, pkg, "could not open the requested app"),
-                Err(error) => tracing::warn!(%error, pkg, "open task failed"),
-            }
-        });
-    }))
+            });
+        },
+    ))
 }
 
 /// The catalogue lanternd serves from: the one-time menu migration ([`catalog::migrate`]) runs
@@ -1512,6 +1568,21 @@ pub async fn run() -> Result<()> {
             }
             None => (None, None),
         };
+    // The phone notifications on their own bus connection, sharing the connect prompt's view
+    // of the notification server (else their own probe sets it). The hub hands notifications
+    // over without waiting (64), clicks come back to the run loop (16). Quitting waits for it
+    // to close what it shows, within SHUTDOWN_NOTICES.
+    let (notif_tx, notif_rx) = mpsc::channel::<NotifEvent>(64);
+    let (click_tx, click_rx) = mpsc::channel::<NotifClick>(16);
+    let notif_health = connect_health.clone().unwrap_or_default();
+    let (notif_events, notif_clicks) =
+        match crate::notifs::spawn(notif_rx, click_tx, settings.subscribe(), notif_health).await {
+            Some(task) => {
+                prompts.push(task);
+                (Some(notif_tx), Some(click_rx))
+            }
+            None => (None, None),
+        };
     // The tray's Unlock row asks the same prompt (it never runs the dialog or sees a PIN).
     crate::tray::spawn(view_rx, settings.clone(), cmd_tx, request).await;
     let mut timing = Timing::default();
@@ -1542,6 +1613,8 @@ pub async fn run() -> Result<()> {
         connect_events,
         connect_health,
         opener: opener(),
+        notif_events,
+        notif_clicks,
     };
     // Read at each session start: a changed `lantern_keyboard`, `screen_off` or
     // `notifications` applies from the next one.

@@ -39,7 +39,7 @@ use super::catalog::{AppEntry, Catalog};
 use super::control::{Command, View};
 use super::registry::{Claim, Registry};
 use crate::clipboard::{ClipFan, ClipHandle, PcOffer};
-use crate::notifs::{NotifEvent, Shown};
+use crate::notifs::{NotifClick, NotifEvent, Shown};
 use crate::settings::Settings;
 use crate::unlock::{LockEvent, Pin};
 
@@ -68,6 +68,35 @@ pub const PHONE_LOCKED: &str = "phone locked";
 pub const REOPEN_WITHIN: Duration = Duration::from_secs(120);
 /// Longest package name a `notif` may carry.
 pub const MAX_NOTIF_PKG: usize = 255;
+/// How long a phone notification click waits for its app's window to open.
+pub const CLICK_WAIT: Duration = Duration::from_secs(10);
+/// Why a click was dropped: its phone's session is not the one the notification came from.
+pub const CLICK_SESSION_GONE: &str = "session ended or replaced";
+
+/// What [`Hub::notif_click`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickOutcome {
+    /// The app's window was open: it got the focus and the helper `notif_open`.
+    Sent {
+        win: u32,
+    },
+    /// No window: the caller opens the app (`lantern open` with the token); `notif_open` goes
+    /// when its window's `opened` arrives within [`CLICK_WAIT`].
+    Open,
+    /// The window is still opening: `notif_open` goes at its `opened`.
+    Waiting,
+    Dropped(&'static str),
+}
+
+/// A click waiting for its app's window to open on its phone.
+struct WaitingClick {
+    serial: String,
+    session: u64,
+    key: String,
+    pkg: String,
+    user: u32,
+    since: Instant,
+}
 
 pub fn socket_path_in(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("lantern").join("daemon.sock")
@@ -437,6 +466,8 @@ pub struct Hub {
     /// The window that has the keyboard focus: set by its `focus`, cleared by its own `blur`
     /// or its release. A phone notification of its app (same phone and user) isn't shown.
     focused: Option<u32>,
+    /// Clicks waiting for their window's `opened`, oldest first.
+    clicks: Vec<WaitingClick>,
 }
 
 impl Hub {
@@ -474,6 +505,7 @@ impl Hub {
             notif_events: None,
             notif_dropped: 0,
             focused: None,
+            clicks: Vec::new(),
         }
     }
 
@@ -653,6 +685,7 @@ impl Hub {
             catalog.end_session(serial);
         }
         self.clip.remove(serial);
+        self.drop_clicks(|c| c.serial == serial, "its session ended");
         // Its notifications on the desktop close.
         self.notif_event(NotifEvent::SessionEnded {
             serial: serial.to_owned(),
@@ -996,6 +1029,172 @@ impl Hub {
             app,
             desktop_entry,
         })));
+    }
+
+    /// A click on a phone notification, from the notifications task. It acts only on the phone
+    /// the notification came from, and only while that phone's link still has the session
+    /// number it was shown under. Its app's window there (if open) gets the focus with the
+    /// click's activation token and the helper `notif_open{key, win}`; otherwise the click
+    /// waits up to [`CLICK_WAIT`] for that window's `opened` ([`ClickOutcome::Open`]: the
+    /// caller opens it). Nothing here connects a phone or changes a per-phone choice. The token
+    /// is never logged.
+    pub async fn notif_click(&mut self, click: NotifClick) -> Result<ClickOutcome, HelperWedged> {
+        self.prune_clicks();
+        let NotifClick {
+            serial,
+            session,
+            key,
+            pkg,
+            user,
+            token,
+        } = click;
+        let helper = self
+            .link(&serial)
+            .filter(|link| link.session == session)
+            .map(|link| link.helper.clone());
+        let Some(helper) = helper.filter(|_| valid_notif_key(&key)) else {
+            // The caller logs the drop.
+            tracing::debug!(
+                serial,
+                session,
+                pkg,
+                user,
+                "phone notification click dropped: {CLICK_SESSION_GONE}"
+            );
+            return Ok(ClickOutcome::Dropped(CLICK_SESSION_GONE));
+        };
+        let win = self
+            .info
+            .values()
+            .find(|w| w.phone.as_deref() == Some(serial.as_str()) && w.pkg == pkg && w.user == user)
+            .map(|w| w.id);
+        if let Some(win) = win {
+            // Its window gets the focus (and with it the activation token) whether or not it
+            // has opened yet.
+            if let Some(&(owner, _)) = self.windows.get(&win) {
+                self.send_to_client(
+                    owner,
+                    control(
+                        win,
+                        Control::Focus {
+                            activation_token: token.clone(),
+                        },
+                    ),
+                )
+                .await?;
+            }
+        }
+        let outcome = match win.filter(|win| self.windows.contains_key(win)) {
+            Some(win) if self.opened.contains(&win) => {
+                tracing::info!(
+                    serial,
+                    session,
+                    key,
+                    pkg,
+                    user,
+                    win,
+                    "phone notification click: notif_open"
+                );
+                to_helper(
+                    &serial,
+                    &helper,
+                    control(0, Control::NotifOpen { key, win }),
+                )
+                .await?;
+                return Ok(ClickOutcome::Sent { win });
+            }
+            Some(_) => ClickOutcome::Waiting,
+            None => ClickOutcome::Open,
+        };
+        tracing::info!(
+            serial,
+            session,
+            key,
+            pkg,
+            user,
+            open = outcome == ClickOutcome::Open,
+            "phone notification click: waiting for its window"
+        );
+        self.clicks.push(WaitingClick {
+            serial,
+            session,
+            key,
+            pkg,
+            user,
+            since: Instant::now(),
+        });
+        Ok(outcome)
+    }
+
+    /// Forgets waiting clicks older than [`CLICK_WAIT`].
+    fn prune_clicks(&mut self) {
+        self.drop_clicks(
+            |c| c.since.elapsed() >= CLICK_WAIT,
+            "its window did not open in time",
+        );
+    }
+
+    /// Forgets the waiting clicks `which` selects, one info line each.
+    fn drop_clicks(&mut self, which: impl Fn(&WaitingClick) -> bool, why: &str) {
+        self.clicks.retain(|c| {
+            let drop = which(c);
+            if drop {
+                tracing::info!(
+                    serial = c.serial,
+                    session = c.session,
+                    pkg = c.pkg,
+                    user = c.user,
+                    "phone notification click dropped: {why}"
+                );
+            }
+            !drop
+        });
+    }
+
+    /// Window `win` on phone `serial` got `opened`: the clicks waiting for its app on that
+    /// phone get `notif_open` now, if that phone's link still has their session number.
+    async fn opened_clicks(&mut self, serial: &str, win: u32) -> Result<(), HelperWedged> {
+        self.prune_clicks();
+        let Some((pkg, user)) = self.info.get(&win).map(|w| (w.pkg.clone(), w.user)) else {
+            return Ok(());
+        };
+        let Some((session, helper)) = self
+            .link(serial)
+            .map(|link| (link.session, link.helper.clone()))
+        else {
+            return Ok(());
+        };
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.clicks)
+            .into_iter()
+            .partition(|c| c.serial == serial && c.pkg == pkg && c.user == user);
+        self.clicks = rest;
+        for c in mine {
+            if c.session != session {
+                tracing::info!(
+                    serial,
+                    pkg,
+                    user,
+                    "phone notification click dropped: {CLICK_SESSION_GONE}"
+                );
+                continue;
+            }
+            tracing::info!(
+                serial,
+                session,
+                key = c.key,
+                pkg,
+                user,
+                win,
+                "phone notification click: notif_open"
+            );
+            to_helper(
+                serial,
+                &helper,
+                control(0, Control::NotifOpen { key: c.key, win }),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Whether the focused window is `pkg` for `user` on phone `serial`.
@@ -1697,6 +1896,17 @@ impl Hub {
             return Ok(());
         }
         let mut frame = frame;
+        if matches!(decoded, Some(Control::Error { .. })) && !self.opened.contains(&win) {
+            if let Some(info) = self.info.get(&win) {
+                let (pkg, user) = (info.pkg.clone(), info.user);
+                self.drop_clicks(
+                    |c| c.serial == serial && c.pkg == pkg && c.user == user,
+                    "its window failed to open",
+                );
+            }
+        }
+        let first_open =
+            matches!(decoded, Some(Control::Opened { .. })) && !self.opened.contains(&win);
         match &decoded {
             Some(Control::Opened { .. }) => {
                 self.opened.insert(win);
@@ -1733,7 +1943,11 @@ impl Hub {
             self.reply_and_finish(cid, frame);
             return Ok(());
         }
-        self.send_to_client(cid, frame).await
+        self.send_to_client(cid, frame).await?;
+        if first_open {
+            self.opened_clicks(serial, win).await?;
+        }
+        Ok(())
     }
 }
 

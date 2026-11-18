@@ -1696,6 +1696,8 @@ struct Ctl {
     connect: mpsc::Receiver<ConnectEvent>,
     /// Every `(serial, pkg, user)` the opener was asked to open.
     opened: Arc<std::sync::Mutex<Vec<(String, String, u32)>>>,
+    /// The activation token of each of those opens, in the same order.
+    open_tokens: Arc<std::sync::Mutex<Vec<Option<String>>>>,
     /// The daemon's settings (`autoconnect`), if it has any.
     settings: Option<SettingsHandle>,
     stop: Option<oneshot::Sender<()>>,
@@ -1836,12 +1838,17 @@ fn start_ctl_ports(
     let (connect_tx, connect) = mpsc::channel(32);
     let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
     let opens = opened.clone();
-    let opener: Opener = Arc::new(move |serial: &str, pkg: &str, user: u32| {
-        opens
-            .lock()
-            .unwrap()
-            .push((serial.to_owned(), pkg.to_owned(), user));
-    });
+    let open_tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tokens = open_tokens.clone();
+    let opener: Opener = Arc::new(
+        move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
+            opens
+                .lock()
+                .unwrap()
+                .push((serial.to_owned(), pkg.to_owned(), user));
+            tokens.lock().unwrap().push(token.map(str::to_owned));
+        },
+    );
     let settings = opts.autoconnect.map(|autoconnect| {
         SettingsHandle::fixed(Settings {
             autoconnect,
@@ -1915,6 +1922,7 @@ fn start_ctl_ports(
         notes,
         connect,
         opened,
+        open_tokens,
         settings,
         stop: Some(stop),
         task,
@@ -4952,5 +4960,42 @@ async fn wedged_helper_ends_only_its_own_session() {
     );
     assert!(!watch_dev.is_finished(), "dev's watcher failed");
     watch_dev.abort();
+    ctl.shutdown().await;
+}
+
+// --- phone notification clicks (Task 6) -------------------------------------------------------
+
+/// A click on a phone notification with no window open: the run loop has the opener start
+/// `lantern open` on that phone, with the click's activation token; the helper gets nothing
+/// until that window's `opened`.
+#[tokio::test]
+async fn notif_click_spawns_the_opener_with_token() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let (clicks_tx, clicks_rx) = mpsc::channel(16);
+    let mut ctl = start_ctl_with(port, &["dev"], None, |parts| {
+        parts.notif_clicks = Some(clicks_rx);
+    });
+    assert_eq!(helper.next_session().await, 0);
+    ctl.ready("dev").await;
+    let click = |session: u64| lantern::notifs::NotifClick {
+        serial: "dev".into(),
+        session,
+        key: "0123456789abcdef0123456789abcdef".into(),
+        pkg: "com.x".into(),
+        user: 10,
+        token: Some("tok".into()),
+    };
+    // A click from an earlier session number: dropped, nothing opens.
+    clicks_tx.send(click(7)).await.unwrap();
+    // The first session of the run is number 1.
+    clicks_tx.send(click(1)).await.unwrap();
+    let deadline = Instant::now() + STEP;
+    while ctl.opened().is_empty() {
+        assert!(Instant::now() < deadline, "the opener was never called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ctl.opened(), [("dev".into(), "com.x".into(), 10)]);
+    assert_eq!(*ctl.open_tokens.lock().unwrap(), [Some("tok".to_owned())]);
+    helper.assert_quiet().await;
     ctl.shutdown().await;
 }

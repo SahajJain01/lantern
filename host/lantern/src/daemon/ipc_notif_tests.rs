@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::daemon::control::{PhoneView, View};
-use crate::notifs::{NotifEvent, Shown};
+use crate::notifs::{NotifClick, NotifEvent, Shown};
 use lantern_proto::{NotifStatus, NotifText, PhoneState};
 use tokio::net::UnixStream;
 
@@ -548,4 +548,280 @@ async fn blur_never_reaches_the_helper() {
     // A blur on another stream is still a protocol error (it names a window not its own).
     say(&mut r.hub, &mut on_a, blur(win + 1)).await;
     assert!(matches!(decode(&r.a.try_recv().unwrap()), Control::Close));
+}
+
+// --- group 3: clicks -------------------------------------------------------------------------
+
+const K2: &str = "fedcba9876543210fedcba9876543210";
+
+fn click(serial: &str, session: u64, key: &str, pkg: &str) -> NotifClick {
+    NotifClick {
+        serial: serial.into(),
+        session,
+        key: key.into(),
+        pkg: pkg.into(),
+        user: 0,
+        token: Some("tok".into()),
+    }
+}
+
+/// The helper's next frame is `notif_open{key, win}` on stream 0.
+fn expect_notif_open(helper: &mut mpsc::Receiver<Frame>, key: &str, win: u32) {
+    let frame = helper.try_recv().expect("no notif_open");
+    assert_eq!(frame.stream, 0, "{frame:?}");
+    assert_eq!(
+        decode(&frame),
+        Control::NotifOpen {
+            key: key.into(),
+            win
+        }
+    );
+}
+
+/// A window for `pkg` on `serial`, opened on the phone; returns the client and its id.
+async fn open_window(r: &mut Rig, serial: &str, pkg: &str) -> (UnixStream, u32) {
+    let mut c = client(&mut r.hub, open(pkg, Some(serial))).await;
+    let helper = if serial == "A" { &mut r.a } else { &mut r.b };
+    let win = opened_on(helper);
+    r.hub.on_helper(serial, opened(win)).await.unwrap();
+    assert!(matches!(
+        decode(&recv(&mut c).await.unwrap()),
+        Control::Opened { .. }
+    ));
+    (c, win)
+}
+
+#[tokio::test]
+async fn click_with_open_window_focuses_and_sends_notif_open() {
+    let mut r = rig();
+    let (mut c, win) = open_window(&mut r, "A", "com.x").await;
+    let out = r
+        .hub
+        .notif_click(click("A", r.sa, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Sent { win });
+    let focus = recv(&mut c).await.unwrap();
+    assert_eq!(focus.stream, win);
+    assert_eq!(
+        decode(&focus),
+        Control::Focus {
+            activation_token: Some("tok".into())
+        }
+    );
+    expect_notif_open(&mut r.a, K, win);
+    assert_helper_quiet(&mut r.a, "A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
+#[tokio::test]
+async fn click_without_window_opens_then_fires_after_opened() {
+    let mut r = rig();
+    let out = r
+        .hub
+        .notif_click(click("A", r.sa, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Open);
+    assert_helper_quiet(&mut r.a, "A");
+    // The opener's `lantern open --phone A -- com.x` arrives.
+    let mut c = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let win = opened_on(&mut r.a);
+    assert_helper_quiet(&mut r.a, "A");
+    r.hub.on_helper("A", opened(win)).await.unwrap();
+    assert!(matches!(
+        decode(&recv(&mut c).await.unwrap()),
+        Control::Opened { .. }
+    ));
+    expect_notif_open(&mut r.a, K, win);
+    // Once only.
+    r.hub.on_helper("A", opened(win)).await.unwrap();
+    assert_helper_quiet(&mut r.a, "A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
+#[tokio::test]
+async fn click_while_window_opens_waits_for_opened() {
+    let mut r = rig();
+    let _c = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let win = opened_on(&mut r.a);
+    let out = r
+        .hub
+        .notif_click(click("A", r.sa, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Waiting);
+    assert_helper_quiet(&mut r.a, "A");
+    r.hub.on_helper("A", opened(win)).await.unwrap();
+    expect_notif_open(&mut r.a, K, win);
+}
+
+#[tokio::test]
+async fn click_after_session_ended_does_nothing() {
+    let mut r = rig();
+    let (mut c, _win) = open_window(&mut r, "A", "com.x").await;
+    let session = r.sa;
+    r.hub.session_down("A");
+    assert_eq!(recv(&mut c).await, None, "the window was closed");
+    let out = r
+        .hub
+        .notif_click(click("A", session, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Dropped("session ended or replaced"));
+    // A phone lanternd never served: the same.
+    let out = r.hub.notif_click(click("Z", 1, K, "com.x")).await.unwrap();
+    assert!(matches!(out, ClickOutcome::Dropped(_)));
+    assert_helper_quiet(&mut r.a, "A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
+#[tokio::test]
+async fn click_for_a_replaced_session_does_nothing() {
+    let mut r = rig();
+    let old = r.sa;
+    r.hub.session_down("A");
+    let (tx, mut a2) = mpsc::channel(16);
+    let new = r.hub.session_up("A", tx, "shaA");
+    assert_ne!(old, new);
+    let (_c, _win) = {
+        let mut c = client(&mut r.hub, open("com.x", Some("A"))).await;
+        let win = opened_on(&mut a2);
+        r.hub.on_helper("A", opened(win)).await.unwrap();
+        assert!(matches!(
+            decode(&recv(&mut c).await.unwrap()),
+            Control::Opened { .. }
+        ));
+        (c, win)
+    };
+    let out = r
+        .hub
+        .notif_click(click("A", old, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Dropped("session ended or replaced"));
+    assert_helper_quiet(&mut a2, "the new A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
+/// Review focus 3: the phone goes away while a click waits for its window.
+#[tokio::test]
+async fn click_waiting_for_window_dropped_when_session_replaced() {
+    let mut r = rig();
+    let out = r
+        .hub
+        .notif_click(click("A", r.sa, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Open);
+    r.hub.session_down("A");
+    let (tx, mut a2) = mpsc::channel(16);
+    r.hub.session_up("A", tx, "shaA");
+    // The opener's window arrives on the new session.
+    let mut c = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let win = opened_on(&mut a2);
+    r.hub.on_helper("A", opened(win)).await.unwrap();
+    assert!(matches!(
+        decode(&recv(&mut c).await.unwrap()),
+        Control::Opened { .. }
+    ));
+    assert_helper_quiet(&mut a2, "the new A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
+/// Review focus 4: both phones have the app; the click acts on its own phone's window.
+#[tokio::test]
+async fn two_phones_same_app_click_goes_to_its_phone() {
+    let mut r = rig();
+    let (mut on_a, _win_a) = open_window(&mut r, "A", "com.x").await;
+    let (mut on_b, win_b) = open_window(&mut r, "B", "com.x").await;
+    let out = r
+        .hub
+        .notif_click(click("B", r.sb, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Sent { win: win_b });
+    expect_notif_open(&mut r.b, K, win_b);
+    assert!(matches!(
+        decode(&recv(&mut on_b).await.unwrap()),
+        Control::Focus { .. }
+    ));
+    assert_helper_quiet(&mut r.a, "A");
+    assert_client_quiet(&mut on_a).await;
+    // A click of B's with A's session number (keys can even collide) is dropped.
+    let out = r
+        .hub
+        .notif_click(click("B", r.sa, K, "com.x"))
+        .await
+        .unwrap();
+    assert!(matches!(out, ClickOutcome::Dropped(_)));
+    assert_helper_quiet(&mut r.a, "A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
+#[tokio::test]
+async fn failed_open_drops_the_click() {
+    let mut r = rig();
+    let out = r
+        .hub
+        .notif_click(click("A", r.sa, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Open);
+    let mut c = client(&mut r.hub, open("com.x", Some("A"))).await;
+    let win = opened_on(&mut r.a);
+    r.hub
+        .on_helper("A", control(win, Control::error("launch failed")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        decode(&recv(&mut c).await.unwrap()),
+        Control::Error { .. }
+    ));
+    // A later window for the app gets nothing.
+    let (_c2, _win2) = {
+        r.hub
+            .on_helper(
+                "A",
+                control(
+                    win,
+                    Control::Closed {
+                        reason: lantern_proto::CloseReason::Error,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        open_window(&mut r, "A", "com.x").await
+    };
+    assert_helper_quiet(&mut r.a, "A");
+}
+
+#[tokio::test]
+async fn click_expires_after_ten_seconds() {
+    let mut r = rig();
+    tokio::time::pause();
+    let out = r
+        .hub
+        .notif_click(click("A", r.sa, K, "com.x"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Open);
+    let out = r
+        .hub
+        .notif_click(click("A", r.sa, K2, "com.y"))
+        .await
+        .unwrap();
+    assert_eq!(out, ClickOutcome::Open);
+    tokio::time::advance(CLICK_WAIT - Duration::from_millis(500)).await;
+    // com.y's window opens in time.
+    tokio::time::resume();
+    let (_cy, win_y) = open_window(&mut r, "A", "com.y").await;
+    expect_notif_open(&mut r.a, K2, win_y);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    // com.x's window is too late.
+    let (_cx, _win_x) = open_window(&mut r, "A", "com.x").await;
+    assert_helper_quiet(&mut r.a, "A");
 }
