@@ -5,6 +5,7 @@
 //! longer; without a server each call fails quietly after one warning. Summaries and bodies are
 //! never logged: a phone's are its notification's title and text.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -70,6 +71,16 @@ pub fn escape_markup(text: &str) -> String {
         }
     }
     out
+}
+
+/// `text` with every U+0000 replaced by U+FFFD: D-Bus forbids NUL in a string, and the bus
+/// drops a connection that sends one (any phone app can put one in a title).
+fn no_nul(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', "\u{FFFD}"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// The notification server as a prompt uses it.
@@ -188,29 +199,28 @@ impl Notices {
 
     /// One `Notify` call (5 s at most): a replace to the server that issued `replaces`, a new
     /// one to whichever server owns the well-known name.
+    /// Every string goes out through [`no_nul`].
     async fn call_notify(&self, note: &Note<'_>, replaces: u32) -> zbus::Result<zbus::Message> {
+        let desktop_entry = note.desktop_entry.map(no_nul);
+        let origin = note.origin.map(no_nul);
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert("urgency", Value::U8(1));
-        if let Some(entry) = note.desktop_entry {
-            hints.insert("desktop-entry", Value::from(entry));
+        if let Some(entry) = &desktop_entry {
+            hints.insert("desktop-entry", Value::from(&**entry));
         }
-        if let Some(origin) = note.origin {
-            hints.insert("x-kde-origin-name", Value::from(origin));
+        if let Some(origin) = &origin {
+            hints.insert("x-kde-origin-name", Value::from(&**origin));
         }
-        let actions: Vec<&str> = note
+        let actions: Vec<Cow<'_, str>> = note
             .actions
             .iter()
-            .flat_map(|(key, label)| [*key, *label])
+            .flat_map(|(key, label)| [no_nul(key), no_nul(label)])
             .collect();
+        let actions: Vec<&str> = actions.iter().map(|a| &**a).collect();
+        let (app_name, icon) = (no_nul(note.app_name), no_nul(note.icon));
+        let (summary, body) = (no_nul(note.summary), no_nul(note.body));
         let message = (
-            note.app_name,
-            replaces,
-            note.icon,
-            note.summary,
-            note.body,
-            actions,
-            hints,
-            -1i32,
+            &*app_name, replaces, &*icon, &*summary, &*body, actions, hints, -1i32,
         );
         let Some(destination) = self.destination(replaces != 0) else {
             return Err(zbus::Error::Failure("no notification server yet".into()));
@@ -344,5 +354,12 @@ mod tests {
         assert_eq!(escape_markup("Xiaomi 11T Pro"), "Xiaomi 11T Pro");
         assert_eq!(escape_markup("&amp;"), "&amp;amp;");
         assert_eq!(escape_markup(""), "");
+    }
+
+    #[test]
+    fn no_nul_replaces_every_nul() {
+        assert_eq!(no_nul("a\0b\0"), "a\u{FFFD}b\u{FFFD}");
+        assert_eq!(no_nul("\0"), "\u{FFFD}");
+        assert!(matches!(no_nul("plain"), Cow::Borrowed("plain")));
     }
 }

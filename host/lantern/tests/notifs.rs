@@ -703,3 +703,56 @@ async fn first_notification_after_restart_is_new() {
     rig.drained().await;
     assert!(rig.closes().is_empty(), "{:?}", rig.closes());
 }
+
+/// Review Important 2 (the reviewer's probe): a NUL in a title, text, app label or phone name
+/// (D-Bus forbids it in a string; the bus would drop the connection) shows as U+FFFD, the
+/// connection stays up and the next notification arrives.
+#[tokio::test]
+async fn nul_shows_as_replacement_and_the_next_arrives() {
+    let rig = Rig::start(false).await;
+    let mut note = shown("s1", "k1", PKG);
+    note.title = NotifText::new("Synthetic\0title".into());
+    note.text = NotifText::new("synthetic\0text".into());
+    note.app = "Ch\0at".into();
+    note.phone = "Test\0Phone".into();
+    rig.send(NotifEvent::Show(Box::new(note))).await;
+    match rig.notify(1).await {
+        Call::Notify {
+            app_name,
+            summary,
+            body,
+            hints: got,
+            ..
+        } => {
+            assert_eq!(summary, "Synthetic\u{FFFD}title");
+            assert_eq!(body, "synthetic\u{FFFD}text");
+            assert_eq!(app_name, "Ch\u{FFFD}at");
+            assert_eq!(
+                got.get("x-kde-origin-name").map(String::as_str),
+                Some("Test\u{FFFD}Phone")
+            );
+        }
+        _ => unreachable!(),
+    }
+    // A blank-but-NUL title falls back to the label, which is cleaned too.
+    let mut note = shown("s1", "k2", PKG);
+    note.title = NotifText::new(" ".into());
+    note.app = "\0".into();
+    note.desktop_entry = None;
+    rig.send(NotifEvent::Show(Box::new(note))).await;
+    match rig.notify(2).await {
+        Call::Notify {
+            app_name, summary, ..
+        } => {
+            assert_eq!(summary, "\u{FFFD}");
+            assert_eq!(app_name, "Test Phone");
+        }
+        _ => unreachable!(),
+    }
+    assert!(rig.health.healthy(), "the connection is still up");
+    rig.send(show("s1", "k3", PKG)).await;
+    match rig.notify(3).await {
+        Call::Notify { summary, .. } => assert_eq!(summary, TITLE),
+        _ => unreachable!(),
+    }
+}
