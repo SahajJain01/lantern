@@ -651,6 +651,20 @@ public final class Router {
         }
     }
 
+    /**
+     * Whether a window that is open and not closing shows on {@code display} (any thread). The
+     * notification opener checks it right before it starts the trampoline (R12).
+     */
+    public boolean displayOpen(int display) {
+        for (Win wn : windows.values()) {
+            DisplayHandle h = wn.handle;
+            if (h != null && !wn.closing.get() && h.displayId() == display) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** UTF-8 length of {@code s} without encoding it; an unpaired surrogate counts as 3 bytes (an over-estimate). */
     static int utf8Length(String s) {
         int n = 0;

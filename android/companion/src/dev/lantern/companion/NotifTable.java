@@ -22,14 +22,17 @@ final class NotifTable<T> {
         this.cap = cap;
     }
 
-    synchronized void put(String key, T v) {
+    /** Returns the key dropped to stay within the cap (the oldest), or null. */
+    synchronized String put(String key, T v) {
         map.remove(key);
         map.put(key, v);
+        String evicted = null;
         Iterator<String> it = map.keySet().iterator();
-        while (map.size() > cap) {
-            it.next();
+        while (map.size() > cap) { // at most once: one entry was added
+            evicted = it.next();
             it.remove();
         }
+        return evicted;
     }
 
     synchronized T get(String key) {

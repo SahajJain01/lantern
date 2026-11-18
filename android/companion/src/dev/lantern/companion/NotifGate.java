@@ -22,12 +22,14 @@ final class NotifGate {
         }
     }
 
-    /** {@code link} ended; ignored unless it is the current link. */
-    synchronized void linkDown(Object link) {
+    /** {@code link} ended; ignored unless it is the current link. Returns whether it was. */
+    synchronized boolean linkDown(Object link) {
         if (link != null && link == current) {
             current = null;
             synced = false;
+            return true;
         }
+        return false;
     }
 
     synchronized boolean allowed() {

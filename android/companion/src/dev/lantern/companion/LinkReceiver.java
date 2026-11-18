@@ -23,7 +23,8 @@ import android.util.Log;
  * <li>{@code … -a dev.lantern.companion.TEST_NOTIFY --es op post|cancel --es id <1-6 digits>
  * [--es title T --es text X --es marker M]}: post (or cancel) a synthetic notification on channel
  * {@value NotifRules#TEST_CHANNEL}, whose click opens {@link TestActivity} with extra
- * {@code notif=M}. Works only while the test screen is enabled.</li>
+ * {@code notif=M}. Posting works only while the test screen is enabled; cancel works always
+ * (it touches only the companion's own test tag).</li>
  * </ul>
  * Result code 1 = done, 2 = malformed or refused. Never logs a title or text.
  */
@@ -56,14 +57,16 @@ public final class LinkReceiver extends BroadcastReceiver {
     /** {@code TEST_NOTIFY}: 1 done, 2 refused or malformed (logged, nothing posted). */
     private static int testNotify(Context context, Intent intent) {
         try {
-            if (!testScreenEnabled(context)) {
-                Log.w(Link.TAG, "test notification refused: the test screen is not enabled");
-                return 2;
-            }
             String op = intent.getStringExtra("op");
             Integer id = NotifRules.testId(intent.getStringExtra("id"));
             if (id == null || !("post".equals(op) || "cancel".equals(op))) {
                 Log.w(Link.TAG, "test notification: malformed op or id, ignored");
+                return 2;
+            }
+            // Cancel works with the test screen off (a killed run's leftover can still go);
+            // posting needs it on.
+            if (!NotifRules.testNotifyAllowed(op, "post".equals(op) && testScreenEnabled(context))) {
+                Log.w(Link.TAG, "test notification refused: the test screen is not enabled");
                 return 2;
             }
             NotificationManager nm = context.getSystemService(NotificationManager.class);

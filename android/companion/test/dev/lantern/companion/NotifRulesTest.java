@@ -201,6 +201,16 @@ public final class NotifRulesTest {
         check(!NotifRules.validMarker(repeat("m", 65)), "too long");
     }
 
+    /** R10 M3: cancel works with the test screen off; posting still needs it on. */
+    static void testNotifyCancelNeedsNoTestScreen() {
+        check(NotifRules.testNotifyAllowed("cancel", false), "cancel with the test screen off");
+        check(NotifRules.testNotifyAllowed("cancel", true), "cancel with the test screen on");
+        check(!NotifRules.testNotifyAllowed("post", false), "post with the test screen off is refused");
+        check(NotifRules.testNotifyAllowed("post", true), "post with the test screen on");
+        check(!NotifRules.testNotifyAllowed("other", true), "unknown op");
+        check(!NotifRules.testNotifyAllowed(null, true), "missing op");
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -225,6 +235,7 @@ public final class NotifRulesTest {
             {"notifMsgCapsAndOmitsSilent", (Case) NotifRulesTest::notifMsgCapsAndOmitsSilent},
             {"readyMsgSaysWhyNot", (Case) NotifRulesTest::readyMsgSaysWhyNot},
             {"testNotifyExtras", (Case) NotifRulesTest::testNotifyExtras},
+            {"testNotifyCancelNeedsNoTestScreen", (Case) NotifRulesTest::testNotifyCancelNeedsNoTestScreen},
         };
         int failed = 0;
         for (Object[] c : cases) {

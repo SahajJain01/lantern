@@ -45,7 +45,7 @@ public final class NotifOpen extends Activity {
             return;
         }
         String key = getIntent().getStringExtra("key");
-        StatusBarNotification sbn = Proto.validNotifKey(key) ? Notifs.lookup(key) : null;
+        StatusBarNotification sbn = Proto.validNotifKey(key) ? Notifs.openable(key) : null;
         if (sbn == null) {
             Log.w(TAG, "notif_open: unknown key");
             return;

@@ -56,6 +56,20 @@ public final class NotifGateTest {
         check(!g.allowed(), "b down: closed");
     }
 
+    /** R10 M1: linkDown says whether it closed the current link (a stale one closes nothing). */
+    static void linkDownReportsWhetherItClosedTheCurrentLink() {
+        NotifGate g = new NotifGate();
+        Object a = new Object();
+        Object b = new Object();
+        check(!g.linkDown(a), "no link: nothing closed");
+        g.linkUp(a);
+        g.linkUp(b);
+        check(!g.linkDown(a), "a stale link closes nothing");
+        check(g.linkDown(b), "the current link closes");
+        check(!g.linkDown(b), "a second linkDown closes nothing");
+        check(!g.linkDown(null), "null closes nothing");
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -77,6 +91,8 @@ public final class NotifGateTest {
             {"dropsUntilSyncedForThisLink", (Case) NotifGateTest::dropsUntilSyncedForThisLink},
             {"newLinkNeedsItsOwnSync", (Case) NotifGateTest::newLinkNeedsItsOwnSync},
             {"oldLinkDownDoesNotCloseTheNewOne", (Case) NotifGateTest::oldLinkDownDoesNotCloseTheNewOne},
+            {"linkDownReportsWhetherItClosedTheCurrentLink",
+                (Case) NotifGateTest::linkDownReportsWhetherItClosedTheCurrentLink},
         };
         int failed = 0;
         for (Object[] c : cases) {
