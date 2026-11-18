@@ -87,7 +87,7 @@ impl Health {
     pub fn set(&self, healthy: bool) {
         let was = self.0.swap(healthy, Ordering::SeqCst);
         if was != healthy {
-            tracing::info!(healthy, "connect prompt notifications");
+            tracing::info!(healthy, "notification server");
         }
     }
 }

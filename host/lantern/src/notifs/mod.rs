@@ -151,23 +151,11 @@ impl State {
                 .limiter
                 .admit(&serial, &pkg, user, Instant::now().into_std())
             {
-                tracing::debug!(
-                    serial,
-                    key,
-                    pkg,
-                    user,
-                    "phone notification over the rate limit: dropped"
-                );
+                // Counted; logged once when the stretch ends (`log_dropped`).
                 return;
             }
             let dropped = self.limiter.take_dropped(&serial, &pkg, user);
-            if dropped > 0 {
-                tracing::info!(
-                    serial,
-                    user,
-                    "phone notifications from {pkg} over the rate limit: {dropped} dropped"
-                );
-            }
+            log_dropped(&serial, &pkg, user, dropped);
         }
         let (summary, body) = texts(title.expose(), text.expose(), &app);
         let (app_name, icon) = match desktop_entry {
@@ -188,14 +176,22 @@ impl State {
             })
             .await;
         self.follow_server();
-        if replaces != 0 && id != replaces {
-            self.tokens.remove(&replaces);
-        }
         if id == 0 {
             health.set(false);
-            self.table.remove(&serial, &key);
-            tracing::debug!(serial, key, pkg, user, "phone notification not shown");
+            // A failed replace keeps the entry: the old notification may still be on screen,
+            // and its id is still the one to close.
+            tracing::debug!(
+                serial,
+                key,
+                pkg,
+                user,
+                replaces,
+                "phone notification not shown"
+            );
             return;
+        }
+        if replaces != 0 && id != replaces {
+            self.tokens.remove(&replaces);
         }
         let tracked = Tracked {
             id,
@@ -203,15 +199,18 @@ impl State {
             user,
             session,
         };
-        if let Some(evicted) = self.table.insert(&serial, &key, tracked) {
+        let evicted = self.table.insert(&serial, &key, tracked);
+        tracing::info!(serial, pkg, user, id, replaces, "phone notification shown");
+        if let Some(evicted) = evicted {
+            // Nothing of a phone may outlive its session, and nobody tracks it any more.
             self.tokens.remove(&evicted.id);
             tracing::debug!(
                 serial,
                 id = evicted.id,
-                "too many phone notifications: the oldest is forgotten"
+                "too many phone notifications: the oldest is closed"
             );
+            self.notices.close(evicted.id).await;
         }
-        tracing::info!(serial, pkg, user, id, replaces, "phone notification shown");
     }
 
     /// After a `Notify`: if another server instance answered (a restart), every tracked id and
@@ -235,6 +234,14 @@ impl State {
             self.tokens.remove(&t.id);
             tracing::debug!(serial, key, id = t.id, "phone notification removed");
             self.notices.close(t.id).await;
+        }
+    }
+
+    /// Logs the over-limit counts of `serial`'s apps (every phone's with `None`): their
+    /// stretches end with the session or the task.
+    fn flush_dropped(&mut self, serial: Option<&str>) {
+        for (serial, pkg, user, dropped) in self.limiter.take_all_dropped(serial) {
+            log_dropped(&serial, &pkg, user, dropped);
         }
     }
 
@@ -308,6 +315,18 @@ impl State {
     }
 }
 
+/// The one line of an over-limit stretch of (serial, pkg, user) that ended: how many were
+/// dropped (nothing if none).
+fn log_dropped(serial: &str, pkg: &str, user: u32, dropped: u32) {
+    if dropped > 0 {
+        tracing::info!(
+            serial,
+            user,
+            "phone notifications from {pkg} over the rate limit: {dropped} dropped"
+        );
+    }
+}
+
 /// Shows `events` until the channel closes, then closes every shown notification
 /// concurrently and returns. Clicks go to `clicks` (`try_send`). Shows are dropped while
 /// `settings` has notifications off (switching it off closes all) or while `health` is
@@ -358,6 +377,7 @@ pub async fn run(
                     NotifEvent::Show(shown) => state.on_show(*shown, &settings, &health).await,
                     NotifEvent::Removed { serial, key } => state.on_removed(&serial, &key).await,
                     NotifEvent::SessionEnded { serial } => {
+                        state.flush_dropped(Some(&serial));
                         let gone = state.table.take_phone(&serial);
                         let count = state.close_all(gone).await;
                         if count > 0 {
@@ -392,6 +412,7 @@ pub async fn run(
     }
     drop(probe);
     // lanternd is stopping: nothing it shows may outlive it.
+    state.flush_dropped(None);
     let gone = state.table.take_all();
     let count = state.close_all(gone).await;
     if count > 0 {

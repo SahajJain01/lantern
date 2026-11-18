@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::{capture, emit_action, emit_closed, emit_token, wait_for, Bus, Call};
 use lantern::connect::Health;
-use lantern::notifs::{self, NotifClick, NotifEvent, Shown};
+use lantern::notifs::{self, NotifClick, NotifEvent, Shown, TOKEN_KEEP};
 use lantern::settings::Settings;
 use lantern_proto::NotifText;
 use tokio::sync::{mpsc, watch};
@@ -25,6 +25,8 @@ struct Rig {
     server: Connection,
     calls: Arc<Mutex<Vec<Call>>>,
     answers: Arc<AtomicBool>,
+    /// While set, the server's `Notify` fails.
+    fail: Arc<AtomicBool>,
     events: Option<mpsc::Sender<NotifEvent>>,
     clicks: mpsc::Receiver<NotifClick>,
     settings: watch::Sender<Settings>,
@@ -53,7 +55,10 @@ impl Rig {
         let bus = Bus::start();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let answers = Arc::new(AtomicBool::new(answers));
-        let server = bus.serve_notes_with(calls.clone(), answers.clone()).await;
+        let fail = Arc::new(AtomicBool::new(false));
+        let server = bus
+            .serve_notes_full(calls.clone(), answers.clone(), fail.clone())
+            .await;
         let (events, events_rx) = mpsc::channel(EVENTS);
         let (clicks_tx, clicks) = mpsc::channel(8);
         let (settings, settings_rx) = watch::channel(Settings::default());
@@ -72,6 +77,7 @@ impl Rig {
             server,
             calls,
             answers,
+            fail,
             events: Some(events),
             clicks,
             settings,
@@ -755,4 +761,192 @@ async fn nul_shows_as_replacement_and_the_next_arrives() {
         Call::Notify { summary, .. } => assert_eq!(summary, TITLE),
         _ => unreachable!(),
     }
+}
+
+// --- Review minors #3, #4, #5, #7, #8 ---------------------------------------------------------
+
+/// #4 (design N2): a notification evicted past the 256 tracked per phone is closed, so it can't
+/// outlive its session untracked.
+#[tokio::test]
+async fn evicted_past_256_is_closed() {
+    let rig = Rig::start(false).await;
+    // One app each, so the rate limit holds none back.
+    for i in 0..=256 {
+        rig.send(show("s1", &format!("k{i}"), &format!("com.example.app{i}")))
+            .await;
+    }
+    rig.notify(257).await;
+    let first = rig.notify_id(1).await;
+    rig.wait_closed(first).await;
+    rig.drained().await;
+    assert_eq!(rig.closes(), [first], "only the oldest");
+    // It is forgotten: its removal closes nothing more; the 2nd oldest is still tracked.
+    rig.send(removed("s1", "k0")).await;
+    rig.send(removed("s1", "k1")).await;
+    let second = rig.notify_id(2).await;
+    rig.wait_closed(second).await;
+    rig.drained().await;
+    assert_eq!(rig.closes(), [first, second]);
+}
+
+/// #5: a `Notify` that fails on a replace keeps the entry and its id (the old notification may
+/// still be on screen and must stay closable); a failed new one tracks nothing.
+#[tokio::test]
+async fn failed_replace_keeps_the_entry() {
+    let rig = Rig::start(false).await;
+    rig.send(show("s1", "k1", PKG)).await;
+    let id = rig.notify_id(1).await;
+    rig.fail.store(true, Ordering::SeqCst);
+    rig.send(show("s1", "k1", PKG)).await;
+    wait_for("unhealthy", Duration::from_secs(5), || {
+        (!rig.health.healthy()).then_some(())
+    })
+    .await;
+    // A new key failing too.
+    rig.health.set(true);
+    rig.send(show("s1", "k2", PKG)).await;
+    wait_for("unhealthy", Duration::from_secs(5), || {
+        (!rig.health.healthy()).then_some(())
+    })
+    .await;
+    rig.fail.store(false, Ordering::SeqCst);
+    rig.health.set(true);
+    rig.send(removed("s1", "k2")).await;
+    rig.send(removed("s1", "k1")).await;
+    rig.wait_closed(id).await;
+    rig.drained().await;
+    assert_eq!(rig.closes(), [id], "k1 closed, k2 never tracked");
+    assert_eq!(rig.notifies().len(), 1);
+}
+
+/// #3: the dropped count is logged once per over-limit stretch, when it ends: the app is let
+/// through again, that phone's session ends, or the task stops. A single drop logs nothing.
+#[tokio::test]
+async fn over_limit_count_is_logged_when_the_stretch_ends() {
+    let capture = capture::start();
+    let mut rig = Rig::start(false).await;
+    // Phone a: 7 at once, 2 dropped; its session ends.
+    for i in 0..7 {
+        rig.send(show("a", &format!("k{i}"), PKG)).await;
+    }
+    rig.notify(5).await;
+    rig.drained().await;
+    assert_eq!(
+        capture.log.count("", "rate limit"),
+        0,
+        "individual drops log nothing"
+    );
+    rig.send(NotifEvent::SessionEnded { serial: "a".into() })
+        .await;
+    // Phone b: 6 at once, 1 dropped; it is let through again after a refill.
+    for i in 0..6 {
+        rig.send(show("b", &format!("k{i}"), PKG)).await;
+    }
+    rig.notify(10).await;
+    rig.drained().await;
+    assert_eq!(
+        capture.log.count(
+            "INFO",
+            "phone notifications from com.example.chat over the rate limit: 2 dropped"
+        ),
+        1,
+        "a's stretch, at its session end"
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(2100)).await;
+    tokio::time::resume();
+    rig.send(show("b", "k6", PKG)).await;
+    rig.notify(11).await;
+    rig.drained().await;
+    assert_eq!(
+        capture.log.count(
+            "INFO",
+            "phone notifications from com.example.chat over the rate limit: 1 dropped"
+        ),
+        1,
+        "b's stretch, when let through"
+    );
+    // Phone c: 6 at once, 1 dropped; the task stops.
+    for i in 0..6 {
+        rig.send(show("c", &format!("k{i}"), "com.example.other"))
+            .await;
+    }
+    rig.notify(16).await;
+    rig.finish(Duration::from_secs(3)).await;
+    assert_eq!(
+        capture.log.count(
+            "INFO",
+            "phone notifications from com.example.other over the rate limit: 1 dropped"
+        ),
+        1,
+        "c's stretch, at exit"
+    );
+    assert_eq!(
+        capture.log.count("", "rate limit"),
+        3,
+        "one line per stretch"
+    );
+}
+
+/// #7: a token older than `TOKEN_KEEP` is not used (the paused clock moved, not slept).
+#[tokio::test]
+async fn token_older_than_keep_is_not_used() {
+    let mut rig = Rig::start(false).await;
+    rig.send(show("s1", "k1", PKG)).await;
+    rig.send(show("s1", "k2", PKG)).await;
+    let (k1, k2) = (rig.notify_id(1).await, rig.notify_id(2).await);
+    // Just inside: used.
+    emit_token(&rig.server, k1, "tok").await;
+    emit_action(&rig.server, k2, "default").await;
+    assert_eq!(
+        rig.next_click().await.key,
+        "k2",
+        "sync: the token was taken"
+    );
+    tokio::time::pause();
+    tokio::time::advance(TOKEN_KEEP - Duration::from_secs(1)).await;
+    tokio::time::resume();
+    emit_action(&rig.server, k1, "default").await;
+    assert_eq!(rig.next_click().await.token.as_deref(), Some("tok"));
+    // Past it: not used.
+    emit_token(&rig.server, k1, "late").await;
+    emit_action(&rig.server, k2, "default").await;
+    assert_eq!(
+        rig.next_click().await.key,
+        "k2",
+        "sync: the token was taken"
+    );
+    tokio::time::pause();
+    tokio::time::advance(TOKEN_KEEP + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    emit_action(&rig.server, k1, "default").await;
+    let click = rig.next_click().await;
+    assert_eq!((click.key.as_str(), click.token), ("k1", None));
+}
+
+/// #7: a click on a notification of a session that ended does nothing.
+#[tokio::test]
+async fn click_after_the_session_ended_does_nothing() {
+    let mut rig = Rig::start(false).await;
+    rig.send(show("s1", "k1", PKG)).await;
+    let id = rig.notify_id(1).await;
+    rig.send(NotifEvent::SessionEnded {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.wait_closed(id).await;
+    emit_action(&rig.server, id, "default").await;
+    rig.assert_no_click().await;
+}
+
+/// #8: `Health` names the notification server, not one prompt (the phone notifications use it
+/// too).
+#[test]
+fn health_log_names_the_server() {
+    let capture = capture::start();
+    let health = Health::new();
+    health.set(true);
+    health.set(false);
+    assert_eq!(capture.log.count("INFO", "notification server"), 2);
+    assert_eq!(capture.log.count("", "connect prompt"), 0);
 }

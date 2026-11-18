@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{emit_action, wait_for, Bus, Call};
+use common::{emit_action, emit_token, wait_for, Bus, Call};
 use lantern::daemon::control::{PhoneView, View};
 use lantern::unlock::{self, LockEvent, Pin, Prompt};
 use lantern_proto::{CompanionState, LockReason, PhoneState};
@@ -1083,4 +1083,22 @@ async fn server_restart_forgets_the_old_notices() {
     );
     rig.click(id, "unlock").await;
     assert_eq!(rig.next_tagged_pin().await.0, "b");
+}
+
+/// Review minor #7: Plasma's `ActivationToken(id, token)` has `ActionInvoked`'s body shape; it
+/// is never a click, even with the token text "unlock".
+#[tokio::test]
+async fn activation_token_is_not_an_action() {
+    let mut rig = Rig::start(true, echo_prompt("1234")).await;
+    rig.send(LockEvent::Locked {
+        serial: "s1".into(),
+        reason: LockReason::Clipboard,
+    })
+    .await;
+    let id = rig.notify_id(1).await;
+    emit_token(rig.server.as_ref().unwrap(), id, "unlock").await;
+    rig.assert_no_pin().await;
+    // The notice still works.
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1234"));
 }

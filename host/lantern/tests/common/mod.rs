@@ -91,6 +91,18 @@ impl Bus {
         calls: Arc<Mutex<Vec<Call>>>,
         answers: Arc<AtomicBool>,
     ) -> Connection {
+        self.serve_notes_full(calls, answers, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    /// The fake server whose `Notify` also fails (with an error, recording nothing) while
+    /// `fail` is set.
+    pub async fn serve_notes_full(
+        &self,
+        calls: Arc<Mutex<Vec<Call>>>,
+        answers: Arc<AtomicBool>,
+        fail: Arc<AtomicBool>,
+    ) -> Connection {
         connection::Builder::address(self.address.as_str())
             .unwrap()
             .serve_at(
@@ -99,6 +111,7 @@ impl Bus {
                     calls,
                     next: AtomicU32::new(0),
                     answers,
+                    fail,
                 },
             )
             .unwrap()
@@ -175,6 +188,8 @@ pub struct Notes {
     pub next: AtomicU32,
     /// Whether `GetServerInformation` answers.
     pub answers: Arc<AtomicBool>,
+    /// Whether `Notify` fails.
+    pub fail: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -190,8 +205,11 @@ impl Notes {
         actions: Vec<String>,
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
-    ) -> u32 {
+    ) -> zbus::fdo::Result<u32> {
         assert_eq!(expire_timeout, -1);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::Failed("failing on purpose".into()));
+        }
         let id = if replaces_id != 0 {
             replaces_id
         } else {
@@ -213,7 +231,7 @@ impl Notes {
             urgency,
             hints,
         });
-        id
+        Ok(id)
     }
 
     fn close_notification(&self, id: u32) {
