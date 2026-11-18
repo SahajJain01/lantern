@@ -1733,6 +1733,67 @@ async fn grant_dropped_mid_readback_writes_the_record_back_and_the_next_connecti
     let _ = std::fs::remove_dir_all(&state);
 }
 
+/// The adb-error way out of a grant (m3): `allow_listener` hangs past adb's own call timeout
+/// inside a longer access limit, so adb itself fails (whether the command ran is unknown). The
+/// record is written back to false, the note says "not confirmed", no notice is shown, and the
+/// next connection reads the phone again. Once `allow_listener` has started, the clock is
+/// paused, so the 10 s call timeout runs out at once.
+#[tokio::test]
+async fn adb_error_on_the_grant_writes_the_record_back() {
+    use lantern::adb::ADB_CALL_TIMEOUT;
+    let fake = FakeAdb::new("grant-adb-error", "0");
+    let state = state_dir("grant-adb-error");
+    set_up_phone(&fake, &state, serde_json::json!({}));
+    fake.write("listeners", &format!("{OTHER}\n"));
+    fake.write("allow_hang", "");
+    let limit = ADB_CALL_TIMEOUT + Duration::from_secs(5);
+    let (setup, notes) = recording_setup(&state);
+    let setup = setup.with_access_limit(limit);
+    let adb = fake.adb();
+    let mut fut = Box::pin(setup.prepare(&adb, true));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            prepared = &mut fut => {
+                panic!("prepare finished before allow_listener: {:?}", prepared.notif_note)
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if fake.cmd_calls() == [ALLOW] {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no allow_listener: {:#?}", fake.calls());
+            }
+        }
+    }
+    assert!(notif_access(&state), "recorded before the command");
+    tokio::time::pause();
+    let t0 = Instant::now();
+    let prepared = fut.await;
+    let waited = t0.elapsed();
+    tokio::time::resume();
+    assert!(
+        waited < limit,
+        "adb's call timeout ended it, not the access limit: {waited:?}"
+    );
+    assert_eq!(
+        prepared.notif_note.as_deref(),
+        Some("notification access not confirmed")
+    );
+    assert!(
+        !notif_access(&state),
+        "adb error: written back to false (R15)"
+    );
+    assert!(notes.lock().unwrap().is_empty());
+    // The next connection, adb working: the phone is read again and granted, with the notice.
+    std::fs::remove_file(fake.dir.join("allow_hang")).unwrap();
+    let prepared = prepare(&setup, &fake, true).await;
+    assert_eq!(prepared.notif_note, None);
+    assert_eq!(fake.cmd_calls(), [ALLOW, ALLOW]);
+    assert!(notif_access(&state));
+    assert_eq!(*notes.lock().unwrap(), vec![notif_notice("Test Phone")]);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
 /// I1: the guard's write-back goes through the record lock's read-modify-write, so his
 /// per-phone `off` choice written (by the run loop's writer) while the grant was in flight
 /// survives it, as does every other key.

@@ -3,6 +3,7 @@ package dev.lantern.helper;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -13,6 +14,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Host-JVM tests for {@link Router} over a real loopback TCP socket, with fake displays, injector and
@@ -1081,6 +1083,36 @@ public final class RouterTest {
         }
     }
 
+    /** {@code win}'s own closing flag (reflection: closeWindow removes a closing window within microseconds). */
+    static AtomicBoolean closingFlag(Router router, int win) throws ReflectiveOperationException {
+        Field windows = Router.class.getDeclaredField("windows");
+        windows.setAccessible(true);
+        Object wn = ((Map<?, ?>) windows.get(router)).get(win);
+        check(wn != null, "win " + win + " is open");
+        Field closing = wn.getClass().getDeclaredField("closing");
+        closing.setAccessible(true);
+        return (AtomicBoolean) closing.get(wn);
+    }
+
+    /** R12 (m3): a window that is still closing (closing set, not yet removed) has no open display. */
+    static void displayOpenSkipsAClosingWindow() throws Exception {
+        Router[] self = {null};
+        try (Rig r = new Rig(rt -> self[0] = rt)) {
+            r.hello();
+            r.open(32);
+            check(self[0].displayOpen(42), "win 32's display");
+            AtomicBoolean closing = closingFlag(self[0], 32);
+            closing.set(true);
+            check(!self[0].displayOpen(42), "a closing window's display");
+            closing.set(false);
+            check(self[0].displayOpen(42), "the flag alone decided it");
+            r.send(32, "{\"t\":\"close\"}");
+            eq("closed", r.control(32).t, "closed");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
     /** An unknown, closed or closing window is ignored: no error frame, and the session goes on. */
     static void notifOpenForUnknownWindowIgnored() throws Exception {
         List<String> got = Collections.synchronizedList(new ArrayList<>());
@@ -1259,6 +1291,7 @@ public final class RouterTest {
             {"notifOpenGoesToItsWindowsDisplay", (Case) RouterTest::notifOpenGoesToItsWindowsDisplay},
             {"notifOpenForUnknownWindowIgnored", (Case) RouterTest::notifOpenForUnknownWindowIgnored},
             {"displayOpenFollowsTheWindows", (Case) RouterTest::displayOpenFollowsTheWindows},
+            {"displayOpenSkipsAClosingWindow", (Case) RouterTest::displayOpenSkipsAClosingWindow},
             {"notifOpenHandlerThrowIsLoggedByClass", (Case) RouterTest::notifOpenHandlerThrowIsLoggedByClass},
             {"notifOpenBadKeyIsProtocolErrorWithoutValue", (Case) RouterTest::notifOpenBadKeyIsProtocolErrorWithoutValue},
             {"notifOpenOnWindowStreamIsProtocolError", (Case) RouterTest::notifOpenOnWindowStreamIsProtocolError},
