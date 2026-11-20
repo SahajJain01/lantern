@@ -275,8 +275,8 @@ comes back as `notif_open`.
 
 - Stream 0 only: `notif`, `notif_removed` and `notif_state` go helper → lanternd, `notif_open`
   lanternd → helper.
-- `hello.notifications:false` (lanternd's `notifications` setting off) means the session forwards
-  no notification; `true` is omitted, so that `hello` keeps its v1 bytes and an absent field
+- `hello.notifications:false` (lanternd's `notifications` setting off, read when the hello is
+  built, so a switch during a long start counts) means the session forwards no notification; `true` is omitted, so that `hello` keeps its v1 bytes and an absent field
   means on. The session then reports
   `notif_state{state:"unavailable", msg:"notifications off in Lantern settings"}`.
 - `notif_state` says whether the phone's notifications reach the PC: `"ready"`, or
@@ -288,6 +288,11 @@ comes back as `notif_open`.
   Once notifications have started, each loss of the current companion link sends
   `notif_state{state:"unavailable", msg:"companion unavailable"}` once, and the next link's
   `notif_ready` makes it `"ready"` again.
+- When a phone's `notif_state` goes from `"ready"` to `"unavailable"` within a session, the
+  phone can no longer remove or open what it forwarded: lanternd closes that phone's
+  notifications of the session the way a session end does, without ending the session.
+  Notifications shown after the next `"ready"` are unaffected; a second `"unavailable"` does
+  nothing more.
 - `key` is an opaque id the companion makes per Android notification: exactly
   `NOTIF_KEY_LEN = 32` characters of `[0-9a-f]` (`lantern_proto::valid_notif_key`,
   `Proto.validNotifKey`). No tag or package is in it.
@@ -468,7 +473,10 @@ Notifications on the link:
   and only notifications posted or updated after that (nothing already in the shade). It answers
   `notif_ready{ok}` (with `msg` when not connected) on each `notif_sync`, and sends
   `notif_ready{ok:true}` again when the listener connects later. A listener that disconnects
-  mid-session sends nothing; its notifications simply stop. The helper turns `notif_ready` into
+  mid-session clears the companion's key table (texts and intents with it) and sends
+  `notif_ready{ok:false, msg:"notification access not granted"}` on the synced link; the
+  reconnect's `notif_ready{ok:true}` makes it ready again (Android replays nothing posted during
+  the gap). The helper turns `notif_ready` into
   `notif_state`, and itself reports `notif_state` unavailable ("companion unavailable") once per
   loss of the current companion link while notifications are wanted; a `notif_ready` from a link
   that is no longer current is dropped.
@@ -489,7 +497,8 @@ Notifications on the link:
   again that notifications are wanted, a companion is linked and that display still belongs to an
   open window; otherwise it starts nothing (`notif: notif_open ignored: …`). `NotifOpen`
   (DUMP-only, `Theme.NoDisplay`, no history or recents entry) checks that the launching uid is
-  the shell's (or root's), that a synced link exists and that it holds `key`; it then sends the
+  the shell's (or root's), that it runs on a display other than 0 (never the phone's own
+  screen: there it fires and cancels nothing), that a synced link exists and that it holds `key`; it then sends the
   notification's own `contentIntent` with `setLaunchDisplayId(<its display>)` and the
   background-start mode allowed, cancels the notification on the phone (so `notif_removed` flows
   back) and finishes. A notification
@@ -676,9 +685,12 @@ Host-only; the helper never sees these, and the daemon never forwards them.
   phones can be live at once.
   Optional `notifications` on each phone (Plan 6): `{state: "ready"|"unavailable", msg?:
   string}`, the phone's last `notif_state` from its live link, omitted without a live link or
-  before the first one. While it is `unavailable`, lanternd's own note from that connection's
-  access step (`notification access not granted: <first line>`, `notification access not
-  confirmed`, `companion unavailable`) replaces the helper's `msg`. lanternd fills it from its
+  before the first one. While the `notifications` setting is off it is
+  `{state:"unavailable", msg:"notifications off in Lantern settings"}` for every live phone,
+  whatever the helper said last. While it is `unavailable`, lanternd's own note from that
+  connection's access step (`notification access not granted: <first line>`, `notification
+  access not confirmed`, `companion unavailable`) replaces the helper's `msg` until the
+  connection's first `ready`; after that the helper's own `msg` stands. lanternd fills it from its
   hub when it answers `status`; the published view the tray reads has no such field.
 - `status` after a window's `open` (on any stream) is a protocol error for that client, like any
   other unexpected control type.
@@ -808,7 +820,8 @@ doesn't name that app.
 
 **Notification access (Plan 6).** Next to the companion install, before every session start,
 lanternd reads the phone's `enabled_notification_listeners` (user 0) once and lets the
-`notifications` setting decide:
+`notifications` setting decide (read at this step, after the install, so a switch during a long
+install counts):
 
 | setting | companion | listener listed | record `notif_access` | step |
 |---|---|---|---|---|
@@ -869,12 +882,15 @@ doesn't answer) shows what the hub hands it:
 - One table per phone, key → KDE id, at most 256 (the oldest is closed and dropped). A known key
   replaces its id; `notif_removed` closes and forgets it. `NotificationClosed` reason 2
   (dismissed) or 3 (closed by a call) forgets the key; 1 (expired) and 4 keep it, so a click from
-  Plasma's history and a later removal on the phone still work.
+  Plasma's history and a later removal on the phone still work. A close the server sent before
+  its reply to a later re-show of the same id (an update racing a dismissal; ordered by the
+  server's message serial numbers) is about the old popup and keeps the key.
 - Rate limit per (phone, package, user): a burst of 5, then one every 2 s; every non-silent
   `Notify` counts. A `silent` update only replaces a tracked key and never counts; otherwise it
   is dropped. Each over-limit stretch logs one line with the count.
 - A session's end closes its phone's notifications of that session and earlier ones (never a
-  later session's), also when the hand-over channel was full. The setting switched off closes
+  later session's), also when the hand-over channel was full. A `notif_state` from `ready` to
+  `unavailable` closes the current session's the same way, and no later event overtakes it. The setting switched off closes
   every one at once and drops new ones. lanternd stopping closes them within 3 s.
 - Shown only while the notification server answers. An id belongs to the server instance that
   gave it: when another unique bus name answers `Notify`, every id and token is forgotten
