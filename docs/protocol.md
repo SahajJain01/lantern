@@ -686,10 +686,11 @@ Host-only; the helper never sees these, and the daemon never forwards them.
   Optional `notifications` on each phone (Plan 6): `{state: "ready"|"unavailable", msg?:
   string}`, the phone's last `notif_state` from its live link, omitted without a live link or
   before the first one. While the `notifications` setting is off it is
-  `{state:"unavailable", msg:"notifications off in Lantern settings"}` for every live phone,
-  whatever the helper said last. While it is `unavailable`, lanternd's own note from that
-  connection's access step (`notification access not granted: <first line>`, `notification
-  access not confirmed`, `companion unavailable`) replaces the helper's `msg` until the
+  `{state:"unavailable", msg:"notifications off in Lantern settings"}` for every phone with a
+  live link (also before its first `notif_state`), whatever the helper said last. While it is
+  `unavailable`, lanternd's own note from that connection's access step (`notification access
+  not granted: <first line>`, `notification access not confirmed`, `companion unavailable`)
+  replaces the helper's `msg` until the
   connection's first `ready`; after that the helper's own `msg` stands. lanternd fills it from its
   hub when it answers `status`; the published view the tray reads has no such field.
 - `status` after a window's `open` (on any stream) is a protocol error for that client, like any
