@@ -982,10 +982,6 @@ class NotificationAccessItemFlowTests(unittest.TestCase):
         self.assertIn("connect", self.calls[stop:])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # --- Plan 6 Task 6: phone notification items and the monitors' privacy filter ---------------
 
 # `busctl monitor --json=short` lines, in the shape systemd 259's busctl printed for a probe on
@@ -2520,3 +2516,7 @@ class RestorePermissionsRound3Tests(unittest.TestCase):
         self.assertIn("systemctl --user stop lanternd", p1[0])
         self.assertIn("disconnect it in the tray first", p2[0])
         self.assertFalse([c for c in calls if c[1] == self.REVOKE])
+
+
+if __name__ == "__main__":
+    unittest.main()

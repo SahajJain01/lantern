@@ -161,8 +161,8 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     re-shown popup (ordered by the server's message serial numbers). The `notifications` setting
     is read where it is used (the access step after the companion install, and when the hello
     is built), so switching it off during a long start grants nothing and sends notifications
-    off. `lantern status` shows "notifications off in Lantern settings" for every live phone
-    while the setting is off, and the access step's note stands only until the session's first
+    off. `lantern status` shows "notifications off in Lantern settings" for every phone
+    with a live link (a connected phone) while the setting is off, and the access step's note stands only until the session's first
     ready. `NotifOpen` refuses display 0. The helper's `Msg` prints field names and sizes only.
   - Tests: `cargo test --workspace --offline` 687 passed, 0 failed, 1 ignored, clippy `-D
     warnings` and `cargo fmt --check` clean (final fix wave at `25a1ee6`); `python3
@@ -1044,8 +1044,9 @@ off stays off, and the tool prints the one action that gets it back.
   record what the run shows, or "not observed"):
   - F2 (a listener that loses its connection reports not ready): no item unbinds the listener
     during a session. After every connection of the run (install, 3a, Pass A, steps 4, 5 and
-    8), `phones` must show that phone's notifications `ready`; `unavailable (notification
-    access not granted)` while `listeners <serial> --want-companion` prints `SAME PLUS
+    8), `phones` must show that phone's notifications `ready` 30 s after the connection (the
+    listener may not have bound yet right after `settle`); `unavailable (notification access not
+    granted)` still shown then while `listeners <serial> --want-companion` prints `SAME PLUS
     COMPANION` is the finding.
   - F3 (`NotifOpen` refuses display 0): items 41 and 42 open through the trampoline on a
     Lantern window's display and pass only if that refusal leaves a window's display alone; no
@@ -2134,6 +2135,11 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
     - `cli::daemon_finds_adb_in_home_local_bin_without_path` failed once under load (its marker
       file can be read between its creation and its write) and passed in every later run; add
       it to the known-flaky tests, or wait for non-empty content.
+    - Run sheet step 1's `pm list packages` check prints his installed packages into the
+      controller's transcript (console only, nothing in the repository).
+    - Test gaps in `tools/test_acc.py` (the code is right): the after-reads re-check's journal
+      comparison and its helper/journal flags, `reboot`'s write guard, and an unplugged-and-off
+      phone through `restore-flags` survive a deliberate break.
 - **Tests**
   - Several tests rely on fixed sleeps or timing windows (fake_adb, fake_helper, ipc, the catalogue
     debounce, CompanionLink); some assert little (`setExtrasAcceptsHandler`, the ipc mismatch step,

@@ -570,7 +570,8 @@ class AccTests(unittest.TestCase):
 
     def test_refuses_without_a_backup_directory_or_with_one_in_the_repository(self):
         out = io.StringIO()
-        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(out):
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(out), \
+                mock.patch.object(acc, "env_problems", lambda: []):
             os.environ.pop("LANTERN_ACC_DIR", None)
             self.assertEqual(acc.main(["phones"]), 2)
             self.assertEqual(acc.main(["--dir", str(HERE / "x"), "phones"]), 2)
@@ -1001,16 +1002,19 @@ class AccTests(unittest.TestCase):
             "shown serial=\"ZD222LMDFV\" pkg=\"org.example.home\" user=10 id=4",
             "2026-11-18T10:00:04+0700 h lantern[1]: WARN lantern::companion: "
             "dev.lantern.companion unavailable title=\"private-title-text\"",
+            "2026-11-18T10:00:05+0700 h lantern[1]: WARN lantern::daemon: helper error "
+            "error=open com.twoseg failed: no launchable activity",
         ]
         with World() as w:
             w.update(lambda d: d.update(journal=lines))
             w.acc("record-pc")
             rc, out = w.acc("journal", "errors")
             self.assertEqual(rc, 0, out)
-            self.assertIn("FOUND 3 errors line(s)", out)
+            self.assertIn("FOUND 4 errors line(s)", out)
             self.assertIn("ERROR lantern::daemon: failed to start adb track-devices", out)
             self.assertIn("dev.lantern.companion unavailable", out)
-            for word in ("org.example", "private-title-text", "user=10", "phone notification"):
+            for word in ("org.example", "com.twoseg", "private-title-text", "user=10",
+                         "phone notification"):
                 self.assertNotIn(word, out)
             w.update(lambda d: d.update(journal=lines[2:3]))
             rc, out = w.acc("journal", "errors")

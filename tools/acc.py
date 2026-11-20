@@ -922,7 +922,7 @@ ACCESS = ("notification access granted", "notification access already granted",
 
 
 FIELDS = re.compile(r"\b(pkg|package|app|user|title|text)=(\"[^\"]*\"|\S+)")
-DOTTED = re.compile(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){2,}\b")
+DOTTED = re.compile(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b")
 
 
 def masked(message):
