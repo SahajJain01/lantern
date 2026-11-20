@@ -28,8 +28,9 @@ use tokio::time::Instant;
 /// Companion / undo-setup files: `pm_path` (`pm path` output; absent = not installed, exit 1),
 /// `apk_sha` (`sha256sum` output for a `/data/app/` path), `jar_sha` (`sha256sum` output for
 /// any other path; absent = exit 1), `install_results` (one line consumed per `pm install`:
-/// printed, exit 0 only for `Success`; absent = `Success`), `uninstall_fail` (present = `pm
-/// uninstall` fails) and `forget_fail` (present = the helper's `--forget` fails).
+/// printed, exit 0 only for `Success`; absent = `Success`), `install_hold` (while present, `pm
+/// install` waits), `uninstall_fail` (present = `pm uninstall` fails) and `forget_fail`
+/// (present = the helper's `--forget` fails).
 ///
 /// Notification access files: `listeners` (what `settings --user 0 get secure
 /// enabled_notification_listeners` prints; absent = `null`), `listener_lag` (how many more reads
@@ -57,6 +58,7 @@ case "$1" in
         case "$3" in
           path) cat "$d/pm_path" 2>/dev/null || exit 1; exit 0 ;;
           install)
+            while [ -f "$d/install_hold" ]; do sleep 0.02; done
             if [ -s "$d/install_results" ]; then
               r=$(head -n 1 "$d/install_results")
               tail -n +2 "$d/install_results" > "$d/install_results.tmp"
@@ -1072,7 +1074,7 @@ async fn start_with_companion_waits_for_previous_helpers_before_the_companion_up
     std::fs::write(fake.dir.join("polls"), "2").unwrap();
     let state = state_dir("order");
     let (setup, _notes) = recording_setup(&state);
-    let _ = start_with_companion(&fake.adb(), &setup, HelloOpts::default()).await;
+    let _ = start_with_companion(&fake.adb(), &setup, HelloOpts::default).await;
     let calls = fake.calls();
     let first_pm = position(&calls, |c| c.contains(" shell pm "))
         .unwrap_or_else(|| panic!("companion never prepared: {calls:#?}"));
@@ -1517,7 +1519,7 @@ async fn failed_grant_does_not_fail_the_session() {
     let (setup, _notes) = recording_setup(&state);
     let session = tokio::time::timeout(
         Duration::from_secs(15),
-        start_with_companion(&fake.adb(), &setup, HelloOpts::default()),
+        start_with_companion(&fake.adb(), &setup, HelloOpts::default),
     )
     .await
     .expect("start within 15 s")
@@ -1555,7 +1557,7 @@ async fn hung_grant_starts_the_session_within_the_limit_and_the_next_connection_
     let t0 = Instant::now();
     let session = tokio::time::timeout(
         Duration::from_secs(15),
-        start_with_companion(&fake.adb(), &setup, HelloOpts::default()),
+        start_with_companion(&fake.adb(), &setup, HelloOpts::default),
     )
     .await
     .expect("start within 15 s")
@@ -2183,7 +2185,7 @@ async fn notifications_setting_reaches_the_hello() {
         let (setup, _notes) = recording_setup(&state);
         let session = tokio::time::timeout(
             Duration::from_secs(15),
-            start_with_companion(&fake.adb(), &setup, opts),
+            start_with_companion(&fake.adb(), &setup, move || opts),
         )
         .await
         .expect("start within 15 s")
@@ -2204,4 +2206,67 @@ async fn notifications_setting_reaches_the_hello() {
         }
         let _ = std::fs::remove_dir_all(&state);
     }
+}
+
+/// M4: the `notifications` setting is read where it is used, not when the start begins. Switched
+/// off while the start is held in the companion update: nothing is granted, no "now shows"
+/// notice is shown, and the hello says notifications off.
+#[tokio::test]
+async fn setting_switched_off_during_the_install_grants_nothing_and_says_off() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fake = FakeAdb::new("m4-off", "0");
+    let state = state_dir("m4-off");
+    set_up_phone(&fake, &state, serde_json::json!({}));
+    // An older companion: the start updates it (and the update is held).
+    fake.write("apk_sha", &format!("{}  {BASE_APK}\n", "0".repeat(64)));
+    fake.write("install_hold", "");
+    fake.write("listeners", &format!("{OTHER}\n"));
+    let helper = answering_helper(&fake);
+    let (setup, notes) = recording_setup(&state);
+    let on = AtomicBool::new(true);
+    let opts = || HelloOpts {
+        notifications: on.load(Ordering::SeqCst),
+        ..HelloOpts::default()
+    };
+    let adb = fake.adb();
+    let mut fut = Box::pin(start_with_companion(&adb, &setup, opts));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            _ = &mut fut => panic!("the start finished before the install"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if fake.calls().iter().any(|c| c.contains(" pm install ")) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no install: {:#?}", fake.calls());
+            }
+        }
+    }
+    // He switches notifications off while the install runs.
+    on.store(false, Ordering::SeqCst);
+    std::fs::remove_file(fake.dir.join("install_hold")).unwrap();
+    let session = tokio::time::timeout(Duration::from_secs(15), fut)
+        .await
+        .expect("start within 15 s")
+        .expect("start_with_companion");
+    let (_socket, hello) = helper.await.unwrap();
+    session.close().await;
+    wait_dead(fake.helper_pid()).await;
+    assert!(
+        fake.cmd_calls().is_empty(),
+        "nothing granted: {:#?}",
+        fake.calls()
+    );
+    assert!(!notif_access(&state), "no access recorded");
+    assert!(
+        !notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| *n == notif_notice("Test Phone")),
+        "no \"now shows\" notice"
+    );
+    let hello: serde_json::Value = serde_json::from_slice(&hello).unwrap();
+    assert_eq!(hello["notifications"], serde_json::json!(false), "{hello}");
+    let _ = std::fs::remove_dir_all(&state);
 }

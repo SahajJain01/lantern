@@ -418,20 +418,30 @@ pub async fn deploy_helper(adb: &Adb) -> Result<(String, String)> {
 /// still be restoring the keyboard while the companion's watchdog is armed. `opts` are the
 /// user's settings (see [`start`]); `opts.notifications` also drives the notification access
 /// step, whose note rides on the session ([`SessionConn::notif_note`]) and never fails it.
+/// `opts` is read where each option is used (M4): `notifications` at the access step, all of
+/// them when the hello is built, so a setting switched during a long start counts.
 pub async fn start_with_companion(
     adb: &Adb,
     setup: &companion::Setup,
-    opts: HelloOpts,
+    opts: impl Fn() -> HelloOpts + Sync,
 ) -> Result<SessionConn> {
     wait_for_previous_helpers(adb, PREVIOUS_HELPER_WAIT).await?;
-    let prepared = setup.prepare(adb, opts.notifications).await;
-    Ok(start(adb, opts).await?.with_notif_note(prepared.notif_note))
+    let prepared = setup.prepare_with(adb, || opts().notifications).await;
+    Ok(start_with(adb, &opts)
+        .await?
+        .with_notif_note(prepared.notif_note))
 }
 
 /// Starts a helper session. Every await is bounded, and the future is cancel-safe: dropping it
 /// at any point kills the helper and removes any forward it created. `opts` go into the hello
 /// (see [`HelloOpts`]).
 pub async fn start(adb: &Adb, opts: HelloOpts) -> Result<SessionConn> {
+    start_with(adb, &|| opts).await
+}
+
+/// [`start`] with the options read when the hello is built (M4: a setting switched during the
+/// start counts).
+async fn start_with(adb: &Adb, opts: &(impl Fn() -> HelloOpts + Sync)) -> Result<SessionConn> {
     // One daemon owns a serial, so every lantern forward of it that exists now is a leftover
     // of a daemon that died without cleaning up.
     adb.remove_stale_lantern_forwards().await;
@@ -486,7 +496,7 @@ pub async fn start(adb: &Adb, opts: HelloOpts) -> Result<SessionConn> {
             Err(error) => return Err(error).context("connect to helper for 3 s"),
         }
     };
-    let stream = handshake(stream, &token, opts).await?;
+    let stream = handshake(stream, &token, opts()).await?;
 
     let child = pending.child.take();
     let forward = pending.forward.take();

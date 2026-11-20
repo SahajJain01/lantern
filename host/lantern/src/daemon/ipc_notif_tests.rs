@@ -392,6 +392,68 @@ async fn notif_state_and_note_in_status() {
     assert_helper_quiet(&mut r.a, "A");
 }
 
+/// M3: status tells each phone's current notification state. (a) Switched off mid-session,
+/// both phones say off at once, and say ready again when switched back on. (b) The access note
+/// stands only until the session's first `ready`: a later "companion unavailable" is shown as
+/// such, while a phone that never got ready keeps its note.
+#[tokio::test]
+async fn status_follows_the_setting_and_the_latest_state() {
+    let mut r = rig();
+    let (settings, rx) = watch::channel(Settings::default());
+    r.hub.set_settings(rx);
+    let of = |hub: &Hub, serial: &str| hub.notifications(serial);
+    let unavailable = |msg: &str| Some((CompanionState::Unavailable, Some(msg.to_owned())));
+    let not_confirmed = "notification access not confirmed";
+    r.hub.set_access_note("A", Some(not_confirmed.into()));
+    r.hub.set_access_note("B", Some(not_confirmed.into()));
+    r.hub
+        .on_helper("A", notif_state(CompanionState::Ready, None))
+        .await
+        .unwrap();
+    r.hub
+        .on_helper("B", notif_state(CompanionState::Unavailable, None))
+        .await
+        .unwrap();
+    assert_eq!(of(&r.hub, "A"), Some((CompanionState::Ready, None)));
+    assert_eq!(
+        of(&r.hub, "B"),
+        unavailable(not_confirmed),
+        "B never got ready"
+    );
+    // (a) Off in Lantern's settings: both phones say so, whatever the helper said last.
+    settings.send_modify(|s| s.notifications = false);
+    assert_eq!(of(&r.hub, "A"), unavailable(NOTIFS_OFF));
+    assert_eq!(of(&r.hub, "B"), unavailable(NOTIFS_OFF));
+    assert_eq!(
+        r.hub
+            .status()
+            .phones
+            .into_iter()
+            .find(|p| p.serial == "A")
+            .unwrap()
+            .notifications,
+        Some(NotifStatus {
+            state: CompanionState::Unavailable,
+            msg: Some(NOTIFS_OFF.into())
+        }),
+        "in lantern status"
+    );
+    settings.send_modify(|s| s.notifications = true);
+    assert_eq!(of(&r.hub, "A"), Some((CompanionState::Ready, None)));
+    // (b) A's companion goes away after its ready: the old access note doesn't hide it.
+    r.hub
+        .on_helper(
+            "A",
+            notif_state(CompanionState::Unavailable, Some("companion unavailable")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(of(&r.hub, "A"), unavailable("companion unavailable"));
+    assert_eq!(of(&r.hub, "B"), unavailable(not_confirmed), "per phone");
+    assert_helper_quiet(&mut r.a, "A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
 fn notif_state(state: CompanionState, msg: Option<&str>) -> Frame {
     control(
         0,

@@ -72,6 +72,9 @@ pub const MAX_NOTIF_PKG: usize = 255;
 pub const CLICK_WAIT: Duration = Duration::from_secs(10);
 /// Why a click was dropped: its phone's session is not the one the notification came from.
 pub const CLICK_SESSION_GONE: &str = "session ended or replaced";
+/// A phone's notification state msg in status while `notifications` is off in the settings
+/// (the helper's own text for a hello with notifications off).
+pub const NOTIFS_OFF: &str = "notifications off in Lantern settings";
 
 /// What [`Hub::notif_click`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -641,12 +644,21 @@ impl Hub {
         self.flush_ended();
     }
 
-    /// Phone `serial`'s notification state for `lantern status`: the helper's last
-    /// `notif_state`. While it is `unavailable`, lanternd's access note (why access is
-    /// missing) replaces its msg; `ready` ignores the note. `None` without a live link or
-    /// before the first `notif_state`.
+    /// Phone `serial`'s notification state for `lantern status`: `unavailable` with
+    /// [`NOTIFS_OFF`] while the setting is off, else the helper's last `notif_state`. While it
+    /// is `unavailable`, lanternd's access note (why access is missing) replaces its msg until
+    /// the session's first `ready` (which clears the note); `ready` ignores the note. `None`
+    /// without a live link or before the first `notif_state`.
     pub fn notifications(&self, serial: &str) -> Option<(CompanionState, Option<String>)> {
-        let (state, msg) = self.link(serial)?.notif.clone()?;
+        let link = self.link(serial)?;
+        let off = self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| !settings.borrow().notifications);
+        if off {
+            return Some((CompanionState::Unavailable, Some(NOTIFS_OFF.to_owned())));
+        }
+        let (state, msg) = link.notif.clone()?;
         match (state, self.access_note(serial)) {
             (CompanionState::Unavailable, Some(note)) => Some((state, Some(note.to_owned()))),
             _ => Some((state, msg)),
@@ -1903,6 +1915,11 @@ impl Hub {
                     let was_ready = matches!(link.notif, Some((CompanionState::Ready, _)));
                     let session = link.session;
                     link.notif = Some((state, msg));
+                    if state == CompanionState::Ready {
+                        // The start's access note no longer says why: a later `unavailable`
+                        // shows the helper's own reason.
+                        self.access_notes.remove(serial);
+                    }
                     if was_ready && state == CompanionState::Unavailable {
                         // The companion can no longer remove or open what this session showed
                         // (its key table is gone): close them by the session-end path, without

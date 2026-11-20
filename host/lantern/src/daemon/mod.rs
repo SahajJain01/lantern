@@ -1651,7 +1651,8 @@ pub async fn run() -> Result<()> {
     // `notifications` applies from the next one.
     let starter = move |serial| {
         let setup = setup.clone();
-        let opts = HelloOpts::from_settings(&session_settings.get());
+        let settings = session_settings.clone();
+        let opts = move || HelloOpts::from_settings(&settings.get());
         async move { start_with_companion(&Adb::new(serial), &setup, opts).await }
     };
     let result = serve_with(

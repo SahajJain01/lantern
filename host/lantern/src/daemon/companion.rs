@@ -801,8 +801,16 @@ impl Setup {
     /// notifies the user. A companion failure is logged in full and notified (first line) once
     /// per phone per daemon run; the session then starts without the companion.
     pub async fn prepare(&self, adb: &Adb, notifications: bool) -> Prepared {
+        self.prepare_with(adb, || notifications).await
+    }
+
+    /// [`Self::prepare`] with the `notifications` setting read where it is used (M4): for the
+    /// setup notice when the install is done, then once for the access step (grant/revoke,
+    /// its notice and the note), so a switch during a long install counts.
+    pub async fn prepare_with(&self, adb: &Adb, notifications: impl Fn() -> bool) -> Prepared {
         let mut first_setup = false;
-        let install = self.install(adb, notifications, &mut first_setup).await;
+        let install = self.install(adb, &notifications, &mut first_setup).await;
+        let notifications = notifications();
         let notif_note = match &self.state_dir {
             Some(state_dir) => {
                 let access = self.access(adb, state_dir, notifications, install, first_setup);
@@ -962,7 +970,7 @@ impl Setup {
     async fn install(
         &self,
         adb: &Adb,
-        notifications: bool,
+        notifications: &impl Fn() -> bool,
         first_setup: &mut bool,
     ) -> Option<Install> {
         let serial = adb.serial();
@@ -981,7 +989,7 @@ impl Setup {
                     Ok(first) => {
                         if first {
                             *first_setup = true;
-                            (self.notify)(SETUP_SUMMARY, &setup_body(serial, notifications));
+                            (self.notify)(SETUP_SUMMARY, &setup_body(serial, notifications()));
                         }
                         self.record_name(adb, state_dir).await;
                     }
