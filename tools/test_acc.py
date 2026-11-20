@@ -149,6 +149,8 @@ def lanternd_stop(w, clear_live=False):
 
 def state_of(w, s):
     p, r = w["phones"][s], rec(w, s) or {}
+    if s in w.get("status_override", {}):  # a state lanternd reports for a while
+        return w["status_override"][s]
     pin = w["env"].get("LANTERN_SERIAL")
     if pin and s != pin:
         return None
@@ -185,6 +187,8 @@ def lantern(argv):
         start(w, s)
     elif cmd == "disconnect":
         s = argv[1]
+        if w.get("disconnect_broken"):  # lanternd answers but the disconnect never lands
+            return 0
         set_rec(w, s, off=True, live=False)
         end(w, s)
     elif cmd == "undo-setup":
@@ -280,6 +284,13 @@ def phone(name, argv):
     st = p["settings"]
     if name == "settings":
         a = argv[2:] if argv[:2] == ["--user", "0"] else argv
+        if a[0] == "get" and w.get("start_on_read") == s:
+            # a session comes up on the phone while step 1 reads it (its helper journals and
+            # switches the settings first; lanternd then lists it ready)
+            del w["start_on_read"]
+            w.get("status_override", {}).pop(s, None)
+            start(w, s)
+            save(w)
         if a[0] == "get":
             if a[2] == "enabled_notification_listeners":
                 print(p["listeners"])
@@ -510,6 +521,9 @@ class World:
                "FAKE_WORLD": str(self.world)}
         self.patches = [mock.patch.dict(os.environ, env),
                         mock.patch.object(acc, "POLL", 0.01),
+                        # the fake world's HOME and PATH are what BAD ENV refuses; its own
+                        # tests are below (test_a_stub_home_or_path_is_refused_first)
+                        mock.patch.object(acc, "env_problems", lambda: []),
                         mock.patch.object(acc, "lanternd_pids",
                                           lambda: [4242] if self.load()["up"] else [])]
         for p in self.patches:
@@ -597,6 +611,7 @@ class AccTests(unittest.TestCase):
                          ["same3", M], ["same3", X], ["heal-check", X], ["listeners", X],
                          ["post", X], ["pid", X], ["unit"], ["pins", X], ["journal", "access"],
                          ["journal", "user10", "--since-mark", "m"], ["journal", "click"],
+                         ["journal", "errors"],
                          ["choices"], ["toml"]):
                 w.acc(*args)
             calls = w.calls()
@@ -756,7 +771,7 @@ class AccTests(unittest.TestCase):
 
     # 5. Per-phone choice.
     def restore(self, w):
-        """Steps 9b-9k of the sheet: restore-flags, Quit (Sahaj), wait-down, start, reconnect,
+        """Steps 9b-9i of the sheet: restore-flags, Quit (Sahaj), wait-down, start, reconnect,
         choices. Returns (choices rc, choices output, every vector of the restore)."""
         w.clear_calls()
         out = [w.acc("restore-flags")[1]]
@@ -772,7 +787,8 @@ class AccTests(unittest.TestCase):
         for s, c in ((X, x_choice), (M, m_choice)):
             if c == "live":
                 w.record(s, live=True, off=False)
-                w.fake("start", s)
+                if w.load()["up"]:  # a stopped lanternd keeps `live` and runs no session
+                    w.fake("start", s)
             elif c == "off":
                 w.record(s, off=True)
             elif c == "unplugged":
@@ -974,6 +990,335 @@ class AccTests(unittest.TestCase):
             self.assertIn(PRIVATE_LISTENER, (w.dir / f"{X}.json").read_text())
             # the listener list is stored for the restore check but never printed
             self.assertNotIn(PRIVATE_LISTENER, "".join(outs))
+
+    def test_journal_errors_prints_lanterns_own_warnings_with_every_app_name_masked(self):  # A9
+        lines = [
+            "2026-11-18T10:00:01+0700 h lantern[1]: \x1b[31mERROR\x1b[0m lantern::daemon: failed "
+            "to start adb track-devices: No such file",
+            "2026-11-18T10:00:02+0700 h lantern[1]: WARN lantern::window: open of "
+            "org.example.work.Main failed user=10 pkg=\"org.example.work\"",
+            "2026-11-18T10:00:03+0700 h lantern[1]: INFO lantern::notifs: phone notification "
+            "shown serial=\"ZD222LMDFV\" pkg=\"org.example.home\" user=10 id=4",
+            "2026-11-18T10:00:04+0700 h lantern[1]: WARN lantern::companion: "
+            "dev.lantern.companion unavailable title=\"private-title-text\"",
+        ]
+        with World() as w:
+            w.update(lambda d: d.update(journal=lines))
+            w.acc("record-pc")
+            rc, out = w.acc("journal", "errors")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("FOUND 3 errors line(s)", out)
+            self.assertIn("ERROR lantern::daemon: failed to start adb track-devices", out)
+            self.assertIn("dev.lantern.companion unavailable", out)
+            for word in ("org.example", "private-title-text", "user=10", "phone notification"):
+                self.assertNotIn(word, out)
+            w.update(lambda d: d.update(journal=lines[2:3]))
+            rc, out = w.acc("journal", "errors")
+            self.assertEqual((rc, "NO ERRORS LINE" in out), (1, True), out)
+
+    # Fix round 4 (task-7-review-r2 A1-A13).
+    def assert_nothing_recorded(self, w, s, rc, out):
+        self.assertEqual(rc, 2, out)
+        self.assertFalse((w.dir / f"{s}.json").exists(), out)
+
+    def test_record_refuses_a_phone_lanternd_starts_a_session_on(self):  # A1
+        for state in ("starting", "retrying", "reconnecting", "undoing"):
+            with self.subTest(state=state), World() as w:
+                w.update(lambda d: d.update(status_override={X: state}))
+                w.acc("record-pc")
+                w.clear_calls()
+                rc, out = w.acc("record", X)
+                self.assertIn("NOT RELEASED", out)
+                self.assertIn(state, out)
+                self.assert_nothing_recorded(w, X, rc, out)
+                self.assertEqual(writes(w.calls()), [])
+
+    def test_record_refuses_when_lanternd_and_the_phone_disagree(self):  # A1
+        # ready with no helper or journal on the phone; waiting with a helper running
+        for override, session in (("ready", False), ("waiting", True)):
+            with self.subTest(lanternd=override, helper=session), World() as w:
+                if session:
+                    w.record(X, live=True)
+                    w.fake("start", X)
+                w.update(lambda d: d.update(status_override={X: override}))
+                w.acc("record-pc")
+                rc, out = w.acc("record", X)
+                self.assertIn("NOT RELEASED", out)
+                self.assert_nothing_recorded(w, X, rc, out)
+
+    def test_record_discards_its_reads_when_a_session_comes_up_meanwhile(self):  # A1
+        with World() as w:
+            # lanternd lists the phone waiting at the first check; the session (its helper
+            # journals, then writes stay-awake 7 and its keyboard) comes up during the reads
+            w.update(lambda d: d.update(start_on_read=X))
+            w.acc("record-pc")
+            rc, out = w.acc("record", X)
+            self.assertTrue(w.phone(X)["session"], "the fake session did not come up")
+            self.assertIn("NOT RELEASED", out)
+            self.assert_nothing_recorded(w, X, rc, out)
+            # once it has settled, a new run records his values from the journal
+            rc, out = w.acc("record", X)
+            self.assertEqual(rc, 0, out)
+            his = json.loads((w.dir / f"{X}.json").read_text())["settings"]
+            self.assertEqual(his["stay_on_while_plugged_in"], "0")
+            self.assertEqual(his["default_input_method"], GBOARD)
+
+    def test_a_dead_sessions_journal_without_a_helper_still_gives_the_originals(self):  # A1
+        with World() as w:
+            w.record(X, live=True)
+            w.fake("start", X)
+            w.update(lambda d: d["phones"][X].update(session=False))  # helper gone, journal left
+            w.record(X, live=False)
+            w.acc("record-pc")
+            rc, out = w.acc("record", X)
+            self.assertEqual(rc, 0, out)
+            his = json.loads((w.dir / f"{X}.json").read_text())
+            self.assertEqual(his["settings"]["stay_on_while_plugged_in"], "0")
+            self.assertEqual(his["choice"], "waiting")
+
+    def test_a_phone_off_adb_but_reconnecting_is_unknown_not_unplugged(self):  # A13
+        with World(two_phones()) as w:
+            w.record(X, live=True)
+            w.update(lambda d: (d["phones"][X].update(attached=False),
+                                d.update(status_override={X: "reconnecting"})))
+            w.acc("record-pc")
+            rc, out = w.acc("record", X)
+            self.assertIn("UNKNOWN", out)
+            self.assertIn("run this again in 15 s", out)
+            self.assert_nothing_recorded(w, X, rc, out)
+
+    def test_write_guard_refuses_an_unreadable_status(self):  # A2 (P3b)
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            w.update(lambda d: (d["phones"][X]["settings"].update(
+                {"global/stay_on_while_plugged_in": "3"}), d.update(status_garbage=True)))
+            w.clear_calls()
+            rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("REFUSED: cannot tell whether lanternd serves", out)
+            self.assertEqual(writes(w.calls()), [])
+
+    def test_write_guard_refuses_a_journal_left_without_a_helper(self):  # A2 (P3d)
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            w.update(lambda d: (d["phones"][X]["settings"].update(
+                {"global/stay_on_while_plugged_in": "3"}),
+                d["phones"][X].update(journal={"v": 2, "entries": []})))
+            w.clear_calls()
+            rc, out = w.acc("put-back", X)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("NOT RELEASED", out)
+            self.assertEqual(writes(w.calls()), [])
+
+    def test_same3_does_not_compare_while_a_session_is_live(self):  # A2 (P3e)
+        with World() as w:
+            w.acc("record-pc")
+            w.acc("record", X)
+            w.acc("connect", X)
+            rc, out = w.acc("same3", X)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("NOT COMPARED", out)
+            self.assertNotIn("SAME:", out)
+
+    def test_a_journal_orig_null_is_recorded_as_absent_not_as_the_live_value(self):  # A2 (P4e)
+        with World({X: phone_state(stay="null")}) as w:
+            w.record(X, live=True)
+            w.fake("start", X)  # live stay-awake is now 7; its journal orig is null
+            w.acc("record-pc")
+            rc, out = w.acc("record", X)
+            self.assertEqual(rc, 0, out)
+            his = json.loads((w.dir / f"{X}.json").read_text())["settings"]
+            self.assertEqual(his["stay_on_while_plugged_in"], "null")
+
+    def test_reconnect_disconnects_a_phone_that_connected_by_itself(self):  # A2 (P5a), A4
+        with World(two_phones()) as w:
+            self.step1(w, "waiting", "live")
+            w.record(X, live=True, off=False)
+            w.fake("start", X)  # a phone step 1 found waiting connects by itself
+            w.clear_calls()
+            rc, out = w.acc("reconnect", "--secs", "0.05")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(["disconnect", X], [c["argv"] for c in w.calls()
+                                              if c["tool"] == "lantern"])
+            self.assertIn(f"{X}: DISCONNECTED", out)
+            self.assertEqual(w.flags(X), {"off": True, "live": False})
+            self.assertFalse(w.phone(X)["session"])
+
+    def test_reconnect_says_not_disconnected_when_the_disconnect_did_not_land(self):  # A4
+        with World(two_phones()) as w:
+            self.step1(w, "waiting", "live")
+            w.record(X, live=True, off=False)
+            w.fake("start", X)
+            w.update(lambda d: d.update(disconnect_broken=True))
+            rc, out = w.acc("reconnect", "--secs", "0.05")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"{X}: NOT DISCONNECTED", out)
+            self.assertNotIn(f"{X}: DISCONNECTED", out)
+
+    def test_choices_compares_lanternds_state_too(self):  # A2 (P5b)
+        with World(two_phones()) as w:
+            self.step1(w, "live", "waiting")
+            w.fake("end", X)  # flags still live, but no session: lanternd lists it waiting
+            rc, out = w.acc("choices")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"{X}: DIFFERENT: step 1 live; now waiting", out)
+
+    def test_choices_wants_a_step_1_phone_attached(self):  # A2 (P5c)
+        with World(two_phones(), up=False) as w:
+            self.step1(w, "live", "waiting")  # lanternd down: flags only
+            w.update(lambda d: d["phones"][X].update(attached=False))
+            rc, out = w.acc("choices")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"{X}: DIFFERENT", out)
+            self.assertIn("not attached", out)
+
+    def test_prepare_stop_leaves_a_step_1_live_phone_alone(self):  # A2 (P5e)
+        with World(two_phones()) as w:
+            self.step1(w, "live", "waiting")
+            w.clear_calls()
+            rc, out = w.acc("prepare-stop")
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn(["disconnect", X], [c["argv"] for c in w.calls()
+                                                 if c["tool"] == "lantern"])
+            self.assertIn(f"{X}: NOTHING TO DO", out)
+
+    def test_lanternd_pids_reads_proc_and_fails_closed_on_an_unreadable_process(self):  # A2
+        root = Path(tempfile.mkdtemp(prefix="acc-proc-"))
+        try:
+            def proc(pid, uid, argv):
+                d = root / str(pid)
+                d.mkdir()
+                (d / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+                (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+            me = os.getuid()
+            proc(100, me, ["/home/u/.local/bin/lantern", "daemon"])
+            proc(101, me + 1, ["/home/v/.local/bin/lantern", "daemon"])
+            proc(102, me, ["/home/u/.local/bin/lantern", "open", "x"])
+            proc(103, me, ["lantern", "daemon"])
+            (root / "self").mkdir()
+            (root / "104").mkdir()  # vanished: no status file any more
+            with mock.patch.object(acc, "PROC", root):
+                self.assertEqual(acc.lanternd_pids(), [100, 103])
+                (root / "105").mkdir()
+                (root / "105" / "status").mkdir()  # can't be read, and not because it exited
+                with self.assertRaises(acc.Unknown):
+                    acc.lanternd_pids()
+                # an unreadable process never reads as "lanternd not running"
+                with mock.patch.object(acc, "run", lambda *a, **k: (
+                        1, "", "Error: lanternd is not running (cannot connect)")):
+                    phones, why = acc.status()
+                    self.assertIsNone(phones)
+                    self.assertNotEqual(why, acc.NOT_RUNNING)
+                    self.assertNotEqual(acc.down()[0], "DOWN")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_failures_print_a_word_not_a_traceback(self):  # A5
+        with World() as w:
+            rc, out = w.acc("choices")  # no unit.txt yet
+            self.assertEqual(rc, 2, out)
+            self.assertIn("REFUSED", out)
+            w.acc("record-pc")
+            w.acc("record", X)
+            rc, out = w.acc("journal", "access", "--since-mark", "never-marked")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("REFUSED", out)
+            (w.dir / "before.tgz").write_bytes(b"not a tar file")
+            rc, out = w.acc("toml")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("UNKNOWN", out)
+            (w.dir / f"{X}.json").write_text("{not json")
+            for args in (["choices"], ["restore-flags"], ["show", X], ["same3", X]):
+                rc, out = w.acc(*args)
+                self.assertEqual(rc, 2, (args, out))
+                self.assertIn(f"UNKNOWN: {X}.json in {w.dir} can't be read", out, args)
+            # anything unforeseen still ends in a word, naming no value
+            with mock.patch.object(acc, "cmd_phones", side_effect=RuntimeError("kbd.g/.G")):
+                rc, out = w.acc("phones")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("UNKNOWN", out)
+            self.assertIn("RuntimeError", out)
+            self.assertNotIn("kbd.g", out)
+
+    def test_a_failed_record_pc_leaves_nothing_behind_so_it_can_be_redone(self):  # A5
+        with World() as w:
+            blocked = w.home / ".config/lantern"
+            blocked.mkdir(parents=True)
+            (blocked / "settings.toml").write_text("x = 1\n")
+            (blocked / "settings.toml").chmod(0)
+            try:
+                rc, out = w.acc("record-pc")
+                self.assertEqual(rc, 2, out)
+                self.assertIn("UNKNOWN", out)
+                self.assertEqual(sorted(p.name for p in w.dir.iterdir())
+                                 if w.dir.exists() else [], [])
+            finally:
+                (blocked / "settings.toml").chmod(0o600)
+            rc, out = w.acc("record-pc")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("RECORDED", out)
+
+    def test_record_show_and_same3_print_no_keyboard_id(self):  # A9
+        with World({M: phone_state(default=IME, enabled=f"{GBOARD};1:{IME}:{SWIFT}")}) as w:
+            w.acc("record-pc")
+            outs = [w.acc("record", M)[1], w.acc("show", M)[1], w.acc("same3", M)[1]]
+            w.update(lambda d: d["phones"][M]["settings"].update(
+                {"secure/default_input_method": SWIFT}))
+            rc, out = w.acc("same3", M)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("default_input_method: differs", out)
+            outs.append(out)
+            w.update(lambda d: d.update(mangle_put=True))
+            w.update(lambda d: d["phones"][M]["settings"].update(
+                {"global/stay_on_while_plugged_in": "3"}))
+            outs.append(w.acc("put-back", M)[1])
+            text = "".join(outs)
+            for word in ("kbd.", "LanternIme", "dev.lantern.companion/"):
+                self.assertNotIn(word, text)
+            self.assertIn(str(w.dir / f"{M}.json"), outs[0])
+            self.assertIn("enabled_input_methods: 2 entries", outs[1])
+            self.assertIn("leftover Lantern keyboard: yes", outs[1])
+
+    def test_a_refused_first_record_pc_shows_the_old_backups_time(self):  # A10
+        with World() as w:
+            w.dir.mkdir(parents=True)
+            (w.dir / "t0.txt").write_text("2026-11-01 09:30:00\n")
+            rc, out = w.acc("record-pc")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("REFUSED", out)
+            self.assertIn("2026-11-01 09:30:00", out)
+            self.assertIn("move the directory aside only with Sahaj's OK", out)
+            self.assertEqual((w.dir / "t0.txt").read_text(), "2026-11-01 09:30:00\n")
+
+    def test_a_stub_home_or_path_is_refused_first(self):  # A11
+        import pwd
+        real = pwd.getpwuid(os.getuid()).pw_dir
+        ok_path = f"{real}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+        cases = {
+            "home": ({"HOME": "/tmp/stub-home", "PATH": ok_path}, "HOME"),
+            "scratch": ({"HOME": real, "PATH": f"{real}/x/cache/scratch/p6/bin:{ok_path}"},
+                        "scratch/p6/bin"),
+            "stub": ({"HOME": real, "PATH": f"/tmp/w/stubs:{ok_path}"}, "/tmp/w/stubs"),
+            "fake": ({"HOME": real, "PATH": f"/tmp/w/fake-bin:{ok_path}"}, "/tmp/w/fake-bin"),
+        }
+        for name, (env, named) in cases.items():
+            with self.subTest(name), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(acc, "run", side_effect=AssertionError("spawned")):
+                problems = acc.env_problems()
+                self.assertTrue(any(named in p for p in problems), problems)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = acc.main(["--dir", "/tmp/acc-env-test-not-created", "phones"])
+                self.assertEqual(rc, 2)
+                self.assertIn("BAD ENV", out.getvalue())
+                self.assertIn(named, out.getvalue())
+                self.assertFalse(Path("/tmp/acc-env-test-not-created").exists())
+        # the same directories after the system ones, or none at all, are fine
+        for path in (ok_path, f"{ok_path}:/tmp/w/stubs:{real}/x/cache/scratch/b"):
+            with mock.patch.dict(os.environ, {"HOME": real, "PATH": path}):
+                self.assertEqual(acc.env_problems(), [], path)
 
     # The run sheet itself, end to end.
     SHEET_A = [  # the sheet's main path, in its order (Sahaj's Quit at 9c)

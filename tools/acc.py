@@ -26,11 +26,17 @@ Rules it keeps (each has a self-test in tools/test_acc.py):
 - Per-phone choice: the restore never runs `lantern connect` for a phone step 1 did not find
   live; where step 1's state can't be reached it leaves the less-connected state and prints the
   one action that gets it back.
+- Step 1 records a phone only while lanternd and the phone agree on whether a session is live,
+  and checks that again after its reads; otherwise it records nothing (NOT RELEASED).
 - Privacy: no notification title or text is printed or stored; of a `user=10` journal line only
-  that it appeared and its time.
+  that it appeared and its time. Keyboard ids and package names are never printed (counts,
+  same/differs and the backup file's path); they stay in the backup files.
+- Every failure ends in a result word (UNKNOWN, REFUSED, ...), never a traceback.
 
 Every process it starts gets a clean environment: no XDG_*_HOME, no LANTERN_* variable, and the
-user's own XDG_RUNTIME_DIR and session bus (a shell may carry another tool's scratch exports).
+user's own XDG_RUNTIME_DIR and session bus (a shell may carry another tool's scratch exports). It
+refuses to start at all (BAD ENV) when HOME is not the user's own home or when a scratch, stub or
+fake directory comes first on PATH: its `adb` and `lantern` would then be stand-ins.
 Device facts it relies on: the helper's session journal is /data/local/tmp/lantern-session.json
 (`{"v":2,"entries":[{"ns","key","orig","set"}]}`, `orig` null = the key was absent); the device
 records are ~/.local/state/lantern/devices/<serial>.json (`off`, `live`, `notif_access`).
@@ -38,6 +44,7 @@ records are ~/.local/state/lantern/devices/<serial>.json (`off`, `live`, `notif_
 import argparse
 import json
 import os
+import pwd
 import re
 import shlex
 import subprocess
@@ -89,6 +96,30 @@ class Refused(Exception):
 
 def home():
     return Path.home()
+
+
+SYSTEM_DIRS = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
+
+
+def env_problems():
+    """Why this shell can't be trusted to reach his real phones and lanternd: HOME isn't the
+    user's own home, or a scratch, stub or fake directory (a path component named `scratch`, or
+    starting with `stub` or `fake`, as an agent's scratch area or a test's stand-ins are) comes
+    before the system directories on PATH, where `adb` and `lantern` would be found first."""
+    out = []
+    real = pwd.getpwuid(os.getuid()).pw_dir
+    h = os.environ.get("HOME")
+    if h is not None and os.path.realpath(h) != os.path.realpath(real):
+        out.append(f"HOME={h} is not your home ({real}): unset HOME, or set it to {real}")
+    entries = os.environ.get("PATH", "").split(":")
+    first_sys = next((i for i, e in enumerate(entries) if e.rstrip("/") in SYSTEM_DIRS),
+                     len(entries))
+    for e in entries[:first_sys]:
+        parts = Path(e).parts
+        if "scratch" in parts or any(p.startswith(("stub", "fake")) for p in parts):
+            out.append(f"PATH entry {e} (a scratch, stub or fake directory) comes before the "
+                       "system directories: remove it from PATH")
+    return out
 
 
 def clean_env():
@@ -171,8 +202,12 @@ def status():
     answer and no lanternd process runs; (None, why) when it can't be read."""
     code, out, err = run("lantern", "status")
     if code != 0:
-        if code is not None and "lanternd is not running" in err and not lanternd_pids():
-            return None, NOT_RUNNING
+        if code is not None and "lanternd is not running" in err:
+            try:
+                if not lanternd_pids():
+                    return None, NOT_RUNNING
+            except Unknown as e:
+                return None, f"lantern status: its socket doesn't answer, but {e}"
         return None, f"lantern status: {first(err, f'exit {code}')}"
     try:
         st = json.loads(out)
@@ -183,19 +218,29 @@ def status():
 
 
 def lanternd_pids():
-    """This user's `lantern daemon` processes (as the suite's --restore-permissions reads them)."""
+    """This user's `lantern daemon` processes (as the suite's --restore-permissions reads them:
+    argv[0] named `lantern`, argv[1] `daemon`, real uid ours). A process that exits meanwhile is
+    skipped; one that can't be read otherwise (or /proc itself) raises Unknown, so it never
+    reads as "not running"."""
     uid, found = os.getuid(), []
-    for d in PROC.iterdir():
+    try:
+        procs = list(PROC.iterdir())
+    except OSError as e:
+        raise Unknown(f"{PROC} can't be listed ({type(e).__name__})")
+    for d in procs:
         if not d.name.isdigit():
             continue
         try:
             m = re.search(r"(?m)^Uid:\s+(\d+)", (d / "status").read_text(errors="replace"))
+            if not m or int(m.group(1)) != uid:
+                continue
             argv = [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0")
                     if a]
-        except OSError:
-            continue
-        if m and int(m.group(1)) == uid and len(argv) >= 2 and Path(argv[0]).name == "lantern" \
-                and argv[1] == "daemon":
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it exited meanwhile
+        except OSError as e:
+            raise Unknown(f"process {d.name} can't be read ({type(e).__name__})")
+        if len(argv) >= 2 and Path(argv[0]).name == "lantern" and argv[1] == "daemon":
             found.append(int(d.name))
     return sorted(found)
 
@@ -204,7 +249,10 @@ def down():
     """("DOWN"|"UP"|"UNCLEAR", detail). DOWN: lanternd's socket under /run/user/<uid> doesn't
     answer and no lanternd process of this user runs (what --restore-permissions requires)."""
     code, _, err = run("lantern", "status")
-    pids = lanternd_pids()
+    try:
+        pids = lanternd_pids()
+    except Unknown as e:
+        return "UNCLEAR", str(e)
     detail = f"lanternd pids {', '.join(map(str, pids)) or 'none'}"
     if code is not None and code != 0 and "lanternd is not running" in err and not pids:
         return "DOWN", detail
@@ -248,16 +296,27 @@ def attached():
             and p[1] == "device"}
 
 
-def released(serial):
-    """("RELEASED"|"NOT RELEASED"|"UNKNOWN", detail): no helper process and no session journal
-    on the phone."""
+def phone_session(serial):
+    """(word, helper, journal, detail): word "RELEASED" (no helper process and no session
+    journal on the phone), "NOT RELEASED" or "UNKNOWN"; whether a helper runs; whether the
+    journal is there."""
     code, out, err = shell(serial, "pgrep -f 'dev[.]lantern[.]helper'; "
                                    f"ls {JOURNAL} 2>/dev/null; echo {END}")
     lines = [l.strip() for l in out.splitlines() if l.strip()]
     if code != 0 or not lines or lines[-1] != END:
-        return "UNKNOWN", first(err, f"adb exit {code}")
+        return "UNKNOWN", False, False, first(err, f"adb exit {code}")
     left = lines[:-1]
-    return ("NOT RELEASED", "left: " + " ".join(left)) if left else ("RELEASED", "")
+    helper, journal = any(l != JOURNAL for l in left), JOURNAL in left
+    if left:
+        return "NOT RELEASED", helper, journal, "left: " + " ".join(left)
+    return "RELEASED", False, False, ""
+
+
+def released(serial):
+    """("RELEASED"|"NOT RELEASED"|"UNKNOWN", detail): no helper process and no session journal
+    on the phone."""
+    word, _, _, detail = phone_session(serial)
+    return word, detail
 
 
 def write_guard(serial):
@@ -292,17 +351,41 @@ def path(name):
     return DIR / name
 
 
+def read_json(f):
+    """A file of the backup directory, parsed; Unknown when it can't be read or parsed."""
+    try:
+        return json.loads(f.read_text())
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError) as e:
+        raise Unknown(f"{f.name} in {DIR} can't be read ({type(e).__name__}); don't edit it by "
+                      "hand: show it to the controller")
+
+
 def recorded(serial):
     try:
-        return json.loads(path(f"{serial}.json").read_text())
+        d = read_json(path(f"{serial}.json"))
     except FileNotFoundError:
         raise Refused(f"{serial} was not recorded: run `record {serial}` (step 1) first")
+    if not isinstance(d, dict) or "choice" not in d:
+        raise Unknown(f"{serial}.json in {DIR} is not a step 1 record")
+    return d
+
+
+def recorded_values(serial):
+    """Step 1's record of SERIAL with its phone values; Refused for a phone that stayed
+    unplugged (Lantern never touched it: its restore is a no-op)."""
+    d = recorded(serial)
+    if "settings" not in d:
+        raise Refused(f"{serial} has no phone values from step 1 (it stayed unplugged): nothing "
+                      "to compare or put back; its restore is a no-op")
+    return d
 
 
 def recorded_phones():
     out = []
     for f in sorted(DIR.glob("*.json")):
-        d = json.loads(f.read_text())
+        d = read_json(f)
         if isinstance(d, dict) and "choice" in d:
             out.append(d)
     return out
@@ -313,6 +396,16 @@ def t0():
         return path("t0.txt").read_text().strip()
     except FileNotFoundError:
         raise Refused("no start time: run `record-pc` (step 1) first")
+
+
+def unit_recorded():
+    try:
+        was = read_json(path("unit.txt"))
+    except FileNotFoundError:
+        raise Refused("no unit record: run `record-pc` (step 1) first")
+    if not isinstance(was, dict) or not {"active", "enabled"} <= set(was):
+        raise Unknown(f"unit.txt in {DIR} is not a step 1 record")
+    return was
 
 
 # ---- step 1 -----------------------------------------------------------------------------------
@@ -342,23 +435,41 @@ def cmd_record_pc(a):
     overwrites: refuses when any of them exists."""
     have = [n for n in ("t0.txt", "before.tgz", "unit.txt") if path(n).exists()]
     if have:
-        print(f"REFUSED: step 1 was recorded already ({', '.join(have)} in {DIR}); nothing "
-              "overwritten")
+        try:
+            started = path("t0.txt").read_text().strip() or "unknown (t0.txt is empty)"
+        except OSError:
+            started = "unknown (no t0.txt)"
+        print(f"REFUSED: step 1 was recorded already ({', '.join(have)} in {DIR}, started "
+              f"{started}); nothing overwritten")
+        print("  If this is this session's first record-pc, that backup is from an earlier "
+              "attempt and its targets are that attempt's: show this to the controller, and "
+              "move the directory aside only with Sahaj's OK.")
         return 2
     unit = unit_now()
     found = lantern_vars()
-    DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(DIR, 0o700)
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    absent = []
-    with tarfile.open(path("before.tgz"), "w:gz") as tar:
-        for rel in BACKUP:
-            if (home() / rel).exists():
-                tar.add(home() / rel, arcname=rel)
-            else:
-                absent.append(rel)
-    path("unit.txt").write_text(json.dumps(unit) + "\n")
-    path("t0.txt").write_text(stamp + "\n")
+    absent, part, made = [], path("before.tgz.part"), []
+    try:
+        DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(DIR, 0o700)
+        with tarfile.open(part, "w:gz") as tar:
+            for rel in BACKUP:
+                if (home() / rel).exists():
+                    tar.add(home() / rel, arcname=rel)
+                else:
+                    absent.append(rel)
+        os.replace(part, path("before.tgz"))
+        made.append(path("before.tgz"))
+        for name, text in (("unit.txt", json.dumps(unit) + "\n"), ("t0.txt", stamp + "\n")):
+            made.append(path(name))
+            path(name).write_text(text)
+    except (OSError, tarfile.TarError) as e:
+        for f in (part, *made):
+            f.unlink(missing_ok=True)
+        where = getattr(e, "filename", None)
+        raise Unknown(f"the PC backup could not be written ({type(e).__name__}"
+                      + (f" on {where}" if where else "") + "); nothing kept: fix that, then run "
+                      "record-pc again")
     print(f"RECORDED: start time {stamp}; lanternd {unit['active']}, Start at login "
           f"{unit['enabled']}; PC files backed up in {path('before.tgz')}"
           + "".join(f"\n  absent: ~/{r}" for r in absent))
@@ -423,12 +534,38 @@ def others(text):
     return [] if text in ("", "null") else [e for e in text.split(":") if e and e not in LISTENERS]
 
 
+def step1_view(serial, phones, why):
+    """What step 1 may read on SERIAL: {state, helper, journal} when lanternd and the phone
+    agree, else the reason (a string) why nothing may be recorded now. Agreeing: lanternd lists
+    it `ready` and the phone has a helper and its journal (his values are the journal's
+    originals); or lanternd has no session due there (waiting, off, not listed, not running) and
+    no helper runs (a journal alone is a dead session's: his values are its originals). Every
+    other combination is a session starting, ending or retrying: the live values may turn into
+    Lantern's while they are read."""
+    if phones is None and why != NOT_RUNNING:
+        raise Unknown(why)
+    state = (phones or {}).get(serial, {}).get("state") or (
+        "lanternd not running" if phones is None else "not listed")
+    word, helper, journal, detail = phone_session(serial)
+    if word == "UNKNOWN":
+        raise Unknown(f"{serial}: {detail}")
+    if state == "ready" and not (helper and journal):
+        return f"lanternd lists it ready but the phone has {detail or 'no helper and no journal'}"
+    if state in BUSY and state != "ready":
+        return f"lanternd lists it {state} (a session is due there)"
+    if state != "ready" and helper:
+        return f"lanternd lists it {state} but a helper runs there ({detail})"
+    return {"state": state, "helper": helper, "journal": journal}
+
+
 def cmd_record(a):
     """Step 1 (phone): his on/off choice, his three settings (the restore targets), the
-    leftover, the listener list and POST_NOTIFICATIONS. Never overwrites."""
+    leftover, the listener list and POST_NOTIFICATIONS. Never overwrites. Records only while
+    lanternd and the phone agree on the session (`step1_view`), checked before and again after
+    the reads; otherwise NOT RELEASED and nothing is stored."""
     serial = a.serial
     p = path(f"{serial}.json")
-    old = json.loads(p.read_text()) if p.exists() else None
+    old = recorded(serial) if p.exists() else None
     if old is not None and "settings" in old:
         print(f"REFUSED: {serial} was recorded at step 1 ({p}); not overwritten")
         show(serial)
@@ -436,6 +573,13 @@ def cmd_record(a):
     if not path("t0.txt").exists():
         raise Refused("run `record-pc` (step 1) first")
     devs = attached()
+    phones, why = status()
+    if phones is None and why != NOT_RUNNING:
+        raise Unknown(why)
+    listed = (phones or {}).get(serial, {}).get("state")
+    if serial not in devs and listed in BUSY:
+        raise Unknown(f"{serial} is not on adb but lanternd lists it {listed} (inside the "
+                      "unplug grace, or a session start): run this again in 15 s")
     if old is not None:
         # Unplugged at step 1: its choice and flags stay as found; its phone values are added
         # once he has plugged it in.
@@ -446,27 +590,27 @@ def cmd_record(a):
             show(serial)
             return 1
     else:
-        phones, why = status()
-        if phones is None and why != NOT_RUNNING:
-            raise Unknown(why)
         rec = flags(serial) or {"off": False, "live": False, "notif_access": False}
         choice, state = choice_of(serial, devs, phones, rec)
         data = {"serial": serial, "choice": choice,
                 "state": state or ("lanternd not running" if phones is None else "not listed"),
                 "flags": rec}
     if serial in devs:
-        word, detail = released(serial)
-        if word == "UNKNOWN":
-            raise Unknown(f"{serial}: {detail}")
+        before = step1_view(serial, phones, why)
+        if isinstance(before, str):
+            print(f"NOT RELEASED: {serial}: {before}; nothing recorded. Run this again once "
+                  "lanternd has settled (`phones`), in a few seconds")
+            return 2
         values = read3(serial)
-        source = "live values (no session)"
-        if word == "NOT RELEASED":
+        source, origs = "live values (no session)", None
+        if before["journal"]:
             origs = journal_origs(serial)
             if origs is None:
-                raise Unknown(f"{serial}: a helper runs but its journal can't be read yet; run "
-                              "this again in a few seconds")
+                raise Unknown(f"{serial}: its session journal can't be read yet; nothing "
+                              "recorded, run this again in a few seconds")
             values.update({k: v for k, v in origs.items() if k in values})
-            source = "the session journal's originals"
+            source = ("the session journal's originals" if before["helper"] else
+                      "the originals in the journal a dead session left")
         imes, leftover = clean(values[ENABLED_IMES[1]])
         values[ENABLED_IMES[1]] = imes
         if values[DEFAULT_IME[1]] == IME:
@@ -475,6 +619,14 @@ def cmd_record(a):
                                       if imes not in ("", "null") else "null")
         data.update(settings=values, source=source, leftover=leftover,
                     listeners=listeners(serial), post=post(serial))
+        # the same view again after the reads, or they may be Lantern's values
+        after = step1_view(serial, *status())
+        if after != before or (before["journal"] and journal_origs(serial) != origs):
+            now = after if isinstance(after, str) else f"lanternd lists it {after['state']}"
+            print(f"NOT RELEASED: {serial} changed while step 1 read it (before: lanternd "
+                  f"listed it {before['state']}; now: {now}); what was read is discarded, "
+                  "nothing recorded. Run this again once lanternd has settled (`phones`)")
+            return 2
     DIR.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data, indent=1) + "\n")
     print(f"RECORDED: {p}")
@@ -487,10 +639,16 @@ def show(serial):
     print(f"{serial}: choice={d['choice']} (state {d['state']}, flags "
           + " ".join(f"{k}={v}" for k, v in d["flags"].items()) + ")")
     if "settings" in d:
+        # never the values (keyboard ids name his apps): they are in the record file
+        st = d["settings"]
         for ns, key in KEYS:
-            print(f"  {ns} {key} = {d['settings'][key]}")
+            v = st[key]
+            what = ("absent" if v == "null" else
+                    f"{len([e for e in v.split(':') if e])} entries" if key == ENABLED_IMES[1]
+                    else "recorded")
+            print(f"  {ns} {key}: {what}")
         print(f"  source: {d['source']}; leftover Lantern keyboard: "
-              f"{'yes' if d['leftover'] else 'no'}")
+              f"{'yes' if d['leftover'] else 'no'}; the values are in {path(serial + '.json')}")
         listed = any(e in LISTENERS for e in d["listeners"].split(":"))
         print(f"  listeners: {len(others(d['listeners']))} other entries, companion "
               f"{'listed' if listed else 'not listed'}; POST_NOTIFICATIONS: {d['post']}")
@@ -612,13 +770,15 @@ def cmd_zen(a):
 def same3(serial):
     """(True/False, lines): his three settings now against step 1. Raises Refused while a
     session is live (the live values are then Lantern's)."""
+    his = recorded_values(serial)["settings"]
     word, detail = released(serial)
     if word != "RELEASED":
         raise Refused(f"NOT COMPARED: {serial} {word} {detail}".strip() + " (with a session live "
                       "the values are Lantern's)")
-    his, now = recorded(serial)["settings"], read3(serial)
+    now = read3(serial)
     diff = [k for _, k in KEYS if his[k] != now[k]]
-    return not diff, [f"  {k}: his {his[k]} / now {now[k]}" for k in diff]
+    return not diff, [f"  {k}: differs (his value is in {path(serial + '.json')})"
+                      for k in diff]
 
 
 def cmd_same3(a):
@@ -643,7 +803,7 @@ def cmd_heal_check(a):
 
 
 def cmd_listeners(a):
-    before, now = recorded(a.serial)["listeners"], listeners(a.serial)
+    before, now = recorded_values(a.serial)["listeners"], listeners(a.serial)
     listed = any(e in LISTENERS for e in now.split(":"))
     if others(before) != others(now):
         path(f"listeners-{a.serial}-now.txt").write_text(now + "\n")
@@ -657,7 +817,7 @@ def cmd_listeners(a):
 
 
 def cmd_post(a):
-    before, now = recorded(a.serial)["post"], post(a.serial)
+    before, now = recorded_values(a.serial)["post"], post(a.serial)
     if before == now or (before == "absent" and now == "not granted"):
         print(f"SAME: {a.serial} POST_NOTIFICATIONS {now} (step 1: {before})")
         return 0
@@ -677,10 +837,7 @@ def cmd_pid(a):
 
 
 def cmd_unit(a):
-    try:
-        was = json.loads(path("unit.txt").read_text())
-    except FileNotFoundError:
-        raise Refused("no unit record: run `record-pc` (step 1) first")
+    was = unit_recorded()
     now = unit_now()
     words = {k: "SAME" if was[k] == now[k] else "DIFFERENT" for k in ("active", "enabled")}
     print(f"{words['active']}: lanternd {now['active']} (step 1 {was['active']})")
@@ -698,6 +855,9 @@ def cmd_toml(a):
                 old = None
     except FileNotFoundError:
         raise Refused("no backup: run `record-pc` (step 1) first")
+    except (OSError, tarfile.TarError, UnicodeDecodeError) as e:
+        raise Unknown(f"the PC backup {path('before.tgz')} can't be read ({type(e).__name__}); "
+                      "nothing touched: show it to the controller")
     p = home() / TOML
     now = p.read_text() if p.exists() else None
     if old == now:
@@ -761,10 +921,28 @@ ACCESS = ("notification access granted", "notification access already granted",
           "notification access not removed", "notification access step timed out")
 
 
+FIELDS = re.compile(r"\b(pkg|package|app|user|title|text)=(\"[^\"]*\"|\S+)")
+DOTTED = re.compile(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){2,}\b")
+
+
+def masked(message):
+    """A lanternd log message with every package-like name (other than Lantern's own) and
+    every app, user, title or text field masked."""
+    message = FIELDS.sub(lambda m: f"{m.group(1)}=…", message)
+    return DOTTED.sub(lambda m: m.group(0) if m.group(0).startswith("dev.lantern")
+                      else "<name>", message)
+
+
 def cmd_journal(a):
     """lanternd's journal since step 1 (or a mark), reduced to what the step needs. Never a
     whole line: no package of another app, no title, no text."""
-    since = t0() if not a.since_mark else path(f"mark-{a.since_mark}.txt").read_text().strip()
+    if not a.since_mark:
+        since = t0()
+    else:
+        try:
+            since = path(f"mark-{a.since_mark}.txt").read_text().strip()
+        except FileNotFoundError:
+            raise Refused(f"no mark {a.since_mark!r}: run `mark {a.since_mark}` first")
     hits = []
     for line in journal_lines(since):
         when = line.split(" ", 1)[0]
@@ -779,6 +957,10 @@ def cmd_journal(a):
         elif a.kind == "user10" and "phone notification shown" in line \
                 and re.search(r"\buser=10(\s|$)", line):
             hits.append(when)  # that it appeared and its time, nothing else
+        elif a.kind == "errors":
+            m = re.search(r"\b(ERROR|WARN)\b\s*(.*)", line)
+            if m:
+                hits.append(f"{when} {m.group(1)} {masked(m.group(2))}")
     if not hits:
         print(f"NO {a.kind.upper()} LINE since {since}")
         return 1
@@ -801,7 +983,7 @@ def cmd_choices(a):
     if phones is None and why != NOT_RUNNING:
         print(f"UNKNOWN: {why}")
         return 2
-    unit_was = json.loads(path("unit.txt").read_text())["active"]
+    unit_was = unit_recorded()["active"]
     if phones is None and unit_was == "active":
         print("DIFFERENT: lanternd is not running; step 1 found it active")
         return 1
@@ -852,8 +1034,11 @@ def phone_write(serial, command, key, ns, want):
         print(f"MISMATCH: {serial} {key}: the write failed ({first(err, f'adb exit {code}')})")
         return False
     now = read_setting(serial, ns, key)
-    print(f"{'OK' if now == want else 'MISMATCH'}: {serial} {key} reads back "
-          f"{'his value' if now == want else repr(now) + ', wanted ' + repr(want)}")
+    if now == want:
+        print(f"OK: {serial} {key} reads back his value")
+    else:  # never the values: keyboard ids name his apps
+        print(f"MISMATCH: {serial} {key} reads back a different value (his is in "
+              f"{path(serial + '.json')})")
     return now == want
 
 
@@ -861,7 +1046,7 @@ def cmd_put_back(a):
     """9d: each of his three settings that differs from step 1 is put back to his value, one
     at a time, each write guarded and read back."""
     serial = a.serial
-    his = recorded(serial)["settings"]
+    his = recorded_values(serial)["settings"]
     for _, key in KEYS:
         if holds_lantern(key, his[key]):
             raise Refused(f"{serial}'s recorded {key} holds the Lantern keyboard; nothing written")
@@ -964,7 +1149,7 @@ def cmd_prepare_stop(a):
 
 
 def cmd_reconnect(a):
-    """9j, after lanternd was started again: each phone settles in what its flags give, then
+    """9h, after lanternd was started again: each phone settles in what its flags give, then
     `lantern connect` only for the phones step 1 found live. A phone step 1 did not find live
     that connects by itself is disconnected (less connected; the action back is printed)."""
     devs = attached()
@@ -990,8 +1175,12 @@ def cmd_reconnect(a):
             rc = rc if ok else 1
         elif c != "live" and state in BUSY:
             run("lantern", "disconnect", s)
-            print(f"{s}: DISCONNECTED (step 1 {c}, but it connected by itself)")
-            print(f"  {action_back(s, c, flags(s) or now)}")
+            after = flags(s) or {"off": False, "live": False}
+            ok = after["off"] and not after["live"] and settle(s, "off", a.secs)
+            print(f"{s}: {'DISCONNECTED' if ok else 'NOT DISCONNECTED'} (step 1 {c}, but it "
+                  "connected by itself)")
+            print(f"  {action_back(s, c, after)}" if ok else
+                  f"  It is still connected: run `disconnect {s}`; if that fails too, tell him.")
             rc = 1
         else:
             print(f"{s}: {state.upper()} (step 1 {c})")
@@ -1138,7 +1327,7 @@ def parser():
     add("pins", cmd_pins, "entries of a phone pinned in Plasma, counts only (read only)",
         "serial")
     add("journal", cmd_journal, "lanternd's journal since step 1, reduced (read only)",
-        (("kind",), {"choices": ["access", "click", "user10"]}),
+        (("kind",), {"choices": ["access", "click", "user10", "errors"]}),
         (("--since-mark",), {"help": "since a time written by `mark`"}))
     add("mark", cmd_mark, "write the current time under a name (for journal --since-mark)",
         "name")
@@ -1173,6 +1362,11 @@ def main(argv=None):
     if not getattr(a, "fn", None):
         ap.print_help()
         return 2
+    bad = env_problems()
+    if bad:
+        print("BAD ENV: this shell would reach stand-ins, not his phones and lanternd; nothing "
+              "run:" + "".join(f"\n  {b}" for b in bad))
+        return 2
     d = a.dir or os.environ.get("LANTERN_ACC_DIR")
     if not d:
         print("REFUSED: no backup directory: pass --dir <dir> or set LANTERN_ACC_DIR (outside "
@@ -1190,6 +1384,10 @@ def main(argv=None):
         return 2
     except Refused as e:
         print(f"REFUSED: {e}")
+        return 2
+    except Exception as e:  # noqa: BLE001 - a word, never a traceback; no value in it
+        print(f"UNKNOWN: `{a.cmd}` stopped on an unexpected {type(e).__name__}; what it did "
+              "before that is printed above. Show this to the controller")
         return 2
 
 
