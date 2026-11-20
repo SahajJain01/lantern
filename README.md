@@ -316,18 +316,22 @@ name). An update of the same notification replaces the shown one.
   keyboard focus, its notifications are not shown on the PC.
 - **Click** (the notification or its **Open** button): Lantern brings that app's window on that
   phone to the front, opening it if needed, and fires the notification's own action there (the
-  chat it points to, not just the app's home screen); the notification then goes away on the
+  chat it points to, not just the app's home screen; only on that window's display, never on the
+  phone's own screen); the notification then goes away on the
   phone. A click only ever acts on the phone the notification came from. On a PIN-locked phone,
   an app whose window has to be opened asks for the PIN first (see above), and the
   notification's own action is then not fired.
 - **Closing:** removed on the phone, it closes on the PC. Dismissing it on the PC leaves it on
   the phone. When a phone's session ends (Disconnect, unplug, lanternd stopping) its
-  notifications on the PC close.
+  notifications on the PC close. They also close while the session goes on when the phone can
+  no longer act on them (its companion link or its notification listener lost); what arrives
+  after it recovers shows as usual.
 - **Bursts:** at most 5 popups in a row per app, then one every 2 s; the rest are dropped (a
   busy group chat or a reconnect can't flood the desktop).
 - **Switching it off:** uncheck **Show phone notifications** in the tray (`notifications =
   false`). What is shown closes at once and nothing more shows; at the next connection the phone
-  stops sending them and Lantern takes its notification access back.
+  stops sending them and Lantern takes its notification access back (a switch while a
+  connection is still starting counts for that connection).
 - **Access:** the companion needs Android's notification access. Lantern grants it over adb
   (`cmd notification allow_listener`) when a phone connects with the setting on, and says so
   once: "Lantern set up your phone" mentions it for a new phone, and a phone set up before shows
@@ -337,7 +341,8 @@ name). An update of the same notification replaces the shown one.
   undo-setup` take the access back. Other apps' notification access is never touched.
 - `lantern status` shows per phone whether its notifications reach the PC (`notifications`,
   with the reason when they don't: switched off, companion unavailable, access not granted or
-  not confirmed).
+  not confirmed). While the tray row is off, every connected phone shows "notifications off in
+  Lantern settings".
 - **What Lantern reads** from each notification: its title, its text, the app's package, the
   profile user (0, or 10 for a work-profile app) and the post time. That is all that crosses the
   cable. Titles and texts live only in memory (the companion's and lanternd's) while the

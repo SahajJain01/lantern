@@ -1421,6 +1421,32 @@ class AccTests(unittest.TestCase):
                               f"the sheet lacks `{' '.join(step)}`")
         self.assertNotIn(".hermes", sheet)
 
+    def test_the_sheets_stop_recipe_matches_the_suite_and_not_its_wrapper(self):  # A3
+        text = (HERE.parent / "docs/HANDOFF.md").read_text()
+        sheet = text[text.index("### Plan 5 + Plan 6 device acceptance"):
+                     text.index("### Plan 4c device acceptance")]
+        found = re.findall(r"pgrep\s+-a?f\s+'([^']+)'", sheet)
+        self.assertEqual(len(found), 2, found)  # the kill and the wait
+        self.assertIn(f"kill $(pgrep -f '{found[0]}')\n", sheet)
+        patterns = set(found)
+        self.assertEqual(len(patterns), 1, patterns)
+        pattern = re.compile(patterns.pop())  # pgrep -f: an extended regex over argv joined
+        suite = ["python3 -u tools/device_test.py",
+                 "python3 -u tools/device_test.py --pair --manual --only 28 29 30 31",
+                 "python3 -u tools/device_test.py --only 38",  # `env` execs python3
+                 "python3 tools/device_test.py --restore-permissions"]
+        others = ["python3 tools/acc.py --dir /home/u/lantern-acceptance run --log passA.log -- "
+                  "python3 -u tools/device_test.py",
+                  "/bin/bash -c kill $(pgrep -f '^python3 (-u )?tools/device_test[.]py')",
+                  "python3 -m unittest tools/test_device_test.py"]
+        for line in suite:
+            self.assertTrue(pattern.search(line), line)
+        for line in others:
+            self.assertFalse(pattern.search(line), line)
+        self.assertNotIn("kill $(pgrep -f 'tools/device_test[.]py')", sheet)
+        # no raw journal read in the sheet: it would print his apps' packages
+        self.assertNotIn("journalctl", sheet)
+
 
 if __name__ == "__main__":
     unittest.main()
