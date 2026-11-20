@@ -95,6 +95,9 @@ pub struct Notices {
     any_sender: bool,
     /// See [`Self::server_generation`].
     generation: u64,
+    /// The server's serial number of its reply to the last successful `Notify` (see
+    /// [`Self::last_reply_serial`]).
+    last_reply_serial: u32,
 }
 
 impl Notices {
@@ -114,6 +117,7 @@ impl Notices {
                 warned: false,
                 any_sender: false,
                 generation: 0,
+                last_reply_serial: 0,
             },
             actions,
         ))
@@ -168,9 +172,14 @@ impl Notices {
         }
         match reply.and_then(|reply| {
             let sender = reply.header().sender().map(|s| s.to_owned());
-            reply.body().deserialize::<u32>().map(|id| (id, sender))
+            let serial = reply.primary_header().serial_num().get();
+            reply
+                .body()
+                .deserialize::<u32>()
+                .map(|id| (id, sender, serial))
         }) {
-            Ok((id, sender)) => {
+            Ok((id, sender, serial)) => {
+                self.last_reply_serial = serial;
                 tracing::info!(id, replaces, "notification shown");
                 if let Some(sender) = sender {
                     if self.server.as_ref().is_some_and(|server| *server != sender) {
@@ -244,6 +253,22 @@ impl Notices {
                 WellKnownName::from_static_str_unchecked(BUS),
             ))
         }
+    }
+
+    /// The serial number the server gave its reply to the last successful [`Self::show`]. One
+    /// sender numbers its messages in the order it sends them, so a signal of that server with
+    /// a lower number ([`Self::server_serial`]) was sent before that reply.
+    pub fn last_reply_serial(&self) -> u32 {
+        self.last_reply_serial
+    }
+
+    /// `message`'s serial number when the server that answered our last `Notify` sent it
+    /// (`None` from any other sender, e.g. through the test seam): only then is it comparable
+    /// with [`Self::last_reply_serial`].
+    pub fn server_serial(&self, message: &zbus::Message) -> Option<u32> {
+        let header = message.header();
+        let sender = header.sender()?;
+        (Some(sender) == self.server.as_ref()).then(|| message.primary_header().serial_num().get())
     }
 
     /// Changes whenever a different notification server answers `Notify` than the one before

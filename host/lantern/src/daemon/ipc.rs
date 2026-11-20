@@ -528,7 +528,14 @@ impl Hub {
         let Some(events) = &self.notif_events else {
             return;
         };
-        match events.try_send(event) {
+        // A kept session end still waiting goes first: an event may not overtake it (the end
+        // of a ready stretch would otherwise close what the next ready showed).
+        let sent = if self.ended.is_empty() {
+            events.try_send(event)
+        } else {
+            Err(TrySendError::Full(event))
+        };
+        match sent {
             Ok(()) => {
                 if self.notif_dropped > 0 {
                     tracing::info!(
@@ -1890,8 +1897,22 @@ impl Hub {
                         msg = msg.as_deref().unwrap_or(""),
                         "phone notifications"
                     );
-                    if let Some(link) = self.link_mut(serial) {
-                        link.notif = Some((state, msg));
+                    let Some(link) = self.link_mut(serial) else {
+                        return Ok(());
+                    };
+                    let was_ready = matches!(link.notif, Some((CompanionState::Ready, _)));
+                    let session = link.session;
+                    link.notif = Some((state, msg));
+                    if was_ready && state == CompanionState::Unavailable {
+                        // The companion can no longer remove or open what this session showed
+                        // (its key table is gone): close them by the session-end path, without
+                        // ending the session. Shown after the next ready, they are unaffected.
+                        tracing::info!(
+                            serial,
+                            session,
+                            "phone notifications stopped: closing them"
+                        );
+                        self.session_ended(serial, session);
                     }
                 }
                 // Only the start of a stretch goes on: a burst of `locked` must not fill the

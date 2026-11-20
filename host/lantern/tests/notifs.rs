@@ -27,6 +27,8 @@ struct Rig {
     answers: Arc<AtomicBool>,
     /// While set, the server's `Notify` fails.
     fail: Arc<AtomicBool>,
+    /// While set, a replacing `Notify` is answered after a `NotificationClosed(id, 2)`.
+    dismiss: Arc<AtomicBool>,
     events: Option<mpsc::Sender<NotifEvent>>,
     clicks: mpsc::Receiver<NotifClick>,
     settings: watch::Sender<Settings>,
@@ -56,8 +58,14 @@ impl Rig {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let answers = Arc::new(AtomicBool::new(answers));
         let fail = Arc::new(AtomicBool::new(false));
+        let dismiss = Arc::new(AtomicBool::new(false));
         let server = bus
-            .serve_notes_full(calls.clone(), answers.clone(), fail.clone())
+            .serve_notes_dismissing(
+                calls.clone(),
+                answers.clone(),
+                fail.clone(),
+                dismiss.clone(),
+            )
             .await;
         let (events, events_rx) = mpsc::channel(EVENTS);
         let (clicks_tx, clicks) = mpsc::channel(8);
@@ -78,6 +86,7 @@ impl Rig {
             calls,
             answers,
             fail,
+            dismiss,
             events: Some(events),
             clicks,
             settings,
@@ -461,6 +470,46 @@ async fn dismissed_forgets_expired_keeps() {
     rig.wait_closed(undefined).await;
     rig.drained().await;
     assert_eq!(rig.closes(), [expired, undefined]);
+}
+
+/// M1: he dismisses a popup while an update of it is on its way. The server's
+/// `NotificationClosed` was sent before its reply to the re-show, so it must not make the task
+/// forget the re-shown notification: it stays clickable and closable.
+#[tokio::test]
+async fn dismiss_racing_an_update_keeps_the_reshown_one() {
+    let mut rig = Rig::start(false).await;
+    rig.send(show("s1", "k1", PKG)).await;
+    let id = rig.notify_id(1).await;
+    rig.dismiss.store(true, Ordering::SeqCst);
+    rig.send(show("s1", "k1", PKG)).await;
+    match rig.notify(2).await {
+        Call::Notify {
+            id: shown,
+            replaces,
+            ..
+        } => assert_eq!((shown, replaces), (id, id), "re-shown under the same id"),
+        _ => unreachable!(),
+    }
+    rig.dismiss.store(false, Ordering::SeqCst);
+    // The click comes after the close in the server's order: once it is here, the close was
+    // handled.
+    emit_action(&rig.server, id, "default").await;
+    assert_eq!(
+        rig.next_click().await.key,
+        "k1",
+        "the re-shown one is clickable"
+    );
+    rig.send(removed("s1", "k1")).await;
+    rig.wait_closed(id).await;
+    // A dismissal after the re-show still forgets it.
+    rig.send(show("s1", "k2", PKG)).await;
+    let later = rig.notify_id(3).await;
+    emit_closed(&rig.server, later, 2).await;
+    emit_action(&rig.server, later, "default").await;
+    rig.assert_no_click().await;
+    rig.send(removed("s1", "k2")).await;
+    rig.drained().await;
+    assert_eq!(rig.closes(), [id], "the dismissed one is not closed again");
 }
 
 #[tokio::test]

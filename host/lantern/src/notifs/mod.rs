@@ -201,6 +201,7 @@ impl State {
             pkg: pkg.clone(),
             user,
             session,
+            shown_at: self.notices.last_reply_serial(),
         };
         let evicted = self.table.insert(&serial, &key, tracked);
         tracing::info!(serial, pkg, user, id, replaces, "phone notification shown");
@@ -258,7 +259,14 @@ impl State {
         gone.len()
     }
 
-    fn on_signal(&mut self, signal: Signal, clicks: &mpsc::Sender<NotifClick>) {
+    /// `serial`: the signal's serial number when the server that answered our last `Notify`
+    /// sent it ([`Notices::server_serial`]), else `None`.
+    fn on_signal(
+        &mut self,
+        signal: Signal,
+        serial: Option<u32>,
+        clicks: &mpsc::Sender<NotifClick>,
+    ) {
         let now = Instant::now();
         match signal {
             Signal::Token { id, token } => {
@@ -303,9 +311,25 @@ impl State {
             Signal::Closed { id, reason } => {
                 // Decision 8: dismissed or closed by a call forgets it; expired or undefined
                 // keeps it (still in Plasma's history, still clickable and closable).
-                if (reason == CLOSED_DISMISSED || reason == CLOSED_BY_CALL)
-                    && self.table.forget_id(id)
-                {
+                if reason != CLOSED_DISMISSED && reason != CLOSED_BY_CALL {
+                    return;
+                }
+                // M1: the server sent this close before its reply to the id's latest showing
+                // (an update re-showed it after a dismissal): it closed the old popup, not the
+                // one now shown, which stays tracked.
+                let older = self
+                    .table
+                    .by_id(id)
+                    .is_some_and(|(_, _, t)| serial.is_some_and(|serial| serial < t.shown_at));
+                if older {
+                    tracing::debug!(
+                        id,
+                        reason,
+                        "phone notification closed before its re-show: kept"
+                    );
+                    return;
+                }
+                if self.table.forget_id(id) {
                     self.tokens.remove(&id);
                     tracing::debug!(
                         id,
@@ -404,7 +428,8 @@ pub async fn run(
                 match message {
                     Some(Ok(message)) => {
                         if let Some(signal) = state.notices.signal(&message) {
-                            state.on_signal(signal, &clicks);
+                            let serial = state.notices.server_serial(&message);
+                            state.on_signal(signal, serial, &clicks);
                         }
                     }
                     Some(Err(_)) => {}

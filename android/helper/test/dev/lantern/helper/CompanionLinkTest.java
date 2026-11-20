@@ -668,6 +668,30 @@ public final class CompanionLinkTest {
         }
     }
 
+    /**
+     * F2: the companion's listener disconnects and reconnects mid-session on the same link
+     * ({@code notif_ready} false, then true): lanternd hears unavailable, then ready, in that
+     * order, and the link stays up.
+     */
+    static void listenerGapOnTheSameLinkIsRelayedInOrder() throws Exception {
+        try (Rig r = new Rig(); Companion c = notifLinked(r)) {
+            c.send("{\"t\":\"notif_ready\",\"ok\":true}");
+            Msg ready = nextState(r);
+            eq("ready", ready == null ? null : ready.str("state"), "ready first");
+            // What the companion's onListenerDisconnected sends (NotifRules.ready(false)).
+            c.send("{\"t\":\"notif_ready\",\"ok\":false,\"msg\":\"notification access not granted\"}");
+            Msg gap = nextState(r);
+            check(gap != null, "the gap is relayed");
+            eq("unavailable", gap.str("state"), "unavailable during the gap");
+            eq(NotifRelay.NOT_GRANTED, gap.str("msg"), "msg");
+            c.send("{\"t\":\"notif_ready\",\"ok\":true}");
+            Msg back = nextState(r);
+            eq("ready", back == null ? null : back.str("state"), "ready after the reconnect");
+            check(r.toDaemon.poll(200, TimeUnit.MILLISECONDS) == null, "nothing else");
+            check(r.link.alive(), "still linked");
+        }
+    }
+
     /** Without startNotifs (notifications off, or the session not up) a link loss tells nothing; nor does close(). */
     static void linkLossWithoutNotifsOrOnCloseSaysNothing() throws Exception {
         try (Rig r = new Rig()) {
@@ -812,6 +836,8 @@ public final class CompanionLinkTest {
             {"startNotifsReachesALaterLink", (Case) CompanionLinkTest::startNotifsReachesALaterLink},
             {"linkLossWhileNotifsWantedSaysUnavailableOnce",
                 (Case) CompanionLinkTest::linkLossWhileNotifsWantedSaysUnavailableOnce},
+            {"listenerGapOnTheSameLinkIsRelayedInOrder",
+                (Case) CompanionLinkTest::listenerGapOnTheSameLinkIsRelayedInOrder},
             {"linkLossWithoutNotifsOrOnCloseSaysNothing",
                 (Case) CompanionLinkTest::linkLossWithoutNotifsOrOnCloseSaysNothing},
             {"startNotifsReportsWhetherLinked", (Case) CompanionLinkTest::startNotifsReportsWhetherLinked},

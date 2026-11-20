@@ -81,6 +81,43 @@ public final class NotifBookTest {
         eq(NotifTable.CAP, book.table.size(), "still at the cap");
     }
 
+    /**
+     * F2: the listener's loss mid-session empties the table (texts and PendingIntents with it)
+     * and tells the synced link {@code notif_ready{ok:false}}; old keys then open nothing.
+     */
+    static void listenerLossClearsTheTableAndSaysNotReady() throws Exception {
+        NotifBook<String> book = new NotifBook<>(NotifTable.CAP);
+        Rec rec = new Rec();
+        Object a = new Object();
+        book.linkUp(a);
+        book.gate.synced(a);
+        book.track(a, key(1), "sbn-1", rec);
+        book.track(a, key(2), "sbn-2", rec);
+        check(book.listenerLost(rec), "a synced link was told");
+        eq(0, book.table.size(), "the table is empty after the listener's loss");
+        eq(null, book.open(key(1)), "an old key opens nothing");
+        eq(1, rec.msgs.size(), "one message");
+        Msg m = rec.msgs.get(0);
+        eq("notif_ready", m.t, "the existing message");
+        eq(Boolean.FALSE, m.fields().get("ok"), "not ready");
+        eq(NotifRules.NOT_GRANTED, m.str("msg"), "the existing reason");
+        eq(a, rec.links.get(0), "on the synced link");
+        // The listener back: forwarding goes on on the same link with an empty table.
+        check(book.gate.allowed(), "the gate stays open for the reconnect's ready");
+        check(!book.track(a, key(1), "sbn-1b", rec), "a key after the gap is new");
+    }
+
+    /** F2: a loss with no synced link sends nothing (there is nobody to tell). */
+    static void listenerLossWithoutASyncedLinkSendsNothing() {
+        NotifBook<String> book = new NotifBook<>(NotifTable.CAP);
+        Rec rec = new Rec();
+        check(!book.listenerLost(rec), "no link");
+        Object a = new Object();
+        book.linkUp(a); // not synced yet
+        check(!book.listenerLost(rec), "an unsynced link");
+        eq(0, rec.msgs.size(), "nothing sent");
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -104,6 +141,10 @@ public final class NotifBookTest {
             {"staleLinkDownKeepsTheCurrentTable", (Case) NotifBookTest::staleLinkDownKeepsTheCurrentTable},
             {"the257thNotificationRemovesExactlyTheOldest",
                 (Case) NotifBookTest::the257thNotificationRemovesExactlyTheOldest},
+            {"listenerLossClearsTheTableAndSaysNotReady",
+                (Case) NotifBookTest::listenerLossClearsTheTableAndSaysNotReady},
+            {"listenerLossWithoutASyncedLinkSendsNothing",
+                (Case) NotifBookTest::listenerLossWithoutASyncedLinkSendsNothing},
         };
         int failed = 0;
         for (Object[] c : cases) {

@@ -25,6 +25,10 @@ pub struct Tracked {
     pub pkg: String,
     pub user: u32,
     pub session: u64,
+    /// The server's serial number of its reply to the `Notify` that showed it last (0:
+    /// unknown). A `NotificationClosed` the server sent before that reply is older than this
+    /// showing and must not forget it.
+    pub shown_at: u32,
 }
 
 /// Per phone (serial): key → [`Tracked`], in insertion order, at most [`MAX_TRACKED`] each.
@@ -257,6 +261,7 @@ mod tests {
             pkg: "com.example.chat".into(),
             user: 0,
             session: 1,
+            shown_at: 0,
         }
     }
 

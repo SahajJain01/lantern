@@ -103,6 +103,21 @@ impl Bus {
         answers: Arc<AtomicBool>,
         fail: Arc<AtomicBool>,
     ) -> Connection {
+        self.serve_notes_dismissing(calls, answers, fail, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    /// The fake server that, while `dismiss_on_replace` is set, answers a replacing `Notify`
+    /// as a dismissal racing an update would reach lanternd: it first emits
+    /// `NotificationClosed(replaces_id, 2)`, then re-creates the notification under the same id
+    /// and replies (as Plasma does for a replace of a missing id).
+    pub async fn serve_notes_dismissing(
+        &self,
+        calls: Arc<Mutex<Vec<Call>>>,
+        answers: Arc<AtomicBool>,
+        fail: Arc<AtomicBool>,
+        dismiss_on_replace: Arc<AtomicBool>,
+    ) -> Connection {
         connection::Builder::address(self.address.as_str())
             .unwrap()
             .serve_at(
@@ -112,6 +127,7 @@ impl Bus {
                     next: AtomicU32::new(0),
                     answers,
                     fail,
+                    dismiss_on_replace,
                 },
             )
             .unwrap()
@@ -190,13 +206,16 @@ pub struct Notes {
     pub answers: Arc<AtomicBool>,
     /// Whether `Notify` fails.
     pub fail: Arc<AtomicBool>,
+    /// Whether a replacing `Notify` emits `NotificationClosed(replaces_id, 2)` before its reply.
+    pub dismiss_on_replace: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Notes {
     #[allow(clippy::too_many_arguments)]
-    fn notify(
+    async fn notify(
         &self,
+        #[zbus(connection)] conn: &Connection,
         app_name: String,
         replaces_id: u32,
         app_icon: String,
@@ -209,6 +228,10 @@ impl Notes {
         assert_eq!(expire_timeout, -1);
         if self.fail.load(Ordering::SeqCst) {
             return Err(zbus::fdo::Error::Failed("failing on purpose".into()));
+        }
+        if replaces_id != 0 && self.dismiss_on_replace.load(Ordering::SeqCst) {
+            // Sent (and numbered by the bus) before this call's reply.
+            emit_closed(conn, replaces_id, 2).await;
         }
         let id = if replaces_id != 0 {
             replaces_id

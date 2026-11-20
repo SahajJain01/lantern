@@ -392,6 +392,75 @@ async fn notif_state_and_note_in_status() {
     assert_helper_quiet(&mut r.a, "A");
 }
 
+fn notif_state(state: CompanionState, msg: Option<&str>) -> Frame {
+    control(
+        0,
+        Control::NotifState {
+            state,
+            msg: msg.map(str::to_owned),
+        },
+    )
+}
+
+/// F1/M2: a phone whose notifications go from ready to unavailable within its session gets
+/// that session's notifications closed (the session-end path), and only that phone's; the
+/// session lives on, a later ready shows new ones, and a second unavailable is a no-op.
+#[tokio::test]
+async fn ready_to_unavailable_closes_that_phones_notifications() {
+    let mut r = rig();
+    for serial in ["A", "B"] {
+        r.hub
+            .on_helper(serial, notif_state(CompanionState::Ready, None))
+            .await
+            .unwrap();
+    }
+    r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap();
+    r.hub.on_helper("B", notif(K, "com.x", 0)).await.unwrap();
+    assert_eq!(shown(&mut r.events).serial, "A");
+    assert_eq!(shown(&mut r.events).serial, "B");
+    r.hub
+        .on_helper(
+            "A",
+            notif_state(CompanionState::Unavailable, Some("companion unavailable")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_ended(&mut r.events), ("A".to_owned(), r.sa));
+    assert_no_event(&mut r.events);
+    assert_eq!(r.hub.live_serials(), ["A", "B"], "no session ended");
+    // A second unavailable: nothing more.
+    r.hub
+        .on_helper(
+            "A",
+            notif_state(CompanionState::Unavailable, Some("companion unavailable")),
+        )
+        .await
+        .unwrap();
+    assert_no_event(&mut r.events);
+    // Ready again: new notifications show (the end was handed over before them).
+    r.hub
+        .on_helper("A", notif_state(CompanionState::Ready, None))
+        .await
+        .unwrap();
+    assert_no_event(&mut r.events);
+    r.hub.on_helper("A", notif(K, "com.x", 0)).await.unwrap();
+    let s = shown(&mut r.events);
+    assert_eq!((s.serial.as_str(), s.session), ("A", r.sa));
+    // An unavailable as the first state (nothing was ready): nothing to close.
+    let (tx, _c) = mpsc::channel(4);
+    r.hub.session_up("C", tx, "shaC");
+    r.hub
+        .on_helper(
+            "C",
+            notif_state(CompanionState::Unavailable, Some("companion unavailable")),
+        )
+        .await
+        .unwrap();
+    assert_no_event(&mut r.events);
+    assert_helper_quiet(&mut r.a, "A");
+    assert_helper_quiet(&mut r.b, "B");
+}
+
 /// Binding (4): the hub never waits on the notifications task.
 #[tokio::test]
 async fn full_notif_channel_never_blocks_the_hub() {

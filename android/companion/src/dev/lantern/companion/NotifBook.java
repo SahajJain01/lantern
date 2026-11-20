@@ -40,6 +40,24 @@ final class NotifBook<T> {
     }
 
     /**
+     * The notification listener disconnected (access removed on the phone, or the system
+     * unbound it). Android replays nothing across a rebind, so every key is forgotten now
+     * (titles, texts and PendingIntents with it), and a synced link is told
+     * {@code notif_ready{ok:false}} through {@code sink} (lanternd then closes what it showed).
+     * The gate stays as it is: the listener's reconnect says ready again on the same link.
+     * Returns whether a synced link was told.
+     */
+    synchronized boolean listenerLost(Sink sink) {
+        table.clear();
+        Object link = gate.syncedLink();
+        if (link == null) {
+            return false;
+        }
+        sink.send(link, NotifRules.ready(false));
+        return true;
+    }
+
+    /**
      * Tracks {@code v} under {@code key} for {@code link}. A key evicted at the cap gets its
      * {@code notif_removed} on {@code link} through {@code sink}. Returns whether {@code key} was
      * already tracked (an update).

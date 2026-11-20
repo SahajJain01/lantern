@@ -108,9 +108,9 @@ public final class Notifs extends NotificationListenerService {
     public void onListenerConnected() {
         try {
             instance = this;
-            connected = true;
             Log.i(TAG, "notification listener connected");
             synchronized (LOCK) {
+                connected = true;
                 Object link = GATE.syncedLink();
                 if (link != null) {
                     enqueue(link, NotifRules.ready(true));
@@ -123,11 +123,21 @@ public final class Notifs extends NotificationListenerService {
 
     @Override
     public void onListenerDisconnected() {
-        connected = false;
-        if (instance == this) {
-            instance = null;
+        try {
+            synchronized (LOCK) {
+                connected = false;
+                if (instance == this) {
+                    instance = null;
+                }
+                // F2: nothing forwarded so far can be removed or opened through this listener
+                // any more: forget it and tell the synced link (lanternd closes what it showed).
+                boolean told = BOOK.listenerLost(Notifs::enqueue);
+                Log.i(TAG, "notification listener disconnected: key table cleared"
+                    + (told ? ", link told not ready" : ""));
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "listener disconnect: " + e.getClass().getSimpleName());
         }
-        Log.i(TAG, "notification listener disconnected");
     }
 
     @Override
