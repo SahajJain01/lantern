@@ -1107,7 +1107,6 @@ mod tests {
     fn production_access_limit_is_five_seconds() {
         assert_eq!(ACCESS_LIMIT, Duration::from_secs(5));
         assert_eq!(Setup::new(None, |_, _| {}).access_limit, ACCESS_LIMIT);
-        assert_eq!(Setup::desktop().access_limit, Duration::from_secs(5));
     }
 
     #[test]

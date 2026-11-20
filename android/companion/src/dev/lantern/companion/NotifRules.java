@@ -28,6 +28,15 @@ final class NotifRules {
     private NotifRules() {
     }
 
+    /**
+     * Whether the click trampoline may act on {@code display}: only on a Lantern window's
+     * display, never on the phone's own screen ({@code Display.DEFAULT_DISPLAY}, 0) or an invalid
+     * id. Refused, it fires nothing and cancels nothing (F3).
+     */
+    static boolean openOnDisplay(int display) {
+        return display > 0;
+    }
+
     /** What the filter reads from a posted notification and its ranking. */
     static final class Facts {
         boolean ongoing;

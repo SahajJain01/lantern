@@ -63,7 +63,8 @@ public final class Msg {
             v = ((Number) v).longValue();
         }
         if (!(v instanceof String) && !(v instanceof Long) && !(v instanceof Boolean)) {
-            throw new IllegalArgumentException(key + ": unsupported value " + v);
+            throw new IllegalArgumentException(key + ": unsupported value type "
+                + (v == null ? "null" : v.getClass().getSimpleName()));
         }
         fields.put(key, v);
         return this;
@@ -74,24 +75,57 @@ public final class Msg {
         return Collections.unmodifiableMap(fields);
     }
 
+    /** The string field {@code key}; the error names what was found by type and size, never by value. */
     public String str(String key) throws IOException {
         Object v = fields.get(key);
         if (!(v instanceof String)) {
-            throw new IOException(t + "." + key + ": want string, got " + v);
+            throw new IOException(t + "." + key + ": want string, got " + kind(v));
         }
         return (String) v;
     }
 
+    /** The integer field {@code key}; the error names what was found by type and size, never by value. */
     public long num(String key) throws IOException {
         Object v = fields.get(key);
         if (!(v instanceof Long)) {
-            throw new IOException(t + "." + key + ": want integer, got " + v);
+            throw new IOException(t + "." + key + ": want integer, got " + kind(v));
         }
         return (Long) v;
     }
 
+    /** {@code v} described without its value: a string by its length, a number or boolean by its type. */
+    private static String kind(Object v) {
+        if (v == null) {
+            return "nothing";
+        }
+        if (v instanceof String) {
+            return "a string of " + ((String) v).length() + " chars";
+        }
+        return v instanceof Boolean ? "a boolean" : "a number";
+    }
+
+    /**
+     * The type plus each field's name and size, never a value ({@code notif{key=<32 chars>,
+     * when=<number>, silent=<boolean>}}): a {@code notif}'s title and text, typed or clipboard
+     * text, and PINs must not reach a log or an error through a printed Msg.
+     */
     @Override
     public String toString() {
-        return t + fields;
+        StringBuilder b = new StringBuilder(t).append('{');
+        boolean first = true;
+        for (Map.Entry<String, Object> e : fields.entrySet()) {
+            if (!first) {
+                b.append(", ");
+            }
+            first = false;
+            Object v = e.getValue();
+            b.append(e.getKey()).append('=');
+            if (v instanceof String) {
+                b.append('<').append(((String) v).length()).append(" chars>");
+            } else {
+                b.append(v instanceof Boolean ? "<boolean>" : "<number>");
+            }
+        }
+        return b.append('}').toString();
     }
 }

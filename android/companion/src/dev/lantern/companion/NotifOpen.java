@@ -16,7 +16,8 @@ import dev.lantern.helper.Proto;
  *
  * <p>Shell-only: the manifest requires {@code android.permission.DUMP}, and {@link #onCreate}
  * checks the launching uid too. It takes nothing from its caller but the key: the intent, package
- * and component all come from the notification. It runs only while a synced link exists.
+ * and component all come from the notification. It runs only while a synced link exists, and
+ * never on the phone's own screen ({@link NotifRules#openOnDisplay}).
  * {@code Theme.NoDisplay}, no history, no recents entry, its own empty task affinity.
  */
 public final class NotifOpen extends Activity {
@@ -40,6 +41,12 @@ public final class NotifOpen extends Activity {
             Log.w(TAG, "notif_open refused: caller uid " + uid);
             return;
         }
+        int display = getDisplay().getDisplayId();
+        if (!NotifRules.openOnDisplay(display)) {
+            // Never onto the phone's own screen: nothing is fired and nothing cancelled.
+            Log.w(TAG, "notif_open refused: display " + display);
+            return;
+        }
         if (!Notifs.GATE.allowed()) {
             Log.w(TAG, "notif_open refused: no synced link");
             return;
@@ -50,7 +57,6 @@ public final class NotifOpen extends Activity {
             Log.w(TAG, "notif_open: unknown key");
             return;
         }
-        int display = getDisplay().getDisplayId();
         PendingIntent pi = sbn.getNotification().contentIntent;
         if (pi == null) {
             Log.i(TAG, "notif_open: no content intent, display=" + display);

@@ -185,6 +185,26 @@ public final class NotifRulesTest {
         eq(NotifRules.NOT_GRANTED, no.str("msg"), "why");
     }
 
+    /** F3: the trampoline never acts on the phone's own screen (display 0), nor a bad id. */
+    static void openRefusesThePhonesOwnDisplay() {
+        check(!NotifRules.openOnDisplay(0), "display 0 (the phone's own screen) is refused");
+        check(!NotifRules.openOnDisplay(-1), "an invalid display is refused");
+        check(NotifRules.openOnDisplay(1), "a Lantern display");
+        check(NotifRules.openOnDisplay(42), "another Lantern display");
+    }
+
+    /** F4: a notif Msg prints field names and sizes only, never the title or the text. */
+    static void notifMsgPrintsNoText() {
+        Msg m = NotifRules.notif("0123456789abcdef0123456789abcdef", "com.example.chat", 0,
+            "Synthetic title lantern-test-ttl", "Synthetic text lantern-test-txt", 1794960000000L, true);
+        String s = m.toString();
+        check(!s.contains("lantern-test-ttl") && !s.contains("Synthetic"), "the title is printed: " + s.length() + " chars");
+        check(!s.contains("lantern-test-txt"), "the text is printed: " + s.length() + " chars");
+        check(!s.contains("0123456789abcdef") && !s.contains("com.example"), "a value is printed: " + s.length() + " chars");
+        check(s.startsWith("notif{") && s.contains("title=<32 chars>") && s.contains("text=<31 chars>"),
+            "names and sizes: " + s.replaceAll("[^a-z_{}=<>, 0-9]", "?").length() + " chars");
+    }
+
     static void testNotifyExtras() {
         eq(Integer.valueOf(0), NotifRules.testId("0"), "zero");
         eq(Integer.valueOf(999999), NotifRules.testId("999999"), "six digits");
@@ -234,6 +254,8 @@ public final class NotifRulesTest {
             {"opaqueKeyIsStableHexPerSalt", (Case) NotifRulesTest::opaqueKeyIsStableHexPerSalt},
             {"notifMsgCapsAndOmitsSilent", (Case) NotifRulesTest::notifMsgCapsAndOmitsSilent},
             {"readyMsgSaysWhyNot", (Case) NotifRulesTest::readyMsgSaysWhyNot},
+            {"openRefusesThePhonesOwnDisplay", (Case) NotifRulesTest::openRefusesThePhonesOwnDisplay},
+            {"notifMsgPrintsNoText", (Case) NotifRulesTest::notifMsgPrintsNoText},
             {"testNotifyExtras", (Case) NotifRulesTest::testNotifyExtras},
             {"testNotifyCancelNeedsNoTestScreen", (Case) NotifRulesTest::testNotifyCancelNeedsNoTestScreen},
         };

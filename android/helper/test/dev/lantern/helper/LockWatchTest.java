@@ -27,8 +27,13 @@ public final class LockWatchTest {
         final List<String> sent = Collections.synchronizedList(new ArrayList<>());
         final List<String> logs = Collections.synchronizedList(new ArrayList<>());
 
+        /** {@code t{field=value, ...}}: these messages carry no text (Msg's own toString shows sizes only). */
+        static String form(Msg m) {
+            return m.t + m.fields();
+        }
+
         LockWatch watch(LockState lock) {
-            return new LockWatch(lock, m -> sent.add(m.toString()), logs::add, POLL_MS);
+            return new LockWatch(lock, m -> sent.add(Rec.form(m)), logs::add, POLL_MS);
         }
     }
 
@@ -200,7 +205,7 @@ public final class LockWatchTest {
             return dump(reads.get() >= 3 ? 0 : 1); // the poller would see the unlock on its third read
         }, s -> { });
         Rec rec = new Rec();
-        LockWatch w = new LockWatch(lock, m -> rec.sent.add(m.toString()), rec.logs::add, 50);
+        LockWatch w = new LockWatch(lock, m -> rec.sent.add(Rec.form(m)), rec.logs::add, 50);
         List<String> held = Collections.synchronizedList(new ArrayList<>());
         ClipSync clip = heldClip(held);
         w.onUnlocked = clip::unlocked;
@@ -248,7 +253,7 @@ public final class LockWatchTest {
             return dump(1);
         }, s -> { });
         Rec rec = new Rec();
-        LockWatch w = new LockWatch(lock, m -> rec.sent.add(m.toString()), rec.logs::add, 60_000);
+        LockWatch w = new LockWatch(lock, m -> rec.sent.add(Rec.form(m)), rec.logs::add, 60_000);
         w.checkNow("session");
         eq(1, reads.get(), "one read");
         eq(List.of("locked{reason=session}"), rec.sent, "locked{session} once");

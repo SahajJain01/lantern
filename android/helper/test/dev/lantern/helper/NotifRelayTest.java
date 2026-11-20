@@ -39,6 +39,44 @@ public final class NotifRelayTest {
         eq("unavailable", NotifRelay.state(false, null).str("state"), "unavailable");
     }
 
+    /** F4: {@link Msg#toString} names the fields and their sizes, never a value. */
+    static void msgToStringPrintsNamesAndSizesOnly() {
+        Msg m = Msg.of("notif").put("key", KEY).put("title", "Synthetic title lantern-test-ttl")
+            .put("text", "Synthetic text lantern-test-txt").put("when", 1794960000000L).put("silent", true);
+        String s = m.toString();
+        check(!s.contains("lantern-test-ttl") && !s.contains("Synthetic"), "the title is printed: " + s.length() + " chars");
+        check(!s.contains("lantern-test-txt"), "the text is printed: " + s.length() + " chars");
+        check(!s.contains(KEY) && !s.contains("1794960000000") && !s.contains("true"),
+            "a value is printed: " + s.length() + " chars");
+        eq("notif{key=<32 chars>, title=<32 chars>, text=<31 chars>, when=<number>, silent=<boolean>}", s,
+            "names and sizes");
+        eq("unlocked{}", Msg.of("unlocked").toString(), "no fields");
+    }
+
+    /** F4: an accessor's type error names the field and the type it found, never the value. */
+    static void msgAccessorErrorsQuoteNoValue() {
+        Msg m = Msg.of("notif").put("title", "Synthetic title lantern-test-ttl").put("when", 1794960000000L);
+        try {
+            m.num("title");
+            throw new AssertionError("a string read as a number");
+        } catch (java.io.IOException e) {
+            check(!e.getMessage().contains("lantern-test-ttl"), "the title is quoted: " + e.getMessage().length() + " chars");
+            eq("notif.title: want integer, got a string of 32 chars", e.getMessage(), "the message");
+        }
+        try {
+            m.str("when");
+            throw new AssertionError("a number read as a string");
+        } catch (java.io.IOException e) {
+            eq("notif.when: want string, got a number", e.getMessage(), "the message");
+        }
+        try {
+            m.str("text");
+            throw new AssertionError("a missing field read");
+        } catch (java.io.IOException e) {
+            eq("notif.text: want string, got nothing", e.getMessage(), "the message");
+        }
+    }
+
     static void trampolineSpec() throws Exception {
         NotifRelay.Trampoline t = NotifRelay.trampoline(42, KEY);
         eq("dev.lantern.companion", t.pkg, "pkg");
@@ -224,6 +262,8 @@ public final class NotifRelayTest {
         Object[][] cases = {
             {"sessionUpStates", (Case) NotifRelayTest::sessionUpStates},
             {"stateFromReady", (Case) NotifRelayTest::stateFromReady},
+            {"msgToStringPrintsNamesAndSizesOnly", (Case) NotifRelayTest::msgToStringPrintsNamesAndSizesOnly},
+            {"msgAccessorErrorsQuoteNoValue", (Case) NotifRelayTest::msgAccessorErrorsQuoteNoValue},
             {"trampolineSpec", (Case) NotifRelayTest::trampolineSpec},
             {"openerGates", (Case) NotifRelayTest::openerGates},
             {"openerRechecksBeforeStart", (Case) NotifRelayTest::openerRechecksBeforeStart},
