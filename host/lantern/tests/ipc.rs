@@ -5326,3 +5326,124 @@ async fn undo_asks_the_prompt_to_forget_unless_none() {
         ctl.shutdown().await;
     }
 }
+
+/// An undo runner that marks `started`, waits `hold`, then answers `output`; when `forget`,
+/// it first does what the real undo step does to the record (`forget_pin_record`).
+fn undo_holding(
+    output: &'static str,
+    hold: Duration,
+    started: Arc<std::sync::atomic::AtomicBool>,
+    forget: Option<PathBuf>,
+) -> UndoRunner {
+    Arc::new(move |serial: String| {
+        let (started, forget) = (started.clone(), forget.clone());
+        Box::pin(async move {
+            started.store(true, Ordering::SeqCst);
+            tokio::time::sleep(hold).await;
+            if let Some(state) = forget {
+                companion::forget_pin_record(&state, &serial).unwrap();
+            }
+            (true, output.to_owned())
+        })
+    })
+}
+
+async fn until_started(started: &std::sync::atomic::AtomicBool) {
+    let deadline = Instant::now() + STEP;
+    while !started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the undo never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Task 2 review M2: an undo still running when lanternd quits, or when adb's device stream
+/// ends, is waited for, and the prompt is still asked to forget (unless `saved PIN: none`).
+#[tokio::test]
+async fn undo_at_shutdown_still_asks_the_prompt_to_forget() {
+    for (output, forgets) in [
+        ("saved PIN: forgotten\n", true),
+        ("saved PIN: none\n", false),
+    ] {
+        for stream_ends in [false, true] {
+            let (mut helper, port) = FakeHelper::spawn().await;
+            let (events_tx, mut events) = mpsc::channel(16);
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let undo = undo_holding(output, Duration::from_millis(400), started.clone(), None);
+            let mut ctl = start_ctl_with(port, &["dev"], Some(undo), |parts| {
+                parts.lock_events = Some(events_tx);
+            });
+            helper.next_session().await;
+            ctl.ready("dev").await;
+            ctl.command(undo_setup("dev")).await;
+            until_started(&started).await;
+            if stream_ends {
+                // adb's track-devices ends: the loop waits for the undo, then bails.
+                drop(std::mem::replace(
+                    &mut ctl.events,
+                    mpsc::unbounded_channel().0,
+                ));
+                let task = std::mem::replace(&mut ctl.task, tokio::spawn(async { Ok(()) }));
+                let ended = timeout(Duration::from_secs(5), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(ended.is_err(), "{output}: the stream end is an error");
+            } else {
+                ctl.shutdown().await;
+            }
+            let got = next_forget(&mut events, Duration::from_millis(500)).await;
+            assert_eq!(
+                got.as_deref(),
+                forgets.then_some("dev"),
+                "{output} stream_ends={stream_ends}"
+            );
+        }
+    }
+}
+
+/// Task 2 review M2: "Remember …'s PIN" can't be switched on while that phone is being
+/// undone, and after the undo the view shows it off (the undo turned it off on record).
+#[tokio::test]
+async fn remember_pin_refused_during_undo_and_off_after() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let undo = undo_holding(
+        "saved PIN: forgotten\n",
+        Duration::from_millis(800),
+        started.clone(),
+        Some(state.clone()),
+    );
+    let mut ctl = start_ctl_opts(
+        port,
+        &["dev"],
+        Opts {
+            undo: Some(undo),
+            state_dir: Some(state.clone()),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    helper.next_session().await;
+    ctl.ready("dev").await;
+    ctl.command(remember_pin("dev", true)).await;
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| p.remember_pin))
+        .await;
+    ctl.command(undo_setup("dev")).await;
+    until_started(&started).await;
+    // The undo is running: switching it on again is refused (the record keeps what the undo
+    // writes, the row stays as it was).
+    companion::forget_pin_record(&state, "dev").unwrap();
+    ctl.command(remember_pin("dev", true)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let json = raw_record(&state, "dev");
+    assert!(json.get("remember_pin").is_none(), "{json}");
+    // Once the undo is done, the row is unticked.
+    ctl.state_until("dev", PhoneState::Off).await;
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| !p.remember_pin))
+        .await;
+    let json = raw_record(&state, "dev");
+    assert!(json.get("remember_pin").is_none(), "{json}");
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}

@@ -74,6 +74,57 @@ async fn found_returns_the_pin_through_a_plain_session() {
     );
 }
 
+/// Task 1 review M3: `OpenSession`'s input is the string variant `""`.
+#[tokio::test(flavor = "current_thread")]
+async fn open_session_input_is_an_empty_string_variant() {
+    let bus = Bus::start();
+    let fake = state(FakeSecrets {
+        items: vec![FakeItem::lantern("s1", b"2468")],
+        ..Default::default()
+    });
+    let _server = bus.serve_secrets(fake.clone()).await;
+    found_pin(wallet(&bus).find("s1").await.unwrap());
+    assert_eq!(fake.lock().unwrap().session_inputs, ["s:"]);
+}
+
+/// Task 1 review M3: a locked item among the search results stops a save (before any
+/// `CreateItem`, so no secret is sent) and a forget, with `Locked`, running no prompt; the
+/// unlocked match is still deleted.
+#[tokio::test(flavor = "current_thread")]
+async fn save_and_forget_with_a_locked_match_are_locked() {
+    for save in [true, false] {
+        let bus = Bus::start();
+        let mut locked = FakeItem::lantern("s1", b"1111");
+        locked.label = "a locked copy".into();
+        locked.locked = true;
+        let fake = state(FakeSecrets {
+            items: vec![FakeItem::lantern("s1", b"2468"), locked],
+            ..Default::default()
+        });
+        let _server = bus.serve_secrets(fake.clone()).await;
+        let w = wallet(&bus);
+        let error = if save {
+            w.save("s1", "Lantern PIN for Test Phone", &pin("1357"))
+                .await
+                .unwrap_err()
+        } else {
+            w.forget("s1").await.unwrap_err()
+        };
+        assert_eq!(error, WalletError::Locked, "save={save}");
+        let calls = calls(&fake);
+        no_unlock_no_prompt(&calls);
+        assert_eq!(creates(&calls), 0, "save={save}: no secret sent");
+        assert_eq!(gets(&calls), 0, "save={save}");
+        let state = fake.lock().unwrap();
+        assert_eq!(
+            state.items.len(),
+            1,
+            "save={save}: only the locked one is left"
+        );
+        assert!(state.items[0].locked);
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn locked_collection_is_never_searched() {
     let bus = Bus::start();
@@ -456,14 +507,17 @@ async fn errors_and_logs_carry_no_pin() {
     ] {
         seen.push(format!("{e:?} {e}"));
     }
-    // Each line without its timestamp, whose microseconds can spell any four digits.
-    let text: String = capture
-        .log
-        .text()
-        .lines()
-        .map(|line| line.split_once(' ').map_or(line, |(_, rest)| rest))
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Each line without its timestamp (whose microseconds can spell any four digits); only a
+    // token shaped like one is removed, so a line starting with the PIN is still caught.
+    assert_eq!(
+        common::capture::strip_timestamp("86420975 a continuation line"),
+        "86420975 a continuation line"
+    );
+    assert_eq!(
+        common::capture::strip_timestamp("2026-11-23T10:00:00.864209Z  INFO x"),
+        " INFO x"
+    );
+    let text = capture.log.without_timestamps();
     assert!(
         text.contains("zbus"),
         "the capture saw zbus's own trace lines"

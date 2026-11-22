@@ -335,13 +335,16 @@ impl Open {
             return Ok(Found::Absent);
         }
         let reply = bounded(self.call, proxy.call_method("GetSecret", &(session,))).await?;
-        // (session, parameters, value, content type); the value moves straight into a Pin.
-        let (_, _, value, _): (OwnedObjectPath, Vec<u8>, Vec<u8>, String) = reply
-            .body()
-            .deserialize()
+        // (session, parameters, value, content type), the value borrowed from zbus's message
+        // buffer and copied once into a Pin of its exact size (no growing Vec of ours).
+        let body = reply.body();
+        let found = body
+            .deserialize::<(OwnedObjectPath, &[u8], &[u8], &str)>()
+            .map(|(_, _, value, _)| Pin::from_secret(value))
             .map_err(|_| WalletError::Bus("io".to_owned()))?;
+        drop(body);
         drop(reply);
-        match Pin::from_secret(value) {
+        match found {
             Ok(pin) => Ok(Found::Pin(pin)),
             Err(_) => {
                 tracing::warn!(serial, "wallet item is not a PIN; deleting it");

@@ -343,6 +343,8 @@ pub struct FakeSecrets {
     pub calls: Vec<SecretCall>,
     /// Runs inside `Delete`, before it answers (and without the state locked).
     pub on_delete: Option<Box<dyn Fn() + Send>>,
+    /// Each `OpenSession`'s input: `s:<text>` for a string variant, else its signature.
+    pub session_inputs: Vec<String>,
 }
 
 /// One stored item. No `Debug`: the value must never be printed.
@@ -527,10 +529,15 @@ impl SecretService {
         &self,
         #[zbus(object_server)] server: &zbus::ObjectServer,
         algorithm: String,
-        _input: OwnedValue,
+        input: OwnedValue,
     ) -> Result<(OwnedValue, Path), SecretError> {
         pause(&self.state).await;
         record(&self.state, SecretCall::OpenSession(algorithm.clone()));
+        let input = match &*input {
+            zbus::zvariant::Value::Str(text) => format!("s:{text}"),
+            other => other.value_signature().to_string(),
+        };
+        self.state.lock().unwrap().session_inputs.push(input);
         if algorithm != "plain" {
             return Err(SecretError::ZBus(zbus::Error::Unsupported));
         }

@@ -593,6 +593,9 @@ fn undo_setup_refuses_live_session() {
         .args(["undo-setup", "--serial", "dev"])
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
+        // The undo step may ask the Secret Service to forget the phone's PIN: never the real
+        // session bus from a test.
+        .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
         .env("LANTERN_ADB", &adb)
         .output()
@@ -668,6 +671,9 @@ fn undo_setup_refuses_idle_daemon() {
         .args(["undo-setup", "--serial", "dev"])
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
+        // The undo step may ask the Secret Service to forget the phone's PIN: never the real
+        // session bus from a test.
+        .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
         .env("LANTERN_ADB", &adb)
         .output()
@@ -888,4 +894,45 @@ fn explicit_lantern_adb_is_authoritative() {
         1,
         "stderr: {stderr}"
     );
+}
+
+/// Task 2 review M3: the undo step with the real wallet hook on a dead bus prints `saved PIN:
+/// FAILED: …` and the command returns promptly (no hang on a bus nobody answers). No lanternd
+/// runs; adb is a stub that fails every call; only the scratch XDG dirs are used.
+#[test]
+fn undo_setup_with_a_dead_bus_reports_the_saved_pin_failed() {
+    let dir = scratch("undo-deadbus");
+    let bin = dir.join("bin");
+    let marker = dir.join("adb.log");
+    let adb = bin.join("adb");
+    marker_adb(&adb, &marker);
+    stub_desktop_tools(&bin);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let state = dir.join("state/lantern");
+    lantern::daemon::companion::set_remember_pin(&state, "dev").unwrap();
+    let started = Instant::now();
+    let output = lantern()
+        .args(["undo-setup", "--serial", "dev"])
+        .env("XDG_RUNTIME_DIR", &dir)
+        .envs(scratch_xdg(&dir))
+        .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
+        .env("PATH", &path)
+        .env("LANTERN_ADB", &adb)
+        .env_remove("LANTERN_SERIAL")
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    let record = lantern::daemon::companion::read_record(&state, "dev");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("saved PIN: "))
+        .unwrap_or_else(|| panic!("no saved PIN line: {stdout}"));
+    assert!(line.starts_with("saved PIN: FAILED: "), "{line}");
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    // The owed delete stays on record.
+    let record = record.expect("the record");
+    assert!(record.pin_rejected && !record.remember_pin, "{record:?}");
 }

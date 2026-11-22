@@ -1929,6 +1929,34 @@ async fn ok_clears_rejected_and_keeps_the_item() {
     rig.items_until("s1", 0).await;
     rig.record_until("neither key", "s1", |r| !r.pin_rejected && !r.remember_pin)
         .await;
+
+    // The same with a delete that fails: the inline clear after the unlock left the flag (the
+    // option was off), so the delete stays owed.
+    let mut opts = SavedOpts::with_items(item_2468());
+    opts.fake.as_mut().unwrap().prompt_on_delete = true;
+    let mut rig = Rig::start_saved(remember_view(), echo_prompt("1234"), opts).await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.view.send_modify(|v| v.phones[0].remember_pin = false);
+    companion::forget_pin_record(&rig.state, "s1").unwrap();
+    rig.send(LockEvent::Forget {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.send(result(true, None)).await;
+    let fake = rig.secrets.clone().unwrap();
+    wait_for("the failed delete", Duration::from_secs(5), || {
+        fake.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| matches!(c, SecretCall::Delete(_)))
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let record = rig.record("s1");
+    assert!(record.pin_rejected && !record.remember_pin, "{record:?}");
 }
 
 /// A12 test 3.

@@ -53,11 +53,12 @@ impl Pin {
         }
     }
 
-    /// A value read from the Secret Service: exactly 4 to 16 ASCII digits, nothing trimmed.
-    /// Anything else is refused with [`PIN_FORMAT`], and `value` is wiped either way.
-    pub(crate) fn from_secret(value: Vec<u8>) -> Result<Pin, &'static str> {
-        // Wrapped first, so every return path wipes `value`.
-        let pin = Pin(ManuallyDrop::new(value));
+    /// A value borrowed from a Secret Service reply: copied into a buffer of exactly its size,
+    /// wrapped in the `Pin` before the copy (so nothing of ours is left unwiped, and the buffer
+    /// never grows). Exactly 4 to 16 ASCII digits, else [`PIN_FORMAT`].
+    pub(crate) fn from_secret(value: &[u8]) -> Result<Pin, &'static str> {
+        let mut pin = Pin(ManuallyDrop::new(Vec::with_capacity(value.len())));
+        pin.0.extend_from_slice(value);
         if (4..=16).contains(&pin.0.len()) && pin.0.iter().all(u8::is_ascii_digit) {
             Ok(pin)
         } else {
@@ -1460,10 +1461,10 @@ mod tests {
 
     #[test]
     fn pin_from_secret_takes_exact_digits() {
-        assert_eq!(Pin::from_secret(b"2468".to_vec()).unwrap().digits(), "2468");
+        assert_eq!(Pin::from_secret(b"2468").unwrap().digits(), "2468");
         let sixteen = b"1234567890123456".to_vec();
         assert_eq!(
-            Pin::from_secret(sixteen).unwrap().digits(),
+            Pin::from_secret(&sixteen).unwrap().digits(),
             "1234567890123456"
         );
         for bad in [
@@ -1475,7 +1476,7 @@ mod tests {
             b"",
         ] {
             assert_eq!(
-                Pin::from_secret(bad.to_vec()),
+                Pin::from_secret(bad),
                 Err(PIN_FORMAT),
                 "case of length {}",
                 bad.len()
@@ -1484,9 +1485,19 @@ mod tests {
     }
 
     #[test]
+    fn pin_from_secret_is_an_exact_copy() {
+        let pin = Pin::from_secret(b"123456789").unwrap();
+        assert_eq!(pin.digits(), "123456789");
+        assert_eq!(pin.buffer().1, 9, "allocated at its exact size");
+        for bad in [&b"2468\n"[..], b"12a4", b"123", b""] {
+            assert_eq!(Pin::from_secret(bad), Err(PIN_FORMAT));
+        }
+    }
+
+    #[test]
     fn pin_duplicate_is_a_separate_wiped_buffer() {
         LEAK.with(|leak| leak.set(true));
-        let pin = Pin::from_secret(b"2468".to_vec()).unwrap();
+        let pin = Pin::from_secret(b"2468").unwrap();
         let copy = pin.duplicate();
         assert_eq!(copy, pin);
         let (ptr, cap) = pin.buffer();
