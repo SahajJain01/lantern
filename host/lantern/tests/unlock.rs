@@ -911,6 +911,14 @@ fn locked(serial: &str) -> LockEvent {
     }
 }
 
+/// The hub's "not sent" for the PIN of phone `serial` stamped `session`.
+fn not_sent(serial: &str, session: u64) -> LockEvent {
+    LockEvent::NotSent {
+        serial: serial.into(),
+        session,
+    }
+}
+
 fn unlocked(serial: &str) -> LockEvent {
     LockEvent::Unlocked {
         serial: serial.into(),
@@ -1864,10 +1872,8 @@ async fn not_sent_keeps_the_item() {
     .await;
     rig.send(locked("s1")).await;
     rig.next_saved_pin().await;
-    rig.send(LockEvent::NotSent {
-        serial: "s1".into(),
-    })
-    .await;
+    // Its stamp: the stretch began with no `Connected` seen (0).
+    rig.send(not_sent("s1", 0)).await;
     assert_locked_notice(&rig, 1).await;
     rig.record_until("the pre-write cleared", "s1", |r| {
         !r.pin_rejected && r.remember_pin
@@ -1972,9 +1978,8 @@ async fn ok_clears_rejected_and_keeps_the_item() {
 /// A12 test 3.
 #[tokio::test]
 async fn untyped_clears_rejected_and_keeps_the_item() {
-    let not_sent = LockEvent::NotSent {
-        serial: "s1".into(),
-    };
+    // The saved attempt's stamp: no `Connected` seen (0).
+    let not_sent = not_sent("s1", 0);
     for end in [
         result(false, Some("lock screen not reached")),
         result(false, Some("lock state unknown")),
@@ -2772,10 +2777,8 @@ async fn click_during_a_typed_attempt_waits() {
     let id = rig.notify_id(1).await;
     rig.click(id, "unlock").await;
     assert_eq!(rig.next_pin().await, pin("1357"));
-    rig.send(LockEvent::NotSent {
-        serial: "s1".into(),
-    })
-    .await;
+    // A's stamp: no `Connected` seen (0).
+    rig.send(not_sent("s1", 0)).await;
     rig.click(id, "unlock").await;
     assert_eq!(rig.next_pin().await, pin("2468"));
     rig.send(result(true, None)).await;
@@ -2867,11 +2870,8 @@ async fn a_lookup_finished_across_a_blip_types_nothing() {
         }
         calls = now;
     }
-    // The hub didn't send it (the live session is the new one).
-    rig.send(LockEvent::NotSent {
-        serial: "s1".into(),
-    })
-    .await;
+    // The hub didn't send it (the live session is the new one): its stamp is the old one.
+    rig.send(not_sent("s1", old)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(rig.record("s1").pin_rejected, "NotSent clears nothing");
     assert_eq!(rig.secret_calls().len(), calls, "{:?}", rig.secret_calls());
@@ -2890,15 +2890,11 @@ async fn not_sent_for_no_attempt_changes_nothing() {
     companion::set_pin_rejected(&rig.state, "s1").unwrap();
     let before = rig.record("s1");
     for event in [
-        LockEvent::NotSent {
-            serial: "s1".into(),
-        },
+        not_sent("s1", 0),
         result(true, None),
         result(false, Some("wrong PIN")),
         result(false, Some("lock screen not reached")),
-        LockEvent::NotSent {
-            serial: "s1".into(),
-        },
+        not_sent("s1", 0),
     ] {
         rig.send(event).await;
     }
@@ -2906,4 +2902,73 @@ async fn not_sent_for_no_attempt_changes_nothing() {
     assert_eq!(rig.record("s1"), before);
     assert!(rig.secret_calls().is_empty(), "{:?}", rig.secret_calls());
     assert_eq!(rig.values("s1").len(), 1);
+}
+
+// --- Fix round 3 (design A17): a "not sent" names the PIN it refused ---------------------------
+
+/// The stamp of a `connected` event.
+fn stamp(event: &LockEvent) -> u64 {
+    match event {
+        LockEvent::Connected { session, .. } => *session,
+        _ => unreachable!("a Connected"),
+    }
+}
+
+/// Item 1 (B-R2-1): the hub refuses an old session's PIN (stamp N) while the new session's
+/// saved attempt (N+1) is being typed. That `NotSent` leaves the attempt alone: its "wrong PIN"
+/// then forgets the saved PIN, and the next stretch sends nothing.
+#[tokio::test]
+async fn a_refusal_of_an_old_sessions_pin_leaves_the_new_attempt_alone() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    let (first, second) = (connected("s1"), connected("s1"));
+    let (old, new) = (stamp(&first), stamp(&second));
+    rig.send(first).await;
+    rig.send(second).await;
+    rig.send(locked("s1")).await;
+    let handed = rig.next_pin_for().await;
+    assert!(handed.saved);
+    assert_eq!(handed.session, new);
+    rig.send(not_sent("s1", old)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        rig.record("s1").pin_rejected,
+        "the stale NotSent cleared the pre-write"
+    );
+    rig.send(result(false, Some("wrong PIN"))).await;
+    rig.items_until("s1", 0).await;
+    assert!(rig.record("s1").pin_rejected);
+    rig.send(unlocked("s1")).await;
+    rig.send(locked("s1")).await;
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+}
+
+/// Item 2 (B-R2-1): a typed PIN stamped N+1 awaits its result when a `NotSent` stamped N
+/// arrives: it stays tracked (a click still waits, rule (e)) and its good result saves it.
+#[tokio::test]
+async fn a_refusal_of_an_old_sessions_pin_keeps_the_typed_pin_tracked() {
+    let mut rig = Rig::start_saved(remember_view(), sequence_prompt(), SavedOpts::default()).await;
+    let (first, second) = (connected("s1"), connected("s1"));
+    let (old, new) = (stamp(&first), stamp(&second));
+    rig.send(first).await;
+    rig.send(second).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    let handed = rig.next_pin_for().await;
+    assert!(!handed.saved);
+    assert_eq!(handed.session, new);
+    assert_eq!(handed.pin, pin("1357"));
+    rig.send(not_sent("s1", old)).await;
+    rig.click(id, "unlock").await;
+    rig.request.ask("s1".into());
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"1357".to_vec()]);
+    rig.assert_no_pin().await;
 }

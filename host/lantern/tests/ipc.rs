@@ -4048,7 +4048,8 @@ async fn a_typed_pin_for_an_ended_session_is_not_sent() {
     assert_eq!(
         locky.event().await,
         LockEvent::NotSent {
-            serial: "dev".into()
+            serial: "dev".into(),
+            session: old
         }
     );
     helper.assert_quiet().await;

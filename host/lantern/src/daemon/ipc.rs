@@ -896,7 +896,7 @@ impl Hub {
             .map(|link| link.helper.clone())
         else {
             drop(pin);
-            self.not_sent(serial);
+            self.not_sent(serial, session);
             return Ok(false);
         };
         let frame = control(0, Control::Unlock { pin: pin.secret() });
@@ -923,16 +923,18 @@ impl Hub {
                     serial,
                     "unlock not sent: the helper queue is closed or full"
                 );
-                self.not_sent(serial);
+                self.not_sent(serial, session);
             }
         }
         sent
     }
 
-    /// Tells the prompt that the PIN handed for phone `serial` was not sent.
-    fn not_sent(&self, serial: &str) {
+    /// Tells the prompt that the PIN handed for phone `serial`, stamped `session`, was not sent
+    /// (design A17: the prompt applies it only to the attempt with that stamp).
+    fn not_sent(&self, serial: &str, session: u64) {
         self.lock_event(LockEvent::NotSent {
             serial: serial.to_owned(),
+            session,
         });
     }
 

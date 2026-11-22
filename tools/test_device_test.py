@@ -2764,6 +2764,10 @@ class FakeSavedPinWorld:
         if getattr(self, "delete_pending", False):
             self.delete_pending = False
             self.calls.append("lanternd_deletes")
+            if getattr(self, "delete_fails", False):
+                # lanternd's delete found nothing it could delete (the item stays).
+                self.lines.append('saved PIN: forgotten serial="ZD222LMDFV" count=0')
+                return
             self.lines.append('saved PIN: forgotten serial="ZD222LMDFV" count=1')
             self.items = 0
 
@@ -2822,7 +2826,8 @@ class FakeSavedPinWorld:
             device_record=lambda serial=None: dict(world.record),
             phone_status=lambda serial=None: {}, adb=self.adb, klipper=self.klipper,
             ask=self.ask, systemctl=self.systemctl, tray_rows=self.tray_rows,
-            tray_click=self.tray_click, wait_journal=self.wait_journal,
+            tray_click=self.tray_click, remember_click=self.tray_click,
+            RECORD_WAIT=0.1, wait_journal=self.wait_journal,
             journal_now=lambda: len(world.lines),
             journal_lines=lambda since: list(world.lines[since:]),
             NotifyMonitor=self.monitor, wallet_count=self.wallet_count,
@@ -3282,6 +3287,140 @@ def wallet_monitor_calls(text):
                 "WALLET" in names or any("secrets" in s for s in strings)):
             found.append(node.lineno)
     return found
+
+
+REAL_REMEMBER_CLICK = dt.remember_click if hasattr(dt, "remember_click") else None
+
+
+class SavedPinFix3Tests(unittest.TestCase):
+    """Item 43, fix round 3 (E1-E3)."""
+
+    def failing_run(self, world, mode, fail_from):
+        """A `subprocess.run` for the suite's private subprocess module: a click of the Remember
+        row (dbusmenu Event) succeeds in the fake world until click number `fail_from`, then
+        exits 1 (`mode` "exit") or times out ("timeout"). Anything else is not expected."""
+        clicks = []
+
+        def run(args, **kwargs):
+            if "Event" not in args:
+                raise AssertionError(f"unexpected subprocess: {args}")
+            clicks.append(args)
+            if len(clicks) >= fail_from:
+                if mode == "timeout":
+                    raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 20))
+                return subprocess.CompletedProcess(args, 1, "", f"Call failed: {' '.join(args)}")
+            world.tray_click(args[3], int(args[args.index("--") + 1]))
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return run
+
+    def assert_no_click_text(self, what, *texts):
+        text = "\n".join(texts)
+        for word in ("clicked", "com.canonical.dbusmenu", "Event", "busctl"):
+            self.assertNotIn(word, text, what)
+
+    def test_a_failed_remember_click_never_prints_its_command(self):
+        """E1/(k): faked at `subprocess.run`, a click that exits 1 or times out, at step 1, in
+        the item's cleanup and in the final backstop: the whole output (prints, notes, the FAIL
+        text, the raised text with its chain) holds no part of the click's command."""
+        import traceback
+        self.assertIsNotNone(REAL_REMEMBER_CLICK, "device_test.remember_click")
+        for mode in ("exit", "timeout"):
+            for place, fail_from in (("step 1", 1), ("cleanup", 2)):
+                with self.subTest(mode=mode, place=place):
+                    world = FakeSavedPinWorld()
+                    world.saved_unlocks = False  # the item fails, its cleanup runs
+                    proxy = types.SimpleNamespace(**vars(dt.subprocess))
+                    proxy.run = self.failing_run(world, mode, fail_from)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        error = world.run(remember_click=REAL_REMEMBER_CLICK,
+                                          subprocess=proxy, REMEMBER_TRIES=2)
+                    self.assertIsInstance(error, dt.Fail)
+                    chain = "".join(traceback.format_exception(error))
+                    fail_line = f"FAIL 43 saved_pin_unlocks: {type(error).__name__}: {error}"
+                    self.assert_no_click_text(f"{mode} {place}", out.getvalue(), str(error),
+                                              repr(error), chain, fail_line, *world.notes)
+                    self.assertTrue(any("Remember row" in t for t in
+                                        [str(error)] + world.notes), world.notes)
+            with self.subTest(mode=mode, place="backstop"):
+                world = FakeSavedPinWorld()
+                world.remember, world.items = 1, 1
+                proxy = types.SimpleNamespace(**vars(dt.subprocess))
+                proxy.run = self.failing_run(world, mode, 1)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    with world.patches(REMEMBER_ON=world.NAME, REMEMBER_TRIES=2,
+                                       remember_click=REAL_REMEMBER_CLICK, subprocess=proxy):
+                        lines = dt.saved_pin_backstop()
+                self.assert_no_click_text(f"{mode} backstop", out.getvalue(), *lines,
+                                          *world.notes)
+                self.assertEqual(world.remember, 1)
+                self.assertTrue(lines and "still on" in lines[0], lines)
+
+    def test_remember_click_texts(self):
+        """E1: what failed and how, nothing he could paste."""
+        self.assertIsNotNone(REAL_REMEMBER_CLICK)
+        for mode, want in (("exit", "exit 1"), ("timeout", "timed out")):
+            world = FakeSavedPinWorld()
+            proxy = types.SimpleNamespace(**vars(dt.subprocess))
+            proxy.run = self.failing_run(world, mode, 1)
+            with patched(dt, subprocess=proxy):
+                with self.assertRaises(dt.Fail) as cm:
+                    REAL_REMEMBER_CLICK("org.kde.StatusNotifierItem-1-1", 103)
+            self.assertIn(want, str(cm.exception))
+            self.assertIsNone(cm.exception.__cause__)
+            self.assertTrue(cm.exception.__context__ is None
+                            or cm.exception.__suppress_context__)
+        seen = []
+        proxy = types.SimpleNamespace(**vars(dt.subprocess))
+        proxy.run = lambda args, **k: (seen.append(args),
+                                       subprocess.CompletedProcess(args, 0, "", ""))[1]
+        with patched(dt, subprocess=proxy):
+            REAL_REMEMBER_CLICK("org.kde.StatusNotifierItem-1-1", 103)
+        self.assertEqual(seen[0], [
+            "busctl", "--user", "call", "org.kde.StatusNotifierItem-1-1", "/MenuBar",
+            "com.canonical.dbusmenu", "Event", "isvu", "--", "103", "clicked", "i", "0", "0"])
+
+    def test_every_remember_row_click_goes_through_one_place(self):
+        """E1: the item and its helpers click the Remember row only through remember_click."""
+        import ast
+        tree = ast.parse((HERE / "device_test.py").read_text())
+        users = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                    "saved_pin_unlocks", "remember_off", "saved_pin_backstop"):
+                for call in ast.walk(node):
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                        users.add((node.name, call.func.id))
+        self.assertNotIn(("saved_pin_unlocks", "tray_click"), users)
+        self.assertNotIn(("remember_off", "tray_click"), users)
+        self.assertIn(("saved_pin_unlocks", "remember_click"), users)
+        self.assertIn(("remember_off", "remember_click"), users)
+
+    def test_cleanup_keeps_remember_on_while_an_item_is_left(self):
+        """E2: the row reads off but lanternd's delete left the item: the item's cleanup leaves
+        REMEMBER_ON set, so the backstop reports it."""
+        world = FakeSavedPinWorld()
+        world.saved_unlocks = False
+        world.delete_fails = True
+        error = world.run()
+        self.assertIsInstance(error, dt.Fail)
+        self.assertEqual(world.remember, 0)
+        self.assertEqual(world.items, 1)
+        self.assertEqual(world.remember_on_after, world.NAME)
+        with world.patches(REMEMBER_ON=world.remember_on_after, REMEMBER_TRIES=2):
+            lines = dt.saved_pin_backstop()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("still in KDE Wallet", lines[0])
+
+    def test_record_wait_is_a_module_constant(self):
+        """E3: the fake world patches it small; the item uses it."""
+        self.assertEqual(getattr(dt, "RECORD_WAIT", None), 15)
+        import ast
+        tree = ast.parse((HERE / "device_test.py").read_text())
+        item = next(n for n in ast.walk(tree)
+                    if isinstance(n, ast.FunctionDef) and n.name == "saved_pin_unlocks")
+        self.assertIn("RECORD_WAIT", {n.id for n in ast.walk(item) if isinstance(n, ast.Name)})
 
 
 if __name__ == "__main__":

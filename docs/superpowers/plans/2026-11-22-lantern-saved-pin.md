@@ -1026,6 +1026,15 @@ Flow:
   lanternd's delete to be confirmed before it counts wallet items and before the final
   cleanup's restart.
 
+- **(l) A "not sent" names the PIN it refused (design A17; second re-review).** `NotSent`
+  carries the session number that was stamped on the PIN the run loop refused. The prompt
+  applies a `NotSent` only to an attempt or a pending typed PIN of that phone with that same
+  stamp; any other `NotSent` changes nothing (no `pin_rejected` cleared, no attempt ended, no
+  typed PIN's tracking dropped, rule (e)'s wait untouched) and is logged at debug level with
+  the serial and both numbers. Why: after rule (i), a refusal of an old session's PIN arrived
+  while the new session's saved PIN was being typed; it cleared `pin_rejected` and ended that
+  attempt, so a wrong saved PIN was kept and sent again in the next stretch.
+
 ### Task 4: Docs, `acc.py saved-pins` and the acceptance run sheet
 
 **Files:**
