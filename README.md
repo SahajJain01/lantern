@@ -329,7 +329,8 @@ locked spell, and shows nothing when it works.
   phone you lock by hand doesn't stay locked while it is connected: the next thing on the PC
   that needs it unlocks it again, a copy on the PC included (clipboard sync). To keep it locked,
   Disconnect it, unplug it or untick the row. Two phones with saved PINs that lock at the same
-  moment are both unlocked, the second up to 2 s later.
+  moment are both tried: the second PIN waits up to 2 s for its turn, and past that the second
+  phone shows the usual notice instead.
 
 - **Where it is kept:** in KDE Wallet (the desktop's Secret Service, `org.freedesktop.secrets`),
   one item per phone named **Lantern PIN for {phone}**, tied to the phone's USB serial. lanternd

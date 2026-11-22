@@ -553,6 +553,8 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
          is off adb.`
        - `WARNING: KDE Wallet unreadable (…): a saved PIN for edge 50 pro may still be
          there.`: ask him to open his wallet, then `saved-pins`.
+       - The item's own failure `KDE Wallet unreadable (…): the final cleanup checks again`:
+         the wallet closed during the run; the final cleanup's line above tells what is left.
        Never run a tray click for him. `ATTEMPT IN FLIGHT` or `UNKNOWN` in `journal pin`: wait
        60 s and read it again, then check `saved-pins` and `flags`.
      - Step 4's `Abort: an automatic attempt is still in flight: a restart now forgets the PIN
@@ -613,7 +615,9 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
 
    `reboot` refuses (`REFUSED`, no reboot) unless lanternd lists the phone `off` and it is
    released, then waits for `BOOTED`. `mark reboot7` is written right after the disconnect and
-   the reboot, with the phone not connected, so no attempt can be in flight. After `connect`
+   the reboot; no attempt can be in flight then because `disconnect` ran only after the gate
+   read `NO ATTEMPT IN FLIGHT` (or `NO HAND-OFF SINCE THE MARK`) and the phone has not been
+   connected since. After `connect`
    prints `SETTLED`, wait 20 s, then (`NOT SETTLED`: wait 60 s and run `connect ZD222LMDFV`
    once more; still `NOT SETTLED`: the stop rule):
 
@@ -1833,9 +1837,13 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
   still awaiting its own result (Decision 15); and the first unlock after a phone reboot with
   the saved PIN (run sheet step 5, optional). `acc.py saved-pins`, item 43 and lanternd all
   resolve the collection through `ReadAlias("default")` and read its `Locked` property; since
-  A20 lanternd searches only that collection (`acc.py` still counts with the service-wide
-  `SearchItems`; his PC has one wallet collection today, read 2026-11-23, so A20 changes nothing
-  visible for him and the two agree).
+  A20 lanternd searches only that collection (`acc.py saved-pins` and item 43's own count still use the
+  service-wide `SearchItems`; his PC has one wallet collection today, read 2026-11-23, so A20
+  changes nothing visible for him and the counts agree; with several wallets a Lantern item in
+  another one would be counted, which stops the sheet's `0 saved` checks and fails item 43 at
+  "exactly one after the save": the safe direction, at the cost of a re-run). The real service
+  answers the default collection's own `SearchItems` (read-only check on his PC, 2026-11-23:
+  no Lantern item, no dialog); the real save and delete are still item 43's to show.
 - **What `journal pin` assumes about his real journal** (the run sheet's step 4 read after item
   43 shows each: lanternd's stop and start lines and the hand-offs must appear there): JSON
   entries with `_CMDLINE`, `_COMM=systemd` on systemd's own lines and its `Started`/`Stopped
@@ -2538,8 +2546,9 @@ Amendments after the final whole-branch review (design A18–A20; the plan's Tas
 5. **Plan 7:** all four tasks are built and approved (Task 3 after three fix rounds, Task 4
    after three); the final whole-branch review (three angles, ready with fixes) is done and its
    one fix wave built (HOST: (m)–(r) in `host/` and item 43; DOCS: `acc.py`, the run sheet,
-   these docs). Next: merge the wave's two halves, its scoped re-review, then the acceptance run
-   (item 6).
+   these docs). The wave's two halves are merged (`3fbb168`) and its one scoped re-review is done (all
+   findings addressed, nothing blocking; the minors it left are in Known minor issues). Next:
+   the acceptance run (item 6).
 6. **Plan 7 device acceptance** with Sahaj (see "Plan 7 device acceptance (pending)"): only
    after item 2's restore, items 3's merges, a rebase of `plan7-saved-pin` if 3e ended in its
    partial revert, and a full gate; in `~/lantern-acceptance` with its own marks. Item 20 on the
@@ -2947,6 +2956,17 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
     same phone, its own PIN, one attempt). The one visible difference: that lock shows the plain
     "Unlock your {name}" notice until the result comes, where an automatic attempt otherwise
     shows none.
+  - From the final fix wave's re-review (Minor, recorded, not fixed): (1) the phone's
+    `unlock_result` carries no hand-off number, so when two attempts of one session both run
+    out their 60 s, they share one late-result marker and a stale result can be credited to the
+    later attempt: usually a correct saved PIN is forgotten and he types it once more, at worst
+    one extra wrong attempt toward the lockout. (2) An untick that arrives while a PIN waits its
+    up to 2 s for the run loop can still have that lock's one automatic PIN sent after it; the
+    item is deleted after the result and the record ends clean. (3) A new session of the phone
+    during that wait forgets a correct saved PIN that lanternd then refuses unsent (A16's cost,
+    its window up to 2 s longer when the queue is full). (4) With an unreadable device record,
+    Remove and `lantern undo-setup` print `saved PIN: forgotten` also when there was nothing to
+    delete. (5) DAY-5's unwiped copies are two to three buffers per automatic unlock, not one.
   - DAY-3 (final review, ruled not fixed): the unit sets no `LimitCORE`, so a crash dump of
     lanternd could hold the PIN's unwiped copies. With the option on the PIN is already
     readable in KDE Wallet by any program running as him (README), and switching core dumps
