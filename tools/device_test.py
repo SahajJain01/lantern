@@ -1303,6 +1303,24 @@ def tray_click(name, cid):
        "isvu", "--", str(cid), "clicked", "i", "0", "0")
 
 
+def remember_click(name, cid):
+    """The one place that clicks a "Remember <phone>'s PIN" row (tray `name`, row `cid`).
+    A dbusmenu click is a toggle, so its command must never reach any output (rule (k)): a
+    failure or a timeout becomes a Fail that says only what failed and how (exit status or
+    "timed out"), with no argument vector, no stderr and no chained exception."""
+    args = ["busctl", "--user", "call", name, "/MenuBar", "com.canonical.dbusmenu", "Event",
+            "isvu", "--", str(cid), "clicked", "i", "0", "0"]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=20,
+                           encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        raise Fail("clicking the Remember row timed out") from None
+    except OSError as e:
+        raise Fail(f"clicking the Remember row failed ({type(e).__name__})") from None
+    if r.returncode != 0:
+        raise Fail(f"clicking the Remember row failed (exit {r.returncode})")
+
+
 def tray_phone_row(name, device):
     """(row id, rows) of the checkmark row named `device` (ids 100n), else None."""
     want = device.replace("_", "__")  # dbusmenu escapes mnemonics
@@ -1338,6 +1356,8 @@ REMEMBER_ID = 103
 # s apart.
 REMEMBER_TRIES = 15
 REMEMBER_PAUSE = 2
+# Item 43: s the cleanup waits for the record's keys to be as found.
+RECORD_WAIT = 15
 # Item 43: s of quiet after an attempt's result before its "no notice" check.
 QUIET = 3
 
@@ -1471,7 +1491,7 @@ def remember_off(name, cid=103):
             check(remember is not None, f"no Remember row for {name}")
             if remember[1] == 0:
                 return clicked
-            tray_click(tray, remember[0])
+            remember_click(tray, remember[0])
             clicked = True
         except Fail as e:
             last = e
@@ -4906,7 +4926,7 @@ class Suite:
             note(f"saved the PC clipboard text ({len(saved)} chars)")
             # 1. The row on.
             REMEMBER_ON, REMEMBER_ID = name, remember[0]
-            tray_click(tray, remember[0])
+            remember_click(tray, remember[0])
             wait_until(f"row {remember[0]} checked", 10,
                        lambda: (remember_row(tray_rows(tray), row, name) or (0, 0))[1] == 1)
             wait_until("remember_pin in the record", 10,
@@ -4996,7 +5016,8 @@ class Suite:
                         record = device_record()
                         return (not record.get("remember_pin")
                                 and (owed_before or not record.get("pin_rejected")))
-                    wait_until("the record's remember_pin and pin_rejected as found", 15, found)
+                    wait_until("the record's remember_pin and pin_rejected as found",
+                               RECORD_WAIT, found)
                     note("the record's keys as found")
 
                 def stop_monitor():
