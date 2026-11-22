@@ -1,6 +1,6 @@
 # Lantern — saved phone PIN, automatic unlock (design)
 
-Date: 2026-11-22 · Status: draft for Sahaj's approval · Builds on Plan 4a (unlock prompt),
+Date: 2026-11-22 · Status: approved by Sahaj 2026-11-22 (amendments A1–A13 from planning below) · Builds on Plan 4a (unlock prompt),
 Plan 4c (per-phone stretches, G9 prompt at connect) and Plan 6 (branch `plan6-notifications`,
 still awaiting device acceptance). Branch: `plan7-saved-pin` from `plan6-notifications`.
 
@@ -171,6 +171,66 @@ script or command line (visible in `ps`).
   (G9) with no prompt; reboot the phone and see Lantern unlock it at connect. A wrong saved
   PIN costs one real failed attempt toward the lockout counter. If the plan tests it on the
   phone, Sahaj is told first; a host test with the fake covers the logic either way.
+
+## Amendments from planning (2026-11-22; these win over the text above)
+
+Accepted from the plan writer's reading of the code. Numbers refer to "Decisions made in this
+plan" in `docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`.
+
+- **A1 (decision 1).** `"unlock failed"` and any reason Lantern doesn't know are "maybe
+  typed": the helper returns `"unlock failed"` for any throw inside the attempt, which can
+  come after digits or ENTER. They are handled like `"unlock not confirmed"` (set
+  `pin_rejected`, delete the item). Only `"lock screen not reached"`, `"lock state unknown"`
+  and `"busy"` keep the item.
+- **A2 (decision 2).** An automatic attempt lanternd never sent keeps the item. One that was
+  sent and got no `unlock_result` within 60 s is "maybe typed": the PIN is forgotten.
+- **A3 (decisions 3, 4, 11).** `pin_rejected` also means "forgotten on request": unticking
+  the row, Remove and `lantern undo-setup` write it (and drop `remember_pin`) before the
+  delete. It is cleared by a typed PIN that is saved, and also once a delete is confirmed
+  while the option is off. An owed delete is retried at each session start and each stretch
+  start of that phone, only while `pin_rejected` is set.
+- **A4 (decision 5).** The dialog says "Lantern will remember it." whenever the option is on,
+  and every typed PIN that cleanly unlocks the phone with the option on is saved over the old
+  item (this also covers a PIN changed on the phone).
+- **A5 (decision 6).** A save deletes every existing match first, then creates the item.
+- **A6 (decision 7).** After a saved-PIN attempt where nothing was typed, the notice is
+  today's "Unlock your <phone>" with **Enter PIN…**; the reason goes to the journal only.
+- **A7 (decision 8).** One attempt in flight per phone: a dialog click during a saved-PIN
+  lookup or attempt waits until that attempt ends.
+- **A8 (decision 10).** Serials that can't enable the option: containing `:` or `._adb-tls-`
+  (mDNS wireless adb has no `:`), starting `emulator-`, a short list of generic serials, or
+  empty.
+- **A9 (decisions 12, 13, and the plan's bounds).** Wallet operations for one phone run one
+  at a time in start order; the wallet client opens its own bus connection per operation;
+  each call is bounded at 5 s and each operation at 10 s.
+
+- **A10 (plan check, ruling 1).** Remove and `lantern undo-setup` can race a typed PIN that
+  is still being saved. After the undo finishes, the run loop also asks the prompt to forget
+  that phone's item through the prompt's one-at-a-time queue (`hub.forget_pin(serial)`),
+  unless the undo's own line said `saved PIN: none`. When the undo runs as lanternd stops,
+  this is best effort: a save already sent to the wallet can survive, and the next Remove or
+  untick deletes it.
+- **A11 (plan check, ruling 2).** After an attempt's 60 s limit expires, that phone's next
+  `unlock_result` belongs to no attempt: it is logged (reason only) and nothing is saved or
+  forgotten because of it, and no notice is shown for it (an `ok` still ends the stretch). A
+  `"busy"` result does not use up the marker: the helper answers `"busy"` at once for a PIN
+  that arrives while the old attempt still runs, so it comes before the late result. The
+  marker is dropped at that phone's next session start (not at `unlocked`, which the helper
+  can send before the late result). So a late result can never be credited to a PIN typed
+  afterwards.
+- **A12 (plan check, ruling 3).** `pin_rejected` is written **before** a saved PIN is handed
+  to the session, and cleared again when the attempt ends in an unlock, in a result where
+  nothing was typed, or as not sent, only while `remember_pin` is still set. A lanternd that
+  crashes or is killed mid-attempt therefore never sends that PIN again. Cost: after such a
+  crash a correct PIN is forgotten and Sahaj types it once more. While an attempt is in
+  flight, that phone's wallet queue is held, so no owed delete runs against it. Cost: an
+  untick or Remove during an attempt waits for the attempt to end (at most 60 s) before the
+  item is deleted.
+- **A13 (plan check).** Every wallet operation first reads the default collection's `Locked`
+  property and does nothing on a locked wallet. zbus errors from wallet calls are never
+  logged or formatted (they can quote message bodies). If `ksecretd` reports a closed wallet
+  as unlocked and shows its own dialog on a search, Lantern can't prevent that dialog: the
+  call times out and the normal notice follows. The acceptance run sheet checks for it.
 
 ## Left to the builder
 
