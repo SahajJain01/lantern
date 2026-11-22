@@ -2100,7 +2100,7 @@ class AccTests(unittest.TestCase):
             gate = ["journal", "pin", "--since-mark", "item43"]
             restore.insert(restore.index(["restore-flags"]), gate)
             restore.insert(restore.index("QUIT"), gate)
-            restore += [["flags"], ["saved-pins", M, X]]
+            restore += [gate, ["flags"], ["saved-pins", M, X]]
         for step in self.SHEET_1 + steps + restore:
             if step == "QUIT":
                 w.quit()
@@ -2226,7 +2226,9 @@ class AccTests(unittest.TestCase):
                 self.assertTrue(gate)
                 self.assertEqual(names[i - 1], "journal pin --since-mark item43", at)
                 self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", log[i - 1][2])
-            # ... and the report re-reads flags and saved-pins after 9h
+            # ... and the report re-reads flags and saved-pins after 9h, behind a fresh gate
+            after = names[names.index("reconnect"):]
+            self.assertEqual(after[after.index("flags") - 1], "journal pin --since-mark item43")
             unit = names.index("unit")
             self.assertIn("flags", names[names.index("reconnect"):])
             self.assertTrue(any(n.startswith("saved-pins") for n in
@@ -2335,6 +2337,11 @@ class AccTests(unittest.TestCase):
         for words in ("before 9b", "before 9c", "`journal pin --since-mark item43`",
                       "After 9h", "`flags`", "`saved-pins ZD222LMDFV`", "types it once more"):
             self.assertIn(words, keep)
+        # fix3 R2-3: the read after 9h waits for a fresh NO ATTEMPT IN FLIGHT
+        after9h = keep[keep.index("After 9h"):]
+        self.assertLess(after9h.index("`journal pin --since-mark item43`"),
+                        after9h.index("`flags`"))
+        self.assertIn("wait 60 s and read again", after9h)
 
     def test_plan7_sheet_quotes_item_43s_texts_of_the_base(self):  # fix2 refresh
         sheet = " ".join(self.plan7_sheet().split())

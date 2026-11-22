@@ -234,8 +234,8 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     companion change.
   - Tests at `f937009` (Task 3's fix round 3 merged): `cargo test --workspace --offline` 784
     passed, 0 failed, 1 ignored; helper 289 and companion 65 host-JVM tests (unchanged by this
-    plan); `tools/test_device_test.py` Ran 185. `tools/test_acc.py` Ran 82 after Task 4's fix
-    round 2 (49 before Task 4).
+    plan); `tools/test_device_test.py` Ran 185. `tools/test_acc.py` Ran 89 after Task 4's fix
+    round 3 (49 before Task 4).
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-22-lantern-saved-pin/` (copy it to the main checkout before
     removing the worktree).
@@ -657,11 +657,13 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
      "Remember PIN on for the Motorola, by his choice". With the row kept, any lock during the
      restore makes an automatic attempt, so: run `journal pin --since-mark item43` again right
      before 9b and right before 9c's Quit (and before any other step of 9 that restarts, quits
-     or disconnects), and go on only with `ZD222LMDFV: NO ATTEMPT IN FLIGHT`. After 9h, read
-     `flags` and `saved-pins ZD222LMDFV` again and report those, not the reads above: if the
-     count is now `0 saved` where it was `1 saved` (an attempt during the restore failed and
-     Lantern forgot it), tell him so: he types it once more at the next unlock and it is saved
-     again.
+     or disconnects), and go on only with `ZD222LMDFV: NO ATTEMPT IN FLIGHT`. After 9h (whose
+     reconnect of a locked phone can start an attempt), run `journal pin --since-mark item43`
+     once more and, only once it says `ZD222LMDFV: NO ATTEMPT IN FLIGHT` (on `ATTEMPT IN
+     FLIGHT` or `UNKNOWN`: wait 60 s and read again), read `flags` and `saved-pins ZD222LMDFV`
+     again and report those, not the reads above: if the count is now `0 saved` where it was
+     `1 saved` (an attempt during the restore failed and Lantern forgot it), tell him so: he
+     types it once more at the next unlock and it is saved again.
    - The Xiaomi's row is never ticked by this sheet: `20e9318: 0 saved`, its keys as step 1
      found them.
    - `pin_rejected` must be as step 1 found it. `pin_rejected=True` where step 1 found
@@ -2402,9 +2404,11 @@ Amendments after Task 3's second and third reviews (design A16, A17; the plan's 
 (i)–(l)):
 - **(i)** A PIN, saved or typed, carries the number of the session it was asked in; lanternd
   sends it only while that phone's live session has that number, otherwise wipes it, sends no
-  frame and answers "not sent". A "not sent" or a result for a phone with no attempt in flight
-  changes nothing. Cost (A16): a correct saved PIN caught by a cable blip in the moment of the
-  wallet lookup is forgotten without having been typed, and Sahaj types it once more.
+  frame and answers "not sent". A "not sent" for a phone with no matching attempt changes
+  nothing; a result for a phone with no attempt in flight clears no `pin_rejected` and touches
+  no item (it still ends the stretch on `ok` or shows the failure notice, as before Plan 7).
+  Cost (A16): a correct saved PIN caught by a cable blip in the moment of the wallet lookup is
+  forgotten without having been typed, and Sahaj types it once more.
 - **(j)** Riders: the lock-event channel's comment says the truth; a prompt that is gone is
   logged once.
 - **(k)** Item 43 never prints a command that clicks the Remember row (a dbusmenu click
@@ -2843,20 +2847,22 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
   - B-R3-1 (Task 3's third review, Minor, recorded, not fixed): two lock stretches of one
     session carry the same stamp. Only if lanternd's run loop stalls for 60 s or more (no await
     in its turn can do that; it would take a bug, a starved PC or a debugger) can an old "not
-    sent" answer end the tracking of a PIN he typed later. That typed PIN is then not saved,
-    the wait that keeps a second dialog's PIN apart lapses, and a PIN mistyped in that window
-    could be saved; the next lock's one automatic attempt then fails as a wrong PIN and
-    forgets it: at most one wasted attempt toward the phone's lockout. Also: an earlier
-    stretch's saved PIN still unprocessed by a stalled run loop can be typed in a later
-    stretch of the same session; it is then that stretch's only automatic PIN, and its result
-    is credited to it. If ever fixed: a hand-off counter from the prompt, carried with the PIN
-    and echoed in the "not sent" answer.
+    sent" answer end the tracking of a PIN he typed later. That typed PIN is then not saved, the
+    wait that keeps a second dialog's PIN apart lapses, and a PIN mistyped in that window could
+    be saved; the next lock's one automatic attempt then fails as a wrong PIN and forgets it: at
+    most one wasted attempt toward the phone's lockout. Also, with no stall needed: an earlier
+    stretch's saved PIN can be typed at the next lock of the same session when he unlocks and
+    relocks the phone by hand while the wallet lookup runs (up to 10 s on a slow wallet); it is
+    then that lock's only automatic PIN and its result is credited to it, which is harmless (the
+    same phone, its own PIN, one attempt). If ever fixed: a hand-off counter from the prompt,
+    carried with the PIN and echoed in the "not sent" answer.
   - From Task 4's reviews (out of scope there): an extra device record left by a wireless-adb
     trial phone on 2026-11-22 (Lantern knows that phone as switched off; Remove it from the
     tray or leave it); `acc.py saved-pins` tells a missing Secret Service from other errors
     by busctl's error wording, unverified on his bus (any other wording still reads
     `UNKNOWN`, which stops the sheet's step 1); `journal pin` recognises a lanternd start by
-    systemd's unit line or a new lanternd pid, and otherwise keeps the attempt in flight.
+    systemd's unit line or a new invocation id among the daemon's own entries (read as JSON;
+    the windows lanternd opens are never read), and otherwise keeps the attempt in flight.
   - (Q1, the hub's `try_send` for lock events, is closed by amendment (f): an unbounded queue.
     The ledger has no Plan 7 `minor (deferred)` line.)
 - **Tests**

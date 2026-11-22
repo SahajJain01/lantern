@@ -52,14 +52,14 @@ A full automatic run prints `27/27 PASS` when everything passes.
 Plan 7 item 43 (manual, the Motorola only, real session bus; refused before any change with
 --nested, without --manual, on a locked desktop, with Do Not Disturb on, for another phone, with
 the phone locked or its lock state unreadable, with its "Remember <phone>'s PIN" row already on,
-with clipboard sync off, with no default wallet, with KDE Wallet locked or unreadable, or with an
-item already saved): the suite clicks the row on, Sahaj types the PIN once into Lantern's dialog
-(it says "Lantern will remember it"), then lanternd unlocks the phone with the saved PIN by
-itself after a lock and after a lanternd restart, each result awaited, with no unlock notice;
+with clipboard sync off, with no default wallet, with KDE Wallet locked or unreadable, or with
+an item already saved): the suite clicks the row on, Sahaj types the PIN once into Lantern's
+dialog (it says "Lantern will remember it"), then lanternd unlocks the phone with the saved PIN
+by itself after a lock and after a lanternd restart, each result awaited, with no unlock notice;
 the cleanup switches the row off and checks no item is left; if it could not, the final
-cleanup's backstop switches the row off, waits (up to 75 s) for lanternd's confirmed delete
-before it counts wallet items and before its restart, and reports anything left in words, never
-as a command. The suite reads the wallet only through
+cleanup's backstop switches the row off (and, when it was the one to switch it off, waits up to
+75 s for lanternd's confirmed delete) before it counts wallet items and before its restart, and
+reports anything left in words, never as a command. The suite reads the wallet only through
 `ReadAlias("default")`, that collection's `Locked` property and `SearchItems` (item paths):
 never a secret, never a monitor of the Secret Service.
 

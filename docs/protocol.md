@@ -230,11 +230,14 @@ A work profile's own `deviceLocked` line is ignored.
   60 s expiry, a PIN that was not sent, a new session of that phone, a late result that drops
   the waiting typed PIN, or a wallet lookup that hands nothing on), so one attempt per phone is
   in flight at a time and a result is never credited to a PIN typed after the one it answers.
-  The answer is pinned to the phone it was asked for, to that stretch and to the session it was
-  asked in: lanternd sends the `unlock` only while that phone's session with that number is up
-  and its stretch is open, otherwise the PIN is wiped unsent and the "not sent" answer names
-  that session number, so only the attempt it belongs to takes it. A dialog still open when
-  lanternd stops is killed.
+  The answer is pinned to the phone it was asked for and to the session it was asked in: an
+  answer that comes after its stretch ended is wiped, and once handed on, lanternd sends the
+  `unlock` only while that phone's session with that number is up and the phone reads locked;
+  otherwise the PIN is wiped unsent and the "not sent" answer names that session number, so only
+  the attempt it belongs to takes it. The PIN is tied to its session, not to its lock stretch:
+  within one session, a PIN handed on at one lock can still be typed at the next lock (the phone
+  unlocked and locked again before it was sent); it is then that lock's one attempt and its
+  result is credited to it. A dialog still open when lanternd stops is killed.
 - During a stretch the helper re-reads the lock every 2 s. Only a successful read of unlocked
   (`deviceLocked=0`) ends it: the helper sends `unlocked` (the next obstacle starts a new
   stretch). An unknown read mid-stretch keeps polling. A session that ends mid-stretch sends no
@@ -278,13 +281,15 @@ A work profile's own `deviceLocked` line is ignored.
   is open, and only once per answer; or (b) for a phone whose "Remember {name}'s PIN" option is
   on, once per locked stretch from the desktop's Secret Service, only to the phone whose serial
   the item was saved under (the search names the serial and the item's attributes must read it
-  back), and only into the session it was looked up for while its stretch is open (a PIN whose
-  session has ended is wiped unsent). A saved PIN the phone rejected, or whose result was not
-  confirmed (`"unlock not confirmed"`, `"unlock failed"`, an unknown reason, no `unlock_result`
-  within 60 s, or a new session of that phone before its result: an `unlock` queued to a session
-  that then ended counts as sent), is forgotten before anything else (the device record is
-  marked `pin_rejected`, then the item is deleted) and never sent again; a result where nothing
-  was typed keeps it (the stretch gets no second automatic attempt; the next stretch tries it
+  back), and only into the session it was looked up for while the phone reads locked (a PIN
+  whose session has ended is wiped unsent; within one session, a saved PIN whose lookup began at
+  one lock can be typed at the next lock, as that lock's one automatic attempt, its result
+  credited to it). A saved PIN the phone rejected, or whose result was not confirmed (`"unlock
+  not confirmed"`, `"unlock failed"`, an unknown reason, no `unlock_result` within 60 s, or a
+  new session of that phone before its result: an `unlock` queued to a session that then ended
+  counts as sent), is forgotten before anything else (the device record is marked
+  `pin_rejected`, then the item is deleted) and never sent again; a result where nothing was
+  typed keeps it (the stretch gets no second automatic attempt; the next stretch tries it
   again). Three more rules keep a saved PIN from being typed twice toward the phone's lockout:
   - The record is marked `pin_rejected` **before** a saved PIN is handed to the session. It is
     cleared again, only while the option is still on, by that attempt's unlock (`ok`, any
