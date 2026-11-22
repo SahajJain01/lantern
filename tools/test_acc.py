@@ -2162,6 +2162,9 @@ class AccTests(unittest.TestCase):
                     w.fake("auto_result", M)  # what the 60 s wait lets end
                     rc, out = w.acc("journal", "pin", "--since-mark", "item43")
                     log.append(("journal pin --since-mark item43", rc, out))
+                # the sheet goes on only on one of its two go-on verdicts (final F1)
+                if f"{M}: NO ATTEMPT IN FLIGHT" not in out:
+                    assert f"{M}: NO HAND-OFF SINCE THE MARK" in out, out
             elif step in ("CHOICE", "UNTICK_IF_ON"):
                 ticked = last_flags_say_ticked()  # decided from acc.py's own output
                 if ticked and not keep:
@@ -2173,6 +2176,10 @@ class AccTests(unittest.TestCase):
                     w.clear_calls()
                 rc, out = w.acc(*step)
                 log.append((" ".join(step), rc, out))
+                if step[:2] == ["journal", "pin"] and "no mark" not in out:  # final F1: a
+                    # verdict the sheet goes on with (its stop rule would end the run here)
+                    self.assertTrue(f"{M}: NO ATTEMPT IN FLIGHT" in out or
+                                    f"{M}: NO HAND-OFF SINCE THE MARK" in out, out)
                 if step[0] == "saved-pins" and rc == 0:  # the count is the wallet's own
                     wl = w.load().get("wallet", {})
                     true = len(wl.get("items", {}).get(M, [])) + \
@@ -2196,7 +2203,8 @@ class AccTests(unittest.TestCase):
         self.assertIn(f"{M}: {saved_at_end} saved", saved[-1][1])
         self.assertIn(f"{X}: 0 saved", saved[-1][1])
         pins = [out for s, rc, out in outs if s.startswith("journal pin")]
-        self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", pins[-1])
+        self.assertTrue(f"{M}: NO ATTEMPT IN FLIGHT" in pins[-1] or
+                        f"{M}: NO HAND-OFF SINCE THE MARK" in pins[-1], pins[-1])
         self.assertNotIn("UNKNOWN", pins[-1])
         flags = [out for s, rc, out in outs if s == "flags"]
         self.assertIn(f"remember_pin={keep}", [l for l in flags[-1].splitlines()
@@ -2282,7 +2290,8 @@ class AccTests(unittest.TestCase):
         item43 = self.SHEET_7.index(["run", "--log", "item43.log", "--", "env",
                                      "LANTERN_SERIAL=ZD222LMDFV", "python3", "-u",
                                      "tools/device_test.py", "--manual", "--only", "43"])
-        stops = {"after item 43": item43 + 1, "after his tick": self.SHEET_7.index("TICK"),
+        stops = {"right after mark item43": item43 - 1, "after item 43": item43 + 1,
+                 "after his tick": self.SHEET_7.index("TICK"),
                  "after the stored PIN": self.SHEET_7.index("COPY_AND_TYPE"),
                  "after the automatic unlock": self.SHEET_7.index("AUTO")}
         stops = {name: (at, False) for name, at in stops.items()}
@@ -2409,6 +2418,54 @@ class AccTests(unittest.TestCase):
         # a reconnect mid-attempt: no `unlock result`, the attempt ends as the code logs it
         self.assertIn("`saved PIN: a new session before its result`", sheet)
         self.assertIn("`saved PIN: not used why=not sent`", sheet)
+
+    def test_plan7_sheet_gates_accept_no_hand_off_and_have_a_stop_rule(self):  # final F1
+        sheet = " ".join(self.plan7_sheet().split()).replace(" > ", " ")
+        box = sheet[sheet.index("**If you stop before the end**"):
+                    sheet.index("**Rules added for this sheet:**")]
+        step7 = " ".join(self.plan7_step(self.plan7_sheet(), 7).split())
+        for where, body in (("stop box", box), ("step 7", step7)):
+            with self.subTest(where):
+                self.assertIn("`ZD222LMDFV: NO HAND-OFF SINCE THE MARK`", body)
+                self.assertIn("stop rule", body)
+        rules = sheet[sheet.index("**Rules added for this sheet:**"):sheet.index("0. **Tell")]
+        for words in ("**Stop rule.**", "`REFUSED`", "an `UNKNOWN: …` line in place of the report",
+                      "three reads 60 s apart", "restore nothing",
+                      "tell him what is still on", "let him decide"):
+            self.assertIn(words, rules)
+        # each mark of this sheet says why no attempt can be in flight when it is written
+        for name in ("item43", "pin5", "reboot7"):
+            self.assertRegex(sheet, rf"`mark {name}` is written [^.]*no attempt can be in "
+                                    rf"flight")
+
+    def test_plan7_sheet_unticks_or_deletes_with_the_motorola_away(self):  # final F2
+        sheet = " ".join(self.plan7_sheet().split()).replace(" > ", " ")
+        box = sheet[sheet.index("**If you stop before the end**"):
+                    sheet.index("**Rules added for this sheet:**")]
+        step7 = " ".join(self.plan7_step(self.plan7_sheet(), 7).split())
+        off = step7[step7.index("**Off (the default"):step7.index("**On (his choice):**")]
+        for where, body in (("stop box", box), ("step 7 Off", off)):
+            with self.subTest(where):
+                for words in ("listed only while the Motorola is plugged in",
+                              "start it first", "`saved-pins ZD222LMDFV`",
+                              "row still ticked, nothing stored",
+                              "before he types a PIN into Lantern's dialog",
+                              "a PIN typed with the row ticked is saved again"):
+                    self.assertIn(words, body)
+        self.assertNotIn("Nothing of this sheet is left on his PC or phones unless he chose it",
+                         box)
+
+    def test_plan7_sheet_expects_the_no_saved_pin_line_and_not_settled(self):  # final F7, F9
+        sheet = self.plan7_sheet()
+        for n in (4, 5):
+            with self.subTest(step=n):
+                self.assertIn("`saved PIN: not used why=no saved PIN`",
+                              " ".join(self.plan7_step(sheet, n).split()))
+        step5 = " ".join(self.plan7_step(sheet, 5).split())
+        self.assertIn("`NOT SETTLED`", step5)
+        step0 = " ".join(self.plan7_step(sheet, 0).split()).replace(" > ", " ")
+        self.assertIn("item 43 replaces your PC clipboard", step0)
+        self.assertIn("Motorola's clipboard", step0)
 
     def test_plan7_sheet_quotes_journal_pin_without_its_mark(self):  # fix2 item 5 (N2')
         with World() as w:
