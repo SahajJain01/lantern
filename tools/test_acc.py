@@ -1723,8 +1723,9 @@ class AccTests(unittest.TestCase):
             self.assertIn("ZD222LMDFV: NO ATTEMPT IN FLIGHT", out)
             w.update(lambda d: d.update(journal=self.PIN_JOURNAL[4:5]))
             rc, out = w.acc("journal", "pin")
-            self.assertEqual(rc, 1, out)
-            self.assertIn("NO PIN LINE", out)
+            self.assertEqual(rc, 0, out)  # final F1: a verdict, no hit
+            self.assertIn("FOUND 0 pin line(s)", out)
+            self.assertIn(f"{M}: NO HAND-OFF SINCE THE MARK", out)
 
     # fix1 S2: every way an attempt ends ends `journal pin`'s in-flight verdict.
     @staticmethod
@@ -1825,8 +1826,9 @@ class AccTests(unittest.TestCase):
             self.jl('saved PIN: storedness serial="ZD222LMDFV"'),
         ]
         rc, out = self.verdict(lines)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("NO PIN LINE", out)
+        self.assertEqual(rc, 0, out)  # final F1: a verdict, no hit
+        self.assertIn("FOUND 0 pin line(s)", out)
+        self.assertIn(f"{M}: NO HAND-OFF SINCE THE MARK", out)
 
     @staticmethod
     def window(message, target="lantern::daemon::catalog", level="WARN", pid="300",
@@ -1848,6 +1850,45 @@ class AccTests(unittest.TestCase):
         if not cmdline:
             del e["_CMDLINE"]
         return e
+
+    def test_journal_pin_gives_every_known_phone_a_verdict(self):  # final F1 (a)
+        stopped = ("2026-11-23T10:00:00+0700 h systemd[900]: Stopped lanternd.service - "
+                   "Lantern Android application daemon.")
+        started = ("2026-11-23T10:00:01+0700 h systemd[900]: Started lanternd.service - "
+                   "Lantern Android application daemon.")
+        for name, lines in (("only systemd's lines", [stopped, started]), ("no line", [])):
+            with self.subTest(name):
+                rc, out = self.verdict(lines)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"{M}: NO HAND-OFF SINCE THE MARK", out)
+                self.assertNotIn("NO PIN LINE", out)
+                self.assertNotIn("NO ATTEMPT IN FLIGHT", out)
+        # an attempt it can't place may be any phone's: no phone is told "no hand-off" then
+        rc, out = self.verdict([self.daemon("saved PIN: handed to the session")])
+        self.assertIn(f"{M}: UNKNOWN", out)
+        self.assertNotIn("NO HAND-OFF", out)
+        # a phone with a hand-off keeps its own verdict next to it
+        rc, out = self.verdict([self.daemon(self.HANDED)], known=(M, X))
+        self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+        self.assertIn(f"{X}: NO HAND-OFF SINCE THE MARK", out)
+
+    def test_journal_pin_a_late_result_never_ends_a_newer_attempt(self):  # final F4
+        lines = [self.daemon('unlock result serial="ZD222LMDFV" ok=true reason=""',
+                             target="lantern::daemon::ipc"),
+                 self.daemon(self.HANDED, t="10:00:02"),
+                 self.daemon('unlock result for no attempt serial="ZD222LMDFV" reason=""',
+                             t="10:00:03")]
+        rc, out = self.verdict(lines)
+        self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+        self.assertNotIn("NO ATTEMPT", out)
+
+    def test_journal_pin_an_empty_invocation_id_is_not_a_restart(self):  # final R3-1
+        lines = [self.daemon(self.HANDED),
+                 self.daemon('device online serial="20e9318"', target="lantern::daemon", inv=""),
+                 self.daemon('device online serial="20e9318"', target="lantern::daemon")]
+        rc, out = self.verdict(lines)
+        self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+        self.assertNotIn("NO ATTEMPT", out)
 
     def test_journal_pin_a_windows_line_never_ends_an_attempt(self):  # fix3 item 1 (R2-1)
         handed = self.daemon(self.HANDED)
@@ -1880,8 +1921,9 @@ class AccTests(unittest.TestCase):
     def test_journal_pin_a_windows_pin_phrase_is_not_read(self):  # fix3 item 1
         rc, out = self.verdict([self.window('saved PIN: stored serial="ZD222LMDFV"',
                                             target="lantern::unlock", level="INFO")])
-        self.assertEqual(rc, 1, out)
-        self.assertIn("NO PIN LINE", out)
+        self.assertEqual(rc, 0, out)  # final F1: a verdict, no hit
+        self.assertIn("FOUND 0 pin line(s)", out)
+        self.assertIn(f"{M}: NO HAND-OFF SINCE THE MARK", out)
         rc, out = self.verdict([self.daemon(self.HANDED),
                                 self.window('unlock result serial="ZD222LMDFV" ok=true',
                                             target="lantern::daemon::ipc", level="INFO")])
@@ -1910,8 +1952,9 @@ class AccTests(unittest.TestCase):
         for line in others:
             with self.subTest(line):
                 rc, out = self.verdict([line])
-                self.assertEqual(rc, 1, out)
-                self.assertIn("NO PIN LINE", out)
+                self.assertEqual(rc, 0, out)  # final F1: a verdict, no hit
+                self.assertIn("FOUND 0 pin line(s)", out)
+                self.assertIn(f"{M}: NO HAND-OFF SINCE THE MARK", out)
         rc, out = self.verdict([self.jl(stored)])
         self.assertIn(f"{M} saved PIN: stored", out)
 

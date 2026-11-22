@@ -964,8 +964,9 @@ def cmd_journal(a):
     hits = []
     if a.kind == "pin":  # JSON, the daemon's own entries only (see pin_report)
         command = daemon_command()
-        hits, flight = pin_report(journal_json(since), known_serials(), command)
-        if not hits:
+        known = known_serials()
+        hits, flight = pin_report(journal_json(since), known, command)
+        if not hits and not flight:
             print(f"NO PIN LINE since {since}")
             return 1
         print(f"FOUND {len(hits)} pin line(s) since {since}:")
@@ -1174,7 +1175,7 @@ def pin_report(entries, known, command):
             continue
         if not own:
             continue
-        inv = entry_text(e, "_SYSTEMD_INVOCATION_ID")
+        inv = entry_text(e, "_SYSTEMD_INVOCATION_ID") or None  # empty: as missing
         if invocation is not None and inv is not None and inv != invocation:
             hits.append(f"{when} lanternd started (new invocation)")
             for s in flight:
@@ -1202,7 +1203,8 @@ def pin_report(entries, known, command):
             flight[serial] = False
         elif phrase == "unlock result for no attempt":
             # that result answered no attempt: one in flight before it still is
-            flight[serial] = before.pop(serial, flight.get(serial, False))
+            # (and one handed on after that result stays in flight)
+            flight[serial] = before.pop(serial, False) or flight.get(serial) is True
         elif phrase in PIN_ENDINGS:
             flight[serial] = False
         else:
@@ -1212,6 +1214,11 @@ def pin_report(entries, known, command):
     out = [f"{shown.get(s, '?')}: {words[f]}" for s, f in flight.items() if s is not None]
     if flight.get(None) == "unknown":
         out.append(f"?: {words['unknown']}")
+    # every phone the records name gets a verdict: one with no PIN line since the mark had no
+    # hand-off since it (the sheet writes each mark when none can be in flight)
+    # (unless an attempt the journal can't place may be theirs)
+    none = words["unknown"] if flight.get(None) == "unknown" else "NO HAND-OFF SINCE THE MARK"
+    out += [f"{s}: {none}" for s in sorted(known) if s not in flight]
     return hits, sorted(out)
 
 
