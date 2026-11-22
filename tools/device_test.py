@@ -1316,12 +1316,24 @@ def remember_row(rows, row, device):
 
 
 # --- the saved PIN (item 43) ------------------------------------------------------------------
-# Only two read-only calls ever reach the desktop's Secret Service (KDE Wallet): the default
-# collection's `Locked` property and `SearchItems`, which answers item paths. The suite never
+# Only three read-only calls ever reach the desktop's Secret Service (KDE Wallet), as lanternd
+# makes them: `ReadAlias("default")` for the default collection's path (`/`: none), that
+# collection's `Locked` property, and `SearchItems`, which answers item paths. The suite never
 # reads a secret and never monitors the Secret Service.
 WALLET = "org.freedesktop.secrets"
 WALLET_SERVICE_PATH = "/org/freedesktop/secrets"
-WALLET_COLLECTION = "/org/freedesktop/secrets/collection/kdewallet"
+WALLET_SERVICE = "org.freedesktop.Secret.Service"
+# Item 43: the phone name whose "Remember <phone>'s PIN" row the suite switched on and has not
+# yet seen off again (the final cleanup's backstop switches it off).
+REMEMBER_ON = None
+# Item 43: that row's tray id when last seen.
+REMEMBER_ID = 103
+# Item 43: how often the cleanup tries to read the tray and switch the row off, REMEMBER_PAUSE
+# s apart.
+REMEMBER_TRIES = 15
+REMEMBER_PAUSE = 2
+# Item 43: s of quiet after an attempt's result before its "no notice" check.
+QUIET = 3
 
 
 def parse_search_items(out):
@@ -1351,26 +1363,146 @@ def parse_bool_property(out):
     return None
 
 
-def wallet_locked():
-    """KDE Wallet's default collection `Locked`: True/False, None when unreadable (no
-    service, a bus error, a timeout). Read before any SearchItems."""
+def wallet_collection():
+    """The default collection's object path, resolved as lanternd does (`ReadAlias("default")`
+    on the Secret Service): `/` when there is none, None when unreadable."""
+    try:
+        out = sh("busctl", "--user", "--json=short", "call", WALLET, WALLET_SERVICE_PATH,
+                 WALLET_SERVICE, "ReadAlias", "s", "default", timeout=10)
+    except (Fail, OSError, subprocess.TimeoutExpired):
+        return None
+    try:
+        doc = json.loads(out)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(doc, dict) and doc.get("type") == "o" and isinstance(doc.get("data"), str):
+        return doc["data"]
+    return None
+
+
+def wallet_locked(collection):
+    """`Locked` of the collection at `collection` (from `wallet_collection`): True/False, None
+    when unreadable (no service, a bus error, a timeout). Read before any SearchItems."""
     try:
         return parse_bool_property(sh(
-            "busctl", "--user", "--json=short", "get-property", WALLET, WALLET_COLLECTION,
+            "busctl", "--user", "--json=short", "get-property", WALLET, collection,
             "org.freedesktop.Secret.Collection", "Locked", timeout=10))
     except (Fail, OSError, subprocess.TimeoutExpired):
         return None
 
 
+def wallet_open():
+    """Refuses (Fail) unless the default collection resolves (`ReadAlias`) and reads unlocked,
+    as lanternd checks before any search."""
+    collection = wallet_collection()
+    check(collection is not None, "KDE Wallet's default collection is unreadable (no Secret "
+                                  "Service answering ReadAlias?)")
+    check(collection != "/", "no default wallet: KDE Wallet has no default collection")
+    locked = wallet_locked(collection)
+    check(locked is not True, "KDE Wallet is locked: open it, or the item only shows the fallback")
+    check(locked is False, "KDE Wallet's Locked property is unreadable (no Secret Service "
+                           "answering?)")
+
+
 def wallet_count(serial=None):
     """How many Secret Service items carry Lantern's attributes for `serial` (default SERIAL):
-    paths only, never a secret."""
+    paths only, never a secret. `SearchItems` on the service, as lanternd searches."""
     out = sh("busctl", "--user", "--json=short", "call", WALLET, WALLET_SERVICE_PATH,
-             "org.freedesktop.Secret.Service", "SearchItems", "a{ss}", "--", "2",
+             WALLET_SERVICE, "SearchItems", "a{ss}", "--", "2",
              "application", "lantern", "serial", serial or SERIAL, timeout=10)
     n = parse_search_items(out)
     check(n is not None, "SearchItems: an answer the suite can't read")
     return n
+
+
+def phone_label(serial=None):
+    """The phone's name as Lantern shows it: its device record's `name`, else `lantern
+    status`'s, else its serial (never a literal)."""
+    serial = serial or SERIAL
+    name = device_record(serial).get("name")
+    if not name:
+        try:
+            name = phone_status(serial).get("name")
+        except Fail:
+            name = None
+    return name or serial
+
+
+def journal_now():
+    """A `journalctl --since` time for now."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def journal_lines(since):
+    """lanternd's journal lines since `since`, oldest first, colour codes removed."""
+    return [ANSI.sub("", l) for l in sh(
+        "journalctl", "--user", "-u", UNIT, "--since", since, "--no-pager", "-o", "cat",
+        timeout=30).splitlines()]
+
+
+def remember_click_command(cid):
+    """The one command that clicks lanternd's tray row `cid` (for a failure text)."""
+    return (f"busctl --user call org.kde.StatusNotifierItem-$(systemctl --user show -p MainPID "
+            f"--value {UNIT})-1 /MenuBar com.canonical.dbusmenu Event isvu -- {cid} clicked "
+            "i 0 0")
+
+
+def remember_off(name, cid=103):
+    """Switches the phone's "Remember <name>'s PIN" row (tray id `cid` when last seen) off
+    through the tray: the tray is read again (lanternd may be restarting) up to REMEMBER_TRIES
+    times, REMEMBER_PAUSE s apart, and the row found by its label. Returns True when it clicked the row, False when it was already off; clears
+    REMEMBER_ON once the row reads off. Raises Fail with the one command that switches it off
+    when it can't."""
+    global REMEMBER_ON
+    last, clicked = None, False
+    for n in range(REMEMBER_TRIES):
+        if n:
+            time.sleep(REMEMBER_PAUSE)
+        try:
+            wait_daemon(10)
+            tray = tray_name()
+            found = tray_phone_row(tray, name)
+            check(found is not None, f"no checkmark row {name!r} in the tray")
+            row, rows = found
+            remember = remember_row(rows, row, name)
+            check(remember is not None, f"no \"Remember {name}'s PIN\" row")
+            cid = remember[0]
+            if remember[1] == 0:
+                REMEMBER_ON = None
+                return clicked
+            tray_click(tray, cid)
+            clicked = True
+        except Fail as e:
+            last = e
+    raise Fail(f"Remember {name}'s PIN is still on: switch it off with: "
+               f"{remember_click_command(cid)} ({last})")
+
+
+def wallet_left_text(n, name):
+    return (f"{n} saved PIN item(s) for {SERIAL} left in KDE Wallet: delete 'Lantern PIN for "
+            f"{name}' in kwalletmanager5")
+
+
+def saved_pin_backstop():
+    """The final cleanup's item-43 step: with REMEMBER_ON set (the item switched the row on and
+    never saw it off), switches it off and checks no wallet item is left. Returns the lines that
+    say what is still there (empty: nothing)."""
+    name = REMEMBER_ON
+    if name is None:
+        return []
+    left = []
+    try:
+        if remember_off(name, REMEMBER_ID):
+            note("final cleanup: switched \"Remember … PIN\" off")
+    except Fail as e:
+        left.append(str(e))
+    try:
+        n = wallet_count()
+        if n:
+            left.append(wallet_left_text(n, name))
+    except Fail as e:
+        left.append(f"KDE Wallet unreadable, an item for {SERIAL} may be left: {e}")
+    return left
 
 
 def clipboard_sync_from(text):
@@ -4665,18 +4797,24 @@ class Suite:
 
     def saved_pin_unlocks(self):
         """Item 43 (manual, the PIN-locked Motorola only, real session bus and desktop): the
-        saved PIN. Refused up front with --nested, on a locked desktop, with Do Not Disturb on,
-        for any other phone, with "Remember <phone>'s PIN" already on, with clipboard sync off,
-        with KDE Wallet locked (read first: a closed wallet is never searched) or with an item
-        already saved for the phone. 1: the row is switched on (toggle and the record's
-        `remember_pin`). 2: locked, a PC copy, "Unlock your <phone>"; Sahaj types the PIN once;
-        the journal's `saved PIN: stored` and one item in the wallet. 3: locked again, a PC
-        copy: `saved PIN: handed to the session`, unlocked within 15 s of it, `unlock result
-        ok=true`, the copy on the phone, and then no unlock notice since the step began. 4: no
-        attempt in flight, locked, lanternd restarted: the saved PIN unlocks the phone within
-        20 s of ready with no unlock notice. Cleanup: the PC clipboard, the row off, `saved
-        PIN: forgotten`, no item left, the record without either key. The wallet is read only
-        through `Locked` and `SearchItems` (paths); no secret, no monitor of it."""
+        saved PIN. Refused before any change with --nested, without --manual, on a locked
+        desktop, with Do Not Disturb on, for any other phone, with the phone locked (or its lock
+        state unreadable), with "Remember <phone>'s PIN" already on, with clipboard sync off,
+        with no default wallet, KDE Wallet locked or unreadable (the collection resolved through
+        `ReadAlias("default")`, its `Locked` read before any search) or with an item already
+        saved for the phone. 1: the row is switched on (toggle and the record's `remember_pin`).
+        2: locked, a PC copy, "Unlock your <phone>"; Sahaj types the PIN once; the journal's
+        `saved PIN: stored` and one item in the wallet. 3 (the wallet read again first): locked
+        again, a PC copy: `saved PIN: handed to the session`, unlocked, `unlock result ok=true`
+        and `saved PIN: unlocked the phone`, no `forgetting it`, the copy on the phone, and no
+        unlock notice from the lock to the result (checked after a quiet wait). 4 (the wallet
+        read again first): locked, no attempt in flight just before the restart, lanternd
+        restarted: the same lines within 20 s of ready, and no unlock notice. Cleanup: the PC
+        clipboard first, then the row off (the tray read again, bounded), `saved PIN:
+        forgotten`, no item left, the record's keys as found; the final cleanup switches the row
+        off too if the item could not. The wallet is read only through `ReadAlias`, `Locked` and
+        `SearchItems` (paths); no secret, no monitor of it."""
+        global REMEMBER_ON, REMEMBER_ID
         real_bus_only(43)
         check(MANUAL_RUN, "item 43 needs Sahaj to type the PIN once: run it with --manual")
         check(not desktop_locked(), "item 43: the Plasma session is locked, so no notification "
@@ -4690,7 +4828,10 @@ class Suite:
               f"item 43 needs the PIN-locked Motorola: LANTERN_SERIAL=ZD222LMDFV (got {SERIAL})")
         settle()
         wait_ready(15)
-        name = device_name()
+        phone = device_locked()
+        check(phone is not True, "item 43: the Motorola is locked: unlock it first")
+        check(phone is False, "item 43: the Motorola's lock state is unreadable (dumpsys trust)")
+        name = phone_label()
         note(f"phone name: {name}")
         tray = tray_name()
         (row, menu), _ = wait_until(f"a checkmark row {name!r}", 15,
@@ -4704,13 +4845,11 @@ class Suite:
             sync = True
         check(sync, "item 43: clipboard_sync is off in settings.toml; steps 2 and 3 start their "
                     "lock stretch with a PC copy")
-        locked_wallet = wallet_locked()
-        check(locked_wallet is not True,
-              "KDE Wallet is locked: open it, or the item only shows the fallback")
-        check(locked_wallet is False, "KDE Wallet's Locked property is unreadable (no Secret "
-                                      "Service answering?)")
+        wallet_open()
         check(wallet_count() == 0, f"a saved PIN for {SERIAL} is already in KDE Wallet: switch "
                                    f"the row on and off once, or delete it in KDE Wallet Manager")
+        # The record's keys as found (C10): the end check compares with these.
+        owed_before = bool(device_record().get("pin_rejected"))
 
         def lock():
             adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
@@ -4718,27 +4857,36 @@ class Suite:
                                  interval=0.3)
             note(f"phone locked {secs:.1f} s after KEYCODE_SLEEP")
 
-        def now():
-            return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        def journal(since):
-            return [ANSI.sub("", l) for l in sh(
-                "journalctl", "--user", "-u", UNIT, "--since", since, "--no-pager", "-o", "cat",
-                timeout=30).splitlines()]
-
-        # Lantern's own notices only (NotifyMonitor keeps no other app's).
-        monitor = NotifyMonitor("43").__enter__()
+        monitor = None
+        saved = None
+        tag = f"lantern-savedpin-{os.getpid()}{int(time.time()) % 100000}"
 
         def unlock_notices(before):
             return [s for s, _ in monitor.notifies()[before:] if s.startswith(UNLOCK_NOTICES)]
 
-        saved = klipper("getClipboardContents")
-        saved = saved[:-1] if saved.endswith("\n") else saved
-        note(f"saved the PC clipboard text ({len(saved)} chars)")
-        tag = f"lantern-savedpin-{os.getpid()}{int(time.time()) % 100000}"
+        def credited(since, within):
+            """The saved attempt since `since` unlocked the phone and was credited, nothing
+            forgot it, and (after a quiet wait) no unlock notice came."""
+            wait_journal(r"saved PIN: handed to the session", since, within)
+            wait_until("deviceLocked=0 after the saved PIN", within,
+                       lambda: device_locked() is False, interval=0.3)
+            wait_journal(unlock_ok_pattern(SERIAL), since, 15)
+            note("journal: unlock result ok=true")
+            wait_journal(r"saved PIN: unlocked the phone", since, 15)
+            note("journal: saved PIN: unlocked the phone")
+            time.sleep(QUIET)
+            forgot = [l for l in journal_lines(since) if "forgetting it" in l]
+            check(not forgot, "the saved PIN was forgotten (journal: saved PIN: … forgetting it)")
+
         ok = False
         try:
+            # Lantern's own notices only (NotifyMonitor keeps no other app's).
+            monitor = NotifyMonitor("43").__enter__()
+            text = klipper("getClipboardContents")
+            saved = text[:-1] if text.endswith("\n") else text
+            note(f"saved the PC clipboard text ({len(saved)} chars)")
             # 1. The row on.
+            REMEMBER_ON, REMEMBER_ID = name, remember[0]
             tray_click(tray, remember[0])
             wait_until(f"row {remember[0]} checked", 10,
                        lambda: (remember_row(tray_rows(tray), row, name) or (0, 0))[1] == 1)
@@ -4747,15 +4895,17 @@ class Suite:
             note("Remember is on (row and record)")
             # 2. One typed PIN, saved.
             lock()
-            since2 = now()
+            since2 = journal_now()
             before = len(monitor.notifies())
             klipper("setClipboardContents", tag)
             want = f"Unlock your {name}"
             _, secs = wait_until(f"Notify {want!r}", 13, lambda: monitor.matching(want, before),
                                  interval=0.2)
             note(f"Notify {want!r} {secs:.1f} s after the copy")
-            ask(f"Click 'Enter PIN…' in '{want}' and type the PIN once (the dialog says "
-                f"'Lantern will remember it'; waiting up to {MANUAL_WAIT} s).")
+            ask(f"Click 'Enter PIN…' in '{want}' (or, once its popup has gone, in the "
+                f"notification history, or the tray's 'Unlock {name}…' row) and type the PIN "
+                f"once (the dialog says 'Lantern will remember it'; waiting up to "
+                f"{MANUAL_WAIT} s).")
             wait_until("deviceLocked=0 after the PIN", MANUAL_WAIT,
                        lambda: device_locked() is False, interval=0.5)
             got, _ = wait_journal(r"saved PIN: (not )?stored", since2, 15)
@@ -4765,38 +4915,31 @@ class Suite:
             check(wallet_count() == 1, "not exactly one item in KDE Wallet after the save")
             note("one item in KDE Wallet")
             # 3. Locked again: unlocked by the saved PIN, no notice.
-            lock()
-            since3 = now()
+            wallet_open()
             before3 = len(monitor.notifies())
+            since3 = journal_now()
+            lock()
             klipper("setClipboardContents", tag + "-3")
-            wait_journal(r"saved PIN: handed to the session", since3, 15)
-            _, secs = wait_until("deviceLocked=0 after the saved PIN", 15,
-                                 lambda: device_locked() is False, interval=0.3)
-            note(f"unlocked {secs:.1f} s after the hand-off")
-            wait_journal(unlock_ok_pattern(SERIAL), since3, 15)
-            note("journal: unlock result ok=true")
-            _, since = self._test_window("saved-pin-paste", "tap:0.5,0.15;key:Ctrl+V;close", 40)
-            texts = [m for _, m in logcat_since(since, ["LanternTest"])]
-            check(f"text={tag}-3" in texts, "the PC copy made while locked is not on the phone")
-            # The negative check, made after the positive events.
+            credited(since3, 15)
             shown = unlock_notices(before3)
             check(not shown, f"unlock notices in step 3: {shown}")
             note("no unlock notice in step 3")
+            _, since = self._test_window("saved-pin-paste", "tap:0.5,0.15;key:Ctrl+V;close", 40)
+            texts = [m for _, m in logcat_since(since, ["LanternTest"])]
+            check(f"text={tag}-3" in texts, "the PC copy made while locked is not on the phone")
             # 4. A restart while locked (G9).
-            abort_if(attempt_in_flight(journal(since3)),
-                     "an automatic attempt is still in flight: a restart now forgets the PIN "
-                     "by design (Decision 16)")
-            lock()
-            since4 = now()
+            wallet_open()
             before4 = len(monitor.notifies())
+            since4 = journal_now()
+            lock()
+            # Just before the restart: a restart now would cut an attempt (Decision 16).
+            if attempt_in_flight(journal_lines(since3)):
+                raise Abort("an automatic attempt is still in flight: a restart now forgets "
+                            "the PIN by design (Decision 16)")
             systemctl("restart", UNIT)
             _, ready = wait_ready(20)
-            ready_at = time.monotonic()
             note(f"lanternd restarted; ready {ready:.1f} s after")
-            wait_journal(r"saved PIN: handed to the session", since4, 20)
-            wait_until("deviceLocked=0 after the restart", max(1, 20 - (time.monotonic() - ready_at)),
-                       lambda: device_locked() is False, interval=0.3)
-            note(f"unlocked {time.monotonic() - ready_at:.1f} s after ready")
+            credited(since4, 20)
             shown = unlock_notices(before4)
             check(not shown, f"unlock notices after the restart: {shown}")
             note("no unlock notice after the restart")
@@ -4804,42 +4947,47 @@ class Suite:
         finally:
             with cleanup_block():
                 def restore_clipboard():
-                    klipper("setClipboardContents", saved)
-                    note("restored the PC clipboard text")
+                    if saved is not None:
+                        klipper("setClipboardContents", saved)
+                        note("restored the PC clipboard text")
 
                 def row_off():
-                    since = now()
-                    name_now = tray_name()
-                    rows = tray_rows(name_now)
-                    found = remember_row(rows, row, name)
-                    check(found is not None, f"no \"Remember {name}'s PIN\" row: {rows}")
-                    if found[1] == 1:
-                        tray_click(name_now, found[0])
+                    since = journal_now()
+                    if remember_off(name, remember[0]):
                         # An attempt in flight holds the delete until it ends (60 s at most).
                         wait_journal(r"saved PIN: forgotten", since, 75)
                         note("journal: saved PIN: forgotten")
                     else:
-                        note("the row was off")
+                        note("the row is off")
 
                 def no_item():
                     n = wallet_count()
-                    check(n == 0, f"{n} item(s) left in KDE Wallet for {SERIAL}: delete it in KDE "
-                                  "Wallet Manager")
+                    check(n == 0, wallet_left_text(n, name))
                     note("no item left in KDE Wallet")
 
-                def record_clean():
-                    _, secs = wait_until(
-                        "the record without remember_pin and pin_rejected", 15,
-                        lambda: not ({"remember_pin", "pin_rejected"} & set(device_record())))
-                    note("the record has neither key")
+                def record_as_found():
+                    def found():
+                        record = device_record()
+                        return (not record.get("remember_pin")
+                                and (owed_before or not record.get("pin_rejected")))
+                    wait_until("the record's remember_pin and pin_rejected as found", 15, found)
+                    note("the record's keys as found")
 
-                cleanup(ok, ("restore the PC clipboard", restore_clipboard),
-                        ("switch the row off", row_off),
-                        ("no item in KDE Wallet", no_item),
-                        ("the record's keys", record_clean),
-                        ("stop the notification monitor",
-                         lambda: monitor.__exit__(None, None, None)),
-                        ("disable the test screen", lambda: test_activity(False)))
+                def stop_monitor():
+                    if monitor is not None:
+                        monitor.__exit__(None, None, None)
+
+                errors = cleanup(False, ("restore the PC clipboard", restore_clipboard),
+                                 ("switch the row off", row_off),
+                                 ("no item in KDE Wallet", no_item),
+                                 ("the record's keys", record_as_found),
+                                 ("stop the notification monitor", stop_monitor),
+                                 ("disable the test screen", lambda: test_activity(False)))
+                for e in errors:
+                    if "still on" in e or "left in KDE Wallet" in e:
+                        print(f"WARNING: {e}", flush=True)
+                if ok and errors:
+                    raise Fail("cleanup: " + "; ".join(errors))
 
 ITEMS = [
     "session_starts_on_plug",
@@ -4960,12 +5108,17 @@ STEPS = {
         "has gone, then open the notification history (bell in the tray) and click it there.",
     ],
     "saved_pin_unlocks": [
-        "Keep the Motorola (ZD222LMDFV) at hand and unlocked; the suite switches \"Remember "
-        "edge 50 pro's PIN\" on, locks the phone and copies on the PC.",
+        "Keep the Motorola (ZD222LMDFV) at hand and unlocked; the suite switches its "
+        "\"Remember <phone>'s PIN\" row on, locks the phone and copies on the PC.",
         "Type the PIN once, only when item 43's step 2 prints '>>> Click 'Enter PIN…'': click "
-        "'Enter PIN…' on 'Unlock your <phone>' (the dialog says 'Lantern will remember it').",
-        "After that Lantern unlocks the phone by itself twice (once after a lanternd restart); "
-        "a mistyped PIN costs one attempt toward the lockout, as in item 21.",
+        "'Enter PIN…' on 'Unlock your <phone>' (the dialog says 'Lantern will remember it'). "
+        "If its popup has gone, it is in the notification history (bell in the tray), or use "
+        "the tray's 'Unlock <phone>…' row; a dismissed notice is not detected.",
+        "After a mistyped PIN nothing is saved: click 'Try again' on 'That PIN didn't unlock "
+        "<phone>' and the dialog comes again; each mistype counts toward the phone's lockout, "
+        "as in item 21.",
+        "Then leave the phone alone until item 43 ends (steps 3 and 4): Lantern unlocks it by "
+        "itself twice (once after a lanternd restart); don't unlock it yourself.",
         "Nothing to answer: the suite reads the journal, the phone and KDE Wallet's item count.",
     ],
 }
@@ -5363,6 +5516,14 @@ def final_cleanup(items, previous, running=False):
             if left:
                 print(f"WARNING: test notification(s) {left} could not be removed from "
                       f"{SERIAL}'s notification shade", flush=True)
+        if "saved_pin_unlocks" in items:
+            # Item 43 switched "Remember <phone>'s PIN" on and never saw it off again: off now,
+            # and say exactly what is left if anything is.
+            try:
+                for line in saved_pin_backstop():
+                    print(f"WARNING: {line}", flush=True)
+            except Exception as e:
+                print(f"WARNING: item 43's backstop failed: {e}", flush=True)
         if "clipboard_fans_out" in items and OTHER:
             for phone in (SERIAL, OTHER):
                 try:  # item 29 opens both phones' test screens
