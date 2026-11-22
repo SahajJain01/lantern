@@ -962,9 +962,9 @@ def cmd_journal(a):
         except FileNotFoundError:
             raise Refused(f"no mark {a.since_mark!r}: run `mark {a.since_mark}` first")
     hits = []
-    lines = journal_lines(since)
-    if a.kind == "pin":
-        hits, flight = pin_report(lines, known_serials())
+    if a.kind == "pin":  # JSON, the daemon's own entries only (see pin_report)
+        command = daemon_command()
+        hits, flight = pin_report(journal_json(since), known_serials(), command)
         if not hits:
             print(f"NO PIN LINE since {since}")
             return 1
@@ -972,6 +972,7 @@ def cmd_journal(a):
         for h in hits + flight:
             print(f"  {h}")
         return 0
+    lines = journal_lines(since)
     for line in lines:
         when = line.split(" ", 1)[0]
         if a.kind == "access":
@@ -1041,31 +1042,94 @@ PIN_VALUES = {
 }
 PIN_FIELDS = tuple(PIN_VALUES)
 # `<time> <host> lantern[<pid>]: [<tracing time>] <LEVEL> [lantern::<target>:] <message>`
-# Only lanternd's own lines count: the identifier `lantern` and a tracing target of a module
-# that runs only in lanternd (a `lantern open` window logs as `lantern` too, from
-# `lantern::window`; adb, kdialog and the like log under their own names).
+# Only lanternd's own journal entries count. `journal pin` reads the unit's journal as JSON and
+# takes an entry only when its process is the daemon: its recorded command line is the one the
+# unit file in this repository starts (`ExecStart=…/lantern daemon`), compared, never printed.
+# The windows lanternd opens (`lantern open …`) log into the same unit under their own pid, on
+# some paths from `lantern::daemon::…`: they are never read. Its message must also come from a
+# module that runs in lanternd.
 LANTERND_TARGETS = ("daemon", "unlock", "secrets", "undo", "tray", "notices", "notifs",
                     "connect")
-PIN_JOURNAL_LINE = re.compile(
-    r"^(?P<when>\S+) \S+ lantern\[(?P<pid>\d+)\]:\s+(?:\S*\d\S*\s+)?"
-    r"(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+lantern::(?:" + "|".join(LANTERND_TARGETS) + r")"
-    r"(?:::\w+)*:\s+(?P<msg>.*)$")
-# systemd's lines for the unit: a lanternd start or stop ends every attempt of the old process
-UNIT_LINE = re.compile(r"^(?P<when>\S+) \S+ systemd\[\d+\]: (?:(?P<what>Started|Stopped) "
-                       r"lanternd\b|lanternd\.service: (?P<exit>Main process exited))")
+PIN_MESSAGE = re.compile(
+    r"^\s*(?:\S*\d\S*\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+lantern::(?:"
+    + "|".join(LANTERND_TARGETS) + r")(?:::\w+)*:\s+(?P<msg>.*)$")
+# systemd's own lines for the unit: a lanternd start or stop ends every attempt of the old one
+UNIT_MESSAGE = re.compile(r"^(?:(?P<what>Started|Stopped) lanternd\b|lanternd\.service: "
+                          r"(?P<exit>Main process exited))")
+UNIT_FILE = REPO / "host/lantern/packaging/lanternd.service"
+HANDED = ("saved PIN: handed to the session",)
 # A field's value: quoted, or (a `%` Display value such as `why=a wallet prompt is needed`) up
 # to the next ` key=` or the end of the line.
 PIN_FIELD = re.compile(r'\b(\w+)=("(?:[^"\\]|\\.)*"|.*?)(?=\s+\w+=|\s*$)')
 
 
-def pin_line(line, known):
+def daemon_command():
+    """(program name, arguments) of the daemon as the unit file in the repository starts it."""
+    try:
+        text = UNIT_FILE.read_text()
+    except OSError as e:
+        raise Refused(f"the unit file {UNIT_FILE.name} can't be read ({type(e).__name__}); "
+                      "no verdict")
+    m = re.search(r"(?m)^ExecStart=(\S+)(.*)$", text)
+    if not m:
+        raise Refused(f"no ExecStart in {UNIT_FILE.name}; no verdict")
+    return os.path.basename(m[1]), m[2].split()
+
+
+def journal_json(since):
+    """The unit's journal since `since` as JSON entries; a refusal when it can't be read so."""
+    code, out, err = run("journalctl", "--user", "-u", "lanternd", "--since", since,
+                         "--no-pager", "-o", "json", timeout=60)
+    if code != 0:
+        raise Unknown(f"journalctl: {first(err, f'exit {code}')}")
+    entries = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            e = None
+        if not isinstance(e, dict):
+            raise Refused("lanternd's journal can't be read as JSON entries; no verdict")
+        entries.append(e)
+    return entries
+
+
+def entry_text(e, key):
+    v = e.get(key)
+    if isinstance(v, list):  # journald's form for a value that isn't valid UTF-8
+        try:
+            return bytes(v).decode("utf-8", "replace")
+        except (TypeError, ValueError):
+            return None
+    return v if isinstance(v, str) else None
+
+
+def entry_when(e):
+    try:
+        us = int(e.get("__REALTIME_TIMESTAMP"))
+    except (TypeError, ValueError):
+        return "?"
+    return datetime.fromtimestamp(us / 1e6).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def is_daemon(e, command):
+    """True: the daemon's entry; False: another process's; None: no command line recorded."""
+    cmdline = entry_text(e, "_CMDLINE")
+    if cmdline is None:
+        return None
+    parts = cmdline.split()
+    return bool(parts) and os.path.basename(parts[0]) == command[0] and parts[1:] == command[1]
+
+
+def pin_line(msg, when, known):
     """(time, serial as logged or None, serial to print, phrase, fields) of one of lanternd's
-    saved-PIN journal lines, else None. `known`: the serials the device records name."""
-    m = PIN_JOURNAL_LINE.match(line)
+    saved-PIN messages, else None. `known`: the serials the device records name."""
+    m = PIN_MESSAGE.match(ANSI.sub("", msg))
     if not m:
         return None
     msg = m["msg"]
-    pid = m["pid"]
     phrase = next((p for p in PIN_LINES
                    if msg == p or msg.startswith(p + " ")), None)
     if phrase is None:
@@ -1075,39 +1139,55 @@ def pin_line(line, known):
     serial = found.get("serial") or None
     fields = [f"{k}={found[k] if PIN_VALUES[k](found[k]) else '?'}"
               for k in PIN_FIELDS if k in found and found[k] != ""]
-    return m["when"], serial, serial if serial in known else "?", phrase, fields, pid
+    return when, serial, serial if serial in known else "?", phrase, fields
 
 
-def pin_report(lines, known):
+def pin_report(entries, known, command):
     """`journal pin`'s lines, then for every phone they name whether an automatic attempt is in
     flight: its last `saved PIN: handed to the session` has no ending after it (its `unlock
     result`, the expiry, `not used`, a new session, lanternd stopping or starting: systemd's
-    line for the unit, or a line of lanternd's with another pid than the one before it).
-    An attempt it can't place (a line of it that names no phone) is UNKNOWN; when neither a
-    start nor an ending is seen, an attempt stays in flight."""
+    line for the unit, or a new invocation id between two of lanternd's own entries).
+    Only the daemon's entries are read. An attempt it can't place (a line of it that names no
+    phone, or a hand-off line whose process wasn't recorded) is UNKNOWN; when neither a start
+    nor an ending is seen, an attempt stays in flight."""
     hits, flight, before, shown = [], {}, {}, {}
-    pid = None
-    for line in lines:
-        u = UNIT_LINE.match(line)
-        own = PIN_JOURNAL_LINE.match(line)
-        new_pid = own is not None and pid is not None and own["pid"] != pid
-        if own is not None:
-            pid = own["pid"]
-        if u or new_pid:
-            when = u["when"] if u else own["when"]
-            what = ("stopped" if u["exit"] else u["what"].lower()) if u else "started (new pid)"
-            hits.append(f"{when} lanternd {what}")
+    invocation = None
+    for e in entries:
+        msg = entry_text(e, "MESSAGE") or ""
+        when = entry_when(e)
+        if entry_text(e, "_COMM") == "systemd":
+            u = UNIT_MESSAGE.match(msg)
+            if u:
+                hits.append(f"{when} lanternd "
+                            f"{'stopped' if u['exit'] else u['what'].lower()}")
+                for s in flight:
+                    flight[s] = False
+            continue
+        own = is_daemon(e, command)
+        if own is None:  # the unit's, but its process is unknown: never read, except that a
+            got = pin_line(msg, when, known)  # hand-off it may carry makes the verdict UNKNOWN
+            if got is not None and got[3] in HANDED:
+                hits.append(" ".join([when, got[2], got[3], "(process not recorded)"]))
+                if got[1] is not None:
+                    shown[got[1]] = got[2]
+                flight[got[1]] = "unknown"
+            continue
+        if not own:
+            continue
+        inv = entry_text(e, "_SYSTEMD_INVOCATION_ID")
+        if invocation is not None and inv is not None and inv != invocation:
+            hits.append(f"{when} lanternd started (new invocation)")
             for s in flight:
                 flight[s] = False
-            if u:
-                continue
-        got = pin_line(line, known)
+        if inv is not None:
+            invocation = inv
+        got = pin_line(msg, when, known)
         if got is None:
             continue
-        when, serial, show, phrase, fields, _ = got
+        when, serial, show, phrase, fields = got
         hits.append(" ".join([when, show, phrase, *fields]))
         if serial is None:
-            if phrase == "saved PIN: handed to the session":
+            if phrase in HANDED:
                 flight[None] = "unknown"
             elif phrase in PIN_ENDINGS or phrase == "unlock result for no attempt":
                 for s, f in flight.items():
@@ -1115,7 +1195,7 @@ def pin_report(lines, known):
                         flight[s] = "unknown"
             continue
         shown[serial] = show
-        if phrase == "saved PIN: handed to the session":
+        if phrase in HANDED:
             flight[serial] = True
         elif phrase == "unlock result":
             before[serial] = flight.get(serial, False)

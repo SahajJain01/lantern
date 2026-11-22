@@ -314,14 +314,18 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
   path, a label or a PIN). Never run `secret-tool`, `kwallet-query`, a bus monitor or anything
   else against the Secret Service, never open or lock his wallet, never ask him for the PIN in
   chat. Only Sahaj looks inside KDE Wallet Manager.
-- **lanternd's journal is read through `journal pin`**, never raw. It prints only lanternd's
-  saved-PIN lines (time, a serial a device record names or `?`, the fixed phrase and the `ok`,
-  `reason`, `why`, `count`, `on` fields with known values only, `?` otherwise) and lanternd's
-  starts and stops, then per phone `ATTEMPT IN FLIGHT`, `NO ATTEMPT IN FLIGHT` or `UNKNOWN`. An
-  attempt ends with its `unlock result`, `saved PIN: no unlock result in time`, `saved PIN: not
-  used`, `saved PIN: a new session before its result` or a lanternd stop or start (systemd's
-  line for the unit, or a lanternd line with a new pid; when neither is seen the attempt stays
-  in flight). Lines of other processes are never read. The verdict
+- **lanternd's journal is read through `journal pin`**, never raw. It reads the unit's journal
+  as JSON and takes only the daemon process's entries (their command line is compared with the
+  unit file's `lantern daemon`, never printed); the windows lanternd opens log into the same
+  unit and are never read. It prints only lanternd's saved-PIN lines (time, a serial a device
+  record names or `?`, the fixed phrase and the `ok`, `reason`, `why`, `count`, `on` fields with
+  known values only, `?` otherwise) and lanternd's starts and stops, then per phone `ATTEMPT IN
+  FLIGHT`, `NO ATTEMPT IN FLIGHT` or `UNKNOWN`. An attempt ends with its `unlock result`, `saved
+  PIN: no unlock result in time`, `saved PIN: not used`, `saved PIN: a new session before its
+  result` or a lanternd stop or start (systemd's line for the unit, or a new invocation id
+  between two of lanternd's entries; when neither is seen the attempt stays in flight). A
+  hand-off line whose process the journal didn't record makes that phone `UNKNOWN`; a journal
+  it can't read as JSON is `REFUSED`. Lines of other processes are never read. The verdict
   covers only hand-offs after the mark: mark a start time first (`mark <name>`) and read with
   `--since-mark <name>`.
 - **No lock, sleep, disconnect, reboot or restart while `journal pin` says `ATTEMPT IN FLIGHT`

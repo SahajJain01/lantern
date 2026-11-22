@@ -364,10 +364,46 @@ def phone(name, argv):
     return 127
 
 
+JLINE = None
+
+
+def journal_entry(w, item):
+    """A journal item of the fake world as journalctl's JSON entry: a dict is an entry as given;
+    a short-iso line `<time> <host> <ident>[<pid>]: <message>` is an entry of that process, with
+    the daemon's command line when the identifier is `lantern`, and the world's invocation."""
+    import re
+    from datetime import datetime
+    if isinstance(item, dict):
+        return item
+    m = re.match(r"^(\S+) \S+ ([^\[\s]+)\[(\d+)\]: ?(.*)$", item)
+    if not m:
+        return {"MESSAGE": item}
+    when, ident, pid, msg = m.groups()
+    us = int(datetime.strptime(when, "%Y-%m-%dT%H:%M:%S%z").timestamp() * 1e6)
+    e = {"__REALTIME_TIMESTAMP": str(us), "_PID": pid, "SYSLOG_IDENTIFIER": ident,
+         "_COMM": ident, "MESSAGE": msg, "_TRANSPORT": "stdout",
+         "_SYSTEMD_INVOCATION_ID": w.get("invocation", "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f01")}
+    if ident == "lantern":
+        e["_CMDLINE"] = w["home"] + "/.local/bin/lantern daemon"
+    if ident == "systemd":
+        e["_TRANSPORT"] = "journal"
+    return e
+
+
 def journalctl(argv):
     w = load()
-    for line in w["journal"]:
-        print(line)
+    if w.get("journal_garbage") and "json" in argv:
+        print("this is not json")
+        return 0
+    for item in w["journal"]:
+        if "json" in argv:
+            print(json.dumps(journal_entry(w, item)))
+        elif isinstance(item, dict):
+            print(item.get("_WHEN", "2026-11-23T10:00:00+0700") + " h " +
+                  item.get("SYSLOG_IDENTIFIER", "?") + "[" + str(item.get("_PID", "0")) + "]: "
+                  + str(item.get("MESSAGE", "")))
+        else:
+            print(item)
     return 0
 
 
@@ -734,6 +770,48 @@ class AccTests(unittest.TestCase):
         self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={rt}/bus")
         for k in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "LANTERN_SERIAL"):
             self.assertNotIn(k, env)
+
+    # fix3 item 2 (R2-2): acc.run itself, with a real child process (a tiny fake on PATH).
+    def real_child(self, body):
+        d = Path(tempfile.mkdtemp(prefix="acc-run-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        tool = d / "adb"
+        tool.write_text(f"#!/bin/sh\n{body}\n")
+        tool.chmod(0o755)
+        return d
+
+    def test_run_gives_a_real_child_the_clean_environment(self):
+        d = self.real_child('env; printf "List of devices attached\\r\\n"')
+        with mock.patch.dict(os.environ, {"PATH": f"{d}:/usr/bin:/bin", "LANTERN_SERIAL": "Q",
+                                          "XDG_STATE_HOME": "/scratch/s",
+                                          "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dead"}):
+            code, out, err = acc.run("adb", "devices")
+        self.assertEqual(code, 0)
+        rt = f"/run/user/{os.getuid()}"
+        self.assertIn(f"DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus\n", out)
+        self.assertIn(f"XDG_RUNTIME_DIR={rt}\n", out)
+        self.assertNotIn("LANTERN_SERIAL", out)
+        self.assertNotIn("XDG_STATE_HOME", out)
+        self.assertNotIn("\r", out)  # CRs stripped
+        self.assertIn("List of devices attached\n", out)
+
+    def test_a_missing_or_hung_tool_is_a_word_not_a_traceback(self):
+        empty = Path(tempfile.mkdtemp(prefix="acc-run-"))
+        self.addCleanup(shutil.rmtree, empty, True)
+        hung = self.real_child("sleep 30")
+        real_run = acc.run
+        for name, path in (("missing", empty), ("hung", hung)):
+            with self.subTest(name), World() as w, \
+                    mock.patch.dict(os.environ, {"PATH": f"{path}:/usr/bin:/bin"}), \
+                    mock.patch.object(acc, "run",
+                                      lambda *a, timeout=30: real_run(*a, timeout=1)):
+                code, out, err = real_run("adb", "devices", timeout=1)
+                self.assertIsNone(code)
+                self.assertEqual(out, "")
+                rc, printed = w.acc("attached", X)
+                self.assertEqual(rc, 2, printed)
+                self.assertTrue(printed.startswith("UNKNOWN: adb devices: "), printed)
+                self.assertNotIn("Traceback", printed)
 
     # 1. Read-only subcommands issue no write.
     def test_read_only_subcommands_issue_no_write(self):
@@ -1750,12 +1828,82 @@ class AccTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("NO PIN LINE", out)
 
+    @staticmethod
+    def window(message, target="lantern::daemon::catalog", level="WARN", pid="300",
+               inv="0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f01", t="10:00:02"):
+        """A journal entry of a window lanternd opened: same unit and invocation, its own pid
+        and command line (made-up package)."""
+        from datetime import datetime
+        us = int(datetime.strptime(f"2026-11-23T{t}+0700", "%Y-%m-%dT%H:%M:%S%z").timestamp()
+                 * 1e6)
+        return {"__REALTIME_TIMESTAMP": str(us), "_PID": pid, "SYSLOG_IDENTIFIER": "lantern",
+                "_COMM": "lantern", "_TRANSPORT": "stdout", "_SYSTEMD_INVOCATION_ID": inv,
+                "_CMDLINE": "/home/u/.local/bin/lantern open --phone ZD222LMDFV com.example.app",
+                "MESSAGE": f"  {level} {target}: {message}"}
+
+    def daemon(self, message, target="lantern::unlock", pid="100",
+               inv="0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f01", t="10:00:01", cmdline=True):
+        e = self.window(message, target=target, level="INFO", pid=pid, inv=inv, t=t)
+        e["_CMDLINE"] = "/home/u/.local/bin/lantern daemon"
+        if not cmdline:
+            del e["_CMDLINE"]
+        return e
+
+    def test_journal_pin_a_windows_line_never_ends_an_attempt(self):  # fix3 item 1 (R2-1)
+        handed = self.daemon(self.HANDED)
+        probe = self.window("could not read catalogue entries")
+        rc, out = self.verdict([handed, probe])
+        self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+        self.assertNotIn("NO ATTEMPT", out)
+        rc, out = self.verdict([handed, probe, self.daemon('device online serial="20e9318"',
+                                                           target="lantern::daemon")])
+        self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+        self.assertNotIn("NO ATTEMPT", out)
+
+    def test_journal_pin_a_new_invocation_ends_the_attempt(self):  # fix3 item 1
+        handed = self.daemon(self.HANDED)
+        later = self.daemon('device online serial="20e9318"', target="lantern::daemon",
+                            pid="200", inv="0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f02", t="10:00:05")
+        rc, out = self.verdict([handed, later])
+        self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", out)
+        # a new pid in the same invocation is not a restart
+        same = self.daemon('device online serial="20e9318"', target="lantern::daemon", pid="200")
+        rc, out = self.verdict([handed, same])
+        self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+        self.assertNotIn("NO ATTEMPT", out)
+
+    def test_journal_pin_an_unattributable_hand_off_is_unknown(self):  # fix3 item 1
+        rc, out = self.verdict([self.daemon(self.HANDED, cmdline=False)])
+        self.assertIn(f"{M}: UNKNOWN", out)
+        self.assertNotIn("NO ATTEMPT", out)
+
+    def test_journal_pin_a_windows_pin_phrase_is_not_read(self):  # fix3 item 1
+        rc, out = self.verdict([self.window('saved PIN: stored serial="ZD222LMDFV"',
+                                            target="lantern::unlock", level="INFO")])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NO PIN LINE", out)
+        rc, out = self.verdict([self.daemon(self.HANDED),
+                                self.window('unlock result serial="ZD222LMDFV" ok=true',
+                                            target="lantern::daemon::ipc", level="INFO")])
+        self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+
+    def test_journal_pin_refuses_a_journal_it_cannot_read_as_json(self):  # fix3 item 1
+        with World(two_phones()) as w:
+            w.record(M)
+            w.update(lambda d: d.update(journal=[self.jl(self.HANDED)], journal_garbage=True))
+            w.acc("record-pc")
+            rc, out = w.acc("journal", "pin")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("REFUSED", out)
+        self.assertNotIn("FLIGHT", out)
+
     def test_journal_pin_reads_only_lanternds_own_lines(self):  # fix2 item 1 (N5)
         stored = 'saved PIN: stored serial="ZD222LMDFV"'
         others = [self.jl(stored, proc="kdialog[77]"),
                   self.jl(stored, proc="adb[78]"),
                   self.jl(stored, proc="lanternd-helper[79]"),
-                  self.jl(stored, target="lantern::window", proc="lantern[80]"),
+                  self.window(stored, target="lantern::window", pid="80"),
+                  self.window(stored, target="lantern::unlock", pid="81"),
                   self.jl(stored, target="lantern::window::app"),
                   f"2026-11-23T10:00:01+0700 h systemd[900]: {stored}",
                   f"2026-11-23T10:00:01+0700 h lantern[1]: {stored}"]
@@ -1767,24 +1915,22 @@ class AccTests(unittest.TestCase):
         rc, out = self.verdict([self.jl(stored)])
         self.assertIn(f"{M} saved PIN: stored", out)
 
-    def test_journal_pin_a_new_lanternd_pid_ends_the_attempt(self):  # fix2 item 2 (N4)
-        handed = self.jl(self.HANDED, proc="lantern[100]")
-        later = self.jl('device online serial="20e9318"', target="lantern::daemon", t="10:00:05",
-                        proc="lantern[200]")
+    def test_journal_pin_a_lanternd_restart_ends_the_attempt(self):  # fix2 item 2, fix3 form
+        handed = self.daemon(self.HANDED)
+        later = self.daemon('device online serial="20e9318"', target="lantern::daemon",
+                            pid="200", inv="0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f02", t="10:00:05")
         rc, out = self.verdict([handed, later])
         self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", out)
-        # the same lanternd, or a process that is not lanternd: still in flight
-        for line in (self.jl('device online serial="20e9318"', target="lantern::daemon",
-                             proc="lantern[100]"),
-                     self.jl("window opened", target="lantern::window", proc="lantern[300]"),
+        # the same lanternd, a window of it, or a process that is not lanternd: still in flight
+        for line in (self.daemon('device online serial="20e9318"', target="lantern::daemon"),
+                     self.window("window opened", target="lantern::window"),
                      self.jl("x", proc="kdialog[301]")):
-            with self.subTest(line):
+            with self.subTest(str(line)):
                 rc, out = self.verdict([handed, line])
                 self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
                 self.assertNotIn("NO ATTEMPT", out)
-        # an attempt it couldn't place is cleared by a new lanternd too
-        rc, out = self.verdict([self.jl("saved PIN: handed to the session", proc="lantern[100]"),
-                                later])
+        # an attempt it couldn't place is cleared by a lanternd restart too
+        rc, out = self.verdict([self.daemon("saved PIN: handed to the session"), later])
         self.assertNotIn("UNKNOWN", out)
 
     def test_journal_pin_prints_only_known_serials(self):
