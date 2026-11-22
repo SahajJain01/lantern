@@ -1003,6 +1003,29 @@ Flow:
   wallet item gone on every exit path).
 - Not changed: the shutdown-time forget after an undo stays best effort (design A10).
 
+**Amendments after Task 3's re-review (2026-11-23; where they differ from the rules above they win).**
+
+- **(i) A PIN reaches only the session it was asked for (design A16).** The hub gives the prompt
+  each session's number (its per-phone session counter) with `Connected`. Every PIN the prompt
+  hands to the run loop, saved or typed, carries the number of the session whose stretch it was
+  asked in. `send_unlock` sends it only while that phone's live session has that same number;
+  otherwise it wipes the PIN, sends no frame and emits `NotSent`. A `NotSent` (or any result) for
+  a phone with no attempt in flight changes nothing: it clears no `pin_rejected` and touches no
+  item. Why: a cable blip during the wallet lookup, with the prompt handling the lookup before
+  the queued `Unlocked`/`Connected`, let a PIN meant for the old session be typed into the new
+  one after rule (c) had ended its attempt; its result was then credited to a PIN typed later.
+- **(j) Riders:** the comment on the lock-event channel says the truth (`Unlocked` and `Result`
+  go out once per helper frame; growth is bounded only by the helper's frame rate while the
+  prompt is stalled); a prompt that is gone is logged once, not per event.
+- **(k) Device item 43's failure texts never print a toggle.** A dbusmenu `clicked` flips the
+  row, so no command that clicks the Remember row is ever printed. A leftover is reported only
+  after the final backstop has run, in words: which is left (the row on, or a wallet item) and
+  what removes it (untick the row in Lantern's tray, after plugging the phone in when its row is
+  not listed; an item left with the row off is deleted by lanternd at that phone's next
+  connection, or by ticking and unticking the row once). The backstop waits (bounded) for
+  lanternd's delete to be confirmed before it counts wallet items and before the final
+  cleanup's restart.
+
 ### Task 4: Docs, `acc.py saved-pins` and the acceptance run sheet
 
 **Files:**

@@ -249,6 +249,12 @@ plan" in `docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`.
   - Lock events from the hub to the prompt are never dropped (an unbounded queue; they are
     edges and carry no PIN).
 
+- **A16 (Task 3's re-review).** A PIN, saved or typed, carries the number of the session it was
+  asked for, and lanternd sends it only into that same session of that phone. A PIN whose
+  session has ended is wiped unsent. Cost: a correct saved PIN caught by a cable blip in the
+  moment of the wallet lookup is forgotten without having been typed (A15's rule already ended
+  its attempt as "maybe typed"), and Sahaj types it once more.
+
 ## Left to the builder
 
 - Where the wallet client lives (a `secrets` module beside `notices`) and how it shares the
