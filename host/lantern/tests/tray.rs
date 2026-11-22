@@ -571,7 +571,7 @@ async fn unlock_row_click_prompts() {
     locked.phones[0].locked = true;
     let tray = Tray::start_with(locked, Some(request)).await;
     // The unlock prompt on the same private bus (no notification server there).
-    let (events, events_rx) = mpsc::channel(8);
+    let (events, events_rx) = mpsc::unbounded_channel();
     let (pins_tx, mut pins) = mpsc::channel::<unlock::PinFor>(1);
     let prompt = Prompt {
         program: "/bin/sh".into(),
@@ -593,7 +593,6 @@ async fn unlock_row_click_prompts() {
             serial: "s1".into(),
             reason: LockReason::Clipboard,
         })
-        .await
         .unwrap();
     let (_, rows) = tray.layout().await;
     assert_eq!(rows[0], (100, "Test Phone".to_owned()));
@@ -628,7 +627,7 @@ async fn unlock_row_click_names_its_phone() {
     b.locked = true;
     view.phones.push(b);
     let tray = Tray::start_with(view, Some(request)).await;
-    let (events, events_rx) = mpsc::channel(8);
+    let (events, events_rx) = mpsc::unbounded_channel();
     let (pins_tx, mut pins) = mpsc::channel::<unlock::PinFor>(1);
     let prompt = Prompt {
         program: "/bin/echo".into(),
@@ -650,7 +649,6 @@ async fn unlock_row_click_names_its_phone() {
             serial: "b".into(),
             reason: LockReason::Session,
         })
-        .await
         .unwrap();
     let (_, rows) = tray.layout().await;
     assert_eq!(

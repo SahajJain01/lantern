@@ -42,7 +42,7 @@ struct Rig {
     bus: Bus,
     server: Option<Connection>,
     calls: Arc<Mutex<Vec<Call>>>,
-    events: Option<mpsc::Sender<LockEvent>>,
+    events: Option<mpsc::UnboundedSender<LockEvent>>,
     view: watch::Sender<View>,
     pins: mpsc::Receiver<PinFor>,
     /// The tray's handle on the prompt.
@@ -200,12 +200,12 @@ impl Rig {
         prompt: Prompt,
         saved: Option<Saved>,
     ) -> (
-        mpsc::Sender<LockEvent>,
+        mpsc::UnboundedSender<LockEvent>,
         mpsc::Receiver<PinFor>,
         unlock::Request,
         tokio::task::JoinHandle<anyhow::Result<()>>,
     ) {
-        let (events, events_rx) = mpsc::channel(32);
+        let (events, events_rx) = mpsc::unbounded_channel();
         let (pins_tx, pins) = mpsc::channel(1);
         let conn = bus.connect().await;
         let (request, requests) = unlock::Request::channel();
@@ -257,7 +257,7 @@ impl Rig {
     }
 
     async fn send(&self, event: LockEvent) {
-        self.events.as_ref().unwrap().send(event).await.unwrap();
+        self.events.as_ref().unwrap().send(event).unwrap();
     }
 
     fn calls(&self) -> Vec<Call> {

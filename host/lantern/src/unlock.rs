@@ -107,6 +107,39 @@ thread_local! {
     static LEAK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A test's view of a PIN's buffer after the PIN drops (see [`Pin::watch`]).
+#[cfg(test)]
+pub(crate) struct Watched {
+    ptr: *const u8,
+    cap: usize,
+}
+
+#[cfg(test)]
+impl Pin {
+    /// Keeps this PIN's buffer readable after its drop (on this thread), so a test elsewhere
+    /// in the crate can check it was wiped.
+    pub(crate) fn watch(&self) -> Watched {
+        LEAK.with(|leak| leak.set(true));
+        let (ptr, cap) = self.buffer();
+        Watched { ptr, cap }
+    }
+}
+
+#[cfg(test)]
+impl Watched {
+    /// Whether the watched PIN's whole buffer reads zero. Call only after that PIN dropped.
+    pub(crate) fn wiped(self) -> bool {
+        // SAFETY: LEAK kept the allocation alive; every byte of it was written.
+        let bytes: Vec<u8> = (0..self.cap)
+            .map(|i| unsafe { std::ptr::read_volatile(self.ptr.add(i)) })
+            .collect();
+        LEAK.with(|leak| leak.set(false));
+        // SAFETY: the leaked buffer, freed once here.
+        drop(unsafe { Vec::from_raw_parts(self.ptr as *mut u8, 0, self.cap) });
+        bytes.iter().all(|b| *b == 0)
+    }
+}
+
 impl Drop for Pin {
     fn drop(&mut self) {
         self.wipe();
@@ -1308,7 +1341,7 @@ const REMEMBER: &str = ". Lantern will remember it.";
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     conn: Connection,
-    mut events: mpsc::Receiver<LockEvent>,
+    mut events: mpsc::UnboundedReceiver<LockEvent>,
     requests: Requests,
     view: watch::Receiver<View>,
     pins: mpsc::Sender<PinFor>,
@@ -1457,7 +1490,7 @@ fn reopen(exe: &std::path::Path, serial: &str, apps: Vec<(String, u32)>) {
 /// Starts [`run`] on its own session-bus connection (5 s to connect), with the [`Request`]
 /// handle the tray holds. Without a bus there is no unlock prompt: one warning, and `None`.
 pub async fn spawn(
-    events: mpsc::Receiver<LockEvent>,
+    events: mpsc::UnboundedReceiver<LockEvent>,
     view: watch::Receiver<View>,
     pins: mpsc::Sender<PinFor>,
 ) -> Option<(JoinHandle<()>, Request)> {
