@@ -1041,9 +1041,15 @@ PIN_VALUES = {
 }
 PIN_FIELDS = tuple(PIN_VALUES)
 # `<time> <host> lantern[<pid>]: [<tracing time>] <LEVEL> [lantern::<target>:] <message>`
+# Only lanternd's own lines count: the identifier `lantern` and a tracing target of a module
+# that runs only in lanternd (a `lantern open` window logs as `lantern` too, from
+# `lantern::window`; adb, kdialog and the like log under their own names).
+LANTERND_TARGETS = ("daemon", "unlock", "secrets", "undo", "tray", "notices", "notifs",
+                    "connect")
 PIN_JOURNAL_LINE = re.compile(
-    r"^(?P<when>\S+) \S+ lantern\[\d+\]:\s+(?:\S*\d\S*\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+"
-    r"(?:lantern(?:::\w+)*:\s+)?(?P<msg>.*)$")
+    r"^(?P<when>\S+) \S+ lantern\[(?P<pid>\d+)\]:\s+(?:\S*\d\S*\s+)?"
+    r"(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+lantern::(?:" + "|".join(LANTERND_TARGETS) + r")"
+    r"(?:::\w+)*:\s+(?P<msg>.*)$")
 # systemd's lines for the unit: a lanternd start or stop ends every attempt of the old process
 UNIT_LINE = re.compile(r"^(?P<when>\S+) \S+ systemd\[\d+\]: (?:(?P<what>Started|Stopped) "
                        r"lanternd\b|lanternd\.service: (?P<exit>Main process exited))")
@@ -1059,6 +1065,7 @@ def pin_line(line, known):
     if not m:
         return None
     msg = m["msg"]
+    pid = m["pid"]
     phrase = next((p for p in PIN_LINES
                    if msg == p or msg.startswith(p + " ")), None)
     if phrase is None:
@@ -1068,26 +1075,36 @@ def pin_line(line, known):
     serial = found.get("serial") or None
     fields = [f"{k}={found[k] if PIN_VALUES[k](found[k]) else '?'}"
               for k in PIN_FIELDS if k in found and found[k] != ""]
-    return m["when"], serial, serial if serial in known else "?", phrase, fields
+    return m["when"], serial, serial if serial in known else "?", phrase, fields, pid
 
 
 def pin_report(lines, known):
     """`journal pin`'s lines, then for every phone they name whether an automatic attempt is in
     flight: its last `saved PIN: handed to the session` has no ending after it (its `unlock
-    result`, the expiry, `not used`, a new session, lanternd stopping or starting).
-    An attempt it can't place (a line of it that names no phone) is UNKNOWN."""
+    result`, the expiry, `not used`, a new session, lanternd stopping or starting: systemd's
+    line for the unit, or a line of lanternd's with another pid than the one before it).
+    An attempt it can't place (a line of it that names no phone) is UNKNOWN; when neither a
+    start nor an ending is seen, an attempt stays in flight."""
     hits, flight, before, shown = [], {}, {}, {}
+    pid = None
     for line in lines:
         u = UNIT_LINE.match(line)
-        if u:
-            hits.append(f"{u['when']} lanternd {'stopped' if u['exit'] else u['what'].lower()}")
+        own = PIN_JOURNAL_LINE.match(line)
+        new_pid = own is not None and pid is not None and own["pid"] != pid
+        if own is not None:
+            pid = own["pid"]
+        if u or new_pid:
+            when = u["when"] if u else own["when"]
+            what = ("stopped" if u["exit"] else u["what"].lower()) if u else "started (new pid)"
+            hits.append(f"{when} lanternd {what}")
             for s in flight:
                 flight[s] = False
-            continue
+            if u:
+                continue
         got = pin_line(line, known)
         if got is None:
             continue
-        when, serial, show, phrase, fields = got
+        when, serial, show, phrase, fields, _ = got
         hits.append(" ".join([when, show, phrase, *fields]))
         if serial is None:
             if phrase == "saved PIN: handed to the session":
@@ -1113,7 +1130,7 @@ def pin_report(lines, known):
     words = {True: "ATTEMPT IN FLIGHT", False: "NO ATTEMPT IN FLIGHT",
              "unknown": "UNKNOWN (an attempt the journal can't place: wait 60 s and read again)"}
     out = [f"{shown.get(s, '?')}: {words[f]}" for s, f in flight.items() if s is not None]
-    if None in flight:
+    if flight.get(None) == "unknown":
         out.append(f"?: {words['unknown']}")
     return hits, sorted(out)
 

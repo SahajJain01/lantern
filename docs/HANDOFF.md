@@ -607,8 +607,10 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
    python3 tools/acc.py --dir ~/lantern-acceptance saved-pins ZD222LMDFV 20e9318
    ```
 
-   Go on only with `ZD222LMDFV: NO ATTEMPT IN FLIGHT` (or no PIN line at all when item 43 never
-   ran); `ATTEMPT IN FLIGHT` or `UNKNOWN`: wait 60 s and read again. Then ask him: "Should
+   Go on only with `ZD222LMDFV: NO ATTEMPT IN FLIGHT`; `ATTEMPT IN FLIGHT` or `UNKNOWN`: wait
+   60 s and read again. When item 43 never ran, `journal pin` prints
+   ``REFUSED: no mark 'item43': run `mark item43` first``: don't run that `mark` (no attempt
+   can be in flight then); go on. Then ask him: "Should
    **Remember edge 50 pro's PIN** stay ticked? If you don't say, it goes back to how it was
    before this sheet (off)."
    - **Off (the default, as step 1 found it):** if `flags` shows `ZD222LMDFV …

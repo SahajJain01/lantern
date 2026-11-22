@@ -273,7 +273,10 @@ def adb(argv):
     if w.get("shell_silent"):
         return 0
     r = subprocess.run(["/bin/sh", "-c", line], env=dict(
-        os.environ, PATH=w["phone_bin"] + ":/usr/bin:/bin", PHONE=s))
+        os.environ, PATH=w["phone_bin"] + ":/usr/bin:/bin", PHONE=s), capture_output=True,
+        text=True)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
     return r.returncode
 
 
@@ -407,6 +410,19 @@ def auto_unlock(w, s):
     w["phones"][s]["locked"] = False
 
 
+def auto_handed(w, s):
+    """lanternd hands the saved PIN to the session (no result yet)."""
+    pin_line(w, s, "saved PIN: handed to the session")
+
+
+def auto_result(w, s):
+    """That attempt's result arrives: the phone unlocked."""
+    w["journal"].append('2026-11-23T10:00:02+0700 h lantern[1]:  INFO lantern::daemon::ipc: '
+                        'unlock result serial="' + s + '" ok=true reason=""')
+    pin_line(w, s, "saved PIN: unlocked the phone")
+    w["phones"][s]["locked"] = False
+
+
 def suite(argv):
     """The fake `python3 tools/device_test.py`: a pinned run grants POST_NOTIFICATIONS on its
     phone (recording the original), leaves the other phones' live flag cleared, and puts
@@ -520,6 +536,7 @@ def main(tool):
               "python3": suite, "busctl": busctl}[tool](argv))
 '''
 
+INPROC = ("adb", "lantern", "systemctl", "journalctl", "busctl", "python3")
 PHONE_TOOLS = ("settings", "ime", "pgrep", "ls", "cat", "dumpsys", "getprop", "pidof", "input")
 
 
@@ -620,6 +637,33 @@ class World:
                                           lambda: [4242] if self.load()["up"] else [])]
         for p in self.patches:
             p.start()
+        # The PC-side fake tools run in this process (the same code as the scripts in
+        # self.bin, which stay for `env …`, the phone's sh and the tests that spawn them):
+        # a spawned Python per call made the sheet tests take minutes. acc's argument vectors,
+        # exit codes, stdout and stderr are unchanged.
+        ns = {"__name__": "fakeworld"}
+        exec(compile(FAKEWORLD, str(self.bin / "fakeworld.py"), "exec"), ns)
+        real_run = acc.run
+
+        def run(*argv, timeout=30):
+            if not argv or argv[0] not in INPROC:
+                return real_run(*argv, timeout=timeout)
+            out, err = io.StringIO(), io.StringIO()
+            old = sys.argv
+            sys.argv = [argv[0], *argv[1:]]
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    ns["main"](argv[0])
+                code = 0
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+            finally:
+                sys.argv = old
+            return code, out.getvalue().replace("\r", ""), err.getvalue().replace("\r", "")
+
+        p = mock.patch.object(acc, "run", run)
+        p.start()
+        self.patches.append(p)
         return self
 
     def __exit__(self, *exc):
@@ -1606,8 +1650,8 @@ class AccTests(unittest.TestCase):
 
     # fix1 S2: every way an attempt ends ends `journal pin`'s in-flight verdict.
     @staticmethod
-    def jl(message, target="lantern::unlock", level="INFO", t="10:00:01"):
-        return f"2026-11-23T{t}+0700 h lantern[1]:  {level} {target}: {message}"
+    def jl(message, target="lantern::unlock", level="INFO", t="10:00:01", proc="lantern[1]"):
+        return f"2026-11-23T{t}+0700 h {proc}:  {level} {target}: {message}"
 
     HANDED = 'saved PIN: handed to the session serial="ZD222LMDFV"'
     SYSTEMD_START = ("2026-11-23T10:00:09+0700 h systemd[900]: Started lanternd.service - "
@@ -1705,6 +1749,43 @@ class AccTests(unittest.TestCase):
         rc, out = self.verdict(lines)
         self.assertEqual(rc, 1, out)
         self.assertIn("NO PIN LINE", out)
+
+    def test_journal_pin_reads_only_lanternds_own_lines(self):  # fix2 item 1 (N5)
+        stored = 'saved PIN: stored serial="ZD222LMDFV"'
+        others = [self.jl(stored, proc="kdialog[77]"),
+                  self.jl(stored, proc="adb[78]"),
+                  self.jl(stored, proc="lanternd-helper[79]"),
+                  self.jl(stored, target="lantern::window", proc="lantern[80]"),
+                  self.jl(stored, target="lantern::window::app"),
+                  f"2026-11-23T10:00:01+0700 h systemd[900]: {stored}",
+                  f"2026-11-23T10:00:01+0700 h lantern[1]: {stored}"]
+        for line in others:
+            with self.subTest(line):
+                rc, out = self.verdict([line])
+                self.assertEqual(rc, 1, out)
+                self.assertIn("NO PIN LINE", out)
+        rc, out = self.verdict([self.jl(stored)])
+        self.assertIn(f"{M} saved PIN: stored", out)
+
+    def test_journal_pin_a_new_lanternd_pid_ends_the_attempt(self):  # fix2 item 2 (N4)
+        handed = self.jl(self.HANDED, proc="lantern[100]")
+        later = self.jl('device online serial="20e9318"', target="lantern::daemon", t="10:00:05",
+                        proc="lantern[200]")
+        rc, out = self.verdict([handed, later])
+        self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", out)
+        # the same lanternd, or a process that is not lanternd: still in flight
+        for line in (self.jl('device online serial="20e9318"', target="lantern::daemon",
+                             proc="lantern[100]"),
+                     self.jl("window opened", target="lantern::window", proc="lantern[300]"),
+                     self.jl("x", proc="kdialog[301]")):
+            with self.subTest(line):
+                rc, out = self.verdict([handed, line])
+                self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+                self.assertNotIn("NO ATTEMPT", out)
+        # an attempt it couldn't place is cleared by a new lanternd too
+        rc, out = self.verdict([self.jl("saved PIN: handed to the session", proc="lantern[100]"),
+                                later])
+        self.assertNotIn("UNKNOWN", out)
 
     def test_journal_pin_prints_only_known_serials(self):
         lines = [self.jl('saved PIN: stored serial="a/b c=d 1234 secret"'),
@@ -1851,14 +1932,23 @@ class AccTests(unittest.TestCase):
     ]
     SHEET_1 = [["record-pc"], ["record", X], ["record", M], ["zen", X], ["zen", M]]
 
-    def run_sheet_7(self, w, keep=False, stop_at=None):
+    def run_sheet_7(self, w, keep=False, stop_at=None, in_flight=False):
         """Step 1 of the Plan 5 + 6 sheet, this sheet (to `stop_after`, then its stop recipe),
         his choice in step 7 (`keep`: the row stays ticked) and the Plan 5 + 6 restore."""
         restore = self.SHEET_A[self.SHEET_A.index(["env"]):]
         steps = list(self.SHEET_7)
         if stop_at is not None:  # stopped after steps[stop_at]: the box, then step 7
-            steps = steps[:stop_at + 1] + self.STOP_7 + steps[steps.index("CHOICE") - 3:]
+            head = steps[:stop_at + 1]
+            if head[-1] == "AUTO" and in_flight:  # stopped while that attempt is in flight
+                head[-1] = "AUTO_HANDED"
+            steps = head + self.STOP_7 + steps[steps.index("CHOICE") - 3:]
         log = []
+
+        def last_flags_say_ticked():
+            out = next(out for s, rc, out in reversed(log) if s == "flags")
+            line = next(l for l in out.splitlines() if l.startswith(M))
+            return "remember_pin=True" in line
+
         for step in self.SHEET_1 + steps + restore:
             if step == "QUIT":
                 w.quit()
@@ -1868,9 +1958,17 @@ class AccTests(unittest.TestCase):
                 w.fake("pin_item", M, True)
             elif step == "AUTO":
                 w.fake("auto_unlock", M)
+            elif step == "AUTO_HANDED":
+                w.fake("auto_handed", M)
+            elif step == "GATE":  # the box's in-flight gate: read, wait out an attempt, read
+                rc, out = w.acc("journal", "pin", "--since-mark", "item43")
+                log.append(("journal pin --since-mark item43", rc, out))
+                if f"{M}: ATTEMPT IN FLIGHT" in out or "UNKNOWN" in out:
+                    w.fake("auto_result", M)  # what the 60 s wait lets end
+                    rc, out = w.acc("journal", "pin", "--since-mark", "item43")
+                    log.append(("journal pin --since-mark item43", rc, out))
             elif step in ("CHOICE", "UNTICK_IF_ON"):
-                path = w.home / ".local/state/lantern/devices" / f"{M}.json"
-                ticked = path.exists() and json.loads(path.read_text()).get("remember_pin")
+                ticked = last_flags_say_ticked()  # decided from acc.py's own output
                 if ticked and not keep:
                     w.fake("pin_item", M, False)
                 elif keep and not ticked:
@@ -1880,11 +1978,17 @@ class AccTests(unittest.TestCase):
                     w.clear_calls()
                 rc, out = w.acc(*step)
                 log.append((" ".join(step), rc, out))
+                if step[0] == "saved-pins" and rc == 0:  # the count is the wallet's own
+                    wl = w.load().get("wallet", {})
+                    true = len(wl.get("items", {}).get(M, [])) + \
+                        len(wl.get("locked_items", {}).get(M, []))
+                    if M in step:
+                        self.assertIn(f"{M}: {true} saved", out)
         return log
 
     # The sheet's "If you stop before the end" box: the in-flight gate, the reads, he unticks
     # a row he didn't choose; then step 7.
-    STOP_7 = [["journal", "pin", "--since-mark", "item43"], ["flags"],
+    STOP_7 = ["GATE", ["flags"],
               ["saved-pins", M, X], "UNTICK_IF_ON", ["flags"], ["saved-pins", M, X]]
 
     def check_end_7(self, log, keep=False, saved_at_end=0):
@@ -1969,13 +2073,27 @@ class AccTests(unittest.TestCase):
         stops = {"after item 43": item43 + 1, "after his tick": self.SHEET_7.index("TICK"),
                  "after the stored PIN": self.SHEET_7.index("COPY_AND_TYPE"),
                  "after the automatic unlock": self.SHEET_7.index("AUTO")}
-        for name, at in stops.items():
+        stops = {name: (at, False) for name, at in stops.items()}
+        stops["during the automatic unlock"] = (self.SHEET_7.index("AUTO"), True)
+        for name, (at, flying) in stops.items():
             with self.subTest(name), World(two_phones()) as w:
                 w.record(M, live=True)
                 w.fake("start", M)
-                log = self.run_sheet_7(w, stop_at=at)
+                log = self.run_sheet_7(w, stop_at=at, in_flight=flying)
                 outs, last = self.check_end_7(log)
                 self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+                gate = [out for s, rc, out in log if s == "journal pin --since-mark item43"]
+                if flying:  # the box saw the attempt and waited for it
+                    self.assertIn(f"{M}: ATTEMPT IN FLIGHT", gate[1])
+                    self.assertNotIn("NO ATTEMPT", gate[1])
+                    self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", gate[2])
+                # the end as the world has it, not as acc.py printed it
+                r = w.load()
+                record = json.loads((w.home / ".local/state/lantern/devices" /
+                                     f"{M}.json").read_text())
+                self.assertFalse(record.get("remember_pin"), name)
+                self.assertFalse(record.get("pin_rejected"), name)
+                self.assertEqual(r.get("wallet", {}).get("items", {}).get(M, []), [], name)
 
     @staticmethod
     def plan7_sheet():
@@ -2020,6 +2138,16 @@ class AccTests(unittest.TestCase):
             self.assertIn(words, sheet)
         self.assertLess(sheet.index("Finish the Plan 5 + 6 sheet"),
                         sheet.index("Then this sheet"))
+
+    def test_plan7_sheet_quotes_journal_pin_without_its_mark(self):  # fix2 item 5 (N2')
+        with World() as w:
+            rc, out = w.acc("journal", "pin", "--since-mark", "item43")
+        self.assertEqual(rc, 2, out)
+        said = out.strip()
+        step7 = " ".join(self.plan7_step(self.plan7_sheet(), 7).split())
+        self.assertIn(f"``{said}``", step7)
+        self.assertIn("don't run that `mark`", step7)
+        self.assertNotIn("no PIN line at all", step7)
 
     def test_plan7_sheet_names_no_collection_path_and_gates_the_reads(self):  # fix1 S6-S11
         sheet = self.plan7_sheet()
