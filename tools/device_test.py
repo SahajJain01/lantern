@@ -1397,8 +1397,8 @@ def wallet_collection():
     """The default collection's object path, resolved as lanternd does (`ReadAlias("default")`
     on the Secret Service): `/` when there is none, None when unreadable."""
     try:
-        out = sh("busctl", "--user", "--json=short", "call", WALLET, WALLET_SERVICE_PATH,
-                 WALLET_SERVICE, "ReadAlias", "s", "default", timeout=10)
+        out = sh("busctl", "--user", "--auto-start=no", "--json=short", "call", WALLET,
+                 WALLET_SERVICE_PATH, WALLET_SERVICE, "ReadAlias", "s", "default", timeout=10)
     except (Fail, OSError, subprocess.TimeoutExpired):
         return None
     try:
@@ -1415,7 +1415,8 @@ def wallet_locked(collection):
     when unreadable (no service, a bus error, a timeout). Read before any SearchItems."""
     try:
         return parse_bool_property(sh(
-            "busctl", "--user", "--json=short", "get-property", WALLET, collection,
+            "busctl", "--user", "--auto-start=no", "--json=short", "get-property", WALLET,
+            collection,
             "org.freedesktop.Secret.Collection", "Locked", timeout=10))
     except (Fail, OSError, subprocess.TimeoutExpired):
         return None
@@ -1436,13 +1437,28 @@ def wallet_open():
 
 def wallet_count(serial=None):
     """How many Secret Service items carry Lantern's attributes for `serial` (default SERIAL):
-    paths only, never a secret. `SearchItems` on the service, as lanternd searches."""
-    out = sh("busctl", "--user", "--json=short", "call", WALLET, WALLET_SERVICE_PATH,
-             WALLET_SERVICE, "SearchItems", "a{ss}", "--", "2",
+    paths only, never a secret. `SearchItems` on the service (every collection; lanternd
+    searches the default collection only, design A20); with the wallet read open first where
+    it may have closed (`wallet_count_if_open`)."""
+    out = sh("busctl", "--user", "--auto-start=no", "--json=short", "call", WALLET,
+             WALLET_SERVICE_PATH, WALLET_SERVICE, "SearchItems", "a{ss}", "--", "2",
              "application", "lantern", "serial", serial or SERIAL, timeout=10)
     n = parse_search_items(out)
     check(n is not None, "SearchItems: an answer the suite can't read")
     return n
+
+
+def wallet_count_if_open(serial=None):
+    """`wallet_count`, only after the default collection reads unlocked (rule (r)): a closed
+    wallet is never searched (whether KDE Wallet shows a dialog for that is not known). Raises
+    Fail, in words, when it is locked or unreadable."""
+    collection = wallet_collection()
+    check(collection is not None, "its default collection is unreadable")
+    check(collection != "/", "no default wallet")
+    locked = wallet_locked(collection)
+    check(locked is not True, "it is locked")
+    check(locked is False, "its Locked property is unreadable")
+    return wallet_count(serial)
 
 
 def phone_label(serial=None):
@@ -1538,7 +1554,7 @@ def saved_pin_backstop():
         except Fail:
             pass
     try:
-        n = wallet_count()
+        n = wallet_count_if_open()
     except Fail as e:
         return [f"KDE Wallet unreadable ({e}): a saved PIN for {name} may still be there."]
     if n:
@@ -5008,7 +5024,11 @@ class Suite:
 
                 def no_item():
                     global REMEMBER_ON
-                    n = wallet_count()
+                    try:
+                        n = wallet_count_if_open()
+                    except Fail as e:
+                        raise Fail(f"KDE Wallet unreadable ({e}): the final cleanup checks "
+                                   "again") from None
                     check(n == 0, f"{n} item(s) in KDE Wallet after the row-off; the final "
                                   "cleanup checks again")
                     note("no item left in KDE Wallet")
@@ -5159,7 +5179,8 @@ STEPS = {
     ],
     "saved_pin_unlocks": [
         "Keep the Motorola (ZD222LMDFV) at hand and unlocked; the suite switches its "
-        "\"Remember <phone>'s PIN\" row on, locks the phone and copies on the PC.",
+        "\"Remember <phone>'s PIN\" row on, locks the phone and copies on the PC. Once the "
+        "suite locks it, don't unlock it on the phone: only through Lantern's dialog.",
         "Type the PIN once, only when item 43's step 2 prints '>>> Click 'Enter PIN…'': click "
         "'Enter PIN…' on 'Unlock your <phone>' (the dialog says 'Lantern will remember it'). "
         "If its popup has gone, it is in the notification history (bell in the tray), or use "

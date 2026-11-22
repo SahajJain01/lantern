@@ -1103,7 +1103,7 @@ where
             pin = async { unlock.as_mut().expect("guarded").recv().await }, if unlock.is_some() => {
                 match pin {
                     // Only the phone the PIN was asked for gets it, and only in its stretch.
-                    Some(unlock::PinFor { serial, pin, saved, session }) => match hub.send_unlock(&serial, session, pin).await {
+                    Some(unlock::PinFor { serial, pin, saved, session, handoff }) => match hub.send_unlock(&serial, session, handoff, pin).await {
                         Ok(true) => {}
                         // The prompt's automatic attempt: the hub told it `NotSent`, and it
                         // shows its own notice. Nothing for the user to retry here.

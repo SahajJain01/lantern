@@ -3168,9 +3168,9 @@ class SavedPinFix1Tests(unittest.TestCase):
             dt.tray_click("org.kde.StatusNotifierItem-1-1", 103)
             dt.tray_click("org.kde.StatusNotifierItem-1-1", -5)
         self.assertEqual(calls[0], (
-            "busctl", "--user", "--json=short", "call", "org.freedesktop.secrets",
-            "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "ReadAlias", "s",
-            "default"))
+            "busctl", "--user", "--auto-start=no", "--json=short", "call",
+            "org.freedesktop.secrets", "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service", "ReadAlias", "s", "default"))
         for args, cid in zip(calls[1:], ("103", "-5")):
             self.assertEqual(args, (
                 "busctl", "--user", "call", "org.kde.StatusNotifierItem-1-1", "/MenuBar",
@@ -3421,6 +3421,98 @@ class SavedPinFix3Tests(unittest.TestCase):
         item = next(n for n in ast.walk(tree)
                     if isinstance(n, ast.FunctionDef) and n.name == "saved_pin_unlocks")
         self.assertIn("RECORD_WAIT", {n.id for n in ast.walk(item) if isinstance(n, ast.Name)})
+
+
+REAL_WALLET = dict(wallet_collection=dt.wallet_collection, wallet_locked=dt.wallet_locked,
+                   wallet_count=dt.wallet_count)
+
+
+class SavedPinFinalTests(unittest.TestCase):
+    """Item 43, final review (rule (r): F6, F3 = C-R3-1, F8)."""
+
+    def wallet_sh(self, world, argv):
+        """A `sh` for the real wallet helpers: answers the Secret Service from `world` and
+        records every argument vector in `argv`; any other command is not expected."""
+        import json as _json
+
+        def sh(*args, timeout=20, check_rc=True, env=None):
+            args = [str(a) for a in args]
+            if dt.WALLET not in args:
+                raise AssertionError(f"unexpected command: {args[:3]}")
+            argv.append(args)
+            if "ReadAlias" in args:
+                return _json.dumps({"type": "o", "data": world.collection})
+            if "Locked" in args:
+                return _json.dumps({"type": "b", "data": world.wallet_is_locked})
+            if "SearchItems" in args:
+                return _json.dumps({"type": "aoao",
+                                    "data": [[f"/item/{n}" for n in range(world.items)], []]})
+            raise AssertionError(f"unexpected wallet call: {args}")
+        return sh
+
+    def test_a_locked_wallet_is_never_searched_in_cleanup_or_backstop(self):
+        """F6: KDE Wallet closes during step 3 (the item fails there): the item's cleanup and
+        the final backstop read `Locked` and search nothing; the backstop says a saved PIN may
+        still be there. Every Secret Service call passes --auto-start=no."""
+        world = FakeSavedPinWorld()
+        world.saved_unlocks = False
+        argv = []
+        at_lock = []
+
+        def close_wallet(step):
+            world.wallet_is_locked = True
+            at_lock.append(len(argv))
+        world.after_result = close_wallet
+        world.delete_fails = True  # lanternd could not delete either (the wallet is closed)
+        over = dict(REAL_WALLET, sh=self.wallet_sh(world, argv))
+        error = world.run(**over)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertEqual(world.remember_on_after, world.NAME)
+        with world.patches(REMEMBER_ON=world.remember_on_after, REMEMBER_TRIES=2, **over):
+            lines = dt.saved_pin_backstop()
+        self.assertTrue(at_lock, "the wallet closed during the run")
+        later = argv[at_lock[0]:]
+        self.assertTrue(any("Locked" in a for a in later), later)
+        self.assertFalse([a for a in later if "SearchItems" in a], later)
+        self.assertTrue(any("SearchItems" in a for a in argv[:at_lock[0]]), "searched while open")
+        for a in argv:
+            self.assertIn("--auto-start=no", a, a)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("may still be there", lines[0])
+        self.assertIn(world.NAME, lines[0])
+
+    def test_a_dead_tray_with_no_item_keeps_the_row_reported(self):
+        """F3 = C-R3-1: the item fails before step 2's save (no wallet item), and the tray
+        fails at every read in the item's cleanup and in the backstop: REMEMBER_ON stays set
+        and the run ends with the "still on" WARNING, with no click command anywhere."""
+        world = FakeSavedPinWorld()
+
+        def no_pin(msg):
+            world.calls.append("ask")
+            world.tray_fails = 10 ** 6  # lanternd's tray is gone from here on
+            raise dt.Fail("no PIN typed")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            error = world.run(ask=no_pin, REMEMBER_TRIES=2)
+            self.assertIsInstance(error, dt.Fail)
+            self.assertEqual(world.items, 0)
+            self.assertEqual(world.remember, 1, "the row is still on")
+            self.assertEqual(world.remember_on_after, world.NAME)
+            with world.patches(REMEMBER_ON=world.remember_on_after, REMEMBER_TRIES=2):
+                for line in dt.saved_pin_backstop():
+                    print(f"WARNING: {line}")
+        text = out.getvalue() + "\n".join(world.notes) + str(error)
+        self.assertIn(f"WARNING: \"Remember {world.NAME}'s PIN\" is still on: untick it in "
+                      f"Lantern's tray menu.", text)
+        for word in ("clicked", "Event", "com.canonical.dbusmenu"):
+            self.assertNotIn(word, text)
+
+    def test_he_is_told_not_to_unlock_the_phone_himself(self):
+        """F8: before step 2 he reads that, once the suite locks the phone, he unlocks it only
+        through Lantern's dialog."""
+        first = dt.STEPS["saved_pin_unlocks"][0]
+        self.assertIn("Once the suite locks it, don't unlock it on the phone: only through "
+                      "Lantern's dialog.", first)
 
 
 if __name__ == "__main__":
