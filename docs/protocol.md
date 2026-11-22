@@ -233,12 +233,17 @@ A work profile's own `deviceLocked` line is ignored.
   The answer is pinned to the phone it was asked for and to the session it was asked in: an
   answer that comes after its stretch ended is wiped, and once handed on, lanternd sends the
   `unlock` only while that phone's session with that number is up and the phone reads locked;
-  otherwise the PIN is wiped unsent and the "not sent" answer names that session number, so only
-  the attempt it belongs to takes it. The PIN is tied to its session, not to its lock stretch:
-  within one session, a PIN handed on at one lock can still be typed at the next lock (the phone
-  unlocked and locked again before it was sent); it is then that lock's one attempt and its
-  result is credited to it. That lock shows the plain "Unlock your {name}" notice until the
-  result comes, where an automatic attempt otherwise shows none. A dialog still open when
+  otherwise the PIN is wiped unsent and the "not sent" answer carries that PIN's hand-off number
+  (the prompt numbers every PIN it hands on, never reusing a number while lanternd runs), so
+  only the attempt, or the typed PIN awaiting its result, with that number takes it; the session
+  number decides only whether lanternd sends. The hand-off to lanternd's run loop is a queue of
+  one: a PIN that finds it full waits up to 2 s for the slot (so two phones locking together
+  both get their automatic attempt, the second up to 2 s later); after that a typed PIN is
+  dropped and a saved one is not used (`busy`). The PIN is tied to its session, not to its lock
+  stretch: within one session, a PIN handed on at one lock can still be typed at the next lock
+  (the phone unlocked and locked again before it was sent); it is then that lock's one attempt
+  and its result is credited to it. That lock shows the plain "Unlock your {name}" notice until
+  the result comes, where an automatic attempt otherwise shows none. A dialog still open when
   lanternd stops is killed.
 - During a stretch the helper re-reads the lock every 2 s. Only a successful read of unlocked
   (`deviceLocked=0`) ends it: the helper sends `unlocked` (the next obstacle starts a new
@@ -280,29 +285,31 @@ A work profile's own `deviceLocked` line is ignored.
   the protocol error `bad unlock`, which never quotes the value. lanternd sends a PIN only (a)
   on a user's click (the notification's action or the tray's Unlock row, one dialog at a time
   across phones), only to the phone whose notice or row was clicked, only while the session it
-  was asked in is up and the phone reads locked (an answer that comes after its stretch ended
-  is wiped), and only once per answer; or (b) for a phone whose "Remember {name}'s PIN" option is
+  was asked in is up and the phone reads locked (an answer that comes after its stretch ended is
+  wiped), and only once per answer; or (b) for a phone whose "Remember {name}'s PIN" option is
   on, once per locked stretch from the desktop's Secret Service, only to the phone whose serial
   the item was saved under (the search names the serial and the item's attributes must read it
   back), and only into the session it was looked up for while the phone reads locked (a PIN
   whose session has ended is wiped unsent; within one session, a saved PIN whose lookup began at
   one lock can be typed at the next lock, as that lock's one automatic attempt, its result
   credited to it, with the plain "Unlock your {name}" notice showing until the result comes). A
-  saved PIN the phone rejected, or whose result was not confirmed (`"unlock
-  not confirmed"`, `"unlock failed"`, an unknown reason, no `unlock_result` within 60 s, or a
-  new session of that phone before its result: an `unlock` queued to a session that then ended
-  counts as sent), is forgotten before anything else (the device record is marked
-  `pin_rejected`, then the item is deleted) and never sent again; a result where nothing was
+  saved PIN the phone rejected, or whose result was not confirmed (`"unlock not confirmed"`,
+  `"unlock failed"`, an unknown reason, no `unlock_result` within 60 s, or a new session of that
+  phone before its result: an `unlock` queued to a session that then ended counts as sent), is
+  forgotten before anything else (the device record is marked `pin_rejected`, then the item is
+  deleted; a delete that fails, such as on a closed wallet, stays owed and is retried at that
+  phone's next session start or stretch start) and never sent again; a result where nothing was
   typed keeps it (the stretch gets no second automatic attempt; the next stretch tries it
   again). Three more rules keep a saved PIN from being typed twice toward the phone's lockout:
   - The record is marked `pin_rejected` **before** a saved PIN is handed to the session. It is
     cleared again, only while the option is still on, by that attempt's unlock (`ok`, any
-    reason), its untyped end, a hand-off lanternd couldn't make (its queue full) or a "not sent"
-    answer for that attempt's own PIN, or a typed PIN's save; and, only while the option is off,
-    by a confirmed delete of the phone's items. So a lanternd that stops, crashes or is killed
-    mid-attempt never sends that PIN again: the phone's next connection or lock deletes the item
-    (the user types the PIN once more), and an owed delete is never run while that phone's own
-    attempt is in flight (its wallet queue is held until the attempt ends).
+    reason), its untyped end, a hand-off lanternd couldn't make (its queue still full after 2 s)
+    or a "not sent" answer carrying that attempt's hand-off number, or a typed PIN's save; and,
+    only while the option is off, by a confirmed delete of the phone's items. So a lanternd that
+    stops, crashes or is killed mid-attempt never sends that PIN again: the phone's next
+    connection or lock deletes the item (the user types the PIN once more), and an owed delete
+    is never run while that phone's own attempt is in flight (its wallet queue is held until the
+    attempt ends).
   - No result crosses a session: when a phone starts a new session, its attempts from the old
     one end at once (a saved PIN is forgotten as maybe typed, also when it is then wiped unsent
     because its session ended: lanternd can't know in time, and the user types it once more; a
@@ -313,21 +320,26 @@ A work profile's own `deviceLocked` line is ignored.
     A `"busy"` reply doesn't count as that late result (the helper answers `"busy"` at once for
     the newer PIN). Only that expiry marks a late result as expected; a new session clears the
     mark.
-  - Remove and `lantern undo-setup` delete the item. After the tray's Remove lanternd also
-    forgets it once more, after any save still queued for that phone (best effort when it
-    runs as lanternd stops); `lantern undo-setup` runs only while lanternd is down, so no save
-    can be queued then.
+  - Remove and `lantern undo-setup` delete the item (also when the phone's record file exists
+    but can't be read: they try the delete and print its outcome). After the tray's Remove
+    lanternd also forgets it once more, after any save still queued for that phone (best effort
+    when it runs as lanternd stops); `lantern undo-setup` runs only while lanternd is down, so
+    no save can be queued then.
   A typed PIN is saved only after a clean `ok` (no reason; never after `"already unlocked"`) in
   the session it was sent in, only while the option is on, and never for a wireless or generic
   serial. Nothing changes on the wire: a saved PIN travels as the same `unlock{pin}` and gets
   the same `unlock_result`. lanternd keeps the PIN only in the Secret Service (one item per
-  phone, a `plain` session over the user's own session bus, no prompt ever run) and never logs
-  it. Neither side ever logs the PIN or a decode error of a frame that may carry it (the helper
-  logs only `router: unlock requested`; the Rust `Control::Unlock` holds a `SecretPin`, whose
-  `Debug` prints `SecretPin(<redacted>)`; lanternd logs only `unlock sent to the helper`). The
-  PIN is never a process argument (the dialog prints it on stdout), and the helper zeroes its
-  `char[]` when done. No golden vector holds an `unlock`. `locked`, `unlocked` and
-  `unlock_result` from lanternd, and `unlock` on a window stream, are protocol errors.
+  phone, a `plain` session over the user's own session bus, no prompt ever run) and searches
+  only the default collection (`Collection.SearchItems` on the collection `ReadAlias("default")`
+  names, right after reading it unlocked; never the service-wide search). It never starts the
+  Secret Service: every call carries the no-auto-start flag, and with no service running a saved
+  PIN is not used (`no secret service`) and nothing is saved. lanternd never logs it. Neither
+  side ever logs the PIN or a decode error of a frame that may carry it (the helper logs only
+  `router: unlock requested`; the Rust `Control::Unlock` holds a `SecretPin`, whose `Debug`
+  prints `SecretPin(<redacted>)`; lanternd logs only `unlock sent to the helper`). The PIN is
+  never a process argument (the dialog prints it on stdout), and the helper zeroes its `char[]`
+  when done. No golden vector holds an `unlock`. `locked`, `unlocked` and `unlock_result` from
+  lanternd, and `unlock` on a window stream, are protocol errors.
 
 ## Notifications
 

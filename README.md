@@ -221,11 +221,11 @@ switchboard:
   note shows "Connecting…", "Reconnecting…", "Locked", "Removing Lantern…" or the companion's
   state, and **Unlock {phone}…** while it is locked (see below). "No phone plugged in" when there
   is none.
-- **Remember {phone}'s PIN**, a checkmark row in each phone's slot (off by default): Lantern
-  keeps that phone's PIN in KDE Wallet and unlocks the phone by itself (see [Locked
-  phones](#locked-phones)). For a phone connected over wireless adb, or one with a serial many
-  devices share, the row is a greyed-out "Remember {phone}'s PIN: not for a wireless
-  connection" (or "… not for a generic serial").
+- **Remember {phone}'s PIN**, a checkmark row in each phone's slot, listed only while that phone
+  is plugged in (off by default): Lantern keeps that phone's PIN in KDE Wallet and unlocks the
+  phone by itself (see [Locked phones](#locked-phones)). For a phone connected over wireless
+  adb, or one with a serial many devices share, the row is a greyed-out "Remember {phone}'s PIN:
+  not for a wireless connection" (or "… not for a generic serial").
 - **Sync clipboard**, **Type with the Lantern keyboard (from the next connection)**,
   **Connect phones when plugged in** (autoconnect) and **Show phone notifications**: check items
   over the settings file below.
@@ -325,7 +325,11 @@ locked spell, and shows nothing when it works.
   against anyone or anything using your logged-in PC. A copy on the PC, opening one of the
   phone's apps, plugging the phone in (with it set to connect by itself), or a program or agent
   driving Lantern each makes lanternd unlock it. Lantern doesn't check whether the PC's screen
-  is locked: while KDE Wallet stays open, a phone plugged into your locked PC is unlocked too.
+  is locked: while KDE Wallet stays open, a phone plugged into your locked PC is unlocked too. A
+  phone you lock by hand doesn't stay locked while it is connected: the next thing on the PC
+  that needs it unlocks it again, a copy on the PC included (clipboard sync). To keep it locked,
+  Disconnect it, unplug it or untick the row. Two phones with saved PINs that lock at the same
+  moment are both unlocked, the second up to 2 s later.
 
 - **Where it is kept:** in KDE Wallet (the desktop's Secret Service, `org.freedesktop.secrets`),
   one item per phone named **Lantern PIN for {phone}**, tied to the phone's USB serial. lanternd
@@ -334,31 +338,39 @@ locked spell, and shows nothing when it works.
   session bus to lanternd unencrypted (that bus is local to your login), and any program
   running as you can ask KDE Wallet for it, as it can for your Wi-Fi passwords: the wallet
   guards it against other users and a copied disk, not against your own session.
-- **Wallet closed or slow:** Lantern never opens (unlocks) the wallet and never runs a wallet
-  prompt; it checks whether the wallet is locked before every lookup. If KDE Wallet shows its
-  own dialog anyway, Lantern doesn't answer it: the call times out and the usual notice
-  follows. If the wallet is locked, missing or slow (each wallet call is cut off after 5 s and
-  each wallet operation after 10 s; a lookup can also wait for that phone's previous save or
-  delete, so the notice can take 20 s or more), you get the usual "Unlock your {phone}" notice
-  and type the PIN as before (a PIN typed while the wallet is locked is not saved).
+- **Wallet closed or slow:** Lantern never opens (unlocks) the wallet, never runs a wallet
+  prompt and never starts KDE Wallet's service (if it isn't running, the saved PIN isn't used
+  and nothing is saved); it checks whether the default wallet is locked before every lookup and
+  searches only that wallet. If KDE Wallet shows its own dialog anyway, Lantern doesn't answer
+  it: the call times out and the usual notice follows. If the wallet is locked, missing or slow
+  (each wallet call is cut off after 5 s and each wallet operation after 10 s; a lookup can also
+  wait for that phone's previous save or delete, so the notice can take 20 s or more), you get
+  the usual "Unlock your {phone}" notice and type the PIN as before (a PIN typed while the
+  wallet is locked is not saved).
 - **If it doesn't work:** a saved PIN the phone rejects (you changed it on the phone) costs one
-  failed attempt on the phone; Lantern forgets it at once and says "The saved PIN didn't unlock
-  {phone}" / "Lantern forgot it." with **Enter PIN…**. The PIN you type then is saved again. If
-  Lantern can't tell whether the PIN was typed (the result can't be read, doesn't come within 60
-  s, or the phone's connection drops first), it forgets the PIN as well, never tries it again,
-  and shows "Couldn't unlock {phone}" (check the phone before you type). A connection that drops
-  in the moment Lantern looks the PIN up can make it forget a correct PIN that was never typed;
-  you then type it once more. If nothing was typed
-  (the lock screen wasn't reached), the PIN is kept and you get the usual notice for this time.
+  failed attempt on the phone; Lantern forgets it at once (with KDE Wallet closed then, the item
+  stays until the phone next connects or a lock stretch starts with the wallet open, and it is
+  never used meanwhile) and says "The saved PIN didn't unlock {phone}" / "Lantern forgot it."
+  with **Enter PIN…**. The PIN you type then is saved again. If Lantern can't tell whether the
+  PIN was typed (the result can't be read, doesn't come within 60 s, or the phone's connection
+  drops first), it forgets the PIN as well, never tries it again, and shows "Couldn't unlock
+  {phone}" (check the phone before you type). A connection that drops in the moment Lantern
+  looks the PIN up can make it forget a correct PIN that was never typed; you then type it once
+  more. If nothing was typed (the lock screen wasn't reached), the PIN is kept and you get the
+  usual notice for this time.
 - **lanternd stopped while unlocking:** if lanternd stops, crashes or is killed while it is
   unlocking that phone with the saved PIN, it forgets the PIN (it can't know whether the PIN
   was typed), and you type it once more next time.
 - **Forgetting it:** untick the row, use **Remove Lantern from a phone…** / `lantern undo-setup`
-  (both also untick it), or delete **Lantern PIN for {phone}** in KDE Wallet Manager (the row
-  stays ticked, and the next PIN you type is saved again). An untick while Lantern is unlocking
-  that phone deletes the PIN once that attempt has ended (about a minute at most, at once if
-  the phone reconnects meanwhile); a delete that fails (the wallet closed meanwhile) is retried
-  each time the phone connects or locks.
+  (both also untick it, and try the delete even when the phone's Lantern record can't be read),
+  or delete **Lantern PIN for {phone}** in KDE Wallet Manager (the row stays ticked, and the
+  next PIN you type is saved again). The row is in the tray only while that phone is plugged in:
+  to forget the PIN while the phone is away, delete the item in KDE Wallet Manager and untick
+  the row the next time you plug the phone in, before you type a PIN into Lantern's dialog. An
+  untick while Lantern is unlocking that phone deletes the PIN once that attempt has ended
+  (about a minute at most, at once if the phone reconnects meanwhile); a delete that fails (KDE
+  Wallet closed) is owed: it is retried when the phone connects or a lock stretch starts (a lock
+  that gets in the way), and the item goes at the first of those with the wallet open.
 - Only for phones on USB: a phone connected over wireless adb, or one with a generic serial,
   can't use it.
 

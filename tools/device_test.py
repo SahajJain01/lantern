@@ -59,9 +59,11 @@ by itself after a lock and after a lanternd restart, each result awaited, with n
 the cleanup switches the row off and checks no item is left; if it could not, the final
 cleanup's backstop switches the row off (and, when it was the one to switch it off, waits up to
 75 s for lanternd's confirmed delete) before it counts wallet items and before its restart, and
-reports anything left in words, never as a command. The suite reads the wallet only through
-`ReadAlias("default")`, that collection's `Locked` property and `SearchItems` (item paths):
-never a secret, never a monitor of the Secret Service.
+reports anything left in words, never as a command. Once the suite has locked the phone, Sahaj
+doesn't unlock it himself. The suite reads the wallet only through `ReadAlias("default")`, that
+collection's `Locked` property and `SearchItems` (item paths), counts items only after reading
+that collection unlocked, and passes `--auto-start=no` on every Secret Service call: never a
+secret, never a monitor of the Secret Service, never a start of it.
 
 Plan 6 items: 38 checks the companion's notification access is granted (listed in
 `enabled_notification_listeners`, `notif_access` in the record, status `notifications` ready),
