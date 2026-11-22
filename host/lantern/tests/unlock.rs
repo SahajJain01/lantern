@@ -42,7 +42,7 @@ struct Rig {
     bus: Bus,
     server: Option<Connection>,
     calls: Arc<Mutex<Vec<Call>>>,
-    events: Option<mpsc::Sender<LockEvent>>,
+    events: Option<mpsc::UnboundedSender<LockEvent>>,
     view: watch::Sender<View>,
     pins: mpsc::Receiver<PinFor>,
     /// The tray's handle on the prompt.
@@ -200,12 +200,12 @@ impl Rig {
         prompt: Prompt,
         saved: Option<Saved>,
     ) -> (
-        mpsc::Sender<LockEvent>,
+        mpsc::UnboundedSender<LockEvent>,
         mpsc::Receiver<PinFor>,
         unlock::Request,
         tokio::task::JoinHandle<anyhow::Result<()>>,
     ) {
-        let (events, events_rx) = mpsc::channel(32);
+        let (events, events_rx) = mpsc::unbounded_channel();
         let (pins_tx, pins) = mpsc::channel(1);
         let conn = bus.connect().await;
         let (request, requests) = unlock::Request::channel();
@@ -257,7 +257,7 @@ impl Rig {
     }
 
     async fn send(&self, event: LockEvent) {
-        self.events.as_ref().unwrap().send(event).await.unwrap();
+        self.events.as_ref().unwrap().send(event).unwrap();
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -796,8 +796,9 @@ async fn second_click_while_dialog_open_does_nothing() {
     rig.request.ask("s1".into());
     assert_eq!(rig.next_pin().await, pin("1234"));
     rig.assert_no_pin_within(Duration::from_millis(1500)).await;
-    // Once it answered, the next click opens a new one.
-    rig.click(id, "unlock").await;
+    // Once it answered and its PIN's result came (design A15), the next click opens a new one.
+    rig.send(result(false, Some("wrong PIN"))).await;
+    rig.request.ask("s1".into());
     assert_eq!(rig.next_pin().await, pin("1234"));
 }
 
@@ -996,6 +997,15 @@ async fn click_for_b_while_a_asks_is_queued() {
     assert_eq!(got, pin("1234"));
     rig.assert_no_pin_within(Duration::from_millis(1000)).await;
     assert_eq!(asked(&log), ["Pixel", "Other"]);
+    // Both PINs' results (a later click of a phone waits for its PIN's result, design A15).
+    for serial in ["a", "b"] {
+        rig.send(LockEvent::Result {
+            serial: serial.into(),
+            ok: true,
+            reason: None,
+        })
+        .await;
+    }
 
     // b unlocks before a's dialog answers: b's queued click opens nothing.
     let _ = std::fs::remove_file(&log);
@@ -2033,7 +2043,26 @@ async fn killed_mid_attempt_sends_nothing_and_forgets() {
 
 /// A12 test 5.
 #[tokio::test]
-async fn connected_during_an_attempt_deletes_nothing() {
+async fn an_owed_delete_waits_for_the_attempt_in_flight() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(LockEvent::Forget {
+        serial: "s1".into(),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.deletes(), 0, "the delete waits for the attempt");
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 0).await;
+
+    // Design A15: a `Connected` (a new session) ends the old session's attempt at once as
+    // maybe typed: forgotten without waiting for the attempt limit (60 s here).
     let mut rig = Rig::start_saved(
         remember_view(),
         echo_prompt("1234"),
@@ -2046,32 +2075,8 @@ async fn connected_during_an_attempt_deletes_nothing() {
         serial: "s1".into(),
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(rig.deletes(), 0);
-    rig.send(result(true, None)).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(rig.deletes(), 0, "{:?}", rig.secret_calls());
-    assert_eq!(rig.values("s1").len(), 1);
-    assert!(!rig.record("s1").pin_rejected);
-
-    // Contrast: no result at all; the expiry ends the attempt (maybe typed), so the wait is
-    // on the attempt, not forever.
-    let mut rig = Rig::start_saved(
-        remember_view(),
-        echo_prompt("1234"),
-        SavedOpts {
-            attempt_limit: Duration::from_millis(500),
-            ..SavedOpts::with_items(item_2468())
-        },
-    )
-    .await;
-    rig.send(locked("s1")).await;
-    rig.next_saved_pin().await;
-    rig.send(LockEvent::Connected {
-        serial: "s1".into(),
-    })
-    .await;
     rig.items_until("s1", 0).await;
+    assert!(rig.record("s1").pin_rejected);
     assert_unconfirmed_notice(&rig, 1).await;
 }
 
@@ -2143,7 +2148,22 @@ async fn late_result_is_not_credited_to_a_typed_pin() {
         .lines()
         .find(|l| l.contains("unlock result for no attempt"))
         .unwrap_or_else(|| panic!("{text}"));
-    assert!(line.contains("reason") && !line.contains("s1"), "{line}");
+    // Fix round 1, item 9: the phone's serial and the reason, nothing else.
+    let fields = line
+        .split("unlock result for no attempt")
+        .nth(1)
+        .unwrap_or("");
+    let mut names: Vec<&str> = regex::Regex::new(r"(\w+)=")
+        .unwrap()
+        .captures_iter(fields)
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["reason", "serial"], "{line}");
+    assert!(
+        fields.contains("serial=s1") || fields.contains("serial=\"s1\""),
+        "{line}"
+    );
     drop(capture);
 
     // The helper still busy with the first attempt: "busy" answers the typed PIN, the late ok
@@ -2611,4 +2631,210 @@ async fn save_queued_before_untick_stores_nothing() {
             .any(|l| l.contains("saved PIN: not stored (option off)")),
         "{text}"
     );
+}
+
+// --- Fix round 1 (design A15): a result is only credited to the attempt it answers ------------
+
+/// A PIN dialog that answers 1357 the first time and 2468 every time after.
+fn sequence_prompt() -> Prompt {
+    let count = common::scratch("sequence").join("count");
+    Prompt {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; \
+                 if [ $n = 1 ]; then echo 1357; else echo 2468; fi",
+                count.display()
+            ),
+        ],
+    }
+}
+
+fn connected(serial: &str) -> LockEvent {
+    LockEvent::Connected {
+        serial: serial.into(),
+    }
+}
+
+/// (c): a cable blip mid-attempt. The new session ends the old session's attempts at once.
+#[tokio::test]
+async fn connected_ends_the_old_sessions_attempt() {
+    // A saved-PIN attempt in flight at `Connected`.
+    let capture = common::capture::start();
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(unlocked("s1")).await;
+    rig.send(connected("s1")).await;
+    // Forgotten as maybe typed: on record, then deleted.
+    rig.items_until("s1", 0).await;
+    assert!(rig.record("s1").pin_rejected);
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 1).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    // The dialog opens without waiting for the old attempt's 60 s limit.
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"1357".to_vec()]);
+    rig.record_until("cleared by the save", "s1", |r| !r.pin_rejected)
+        .await;
+    let text = capture.log.text();
+    assert!(!text.contains("unlock result for no attempt"), "{text}");
+    drop(capture);
+
+    // A typed PIN awaiting its result at `Connected`: dropped unsaved; a later result is the
+    // new session's and saves nothing of the old one.
+    let mut rig =
+        Rig::start_saved(remember_view(), echo_prompt("1357"), SavedOpts::default()).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.send(unlocked("s1")).await;
+    rig.send(connected("s1")).await;
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 2).await;
+    rig.send(result(true, None)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.creates(), 0, "{:?}", rig.secret_calls());
+    assert!(rig.values("s1").is_empty());
+}
+
+/// (d): the marker swallows a result while a typed PIN is pending: that PIN is dropped, so its
+/// expiry can't arm the marker again.
+#[tokio::test]
+async fn swallowed_result_drops_the_pending_typed_pin() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts {
+            attempt_limit: Duration::from_millis(500),
+            ..SavedOpts::with_items(item_2468())
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    // The saved attempt expires: the marker is set.
+    assert_unconfirmed_notice(&rig, 1).await;
+    rig.items_until("s1", 0).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    // The old attempt's late result: swallowed.
+    rig.send(result(false, Some("wrong PIN"))).await;
+    // Past the typed PIN's own limit.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let shown = rig.notifies().len();
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.send(result(false, Some("wrong PIN"))).await;
+    let (summary, _, _) = rig.notice(shown + 1).await;
+    assert_eq!(summary, "That PIN didn't unlock Test Phone");
+    let id = rig.notify_id(shown + 1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"1357".to_vec()]);
+}
+
+/// (e): one attempt in flight per phone, typed ones included.
+#[tokio::test]
+async fn click_during_a_typed_attempt_waits() {
+    // A's clean ok saves A's digits; the clicks during it open nothing.
+    let mut rig = Rig::start_saved(remember_view(), sequence_prompt(), SavedOpts::default()).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.click(id, "unlock").await;
+    rig.request.ask("s1".into());
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"1357".to_vec()], "A's digits");
+    rig.assert_no_pin().await;
+
+    // The waiting dialog opens once A's result is handled; B's ok saves B's digits.
+    let mut rig = Rig::start_saved(remember_view(), sequence_prompt(), SavedOpts::default()).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.request.ask("s1".into());
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    assert_eq!(rig.next_pin().await, pin("2468"), "the waiting dialog");
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"2468".to_vec()], "B's digits");
+
+    // NotSent for A leaves nothing a later PIN inherits.
+    let mut rig = Rig::start_saved(remember_view(), sequence_prompt(), SavedOpts::default()).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.send(LockEvent::NotSent {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("2468"));
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"2468".to_vec()]);
+    assert_eq!(rig.creates(), 1);
+}
+
+/// Fix round 1, item 11 (design A3): an owed delete is retried at a stretch start too, with
+/// the option off; a record with neither key never touches the wallet.
+#[tokio::test]
+async fn owed_delete_is_retried_at_a_stretch_start_with_the_option_off() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.fake().prompt_on_delete = true;
+    untick(&rig).await;
+    let fake = rig.secrets.clone().unwrap();
+    wait_for("the failed delete", Duration::from_secs(5), || {
+        fake.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| matches!(c, SecretCall::Delete(_)))
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rig.values("s1").len(), 1);
+    let record = rig.record("s1");
+    assert!(record.pin_rejected && !record.remember_pin, "{record:?}");
+    // The wallet works again; a lock, with no `Connected` in between.
+    rig.fake().prompt_on_delete = false;
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 1).await;
+    rig.items_until("s1", 0).await;
+    rig.record_until("nothing owed", "s1", |r| !r.pin_rejected)
+        .await;
+    rig.assert_no_pin().await;
+    // Neither key now: the next stretch touches no wallet.
+    rig.send(unlocked("s1")).await;
+    let calls = rig.secret_calls().len();
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 2).await;
+    rig.assert_no_pin().await;
+    assert_eq!(rig.secret_calls().len(), calls, "{:?}", rig.secret_calls());
 }

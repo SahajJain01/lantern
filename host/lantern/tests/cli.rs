@@ -923,8 +923,11 @@ fn undo_setup_with_a_dead_bus_reports_the_saved_pin_failed() {
         .unwrap();
     let took = started.elapsed();
     let record = lantern::daemon::companion::read_record(&state, "dev");
+    // The `adb` stub it was given is the one that ran (fix round 1, B5).
+    let ran = marker.exists();
     let _ = std::fs::remove_dir_all(&dir);
     let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(ran, "the adb stub never ran: {stdout}");
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     let line = stdout
         .lines()

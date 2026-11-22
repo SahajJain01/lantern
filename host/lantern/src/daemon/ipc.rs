@@ -444,7 +444,7 @@ pub struct Hub {
     /// `$LANTERN_SERIAL`: the only phone lanternd serves; commands naming another are refused.
     configured: Option<String>,
     /// Where `locked`/`unlocked`/`unlock_result` go (the unlock prompt), if anywhere.
-    lock_events: Option<mpsc::Sender<LockEvent>>,
+    lock_events: Option<mpsc::UnboundedSender<LockEvent>>,
     /// Windows that got `opened` (an `error` before it is a failed open).
     opened: HashSet<u32>,
     /// Opens the lock blocked, oldest first, one per app and phone (serial, pkg, user, when):
@@ -692,7 +692,7 @@ impl Hub {
     }
 
     /// The helper's lock messages go to `events` as [`LockEvent`]s.
-    pub fn set_lock_events(&mut self, events: mpsc::Sender<LockEvent>) {
+    pub fn set_lock_events(&mut self, events: mpsc::UnboundedSender<LockEvent>) {
         self.lock_events = Some(events);
     }
 
@@ -808,18 +808,20 @@ impl Hub {
         tracing::debug!(serial, live = self.links.len(), "hub: session down");
     }
 
-    /// Hands `event` to the unlock prompt without waiting; a full queue drops it.
+    /// Hands `event` to the unlock prompt without waiting. The channel is unbounded (design
+    /// A15, (f)): lock events are edges (per lock, per attempt, per session start), so none is
+    /// lost to a full queue; none carries a PIN.
     fn lock_event(&self, event: LockEvent) {
         if let Some(events) = &self.lock_events {
-            if let Err(error) = events.try_send(event) {
+            if let Err(error) = events.send(event) {
                 tracing::warn!(%error, "unlock prompt not listening; lock event dropped");
             }
         }
     }
 
     /// Asks the unlock prompt to forget phone `serial`'s saved PIN ([`LockEvent::Forget`]),
-    /// without waiting; a full queue drops it (the owed delete stays on record and is retried
-    /// at that phone's next connection).
+    /// without waiting (the owed delete also stays on record and is retried at that phone's
+    /// next connection).
     pub fn forget_pin(&self, serial: &str) {
         self.lock_event(LockEvent::Forget {
             serial: serial.to_owned(),
@@ -2158,7 +2160,7 @@ mod tests {
     #[tokio::test]
     async fn reopens_wait_for_their_own_phone() {
         let mut hub = Hub::new(None);
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::unbounded_channel();
         hub.set_lock_events(tx);
         let lock = |hub: &mut Hub, serial: &str| {
             hub.link_mut(serial).unwrap().locked = true;

@@ -3465,13 +3465,13 @@ struct Locky {
     view: watch::Receiver<View>,
     /// PINs, each with the serial of the phone it was asked for (the fake helper's is `dev`).
     pins: mpsc::Sender<PinFor>,
-    events: mpsc::Receiver<LockEvent>,
+    events: mpsc::UnboundedReceiver<LockEvent>,
 }
 
 async fn start_locky(port: u16) -> Locky {
     let (view_tx, mut view) = watch::channel(View::default());
     let (pins, pins_rx) = mpsc::channel(1);
-    let (events_tx, events) = mpsc::channel(16);
+    let (events_tx, events) = mpsc::unbounded_channel();
     let daemon = start_daemon_parts(
         Some(port),
         Parts {
@@ -5158,7 +5158,10 @@ async fn raw_record_until(state: &Path, serial: &str, ok: impl Fn(&serde_json::V
 }
 
 /// The next `Forget` among the lock events within `within` (other events are skipped).
-async fn next_forget(events: &mut mpsc::Receiver<LockEvent>, within: Duration) -> Option<String> {
+async fn next_forget(
+    events: &mut mpsc::UnboundedReceiver<LockEvent>,
+    within: Duration,
+) -> Option<String> {
     timeout(within, async {
         while let Some(event) = events.recv().await {
             if let LockEvent::Forget { serial } = event {
@@ -5173,8 +5176,8 @@ async fn next_forget(events: &mut mpsc::Receiver<LockEvent>, within: Duration) -
 }
 
 /// A [`Ctl`] on `state` (autoconnect off, so nothing starts) whose lock events the test reads.
-fn pin_ctl(port: u16, online: &[&str], state: &Path) -> (Ctl, mpsc::Receiver<LockEvent>) {
-    let (events_tx, events) = mpsc::channel(16);
+fn pin_ctl(port: u16, online: &[&str], state: &Path) -> (Ctl, mpsc::UnboundedReceiver<LockEvent>) {
+    let (events_tx, events) = mpsc::unbounded_channel();
     let ctl = start_ctl_opts(port, online, rules(state, false), |parts| {
         parts.lock_events = Some(events_tx);
     });
@@ -5304,7 +5307,7 @@ async fn undo_asks_the_prompt_to_forget_unless_none() {
         ("saved PIN: none\n", false),
     ] {
         let (mut helper, port) = FakeHelper::spawn().await;
-        let (events_tx, mut events) = mpsc::channel(16);
+        let (events_tx, mut events) = mpsc::unbounded_channel();
         let mut ctl = start_ctl_with(port, &["dev"], Some(undo_saying(output)), |parts| {
             parts.lock_events = Some(events_tx);
         });
@@ -5366,7 +5369,7 @@ async fn undo_at_shutdown_still_asks_the_prompt_to_forget() {
     ] {
         for stream_ends in [false, true] {
             let (mut helper, port) = FakeHelper::spawn().await;
-            let (events_tx, mut events) = mpsc::channel(16);
+            let (events_tx, mut events) = mpsc::unbounded_channel();
             let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let undo = undo_holding(output, Duration::from_millis(400), started.clone(), None);
             let mut ctl = start_ctl_with(port, &["dev"], Some(undo), |parts| {

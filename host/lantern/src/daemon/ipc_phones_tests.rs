@@ -19,6 +19,14 @@ fn two() -> (Hub, mpsc::Receiver<Frame>, mpsc::Receiver<Frame>) {
     (hub, a, b)
 }
 
+/// The hub-to-prompt lock-event channel as lanternd builds it.
+fn lock_channel() -> (
+    mpsc::UnboundedSender<LockEvent>,
+    mpsc::UnboundedReceiver<LockEvent>,
+) {
+    mpsc::unbounded_channel()
+}
+
 fn open(pkg: &str, phone: Option<&str>) -> Frame {
     control(
         0,
@@ -207,7 +215,7 @@ async fn open_without_phone_goes_to_the_default_phone() {
 #[tokio::test]
 async fn lock_state_is_per_phone() {
     let (mut hub, mut a, mut b) = two();
-    let (tx, mut events) = mpsc::channel(16);
+    let (tx, mut events) = lock_channel();
     hub.set_lock_events(tx);
     let locked = control(
         0,
@@ -358,7 +366,7 @@ async fn send_unlock_only_while_that_phone_is_locked() {
 #[tokio::test]
 async fn send_unlock_not_sent_reports_not_sent() {
     let (mut hub, _a, b) = two();
-    let (tx, mut events) = mpsc::channel(16);
+    let (tx, mut events) = lock_channel();
     hub.set_lock_events(tx);
     let not_sent = |serial: &str| LockEvent::NotSent {
         serial: serial.into(),
@@ -389,7 +397,7 @@ async fn send_unlock_not_sent_reports_not_sent() {
 #[tokio::test]
 async fn session_up_reports_connected() {
     let mut hub = Hub::new(None);
-    let (tx, mut events) = mpsc::channel(16);
+    let (tx, mut events) = lock_channel();
     hub.set_lock_events(tx);
     let (a_tx, _a) = mpsc::channel(4);
     hub.session_up("A", a_tx, "shaA");
@@ -451,4 +459,151 @@ async fn access_notes_are_kept_per_phone() {
     assert_eq!(hub.access_note("C"), None);
     hub.set_access_note("A", None);
     assert_eq!(hub.access_note("A"), None);
+}
+
+/// Fix round 1 (f): the hub hands lock events to the prompt without dropping any. With the
+/// prompt's end not read, 64 events for two phones (more than the old queue of 16 held) all
+/// arrive, in order, once it reads.
+#[tokio::test]
+async fn no_lock_event_is_dropped() {
+    let (mut hub, a, b) = two();
+    let mut helpers = vec![a, b];
+    let (tx, mut events) = lock_channel();
+    hub.set_lock_events(tx);
+    let mut want = Vec::new();
+    let event = |kind: &str, serial: &str| -> LockEvent {
+        let serial = serial.to_owned();
+        match kind {
+            "locked" => LockEvent::Locked {
+                serial,
+                reason: LockReason::Clipboard,
+            },
+            "result" => LockEvent::Result {
+                serial,
+                ok: false,
+                reason: Some("wrong PIN".into()),
+            },
+            "unlocked" => LockEvent::Unlocked { serial },
+            "not_sent" => LockEvent::NotSent { serial },
+            "connected" => LockEvent::Connected { serial },
+            _ => LockEvent::Forget { serial },
+        }
+    };
+    for _ in 0..4 {
+        for serial in ["A", "B"] {
+            let locked = control(
+                0,
+                Control::Locked {
+                    reason: LockReason::Clipboard,
+                },
+            );
+            hub.on_helper(serial, locked.clone()).await.unwrap();
+            let result = control(
+                0,
+                Control::UnlockResult {
+                    ok: false,
+                    reason: Some("wrong PIN".into()),
+                },
+            );
+            hub.on_helper(serial, result).await.unwrap();
+            hub.on_helper(serial, control(0, Control::Unlocked))
+                .await
+                .unwrap();
+            assert_eq!(hub.send_unlock(serial, pin("1234")).await, Ok(false));
+            let (helper_tx, helper) = mpsc::channel(64);
+            helpers.push(helper);
+            hub.session_up(serial, helper_tx, "sha");
+            hub.forget_pin(serial);
+            hub.on_helper(serial, locked).await.unwrap();
+            hub.on_helper(serial, control(0, Control::Unlocked))
+                .await
+                .unwrap();
+            for kind in [
+                "locked",
+                "result",
+                "unlocked",
+                "not_sent",
+                "connected",
+                "forget",
+                "locked",
+                "unlocked",
+            ] {
+                want.push(event(kind, serial));
+            }
+        }
+    }
+    assert_eq!(want.len(), 64);
+    let mut got = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        got.push(event);
+    }
+    assert_eq!(got.len(), want.len(), "lock events lost");
+    assert_eq!(got, want);
+}
+
+/// A locked phone `C` whose helper queue (one slot) is already full; the receiver is returned
+/// so the test decides when it closes.
+async fn full_locked_link(hub: &mut Hub) -> mpsc::Receiver<Frame> {
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(control(0, Control::Unlocked)).unwrap();
+    hub.session_up("C", tx, "shaC");
+    let locked = control(
+        0,
+        Control::Locked {
+            reason: LockReason::Clipboard,
+        },
+    );
+    hub.on_helper("C", locked).await.unwrap();
+    rx
+}
+
+/// Fix round 1, B2: a helper that doesn't drain its queue within `HELPER_SEND_TIMEOUT`: the
+/// PIN is not sent, the prompt hears `NotSent` for that phone, and the PIN is wiped.
+#[tokio::test]
+async fn send_unlock_on_a_wedged_helper_is_not_sent() {
+    let (mut hub, _a, _b) = two();
+    let (tx, mut events) = lock_channel();
+    hub.set_lock_events(tx);
+    let _c = full_locked_link(&mut hub).await;
+    while events.try_recv().is_ok() {}
+    let pin = pin("1357");
+    let watched = pin.watch();
+    let sent = hub.send_unlock("C", pin).await;
+    assert!(watched.wiped(), "the PIN wiped");
+    assert!(matches!(sent, Err(HelperWedged { ref serial }) if serial == "C"));
+    assert_eq!(
+        events.try_recv(),
+        Ok(LockEvent::NotSent { serial: "C".into() })
+    );
+    assert!(events.try_recv().is_err());
+}
+
+/// Fix round 1, B2: the helper queue closes while `send_unlock` waits on it (the session is
+/// ending): not sent, `NotSent` for that phone, the PIN wiped.
+#[tokio::test]
+async fn send_unlock_when_the_queue_closes_is_not_sent() {
+    let (mut hub, _a, _b) = two();
+    let (tx, mut events) = lock_channel();
+    hub.set_lock_events(tx);
+    let c = full_locked_link(&mut hub).await;
+    while events.try_recv().is_ok() {}
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(c);
+    });
+    let pin = pin("1357");
+    let watched = pin.watch();
+    let started = std::time::Instant::now();
+    let sent = hub.send_unlock("C", pin).await;
+    assert!(watched.wiped(), "the PIN wiped");
+    assert_eq!(sent, Ok(false));
+    assert!(
+        started.elapsed() < HELPER_SEND_TIMEOUT,
+        "ended by the close"
+    );
+    assert_eq!(
+        events.try_recv(),
+        Ok(LockEvent::NotSent { serial: "C".into() })
+    );
+    assert!(events.try_recv().is_err());
 }

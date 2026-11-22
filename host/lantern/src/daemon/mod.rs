@@ -295,7 +295,7 @@ pub struct Parts {
     /// is dropped, i.e. wiped, with a notice).
     pub unlock: Option<mpsc::Receiver<unlock::PinFor>>,
     /// Gets the helper's `locked`/`unlocked`/`unlock_result` and the opens to redo.
-    pub lock_events: Option<mpsc::Sender<LockEvent>>,
+    pub lock_events: Option<mpsc::UnboundedSender<LockEvent>>,
     /// The device records (`devices/<serial>.json`) holding each phone's `off`/`live` flags.
     /// With `None` the flags live in memory only.
     pub state_dir: Option<PathBuf>,
@@ -1662,7 +1662,7 @@ pub async fn run() -> Result<()> {
     // The unlock prompt on its own bus connection: PINs come back on `pin_rx` (one at a time),
     // lock events go to it. Without a session bus there is neither.
     let (pin_tx, pin_rx) = mpsc::channel::<unlock::PinFor>(1);
-    let (lock_tx, lock_rx) = mpsc::channel(16);
+    let (lock_tx, lock_rx) = mpsc::unbounded_channel();
     let prompt = crate::unlock::spawn(lock_rx, view_rx.clone(), pin_tx).await;
     // The prompts' tasks: quitting waits for them to close their notices.
     let mut prompts = Vec::new();
