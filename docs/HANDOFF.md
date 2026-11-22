@@ -2854,7 +2854,9 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
     stretch's saved PIN can be typed at the next lock of the same session when he unlocks and
     relocks the phone by hand while the wallet lookup runs (up to 10 s on a slow wallet); it is
     then that lock's only automatic PIN and its result is credited to it, which is harmless (the
-    same phone, its own PIN, one attempt). If ever fixed: a hand-off counter from the prompt,
+    same phone, its own PIN, one attempt). The one visible difference: that lock shows the plain
+    "Unlock your {name}" notice until the result comes, where an automatic attempt otherwise
+    shows none. If ever fixed: a hand-off counter from the prompt,
     carried with the PIN and echoed in the "not sent" answer.
   - From Task 4's reviews (out of scope there): an extra device record left by a wireless-adb
     trial phone on 2026-11-22 (Lantern knows that phone as switched off; Remove it from the

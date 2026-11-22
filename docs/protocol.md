@@ -237,7 +237,9 @@ A work profile's own `deviceLocked` line is ignored.
   the attempt it belongs to takes it. The PIN is tied to its session, not to its lock stretch:
   within one session, a PIN handed on at one lock can still be typed at the next lock (the phone
   unlocked and locked again before it was sent); it is then that lock's one attempt and its
-  result is credited to it. A dialog still open when lanternd stops is killed.
+  result is credited to it. That lock shows the plain "Unlock your {name}" notice until the
+  result comes, where an automatic attempt otherwise shows none. A dialog still open when
+  lanternd stops is killed.
 - During a stretch the helper re-reads the lock every 2 s. Only a successful read of unlocked
   (`deviceLocked=0`) ends it: the helper sends `unlocked` (the next obstacle starts a new
   stretch). An unknown read mid-stretch keeps polling. A session that ends mid-stretch sends no
@@ -277,14 +279,16 @@ A work profile's own `deviceLocked` line is ignored.
   trailing newline is trimmed), and the helper accepts nothing else: any other `pin` value is
   the protocol error `bad unlock`, which never quotes the value. lanternd sends a PIN only (a)
   on a user's click (the notification's action or the tray's Unlock row, one dialog at a time
-  across phones), only to the phone whose notice or row was clicked and only while its stretch
-  is open, and only once per answer; or (b) for a phone whose "Remember {name}'s PIN" option is
+  across phones), only to the phone whose notice or row was clicked, only while the session it
+  was asked in is up and the phone reads locked (an answer that comes after its stretch ended
+  is wiped), and only once per answer; or (b) for a phone whose "Remember {name}'s PIN" option is
   on, once per locked stretch from the desktop's Secret Service, only to the phone whose serial
   the item was saved under (the search names the serial and the item's attributes must read it
   back), and only into the session it was looked up for while the phone reads locked (a PIN
   whose session has ended is wiped unsent; within one session, a saved PIN whose lookup began at
   one lock can be typed at the next lock, as that lock's one automatic attempt, its result
-  credited to it). A saved PIN the phone rejected, or whose result was not confirmed (`"unlock
+  credited to it, with the plain "Unlock your {name}" notice showing until the result comes). A
+  saved PIN the phone rejected, or whose result was not confirmed (`"unlock
   not confirmed"`, `"unlock failed"`, an unknown reason, no `unlock_result` within 60 s, or a
   new session of that phone before its result: an `unlock` queued to a session that then ended
   counts as sent), is forgotten before anything else (the device record is marked
