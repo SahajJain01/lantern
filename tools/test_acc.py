@@ -1820,12 +1820,15 @@ class AccTests(unittest.TestCase):
     # The Plan 7 sheet (T4): after the Plan 5 + 6 sheet's step 1, its steps 1-7, ending with that
     # sheet's restore. Strings in capitals are Sahaj's actions.
     SHEET_7 = [
-        ["saved-pins", M, X], ["flags"],
+        # 1
+        ["choices"], ["unit"], ["phones"], ["saved-pins", M, X], ["flags"],
+        # 2, 3
         ["run", "--log", "install7.log", "--", "python3", "tools/build.py", "install"],
         ["phones"],
         ["run", "--log", "item20.log", "--", "python3", "-u", "tools/device_test.py", "--only",
          "20"],
         ["settle", X, "ready"],
+        # 4
         ["zen", M],
         ["run", "--", "busctl", "--user", "get-property", "org.freedesktop.Notifications",
          "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Inhibited"],
@@ -1834,23 +1837,29 @@ class AccTests(unittest.TestCase):
          "tools/device_test.py", "--manual", "--only", "43"],
         ["journal", "pin", "--since-mark", "item43"], ["saved-pins", M], ["flags"],
         # 5, with his OK
-        ["phones"], ["connect", M], ["mark", "pin5"], "TICK", ["flags"],
+        ["phones"], ["connect", M], ["saved-pins", M], ["flags"], ["mark", "pin5"], "TICK",
+        ["flags"],
         ["run", "--", "adb", "-s", "ZD222LMDFV", "shell", "input", "keyevent", "KEYCODE_SLEEP"],
         "COPY_AND_TYPE",
         ["journal", "pin", "--since-mark", "pin5"], ["saved-pins", M],
         ["disconnect", M], ["reboot", M], ["mark", "reboot7"], ["connect", M], "AUTO",
         ["journal", "pin", "--since-mark", "reboot7"],
-        "UNTICK",
-        ["journal", "pin", "--since-mark", "reboot7"], ["saved-pins", M], ["flags"],
-        # 7, then the Plan 5 + 6 sheet's step 9
-        ["saved-pins", M, X], ["flags"],
+        # 7: the gate, his choice (default: off), read again, then the Plan 5 + 6 sheet's step 9
+        ["journal", "pin", "--since-mark", "item43"], ["flags"], ["saved-pins", M, X],
+        "CHOICE",
+        ["journal", "pin", "--since-mark", "item43"], ["flags"], ["saved-pins", M, X],
     ]
     SHEET_1 = [["record-pc"], ["record", X], ["record", M], ["zen", X], ["zen", M]]
 
-    def run_sheet_7(self, w):
+    def run_sheet_7(self, w, keep=False, stop_at=None):
+        """Step 1 of the Plan 5 + 6 sheet, this sheet (to `stop_after`, then its stop recipe),
+        his choice in step 7 (`keep`: the row stays ticked) and the Plan 5 + 6 restore."""
         restore = self.SHEET_A[self.SHEET_A.index(["env"]):]
+        steps = list(self.SHEET_7)
+        if stop_at is not None:  # stopped after steps[stop_at]: the box, then step 7
+            steps = steps[:stop_at + 1] + self.STOP_7 + steps[steps.index("CHOICE") - 3:]
         log = []
-        for step in self.SHEET_1 + self.SHEET_7 + restore:
+        for step in self.SHEET_1 + steps + restore:
             if step == "QUIT":
                 w.quit()
             elif step == "TICK":
@@ -1859,8 +1868,13 @@ class AccTests(unittest.TestCase):
                 w.fake("pin_item", M, True)
             elif step == "AUTO":
                 w.fake("auto_unlock", M)
-            elif step == "UNTICK":
-                w.fake("pin_item", M, False)
+            elif step in ("CHOICE", "UNTICK_IF_ON"):
+                path = w.home / ".local/state/lantern/devices" / f"{M}.json"
+                ticked = path.exists() and json.loads(path.read_text()).get("remember_pin")
+                if ticked and not keep:
+                    w.fake("pin_item", M, False)
+                elif keep and not ticked:
+                    w.fake("tick", M)
             else:
                 if step == ["restore-flags"]:
                     w.clear_calls()
@@ -1868,34 +1882,54 @@ class AccTests(unittest.TestCase):
                 log.append((" ".join(step), rc, out))
         return log
 
-    def check_sheet_7(self, log):
+    # The sheet's "If you stop before the end" box: the in-flight gate, the reads, he unticks
+    # a row he didn't choose; then step 7.
+    STOP_7 = [["journal", "pin", "--since-mark", "item43"], ["flags"],
+              ["saved-pins", M, X], "UNTICK_IF_ON", ["flags"], ["saved-pins", M, X]]
+
+    def check_end_7(self, log, keep=False, saved_at_end=0):
         outs = [(s, rc, out) for s, rc, out in log]
         saved = [(rc, out) for s, rc, out in outs if s.startswith("saved-pins")]
-        self.assertEqual(len(saved), 6)
         for rc, out in saved:
             self.assertEqual(rc, 0, out)
             self.assertIn("wallet: open", out)
             self.assertNotIn("/org/", out)
-        self.assertIn(f"{M}: 1 saved", saved[3][1])  # after step 5's typed PIN
-        for i in (0, 1, 2, 4, 5):
+        self.assertIn(f"{M}: {saved_at_end} saved", saved[-1][1])
+        self.assertIn(f"{X}: 0 saved", saved[-1][1])
+        pins = [out for s, rc, out in outs if s.startswith("journal pin")]
+        self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", pins[-1])
+        self.assertNotIn("UNKNOWN", pins[-1])
+        flags = [out for s, rc, out in outs if s == "flags"]
+        self.assertIn(f"remember_pin={keep}", [l for l in flags[-1].splitlines()
+                                              if l.startswith(M)][0])
+        for line in flags[-1].splitlines():
+            self.assertIn("pin_rejected=False", line)
+            if line.startswith(X):
+                self.assertIn("remember_pin=False", line)
+        last = dict((s, (rc, out)) for s, rc, out in outs)
+        self.assertEqual(last["choices"][0], 0, last["choices"][1])
+        self.assertEqual(last["unit"][0], 0, last["unit"][1])
+        return outs, last
+
+    def check_sheet_7(self, log):
+        outs, last = self.check_end_7(log)
+        saved = [(rc, out) for s, rc, out in outs if s.startswith("saved-pins")]
+        self.assertEqual(len(saved), 7)
+        self.assertIn(f"{M}: 1 saved", saved[4][1])  # after step 5's typed PIN
+        self.assertIn(f"{M}: 1 saved", saved[5][1])  # step 7, before his choice
+        for i in (0, 1, 2, 3, 6):
             self.assertIn(f"{M}: 0 saved", saved[i][1])
-        self.assertIn(f"{X}: 0 saved", saved[5][1])
         pins = [out for s, rc, out in outs if s.startswith("journal pin")]
         self.assertIn("saved PIN: stored", pins[0])
         self.assertIn("saved PIN: forgotten count=1", pins[0])
         self.assertIn("saved PIN: stored", pins[1])
         self.assertIn("saved PIN: unlocked the phone", pins[2])
         self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", pins[2])
-        self.assertIn("saved PIN: forgotten count=1", pins[3])
+        self.assertIn("saved PIN: forgotten count=1", pins[4].split("saved PIN: unlocked")[-1])
         flags = [out for s, rc, out in outs if s == "flags"]
-        self.assertIn("remember_pin=True", flags[2])  # step 5, after his tick
-        for out in flags[3:]:
-            self.assertNotIn("remember_pin=True", out)
-            self.assertNotIn("pin_rejected=True", out)
-        last = dict((s, (rc, out)) for s, rc, out in outs)
+        self.assertIn("remember_pin=False", flags[0])
+        self.assertIn("remember_pin=True", flags[4])  # step 5, after his tick
         self.assertEqual(last["reboot ZD222LMDFV"][0], 0, last["reboot ZD222LMDFV"][1])
-        self.assertEqual(last["choices"][0], 0, last["choices"][1])
-        self.assertEqual(last["unit"][0], 0, last["unit"][1])
         return last
 
     def test_the_plan7_sheet_xiaomi_waiting_motorola_live_ends_as_found(self):  # T4
@@ -1919,6 +1953,95 @@ class AccTests(unittest.TestCase):
             self.assertIn(f"{M}: SET OFF", last["restore-flags"][1])
             restore = [c["argv"] for c in w.calls() if c["tool"] == "lantern"]
             self.assertNotIn(["connect", M], restore)
+
+    def test_the_plan7_sheet_ends_with_the_row_he_chose(self):  # fix1 S3
+        with World(two_phones()) as w:
+            w.record(M, live=True)
+            w.fake("start", M)
+            outs, last = self.check_end_7(self.run_sheet_7(w, keep=True), keep=True,
+                                          saved_at_end=1)
+            self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+
+    def test_the_plan7_sheet_stopped_anywhere_leaves_no_row_and_no_item(self):  # fix1 S3
+        item43 = self.SHEET_7.index(["run", "--log", "item43.log", "--", "env",
+                                     "LANTERN_SERIAL=ZD222LMDFV", "python3", "-u",
+                                     "tools/device_test.py", "--manual", "--only", "43"])
+        stops = {"after item 43": item43 + 1, "after his tick": self.SHEET_7.index("TICK"),
+                 "after the stored PIN": self.SHEET_7.index("COPY_AND_TYPE"),
+                 "after the automatic unlock": self.SHEET_7.index("AUTO")}
+        for name, at in stops.items():
+            with self.subTest(name), World(two_phones()) as w:
+                w.record(M, live=True)
+                w.fake("start", M)
+                log = self.run_sheet_7(w, stop_at=at)
+                outs, last = self.check_end_7(log)
+                self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+
+    @staticmethod
+    def plan7_sheet():
+        text = (HERE.parent / "docs/HANDOFF.md").read_text()
+        return text[text.index("### Plan 7 device acceptance"):
+                    text.index("### Plan 5 + Plan 6 device acceptance")]
+
+    @staticmethod
+    def plan7_step(sheet, n):
+        m = re.search(rf"(?ms)^{n}\. \*\*(.*?)(?=^\d\. \*\*|^\*\*Check while)", sheet)
+        return m.group(0)
+
+    def test_plan7_step_0_states_the_true_pin_cost(self):  # fix1 S1
+        step0 = " ".join(self.plan7_step(self.plan7_sheet(), 0).split()).replace(" > ", " ")
+        for words in ("up to four times", "Twice in Lantern's dialog", "on the phone itself",
+                      "Each re-run of item 43 is one more PIN",
+                      "after the reboot, you type it once more", "Every mistype counts",
+                      "with a PIN the phone accepted minutes earlier", "lockout"):
+            self.assertIn(words, step0)
+        sheet = self.plan7_sheet()
+        for n in (4, 5):
+            self.assertIn("possibly", self.plan7_step(sheet, n).split("**PIN:**")[1][:80])
+
+    def test_plan7_sheet_has_a_stop_recipe_and_asks_his_choice(self):  # fix1 S3, S10
+        sheet = self.plan7_sheet()
+        box = sheet[sheet.index("> **If you stop before the end**"):]
+        box = " ".join(box[:box.index("\n\n**")].split()).replace(" > ", " ")
+        for words in ("journal pin --since-mark item43", "NO", "ATTEMPT IN FLIGHT", "unticks",
+                      "saved-pins ZD222LMDFV 20e9318", "0", "step 7"):
+            self.assertIn(words, box)
+        step7 = " ".join(self.plan7_step(sheet, 7).split())
+        for words in ("stay ticked", "If you don't say", "Off (the default, as step 1 found it)",
+                      "On (his choice)", "pin_rejected` must be as step 1 found it",
+                      "the one way it clears"):
+            self.assertIn(words, step7)
+
+    def test_plan7_sheet_says_where_the_plan_5_6_acceptance_stands(self):  # fix1 S4, D2
+        sheet = " ".join(self.plan7_sheet().split())
+        for words in ("2026-11-22", "~/lantern-acceptance", "Never re-run its step 1",
+                      "its step 9", "merge Plans 5 and 6", "rebase `plan7-saved-pin`",
+                      "full gate", "What each sheet owns"):
+            self.assertIn(words, sheet)
+        self.assertLess(sheet.index("Finish the Plan 5 + 6 sheet"),
+                        sheet.index("Then this sheet"))
+
+    def test_plan7_sheet_names_no_collection_path_and_gates_the_reads(self):  # fix1 S6-S11
+        sheet = self.plan7_sheet()
+        self.assertNotIn("kdewallet", sheet)
+        steps = self.SHEET_7
+        # S8: counts before the install, and before his tick
+        self.assertLess(steps.index(["saved-pins", M, X]), steps.index(
+            ["run", "--log", "install7.log", "--", "python3", "tools/build.py", "install"]))
+        tick = steps.index("TICK")
+        self.assertIn(["saved-pins", M], steps[tick - 5:tick])
+        # no disconnect or restore while an attempt may be in flight
+        for at in (steps.index(["disconnect", M]), steps.index("CHOICE")):
+            reads = [s for s in steps[:at] if isinstance(s, list) and s[:2] == ["journal", "pin"]]
+            self.assertTrue(reads)
+            self.assertGreater(steps.index(reads[-1], max(0, at - 4)), at - 4)
+        step5 = " ".join(self.plan7_step(sheet, 5).split())
+        self.assertLess(step5.index("replaces your PC clipboard"), step5.index("Ctrl+C"))
+        self.assertIn("Smart Lock", step5)
+        self.assertIn("don't force it", step5)
+        self.assertIn("`saved PIN: rejected by the phone; forgetting it`", step5)  # S7
+        self.assertIn("unplugged or kept out", sheet)  # S11
+        self.assertIn("skip steps 4 and 5", sheet)
 
     def test_every_acc_command_in_the_plan7_sheet_parses_and_reads_no_secret(self):  # T4
         text = (HERE.parent / "docs/HANDOFF.md").read_text()
