@@ -192,7 +192,9 @@ pub enum LockEvent {
     Forget { serial: String },
     /// The hub did not send a PIN it was handed for phone `serial` (no live link, its stretch
     /// is over, its helper queue closed or wedged): nothing reached the phone.
-    NotSent { serial: String },
+    /// `session` is the stamp of the PIN it refused ([`PinFor::session`]): only the attempt or
+    /// typed PIN of that phone with that stamp is affected (design A17).
+    NotSent { serial: String, session: u64 },
     /// Phone `serial`'s session came up (a new session: no result crosses it). `session` is the
     /// hub's number for it: every PIN asked in one of its stretches carries it (design A16).
     Connected { serial: String, session: u64 },
@@ -516,6 +518,8 @@ enum Auto {
     Sent {
         since: Instant,
         held: OwnedMutexGuard<()>,
+        /// The stamp the saved PIN was handed on with (design A17).
+        session: u64,
     },
 }
 
@@ -531,6 +535,8 @@ struct Typed {
     /// A copy to save after a clean `ok` (the option was on when it was handed on).
     keep: Option<Pin>,
     since: Instant,
+    /// The stamp it was handed on with (design A17).
+    session: u64,
 }
 
 /// What a wallet lookup found. Every variant but `Found` releases the serial's mutex when the
@@ -897,17 +903,19 @@ impl Run {
                     drop(guard);
                     "record not written".to_owned()
                 } else {
+                    let session = self.lock(&serial).stretch_session;
                     let handed = PinFor {
                         serial: serial.clone(),
                         pin,
                         saved: true,
-                        session: self.lock(&serial).stretch_session,
+                        session,
                     };
                     match self.pins.try_send(handed) {
                         Ok(()) => {
                             self.lock(&serial).auto = Auto::Sent {
                                 since: Instant::now(),
                                 held: guard,
+                                session,
                             };
                             tracing::info!(serial, "saved PIN: handed to the session");
                             return;
@@ -1145,8 +1153,25 @@ impl Run {
         self.show(&serial, notice, "Try again").await;
     }
 
-    async fn on_not_sent(&mut self, serial: String) {
+    /// The hub did not send the PIN stamped `session`: only the attempt (or typed PIN) of this
+    /// phone with that stamp is affected; any other changes nothing (design A17). A lookup
+    /// still running has handed nothing on, so it never matches.
+    async fn on_not_sent(&mut self, serial: String, session: u64) {
         let lock = self.lock(&serial);
+        let in_flight = match (&lock.auto, &lock.typed) {
+            (Auto::Sent { session: stamp, .. }, _) => Some(*stamp),
+            (_, Some(typed)) => Some(typed.session),
+            _ => None,
+        };
+        if in_flight != Some(session) {
+            tracing::debug!(
+                serial,
+                refused = session,
+                in_flight = ?in_flight,
+                "a PIN not sent belongs to no attempt in flight; nothing changes"
+            );
+            return;
+        }
         if matches!(lock.auto, Auto::Sent { .. }) {
             let Auto::Sent { held, .. } = std::mem::take(&mut lock.auto) else {
                 unreachable!("checked");
@@ -1316,6 +1341,7 @@ impl Run {
                         self.lock(&serial).typed = Some(Typed {
                             keep,
                             since: Instant::now(),
+                            session,
                         });
                         tracing::info!(serial, "PIN handed to the session");
                     }
@@ -1351,7 +1377,7 @@ impl Run {
             LockEvent::Result { serial, ok, reason } => self.on_result(serial, ok, reason).await,
             LockEvent::Unlocked { serial } => self.end_stretch(&serial).await,
             LockEvent::Reopen { serial, apps } => reopen(exe, &serial, apps),
-            LockEvent::NotSent { serial } => self.on_not_sent(serial).await,
+            LockEvent::NotSent { serial, session } => self.on_not_sent(serial, session).await,
             LockEvent::Connected { serial, session } => {
                 self.lock(&serial).session = session;
                 self.on_connected(serial).await
