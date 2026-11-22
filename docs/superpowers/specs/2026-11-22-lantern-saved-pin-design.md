@@ -257,6 +257,10 @@ plan" in `docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`.
   moment of the wallet lookup is forgotten without having been typed (A15's rule already ended
   its attempt as "maybe typed"), and Sahaj types it once more.
 
+- **A17 (Task 3's second re-review).** A "not sent" answer names the session number of the PIN
+  it refused, and only the attempt (or the typed PIN awaiting its result) with that number takes
+  it. No cost to Sahaj.
+
 ## Left to the builder
 
 - Where the wallet client lives (a `secrets` module beside `notices`) and how it shares the
