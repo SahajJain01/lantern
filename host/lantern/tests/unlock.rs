@@ -2489,3 +2489,126 @@ async fn shutdown_with_a_hung_wallet_ends_promptly() {
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+// --- Amendment 1 (design A14): a save never drops an owed delete ------------------------------
+
+/// A rig with the option on, no item, and the fake's replies delayed by 300 ms (limits 2 s /
+/// 4 s): the typed PIN 1357 is handed on and the rig returns before its result.
+async fn typed_slow_rig() -> Rig {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                delay: Some(Duration::from_millis(300)),
+                ..Default::default()
+            }),
+            call: Duration::from_secs(2),
+            op: Duration::from_secs(4),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig
+}
+
+/// What the run loop does when he unticks the row (or clicks Remove).
+async fn untick(rig: &Rig) {
+    rig.view.send_modify(|v| v.phones[0].remember_pin = false);
+    companion::forget_pin_record(&rig.state, "s1").unwrap();
+    rig.send(LockEvent::Forget {
+        serial: "s1".into(),
+    })
+    .await;
+}
+
+/// (a): the save already read the option as on when he unticks; the save stores the item, the
+/// following delete fails. The record keeps `pin_rejected`, so a later connection deletes it.
+#[tokio::test]
+async fn save_after_untick_keeps_the_delete_owed() {
+    let rig = typed_slow_rig().await;
+    rig.fake().prompt_on_delete = true;
+    let searches = |calls: &[SecretCall]| {
+        calls
+            .iter()
+            .filter(|c| matches!(c, SecretCall::Search(_)))
+            .count()
+    };
+    let before = searches(&rig.secret_calls());
+    rig.send(result(true, None)).await;
+    // The save's own search: it read the record (option on) and holds the queue.
+    let fake = rig.secrets.clone().unwrap();
+    wait_for("the save's search", Duration::from_secs(5), || {
+        (searches(&fake.lock().unwrap().calls) > before).then_some(())
+    })
+    .await;
+    untick(&rig).await;
+    // The save creates the item, then the Forget's delete fails (a prompt).
+    wait_for(
+        "the failed delete after the save",
+        Duration::from_secs(10),
+        || {
+            let state = fake.lock().unwrap();
+            let create = state
+                .calls
+                .iter()
+                .position(|c| matches!(c, SecretCall::Create { .. }))?;
+            let delete = state
+                .calls
+                .iter()
+                .rposition(|c| matches!(c, SecretCall::Delete(_)))?;
+            (create < delete).then_some(())
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        rig.values("s1").len(),
+        1,
+        "the delete failed: the item is there"
+    );
+    let record = rig.record("s1");
+    assert!(
+        record.pin_rejected && !record.remember_pin,
+        "the delete is still owed: {record:?}"
+    );
+    // The wallet works again; the next connection pays the owed delete.
+    rig.fake().prompt_on_delete = false;
+    rig.send(LockEvent::Connected {
+        serial: "s1".into(),
+    })
+    .await;
+    wait_for("the item deleted", Duration::from_secs(10), || {
+        fake.lock().unwrap().items.is_empty().then_some(())
+    })
+    .await;
+}
+
+/// (b): the save waits on the phone's wallet queue (a Forget runs there) while he unticks:
+/// it reads the record again once it holds the queue and stores nothing.
+#[tokio::test]
+async fn save_queued_before_untick_stores_nothing() {
+    let capture = common::capture::start();
+    let rig = typed_slow_rig().await;
+    // Something ahead of the save on the queue (a forget takes ~1.2 s with the fake's delay).
+    rig.send(LockEvent::Forget {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.send(result(true, None)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    untick(&rig).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(rig.creates(), 0, "{:?}", rig.secret_calls());
+    assert!(rig.values("s1").is_empty());
+    let text = capture.log.text();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("saved PIN: not stored (option off)")),
+        "{text}"
+    );
+}

@@ -987,17 +987,23 @@ impl Run {
             let wanted = read_record(&saved.state_dir, &serial)
                 .await
                 .is_some_and(|record| record.remember_pin);
+            // Read again now that it holds the queue (design A14): switched off meanwhile,
+            // nothing is stored.
             if !wanted {
-                tracing::info!(serial, why = "option off", "saved PIN: not stored");
+                tracing::info!(serial, "saved PIN: not stored (option off)");
                 return None;
             }
             let stored = saved.wallet.save(&serial, &label, &keep).await;
             drop(keep);
             match stored {
                 Ok(()) => {
-                    write_record(&saved.state_dir, &serial, |dir, serial| {
-                        companion::clear_pin_rejected(dir, serial, false)
-                    })
+                    // Only while the option is still on (design A14): switched off during
+                    // the save, the delete stays owed.
+                    write_record(
+                        &saved.state_dir,
+                        &serial,
+                        companion::clear_pin_rejected_if_on,
+                    )
                     .await;
                     tracing::info!(serial, "saved PIN: stored");
                     Some(serial)
