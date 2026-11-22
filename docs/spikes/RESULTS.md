@@ -264,6 +264,32 @@ Phone state afterwards: both phones' `enabled_notification_listeners`, `stay_on_
 uninstalled; no spike file in `/data/local/tmp`; no `LanternProbe` display. The Xiaomi left USB (`usb 1-1: USB disconnect`, kernel log 07:56:58) right after these checks had passed; it did not re-enumerate, so a re-check after replug is outstanding. The Xiaomi was woken and its
 swipe keyguard dismissed for the click phase and was left awake (no sleep key sent).
 
+## S9 Element tree of a Lantern display through UiAutomation (2026-11-22)
+
+Driver `spikes/s9_uitree.py` (phases `baseline`, `main`, `clash`, `sync`, `cleanup`, `check`), shell probe
+`dev.lantern.probeshell.UiProbe` (a second shell-uid `app_process` holding `UiAutomationConnection` +
+`UiAutomation(looper, connection).connect(flags)`, as `uiautomator` does). Xiaomi `20e9318` only, without
+lanternd (its live session on the phone was left running). Display: Lantern flags (as S8, incl.
+`ALWAYS_UNLOCKED`, `OWN_FOCUS`), 720x1440 at 320 dpi, Settings' top page; the probe's EditText activity for
+the focus check. Raw run: `spikes/raw/s9_1795357961008071364` (git-ignored, holds the tree JSON). The Motorola was
+not touched (in use): everything below is unverified there.
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Connect and read | **Works.** `getWindowsOnAllDisplays()` lists the virtual display (1 window, `TYPE_APPLICATION`, bounds 0,0-720,1440). Connect 10-29 ms (n=6) + `setServiceInfo` 4-11 ms; first read 252 ms (walk 240 ms), repeat 14-20 ms; disconnect 9-10 ms. First read after a later reconnect 94-95 ms |
+| 2 | Beside Lantern's helper | No interference: helper pid unchanged, 0 `lantern`-tag log lines during both phases, `lantern status` identical before/after |
+| 3 | Another tool holds it | Ours fails cleanly: `IllegalStateException: UiAutomationService … already registered!` in 23 ms, our process stays alive, the holder (`uiautomator events`) survives. Ours attaches 39 ms (first try) after the holder exits. Reverse: `uiautomator dump` while ours is connected crashes with the same exception (exit 137, 266 ms, no file); ours keeps reading. Ours right after a finished `dump`: connects first try |
+| 4 | Side effects | `secure accessibility_enabled` is **written 0→1 by the system** while any UiAutomation (ours or `uiautomator`) is registered, with flags 0, 1 and 5 alike; back to 0 on disconnect and 155 ms after `kill -9` (binder death, "owner died"). `BatterySaverPolicy: accessibility changed to true` logged. Animation scales, IME and stay-awake keys unchanged; no status-bar icon (`dumpsys statusbar` mIcons empty). Flag 2 (`DONT_USE_ACCESSIBILITY`) cannot read the tree. Flag 4 (`NOT_ACCESSIBILITY_TOOL`) hid display 0's window. Suppression of enabled a11y services: none enabled on the Xiaomi, so not observable. After `kill -9` a fresh process connected first try (1.06 s incl. its JVM start) |
+| 5 | Bounds | `getBoundsInScreen` is in the virtual display's own pixels: `input -d <id> tap` at a top-page entry's centre opened that entry (`Settings` → `SubSettings`, sub-page title matched). `getBoundsInWindow` equalled it for every node (full-screen window at 0,0) |
+| 6 | Tree quality | Settings' top page: 138 nodes, depth 12, 16 090 bytes JSON (class, text, desc, res id, bounds, 9 flags), serialise 4-5 ms. `performAction(ACTION_CLICK)` on the same entry: `ok=true` in 26 ms, sub-page opened; Back returned to 138 nodes. Focused editable: `findFocus(FOCUS_INPUT)` returns the probe's EditText (`editable=true`); none on Settings' top page |
+| 7 | Sync frame | `PARAMETER_KEY_REQUEST_SYNC_FRAME` on a static Settings screen: with the helper's `REPEAT_PREVIOUS_FRAME_AFTER` 100 ms an IDR came 42-89 ms after the request (n=3) with no content change; without it (probe default) no frame until the content changed. The IDR carries only NAL 19; VPS/SPS/PPS (one 82-byte config buffer, NAL 32/33/34) are emitted once at encoder start and not repeated |
+| 8 | Phone screen off | Panel off by the helper's `SurfaceControl` power-mode call (wakefulness stayed Awake): read OK, 138 nodes, 18 ms; panel restored. Dozing/asleep: **unverified** (needs a sleep key) |
+
+Phone state afterwards: all 8 keys of the settings table identical to before (`accessibility_enabled` 0);
+probe uninstalled; `/data/local/tmp` as before (ART had created an empty `dalvik-cache/arm64` beside the
+probe's classpath; removed); no `LanternProbe` display; no `uiautomator` or probe process; the live
+helper and its Cleanup unchanged.
+
 ## Not verified (needs Sahaj or a later test)
 
 - **Gamepad re-association** to a different display (Lantern's own UHID path); scrcpy pins it.

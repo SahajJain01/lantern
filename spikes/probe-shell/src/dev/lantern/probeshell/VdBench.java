@@ -26,6 +26,7 @@ final class VdBench implements AutoCloseable {
     VirtualDisplay display; MediaCodec codec; Surface surface;
     String mime; String encoder; int dpi=160; int fps=60;
     int width,height;
+    static long repeatUs=0; static int iFrameS=1;
     final MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
     VdBench(int w,int h,int density,String codecName,String flags) throws Exception {
         dpi=density; mime=codecName.equals("h264") ? "video/avc":"video/hevc";
@@ -54,7 +55,9 @@ final class VdBench implements AutoCloseable {
         MediaFormat f=MediaFormat.createVideoFormat(mime,w,h);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         f.setInteger(MediaFormat.KEY_BIT_RATE,8000000);f.setInteger(MediaFormat.KEY_FRAME_RATE,fps);
-        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);f.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,iFrameS);f.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
+        // S9: repeat_us=100000 and iframe=10 match the helper's Encoder (REPEAT_AFTER_US, I_FRAME_INTERVAL_S).
+        if(repeatUs>0)f.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,repeatUs);
         codec.configure(f,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
         surface=codec.createInputSurface();codec.start();
     }
@@ -73,6 +76,25 @@ final class VdBench implements AutoCloseable {
         ActivityOptions o=ActivityOptions.makeBasic().setLaunchDisplayId(id());
         Object result=Hidden.call(Hidden.service("ActivityManager"),"startActivity",new Class<?>[]{Intent.class,Bundle.class},i,o.toBundle());
         System.out.println("OK launch="+pkg+" display="+id()+" result="+result);
+    }
+    /** S9: request an IDR now; the drain loop reports the next key frame and any config buffer. */
+    volatile long syncAt=-1;
+    void requestSync(){
+        Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);
+        syncAt=SystemClock.elapsedRealtime();codec.setParameters(b);
+        System.out.println("event=sync_request elapsed_ms="+syncAt);
+    }
+    /** HEVC NAL unit types present in an Annex-B buffer (32 VPS, 33 SPS, 34 PPS, 19/20 IDR). */
+    static String nalTypes(java.nio.ByteBuffer buf,int off,int size){
+        StringBuilder sb=new StringBuilder();
+        for(int i=off;i+3<off+size;i++){
+            if(buf.get(i)==0&&buf.get(i+1)==0&&buf.get(i+2)==1){
+                int t=(buf.get(i+3)>>1)&0x3f;
+                if(sb.indexOf("|"+t+"|")<0)sb.append('|').append(t).append('|');
+                i+=3;
+            }
+        }
+        return sb.toString().replace("||",",").replace("|","");
     }
     void imePolicy(int policy) throws Exception {
         Hidden.call(Hidden.service("WindowManager"),"setDisplayImePolicy",new Class<?>[]{int.class,int.class},id(),policy);
@@ -93,6 +115,13 @@ final class VdBench implements AutoCloseable {
                     if(muxer!=null){track=muxer.addTrack(codec.getOutputFormat());muxer.start();}
                 }else if(index>=0){
                     boolean isFrame=info.size>0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0;
+                    if(recording==null && info.size>0 && ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG)!=0 || (syncAt>=0 && (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0))){
+                        java.nio.ByteBuffer ob=codec.getOutputBuffer(index);
+                        long now=SystemClock.elapsedRealtime();
+                        System.out.println("event=video_buf kind="+(isFrame?"key":"config")+" bytes="+info.size+" nal="+nalTypes(ob,info.offset,info.size)
+                            +" since_sync_ms="+(syncAt<0?-1:now-syncAt));
+                        if(isFrame)syncAt=-1;
+                    }
                     if(isFrame){
                         if(first<0)first=SystemClock.elapsedRealtime();
                         frames++;

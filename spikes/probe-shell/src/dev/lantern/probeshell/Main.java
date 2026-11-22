@@ -13,10 +13,13 @@ public class Main {
     }
     static VdBench vd(Map<String,String> o) throws Exception {
         String[] size=o.getOrDefault("size","1280x800").split("x");
+        VdBench.repeatUs=Long.parseLong(o.getOrDefault("repeat_us","0"));
+        VdBench.iFrameS=Integer.parseInt(o.getOrDefault("iframe","1"));
         return new VdBench(Integer.parseInt(size[0]),Integer.parseInt(size[1]),Integer.parseInt(o.getOrDefault("dpi","160")),o.getOrDefault("codec","h265"),o.getOrDefault("flags",VdBench.DEFAULT_FLAGS));
     }
     static void run(String[] a) throws Exception {
         Map<String,String> o=options(a);
+        if(a[0].equals("ui")){UiProbe.run();return;}
         if(a[0].equals("vd") && a.length>1 && a[1].equals("resize-bench")){
             try(VdBench v=vd(o)){
                 v.launch("dev.lantern.probe");v.drain(5000,null);
@@ -33,7 +36,10 @@ public class Main {
                 if(o.containsKey("record"))v.drain(Long.parseLong(o.getOrDefault("duration_ms","8000")),o.get("record"));
                 else {
                     // Drain on a worker while stdin commands drive focus/IME; EOF owns teardown.
-                    Thread drain=new Thread(()->{try{while(!Thread.currentThread().isInterrupted())v.drain(1000,null);}catch(Exception e){System.out.println("ERR drain="+e);}});
+                    // A static screen (S9: Settings) produces no frame for seconds: keep draining.
+                    Thread drain=new Thread(()->{try{while(!Thread.currentThread().isInterrupted()){
+                        try{v.drain(1000,null);}catch(IllegalStateException idle){if(!String.valueOf(idle.getMessage()).startsWith("no encoded frame"))throw idle;}
+                    }}catch(Exception e){System.out.println("ERR drain="+e);}});
                     drain.start();
                     try {
                         BufferedReader in=new BufferedReader(new InputStreamReader(System.in));String line;
@@ -46,6 +52,8 @@ public class Main {
                                 else if(parts[0].equals("key"))FocusBench.key(Integer.parseInt(parts[1]),Integer.parseInt(parts[2]));
                                 else if(parts[0].equals("focus"))FocusBench.focus(parts[1],Integer.parseInt(parts[2]),Integer.parseInt(parts[3]));
                                 else if(parts[0].equals("launch"))v.launch(parts[1]);
+                                else if(parts[0].equals("sync"))v.requestSync();
+                                else if(parts[0].equals("panel"))Panel.set(parts[1].equals("on"));
                                 else throw new IllegalArgumentException("unknown input command");
                                 System.out.println("OK command="+line);
                             }catch(Exception e){System.out.println("ERR command="+line+" error="+e);}
