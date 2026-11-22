@@ -5,7 +5,9 @@
 //! lantern` and `serial = <serial>`. Every operation opens its own bus connection (never the
 //! prompt's notification connection) and reads the collection's `Locked` property before
 //! anything else: a locked wallet means "unavailable this time", and no code path here calls
-//! `Unlock` or runs a `Prompt`. Every call is bounded by [`CALL_LIMIT`], every operation by
+//! `Unlock` or runs a `Prompt`. Items are searched in that collection only (its own
+//! `SearchItems`), and every call is sent with the no-auto-start flag, so Lantern never starts
+//! a secret service (design A20). Every call is bounded by [`CALL_LIMIT`], every operation by
 //! [`OP_LIMIT`]. The secret travels in a `plain` session (the bus is local; the encrypted
 //! session would need crypto crates Lantern doesn't have) that dies with the connection.
 //!
@@ -17,9 +19,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
-use zbus::proxy::CacheProperties;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, DBusError, Proxy};
+use futures_util::StreamExt;
+use zbus::message::{Flags, Message, Type as MessageType};
+use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
+use zbus::{Connection, DBusError, MessageStream};
 
 use crate::unlock::Pin;
 
@@ -36,6 +39,7 @@ const SERVICE_IFACE: &str = "org.freedesktop.Secret.Service";
 const COLLECTION_IFACE: &str = "org.freedesktop.Secret.Collection";
 const ITEM_IFACE: &str = "org.freedesktop.Secret.Item";
 const SESSION_IFACE: &str = "org.freedesktop.Secret.Session";
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const LABEL: &str = "org.freedesktop.Secret.Item.Label";
 const ATTRIBUTES: &str = "org.freedesktop.Secret.Item.Attributes";
 const NO_SERVICE: [&str; 2] = [
@@ -224,14 +228,15 @@ impl Wallet {
             call: self.call,
             collection: None,
         };
-        let service = open.proxy(SERVICE_PATH, SERVICE_IFACE).await?;
-        let collection: OwnedObjectPath =
-            bounded(self.call, service.call("ReadAlias", &("default",))).await?;
+        let collection: OwnedObjectPath = open
+            .call_for(SERVICE_PATH, SERVICE_IFACE, "ReadAlias", &("default",))
+            .await?;
         if collection.as_str() == "/" {
             return Err(WalletError::Bus("no default collection".to_owned()));
         }
-        let proxy = open.proxy(collection.as_str(), COLLECTION_IFACE).await?;
-        let locked: bool = bounded(self.call, proxy.get_property("Locked")).await?;
+        let locked: bool = open
+            .property(collection.as_str(), COLLECTION_IFACE, "Locked")
+            .await?;
         if locked {
             return Err(WalletError::Locked);
         }
@@ -261,6 +266,20 @@ async fn bounded<T>(
     }
 }
 
+/// The one place every Secret Service call is built (design A20): addressed to the service and
+/// sent with the no-auto-start flag, so the bus never starts a secret service for Lantern; with
+/// no owner of the name the bus answers `ServiceUnknown`, which is "no secret service".
+fn method_call<'a>(
+    path: &'a str,
+    interface: &'a str,
+    method: &'a str,
+) -> zbus::Result<zbus::message::Builder<'a>> {
+    Message::method_call(path, method)?
+        .destination(SERVICE)?
+        .interface(interface)?
+        .with_flags(Flags::NoAutoStart)
+}
+
 /// One operation's connection, with the unlocked default collection.
 struct Open {
     conn: Connection,
@@ -269,50 +288,118 @@ struct Open {
 }
 
 impl Open {
-    /// A proxy that caches nothing (every property read is one `Properties.Get`).
-    async fn proxy(
+    /// Sends one call built by [`method_call`] and waits (bounded) for its reply; an error
+    /// reply is mapped like any other `zbus::Error`.
+    async fn call<B>(
         &self,
         path: &str,
-        interface: &'static str,
-    ) -> Result<Proxy<'static>, WalletError> {
-        let path =
-            ObjectPath::try_from(path.to_owned()).map_err(|_| WalletError::Bus("io".to_owned()))?;
-        zbus::proxy::Builder::new(&self.conn)
-            .destination(SERVICE)
-            .and_then(|b| b.path(path))
-            .and_then(|b| b.interface(interface))
-            .map_err(wallet_error)?
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await
-            .map_err(wallet_error)
+        interface: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<Message, WalletError>
+    where
+        B: serde::Serialize + DynamicType,
+    {
+        let message = method_call(path, interface, method)
+            .and_then(|builder| builder.build(body))
+            .map_err(wallet_error)?;
+        let serial = message.primary_header().serial_num();
+        // Subscribed before the call is sent, so its reply cannot be missed.
+        let mut incoming = MessageStream::from(&self.conn);
+        bounded(self.call, async {
+            self.conn.send(&message).await?;
+            while let Some(reply) = incoming.next().await {
+                let reply = reply?;
+                if reply.header().reply_serial() != Some(serial) {
+                    continue;
+                }
+                return match reply.message_type() {
+                    MessageType::Error => Err(zbus::Error::from(reply)),
+                    _ => Ok(reply),
+                };
+            }
+            Err(zbus::Error::InvalidReply)
+        })
+        .await
+    }
+
+    /// [`Open::call`], its reply's body deserialized.
+    async fn call_for<R, B>(
+        &self,
+        path: &str,
+        interface: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<R, WalletError>
+    where
+        R: serde::de::DeserializeOwned + Type,
+        B: serde::Serialize + DynamicType,
+    {
+        let reply = self.call(path, interface, method, body).await?;
+        let body = reply.body();
+        body.deserialize::<R>()
+            .map_err(|_| WalletError::Bus("io".to_owned()))
+    }
+
+    /// One property read (`Properties.Get`, nothing cached).
+    async fn property<R>(&self, path: &str, interface: &str, name: &str) -> Result<R, WalletError>
+    where
+        R: TryFrom<OwnedValue>,
+    {
+        let value: OwnedValue = self
+            .call_for(path, PROPERTIES_IFACE, "Get", &(interface, name))
+            .await?;
+        R::try_from(value).map_err(|_| WalletError::Bus("io".to_owned()))
     }
 
     async fn open_session(&self) -> Result<OwnedObjectPath, WalletError> {
-        let service = self.proxy(SERVICE_PATH, SERVICE_IFACE).await?;
-        let (_output, session): (OwnedValue, OwnedObjectPath) = bounded(
-            self.call,
-            service.call("OpenSession", &("plain", Value::from(""))),
-        )
-        .await?;
+        let (_output, session): (OwnedValue, OwnedObjectPath) = self
+            .call_for(
+                SERVICE_PATH,
+                SERVICE_IFACE,
+                "OpenSession",
+                &("plain", Value::from("")),
+            )
+            .await?;
         Ok(session)
     }
 
     /// Best effort: the session also ends with the connection.
     async fn close_session(&self, session: &OwnedObjectPath) {
-        if let Ok(proxy) = self.proxy(session.as_str(), SESSION_IFACE).await {
-            let _ = bounded(self.call, proxy.call::<_, _, ()>("Close", &())).await;
-        }
+        let _ = self
+            .call(session.as_str(), SESSION_IFACE, "Close", &())
+            .await;
     }
 
-    /// The unlocked and locked items for `serial`.
+    /// The unlocked and locked items for `serial`, in the default collection only (its own
+    /// `SearchItems`, design A20). That search answers paths only, so each item's `Locked` is
+    /// read: a locked item is never read or deleted (it makes the operation `Locked`).
     async fn search(
         &self,
         serial: &str,
     ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), WalletError> {
-        let service = self.proxy(SERVICE_PATH, SERVICE_IFACE).await?;
+        let collection = self.collection.as_ref().expect("opened");
         let query = HashMap::from([("application", APPLICATION), ("serial", serial)]);
-        bounded(self.call, service.call("SearchItems", &(query,))).await
+        let found: Vec<OwnedObjectPath> = self
+            .call_for(
+                collection.as_str(),
+                COLLECTION_IFACE,
+                "SearchItems",
+                &(query,),
+            )
+            .await?;
+        let (mut unlocked, mut locked) = (Vec::new(), Vec::new());
+        for item in found {
+            if self
+                .property::<bool>(item.as_str(), ITEM_IFACE, "Locked")
+                .await?
+            {
+                locked.push(item);
+            } else {
+                unlocked.push(item);
+            }
+        }
+        Ok((unlocked, locked))
     }
 
     async fn find(&self, session: &OwnedObjectPath, serial: &str) -> Result<Found, WalletError> {
@@ -325,16 +412,18 @@ impl Open {
             [item] => item,
             more => return Ok(Found::Ambiguous(more.len())),
         };
-        let proxy = self.proxy(item.as_str(), ITEM_IFACE).await?;
-        let attrs: HashMap<String, String> =
-            bounded(self.call, proxy.get_property("Attributes")).await?;
+        let attrs: HashMap<String, String> = self
+            .property(item.as_str(), ITEM_IFACE, "Attributes")
+            .await?;
         if attrs.get("application").map(String::as_str) != Some(APPLICATION)
             || attrs.get("serial").map(String::as_str) != Some(serial)
         {
             tracing::warn!(serial, "wallet item does not name this phone; not used");
             return Ok(Found::Absent);
         }
-        let reply = bounded(self.call, proxy.call_method("GetSecret", &(session,))).await?;
+        let reply = self
+            .call(item.as_str(), ITEM_IFACE, "GetSecret", &(session,))
+            .await?;
         // (session, parameters, value, content type), the value borrowed from zbus's message
         // buffer and copied once into a Pin of its exact size (no growing Vec of ours).
         let body = reply.body();
@@ -363,7 +452,6 @@ impl Open {
     ) -> Result<(), WalletError> {
         self.delete_matches(serial).await?;
         let collection = self.collection.as_ref().expect("opened");
-        let proxy = self.proxy(collection.as_str(), COLLECTION_IFACE).await?;
         let attrs = HashMap::from([("application", APPLICATION), ("serial", serial)]);
         let props = HashMap::from([
             (LABEL, Value::from(label)),
@@ -372,8 +460,14 @@ impl Open {
         let no_params: &[u8] = &[];
         // The digits are borrowed from the Pin: no copy of ours outside it.
         let secret = (session, no_params, pin.digits().as_bytes(), "text/plain");
-        let (_item, prompt): (OwnedObjectPath, OwnedObjectPath) =
-            bounded(self.call, proxy.call("CreateItem", &(props, secret, true))).await?;
+        let (_item, prompt): (OwnedObjectPath, OwnedObjectPath) = self
+            .call_for(
+                collection.as_str(),
+                COLLECTION_IFACE,
+                "CreateItem",
+                &(props, secret, true),
+            )
+            .await?;
         if prompt.as_str() != "/" {
             return Err(WalletError::PromptNeeded);
         }
@@ -393,8 +487,9 @@ impl Open {
     }
 
     async fn delete(&self, item: &OwnedObjectPath) -> Result<(), WalletError> {
-        let proxy = self.proxy(item.as_str(), ITEM_IFACE).await?;
-        let prompt: OwnedObjectPath = bounded(self.call, proxy.call("Delete", &())).await?;
+        let prompt: OwnedObjectPath = self
+            .call_for(item.as_str(), ITEM_IFACE, "Delete", &())
+            .await?;
         if prompt.as_str() != "/" {
             return Err(WalletError::PromptNeeded);
         }
@@ -406,6 +501,39 @@ impl Open {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Item 7 (DAY-2, design A20): every call is built in one place, with the no-auto-start
+    /// flag, addressed to the service; nothing else in the client builds or sends a call.
+    #[test]
+    fn every_call_is_built_in_one_place_without_auto_start() {
+        let message = method_call(SERVICE_PATH, SERVICE_IFACE, "ReadAlias")
+            .unwrap()
+            .build(&("default",))
+            .unwrap();
+        assert!(message
+            .primary_header()
+            .flags()
+            .contains(Flags::NoAutoStart));
+        assert_eq!(
+            message.header().destination().map(|d| d.to_string()),
+            Some(SERVICE.to_owned())
+        );
+        let source = include_str!("secrets.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert_eq!(
+            code.matches("Message::method_call(").count(),
+            1,
+            "one builder"
+        );
+        assert_eq!(
+            code.matches("method_call(path, interface, method)").count(),
+            1
+        );
+        assert_eq!(code.matches(".send(").count(), 1, "one sender");
+        for other in ["Proxy", "call_method", "get_property", "call_with_flags"] {
+            assert!(!code.contains(other), "{other}");
+        }
+    }
 
     #[test]
     fn limits_are_5_and_10_seconds() {

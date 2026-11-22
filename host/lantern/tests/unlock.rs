@@ -1625,10 +1625,12 @@ async fn wallet_unavailable_falls_back_and_runs_no_prompt() {
             }),
         ),
         (
+            // Slower than the test's 5 s wait for the notice: only the operation limit (600 ms
+            // here) lets the notice come at all.
             "slow",
             Some(FakeSecrets {
                 items: item_2468(),
-                delay: Some(Duration::from_secs(2)),
+                delay: Some(Duration::from_secs(60)),
                 ..Default::default()
             }),
         ),
@@ -1645,14 +1647,9 @@ async fn wallet_unavailable_falls_back_and_runs_no_prompt() {
             },
         )
         .await;
-        let started = std::time::Instant::now();
         rig.send(locked("s1")).await;
+        // Within the rig's 5 s wait for a notice: no wall-clock bound of its own.
         assert_locked_notice(&rig, 1).await;
-        assert!(
-            started.elapsed() < Duration::from_millis(1600),
-            "{case}: {:?}",
-            started.elapsed()
-        );
         rig.assert_no_pin().await;
         if has_fake {
             no_unlock_no_prompt(&rig);
@@ -2866,16 +2863,29 @@ async fn a_lookup_finished_across_a_blip_types_nothing() {
     rig.send(connected("s1")).await;
     rig.items_until("s1", 0).await;
     assert!(rig.record("s1").pin_rejected, "forgotten as maybe typed");
-    // `Connected` also runs the owed delete (a second forget): wait until the wallet is quiet.
-    let mut calls = rig.secret_calls().len();
-    loop {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let now = rig.secret_calls().len();
-        if now == calls {
-            break;
-        }
-        calls = now;
-    }
+    // `Connected` also runs the owed delete (a second forget). Its last recorded call is its
+    // search (nothing is left to delete): wait for that third search (the lookup's, the
+    // maybe-typed forget's, the owed delete's), not for a quiet gap that load can stretch.
+    let searches = |rig: &Rig| {
+        rig.secret_calls()
+            .iter()
+            .filter(|c| matches!(c, SecretCall::Search(_)))
+            .count()
+    };
+    let fake = rig.secrets.clone().unwrap();
+    wait_for("the owed delete's search", Duration::from_secs(10), || {
+        let n = fake
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| matches!(c, SecretCall::Search(_)))
+            .count();
+        (n >= 3).then_some(())
+    })
+    .await;
+    assert_eq!(searches(&rig), 3, "{:?}", rig.secret_calls());
+    let calls = rig.secret_calls().len();
     // The hub didn't send it (the live session is the new one): its stamp is the old one.
     rig.send(not_sent("s1", old, handed.handoff)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;

@@ -2387,3 +2387,45 @@ async fn setting_switched_off_during_the_install_grants_nothing_and_says_off() {
     assert_eq!(hello["notifications"], serde_json::json!(false), "{hello}");
     let _ = std::fs::remove_dir_all(&state);
 }
+
+/// Item 8 (DAY-4, rule (q)): the phone's record file exists but does not parse. Remove's step
+/// (and `lantern undo-setup`, the same `run_steps`) still tries the wallet delete and prints its
+/// outcome, not `saved PIN: none`; a missing record file still prints `none` and never reaches
+/// the wallet.
+#[tokio::test]
+async fn undo_with_an_unreadable_record_still_tries_the_delete() {
+    for (outcome, want) in [
+        (Ok(1), "saved PIN: forgotten"),
+        (
+            Err("wallet locked".to_owned()),
+            "saved PIN: FAILED: wallet locked",
+        ),
+    ] {
+        let fake = FakeAdb::new("undo-broken", "0");
+        fake.installed(&companion::companion_sha());
+        let state = state_dir("undo-broken");
+        assert!(record_setup(&state, "fake-serial", Install::Installed).unwrap());
+        let path = companion::record_path(&state, "fake-serial");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(read_record(&state, "fake-serial").is_none(), "unreadable");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let forget_pin = move |serial: String| -> BoxFuture<'static, Result<usize, String>> {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(serial, "fake-serial");
+            let outcome = outcome.clone();
+            Box::pin(async move { outcome })
+        };
+        let (_ok, out) = run_undo_with(&fake, &state, &forget_pin).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{out}");
+        assert_eq!(out.lines().nth(4), Some(want), "{out}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+    // No record file at all: `none`, and the wallet is never asked.
+    let fake = FakeAdb::new("undo-norecord", "0");
+    fake.installed(&companion::companion_sha());
+    let state = state_dir("undo-norecord");
+    let (_ok, out) = run_undo_with(&fake, &state, &never_wallet).await;
+    assert_eq!(out.lines().nth(4), Some("saved PIN: none"), "{out}");
+    let _ = std::fs::remove_dir_all(&state);
+}

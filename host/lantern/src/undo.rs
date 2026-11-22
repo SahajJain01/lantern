@@ -13,7 +13,8 @@
 //! 5. The saved PIN, when the record has `remember_pin` or `pin_rejected`: the record first
 //!    drops `remember_pin` and gets `pin_rejected` (the owed delete), then the desktop's Secret
 //!    Service deletes the phone's item; `pin_rejected` is cleared only once that is confirmed.
-//!    A record with neither key never reaches the wallet (`saved PIN: none`).
+//!    A record with neither key never reaches the wallet (`saved PIN: none`); a record file
+//!    that exists but cannot be read still tries the delete and prints its outcome.
 //! 6. The device record is kept and switched off (`off:true, live:false`), so lanternd does
 //!    not reconnect the phone by itself; `companion:false` too when the phone steps succeeded,
 //!    so setting the phone up again says so, and `notif_access:false` after a confirmed
@@ -180,16 +181,26 @@ async fn forget_saved_pin(
     serial: &str,
     forget_pin: &(dyn Fn(String) -> BoxFuture<'static, Result<usize, String>> + Sync),
 ) -> (String, bool) {
-    let keys = companion::read_record(state_dir, serial)
-        .is_some_and(|record| record.remember_pin || record.pin_rejected);
-    if !keys {
+    let record = companion::read_record(state_dir, serial);
+    // Rule (q): a record file that exists (or may) but cannot be read could hide a saved PIN,
+    // so the delete is still tried; nothing can go on record in such a file.
+    let unreadable = record.is_none()
+        && !matches!(
+            companion::record_path(state_dir, serial).try_exists(),
+            Ok(false)
+        );
+    let keys = record.is_some_and(|record| record.remember_pin || record.pin_rejected);
+    if !keys && !unreadable {
         return ("saved PIN: none".to_owned(), true);
     }
     // The owed delete goes on record first, so a failed or cut-off delete is retried.
-    if let Err(error) = companion::forget_pin_record(state_dir, serial) {
-        return (format!("saved PIN: FAILED: {}", first_line(&error)), false);
+    if !unreadable {
+        if let Err(error) = companion::forget_pin_record(state_dir, serial) {
+            return (format!("saved PIN: FAILED: {}", first_line(&error)), false);
+        }
     }
     match forget_pin(serial.to_owned()).await {
+        Ok(_) if unreadable => ("saved PIN: forgotten".to_owned(), true),
         Ok(_) => {
             if let Err(error) = companion::clear_pin_rejected(state_dir, serial, true) {
                 tracing::warn!(

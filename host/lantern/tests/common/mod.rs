@@ -320,6 +320,8 @@ pub async fn emit_token(conn: &Connection, id: u32, token: &str) {
 pub const SECRETS: &str = "org.freedesktop.secrets";
 pub const SECRETS_PATH: &str = "/org/freedesktop/secrets";
 pub const KDEWALLET: &str = "/org/freedesktop/secrets/collection/kdewallet";
+/// A second wallet (collection) that is not the default one.
+pub const OTHER_WALLET: &str = "/org/freedesktop/secrets/collection/other";
 
 /// An attribute key prefix only the fake reads: an item with `fake-search:serial = s1` is
 /// found by a search for `serial = s1` whatever its own `serial` says, and the prefixed keys
@@ -327,9 +329,10 @@ pub const KDEWALLET: &str = "/org/freedesktop/secrets/collection/kdewallet";
 /// item that names another phone.
 pub const SEARCH_AS: &str = "fake-search:";
 
-/// The fake `org.freedesktop.secrets` (Secret Service API 0.2, as `ksecretd` answers it): one
-/// collection, `kdewallet`, under the alias `default`. Never prints or `Debug`-formats an
-/// item's value.
+/// The fake `org.freedesktop.secrets` (Secret Service API 0.2, as `ksecretd` answers it): the
+/// collection `kdewallet` under the alias `default`, and a second one, `other`, that only the
+/// service-wide `SearchItems` reaches (any call against it is recorded as
+/// [`SecretCall::OtherWallet`]). Never prints or `Debug`-formats an item's value.
 #[derive(Default)]
 pub struct FakeSecrets {
     pub items: Vec<FakeItem>,
@@ -345,6 +348,9 @@ pub struct FakeSecrets {
     pub on_delete: Option<Box<dyn Fn() + Send>>,
     /// Each `OpenSession`'s input: `s:<text>` for a string variant, else its signature.
     pub session_inputs: Vec<String>,
+    /// The second wallet's items and whether it is locked.
+    pub other_items: Vec<FakeItem>,
+    pub other_locked: bool,
 }
 
 /// One stored item. No `Debug`: the value must never be printed.
@@ -382,7 +388,12 @@ pub fn attrs(serial: &str) -> BTreeMap<String, String> {
 pub enum SecretCall {
     OpenSession(String),
     ReadAlias(String),
+    /// `Collection.SearchItems` on the default collection.
     Search(BTreeMap<String, String>),
+    /// `Service.SearchItems`: a search over every collection.
+    ServiceSearch(BTreeMap<String, String>),
+    /// Any call against the second wallet or its items (the member's name).
+    OtherWallet(String),
     GetSecret(usize),
     Create {
         label: String,
@@ -410,7 +421,15 @@ impl Bus {
                 },
             )
             .unwrap()
-            .serve_at(KDEWALLET, Collection { state, shared })
+            .serve_at(
+                KDEWALLET,
+                Collection {
+                    state: state.clone(),
+                    shared,
+                },
+            )
+            .unwrap()
+            .serve_at(OTHER_WALLET, OtherWallet { state })
             .unwrap()
             .name(SECRETS)
             .unwrap()
@@ -565,19 +584,41 @@ impl SecretService {
     ) -> (Vec<Path>, Vec<Path>) {
         pause(&self.state).await;
         let query: BTreeMap<String, String> = attributes.into_iter().collect();
-        let found: Vec<(bool, ItemKey)> = {
+        let (found, other): (Vec<(bool, ItemKey)>, Vec<bool>) = {
             let mut state = self.state.lock().unwrap();
-            state.calls.push(SecretCall::Search(query.clone()));
-            state
-                .items
-                .iter()
-                .filter(|item| matches(item, &query))
-                .map(|item| (item.locked, (item.label.clone(), item.attrs.clone())))
-                .collect()
+            state.calls.push(SecretCall::ServiceSearch(query.clone()));
+            let other_locked = state.other_locked;
+            (
+                state
+                    .items
+                    .iter()
+                    .filter(|item| matches(item, &query))
+                    .map(|item| (item.locked, (item.label.clone(), item.attrs.clone())))
+                    .collect(),
+                state
+                    .other_items
+                    .iter()
+                    .filter(|item| matches(item, &query))
+                    .map(|item| other_locked || item.locked)
+                    .collect(),
+            )
         };
         let (mut unlocked, mut locked) = (Vec::new(), Vec::new());
         for (is_locked, key) in found {
             let at = new_item_path(server, &self.state, &self.shared, key).await;
+            if is_locked {
+                locked.push(at);
+            } else {
+                unlocked.push(at);
+            }
+        }
+        for (n, is_locked) in other.into_iter().enumerate() {
+            let at = format!("{OTHER_WALLET}/{n}");
+            let other = OtherItem {
+                state: self.state.clone(),
+            };
+            let _ = server.at(at.as_str(), other).await;
+            let at = path(&at);
             if is_locked {
                 locked.push(at);
             } else {
@@ -611,6 +652,31 @@ struct Collection {
 
 #[zbus::interface(name = "org.freedesktop.Secret.Collection")]
 impl Collection {
+    /// This collection's own search (`ao`): its matching items, locked or not.
+    async fn search_items(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        attributes: HashMap<String, String>,
+    ) -> Vec<Path> {
+        pause(&self.state).await;
+        let query: BTreeMap<String, String> = attributes.into_iter().collect();
+        let found: Vec<ItemKey> = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(SecretCall::Search(query.clone()));
+            state
+                .items
+                .iter()
+                .filter(|item| matches(item, &query))
+                .map(|item| (item.label.clone(), item.attrs.clone()))
+                .collect()
+        };
+        let mut paths = Vec::new();
+        for key in found {
+            paths.push(new_item_path(server, &self.state, &self.shared, key).await);
+        }
+        paths
+    }
+
     async fn create_item(
         &self,
         #[zbus(object_server)] server: &zbus::ObjectServer,
@@ -677,6 +743,74 @@ impl Collection {
     async fn locked(&self) -> bool {
         pause(&self.state).await;
         self.state.lock().unwrap().collection_locked
+    }
+}
+
+/// The second wallet: every call against it, or against a path below it, is recorded.
+struct OtherWallet {
+    state: Arc<Mutex<FakeSecrets>>,
+}
+
+impl OtherWallet {
+    fn seen(&self, member: &str) {
+        record(&self.state, SecretCall::OtherWallet(member.to_owned()));
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Collection")]
+impl OtherWallet {
+    async fn search_items(&self, _attributes: HashMap<String, String>) -> Vec<Path> {
+        self.seen("SearchItems");
+        Vec::new()
+    }
+
+    async fn create_item(
+        &self,
+        _properties: HashMap<String, OwnedValue>,
+        _secret: (Path, Vec<u8>, Vec<u8>, String),
+        _replace: bool,
+    ) -> (Path, Path) {
+        self.seen("CreateItem");
+        (root(), root())
+    }
+
+    #[zbus(property)]
+    async fn locked(&self) -> bool {
+        self.seen("Locked");
+        self.state.lock().unwrap().other_locked
+    }
+}
+
+/// An item of the second wallet: every call is recorded and refused.
+struct OtherItem {
+    state: Arc<Mutex<FakeSecrets>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Item")]
+impl OtherItem {
+    async fn get_secret(
+        &self,
+        _session: Path,
+    ) -> Result<(Path, Vec<u8>, Vec<u8>, String), SecretError> {
+        record(&self.state, SecretCall::OtherWallet("GetSecret".into()));
+        Err(SecretError::IsLocked("other wallet".into()))
+    }
+
+    async fn delete(&self) -> Result<Path, SecretError> {
+        record(&self.state, SecretCall::OtherWallet("Delete".into()));
+        Err(SecretError::IsLocked("other wallet".into()))
+    }
+
+    #[zbus(property)]
+    async fn attributes(&self) -> HashMap<String, String> {
+        record(&self.state, SecretCall::OtherWallet("Attributes".into()));
+        HashMap::new()
+    }
+
+    #[zbus(property)]
+    async fn locked(&self) -> bool {
+        record(&self.state, SecretCall::OtherWallet("Locked".into()));
+        true
     }
 }
 

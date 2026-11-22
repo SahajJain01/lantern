@@ -534,3 +534,50 @@ async fn errors_and_logs_carry_no_pin() {
     assert!(seen.contains("Pin(<redacted>)"), "the success case ran");
     assert!(seen.contains("wallet locked"), "the failure cases ran");
 }
+
+/// Item 6 (DAY-1, rule (p)): a second, locked wallet holds a matching item that the
+/// service-wide search would return. `find`, `save` and `forget` on the open default still
+/// work, and nothing touches the second wallet or searches all collections.
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_default_wallet_is_searched() {
+    let bus = Bus::start();
+    let fake = state(FakeSecrets {
+        items: vec![FakeItem::lantern("s1", b"2468")],
+        other_items: vec![FakeItem::lantern("s1", b"1111")],
+        other_locked: true,
+        ..Default::default()
+    });
+    let _server = bus.serve_secrets(fake.clone()).await;
+    let w = wallet(&bus);
+    let got = found_pin(w.find("s1").await.unwrap());
+    assert!(got == pin("2468"), "the default wallet's digits");
+    w.save("s1", "Lantern PIN for Test Phone", &pin("1357"))
+        .await
+        .unwrap();
+    {
+        let state = fake.lock().unwrap();
+        assert_eq!(state.items.len(), 1);
+        assert!(
+            state.items[0].value == b"1357",
+            "replaced in the default wallet"
+        );
+    }
+    assert_eq!(w.forget("s1").await.unwrap(), 1);
+    assert!(fake.lock().unwrap().items.is_empty());
+    let calls = calls(&fake);
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, SecretCall::ServiceSearch(_) | SecretCall::OtherWallet(_))),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| matches!(c, SecretCall::Search(_)))
+            .count(),
+        3,
+        "{calls:?}"
+    );
+    no_unlock_no_prompt(&calls);
+}
