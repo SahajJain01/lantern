@@ -1035,6 +1035,43 @@ Flow:
   while the new session's saved PIN was being typed; it cleared `pin_rejected` and ended that
   attempt, so a wrong saved PIN was kept and sent again in the next stretch.
 
+**Amendments after the final whole-branch review (2026-11-23; where they differ from the rules
+above they win).**
+
+- **(m) Every hand-off has its own number (design A18; closes B-R3-1).** The prompt numbers each
+  PIN it hands to the run loop (a counter of its own, never reused in a run). The number travels
+  with the PIN, is kept with the saved attempt and with the typed PIN awaiting its result, and
+  the hub echoes it unchanged in the "not sent" answer next to the session number. The hub
+  still decides by the session number only. The prompt applies a "not sent" only to the attempt
+  or pending typed PIN with that hand-off number; the session number no longer decides that.
+  Why: two lock stretches of one session share the session number, so a late "not sent" for an
+  earlier typed PIN could land on a saved attempt that was really sent: its `pin_rejected` was
+  cleared, its "wrong PIN" counted for nothing, and the rejected PIN was sent again.
+- **(n) A PIN waits briefly for the run loop instead of being dropped.** The queue to the run
+  loop keeps one slot. A saved or typed PIN that finds it full waits up to 2 s for it; only then
+  does it take the existing "busy" path (saved) or the existing drop (typed). Why: two phones
+  locking in the same moment (a PC copy with clipboard sync) left the second with no automatic
+  attempt for the whole stretch.
+- **(o) A forget that was asked for is owed until it is confirmed (design A19).** The prompt's
+  forget (untick, Remove, after an undo) sets `pin_rejected` in the record, when the record
+  exists, before it deletes, under the per-phone queue; the existing rules clear it once the
+  delete is confirmed and the option is off. Remove from the tray no longer clears the key
+  outside that queue in a way that can lose a later item. Why: a typed PIN's save landing after
+  Remove's own delete, followed by a forget that met a closed wallet, left an item with nothing
+  on record to delete it.
+- **(p) Only the default wallet, and never started by Lantern (design A20).** Items are searched
+  with the default collection's own `SearchItems`, at the collection whose `Locked` was just
+  read; no call searches all collections. Every Secret Service call is sent with the
+  no-auto-start flag; a service that is not running is "no secret service".
+- **(q) An unreadable record does not hide a saved PIN from Remove.** When a phone's record file
+  exists but cannot be read, Remove and `lantern undo-setup` still try the wallet delete and
+  report its outcome.
+- **(r) Device item 43:** its cleanup and the final backstop count wallet items only after
+  reading the default collection unlocked (else the existing "may still be there" line); every
+  `busctl` call to the Secret Service passes `--auto-start=no`; its instructions tell him not to
+  unlock the phone himself once the suite has locked it; a self-test fails when the "row is
+  off" guard is removed.
+
 ### Task 4: Docs, `acc.py saved-pins` and the acceptance run sheet
 
 **Files:**

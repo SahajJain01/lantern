@@ -262,6 +262,18 @@ plan" in `docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`.
   it refused, and only the attempt (or the typed PIN awaiting its result) with that number takes
   it. No cost to Sahaj.
 
+- **A18 (final review).** Every PIN handed on carries its own hand-off number, and a "not sent"
+  answer is taken only by the attempt with that number. This replaces A17's matching by session
+  number (the hub still sends by session number, A16) and closes the case recorded as B-R3-1.
+  No cost to Sahaj.
+- **A19 (final review).** A forget Sahaj asked for (untick, Remove) is owed until the wallet
+  confirms the delete: `pin_rejected` is set first. Cost: after an untick with KDE Wallet
+  closed, the record shows the owed delete until the wallet is next open while the phone
+  connects or locks.
+- **A20 (final review).** Lantern searches only the default wallet, the one it has just read as
+  open, and never starts the secret service itself. Cost: with the service not running, the
+  saved PIN is not used and nothing is saved until something else starts it.
+
 ## Left to the builder
 
 - Where the wallet client lives (a `secrets` module beside `notices`) and how it shares the
