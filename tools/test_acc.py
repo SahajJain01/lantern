@@ -468,11 +468,26 @@ def suite(argv):
 
 
 def busctl(argv):
-    """The desktop's Secret Service as `busctl --user --json=short` answers it: the
-    collection's `Locked` property and `SearchItems` (item paths, unlocked then locked)."""
+    """The desktop's Secret Service as `busctl --user --auto-start=no --json=short` answers it:
+    `ReadAlias("default")`, the aliased collection's `Locked` property (any other path is an
+    unknown object) and `SearchItems` (item paths, unlocked then locked)."""
     w = load()
     wl = w.get("wallet", {})
+    alias = wl.get("alias", "/org/freedesktop/secrets/collection/login")
+    if wl.get("no_service") and "org.freedesktop.secrets" in argv:
+        sys.stderr.write("Call failed: The name org.freedesktop.secrets was not provided by any "
+                         ".service files\n")
+        return 1
+    if "ReadAlias" in argv:
+        if wl.get("alias_garbage"):
+            print("o \"" + alias + "\"")  # the text format, not JSON
+            return 0
+        print(json.dumps({"type": "o", "data": alias}))
+        return 0
     if "get-property" in argv:
+        if "org.freedesktop.secrets" in argv and argv[argv.index("get-property") + 2] != alias:
+            sys.stderr.write("Failed to get property Locked: Unknown object\n")
+            return 1
         if wl.get("property_fails"):
             sys.stderr.write("Failed to get property Locked: Access denied\n")
             return 1
@@ -484,7 +499,7 @@ def busctl(argv):
     if "SearchItems" in argv:
         s = argv[-1]
         if s in wl.get("search_fails", []):
-            sys.stderr.write("Call failed: The name is not activatable\n")
+            sys.stderr.write("Call failed: Access denied\n")
             return 1
         if s in wl.get("search_garbage", []):
             print(json.dumps({"type": "ao", "data": ["/org/freedesktop/secrets/x/1"]}))
@@ -622,7 +637,8 @@ WRITE_VERBS = {
     "systemctl": lambda a: not set(a) & {"is-active", "is-enabled", "show-environment"},
     "python3": lambda a: True,
     # only a property read (the wallet's Locked, the PC's Do Not Disturb) and SearchItems
-    "busctl": lambda a: not ("get-property" in a or "call" in a and "SearchItems" in a),
+    "busctl": lambda a: not ("get-property" in a
+                             or "call" in a and ("SearchItems" in a or "ReadAlias" in a)),
 }
 
 
@@ -1404,13 +1420,17 @@ class AccTests(unittest.TestCase):
                 self.assertEqual(acc.env_problems(), [], path)
 
     # Plan 7: `saved-pins` (the wallet's item counts) and `journal pin`.
-    LOCKED_VECTOR = ["--user", "--json=short", "get-property", "org.freedesktop.secrets",
-                     "/org/freedesktop/secrets/collection/kdewallet",
-                     "org.freedesktop.Secret.Collection", "Locked"]
+    ALIAS = "/org/freedesktop/secrets/collection/login"  # not the literal `kdewallet`
+    ALIAS_VECTOR = ["--user", "--auto-start=no", "--json=short", "call", "org.freedesktop.secrets",
+                    "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "ReadAlias", "s",
+                    "default"]
+    LOCKED_VECTOR = ["--user", "--auto-start=no", "--json=short", "get-property",
+                     "org.freedesktop.secrets", ALIAS, "org.freedesktop.Secret.Collection",
+                     "Locked"]
 
     @staticmethod
     def search_vector(serial):
-        return ["--user", "--json=short", "call", "org.freedesktop.secrets",
+        return ["--user", "--auto-start=no", "--json=short", "call", "org.freedesktop.secrets",
                 "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems",
                 "a{ss}", "--", "2", "application", "lantern", "serial", serial]
 
@@ -1430,7 +1450,8 @@ class AccTests(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertEqual(out.splitlines(), ["wallet: open", "Q123: 0 saved", f"{X}: 1 saved",
                                                 f"{M}: 2 saved"])
-            self.assertEqual(self.busctl_calls(w), [self.LOCKED_VECTOR, self.search_vector("Q123"),
+            self.assertEqual(self.busctl_calls(w), [self.ALIAS_VECTOR, self.LOCKED_VECTOR,
+                                                    self.search_vector("Q123"),
                                                     self.search_vector(X),
                                                     self.search_vector(M)])
             # nothing of what the service answered but the count: no path, no collection
@@ -1451,7 +1472,7 @@ class AccTests(unittest.TestCase):
             self.assertEqual(rc, 1, out)
             self.assertTrue(out.startswith("wallet: LOCKED"), out)
             self.assertNotIn(" saved", out)
-            self.assertEqual(self.busctl_calls(w), [self.LOCKED_VECTOR])
+            self.assertEqual(self.busctl_calls(w), [self.ALIAS_VECTOR, self.LOCKED_VECTOR])
 
     def test_saved_pins_unreadable_wallet_or_search_is_unknown(self):  # T4
         cases = {  # wallet world: (rc, the lines that must be printed, searches made)
@@ -1481,7 +1502,7 @@ class AccTests(unittest.TestCase):
             w.update(lambda d: d.update(wallet={"locked": True}))
             w.acc("saved-pins", X)
             calls = self.busctl_calls(w)
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(calls), 5)
             for argv in calls:
                 for word in ("GetSecret", "GetSecrets", "Unlock", "OpenSession", "monitor",
                              "BecomeMonitor", "capture", "Delete", "CreateItem", "set-property"):
@@ -1494,6 +1515,39 @@ class AccTests(unittest.TestCase):
             self.assertEqual(rc, 2, out)
             self.assertIn("REFUSED", out)
             self.assertEqual(self.busctl_calls(w), [])
+
+    def test_saved_pins_resolves_the_default_alias_not_a_literal_path(self):  # fix1 R8/S6
+        with World() as w:
+            w.update(lambda d: d.update(wallet={"items": {X: [self.item(1)]}}))
+            rc, out = w.acc("saved-pins", X)
+            self.assertEqual((rc, out.splitlines()), (0, ["wallet: open", f"{X}: 1 saved"]))
+            calls = self.busctl_calls(w)
+            self.assertEqual(calls[:2], [self.ALIAS_VECTOR, self.LOCKED_VECTOR])
+            for argv in calls:
+                self.assertNotIn("/org/freedesktop/secrets/collection/kdewallet", argv)
+        self.assertNotIn("collection/kdewallet", (HERE / "acc.py").read_text())
+
+    def test_saved_pins_without_a_default_wallet_or_service_reads_nothing_more(self):  # fix1
+        cases = {"no default wallet": ({"alias": "/"}, "wallet: UNKNOWN (no default wallet)", 1),
+                 "no secret service": ({"no_service": True},
+                                       "wallet: UNKNOWN (no secret service)", 1),
+                 "alias garbage": ({"alias_garbage": True}, "wallet: UNKNOWN", 1)}
+        for name, (wallet, line, calls) in cases.items():
+            with self.subTest(name), World() as w:
+                w.update(lambda d: d.update(wallet=wallet))
+                rc, out = w.acc("saved-pins", X)
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith(line), out)
+                self.assertEqual(len(self.busctl_calls(w)), calls)
+                self.assertNotIn("/org/", out)
+
+    def test_every_saved_pins_busctl_call_starts_nothing(self):  # fix1 S13
+        with World() as w:
+            w.acc("saved-pins", X, M)
+            calls = self.busctl_calls(w)
+            self.assertEqual(len(calls), 4)
+            for argv in calls:
+                self.assertEqual(argv[:2], ["--user", "--auto-start=no"], argv)
 
     def test_flags_shows_the_saved_pin_keys_of_each_record(self):  # T4
         with World(two_phones()) as w:
@@ -1525,6 +1579,7 @@ class AccTests(unittest.TestCase):
 
     def test_journal_pin_prints_the_saved_pin_lines_and_whether_an_attempt_is_in_flight(self):
         with World() as w:  # T4
+            w.record(M)
             w.update(lambda d: d.update(journal=self.PIN_JOURNAL))
             w.acc("record-pc")
             rc, out = w.acc("journal", "pin")
@@ -1548,6 +1603,118 @@ class AccTests(unittest.TestCase):
             rc, out = w.acc("journal", "pin")
             self.assertEqual(rc, 1, out)
             self.assertIn("NO PIN LINE", out)
+
+    # fix1 S2: every way an attempt ends ends `journal pin`'s in-flight verdict.
+    @staticmethod
+    def jl(message, target="lantern::unlock", level="INFO", t="10:00:01"):
+        return f"2026-11-23T{t}+0700 h lantern[1]:  {level} {target}: {message}"
+
+    HANDED = 'saved PIN: handed to the session serial="ZD222LMDFV"'
+    SYSTEMD_START = ("2026-11-23T10:00:09+0700 h systemd[900]: Started lanternd.service - "
+                     "Lantern phone daemon.")
+
+    def verdict(self, lines, known=(M,)):
+        with World(two_phones()) as w:
+            for s in known:
+                w.record(s)
+            w.update(lambda d: d.update(journal=lines))
+            w.acc("record-pc")
+            rc, out = w.acc("journal", "pin")
+            return rc, out
+
+    def test_journal_pin_every_ending_ends_the_attempt(self):  # fix1 S2
+        endings = {
+            "its result": self.jl('unlock result serial="ZD222LMDFV" ok=false reason="wrong PIN"',
+                                  "lantern::daemon::ipc"),
+            "the expiry": self.jl('saved PIN: no unlock result in time serial="ZD222LMDFV"'),
+            "not sent": self.jl('saved PIN: not used serial="ZD222LMDFV" why="not sent"'),
+            "a new session": self.jl('saved PIN: a new session before its result '
+                                     'serial="ZD222LMDFV"'),
+            "lanternd stopping": self.jl('lanternd is stopping during a saved-PIN attempt; it is '
+                                         'forgotten next time serial="ZD222LMDFV"'),
+            "a lanternd start": self.SYSTEMD_START,
+        }
+        rc, out = self.verdict([self.jl(self.HANDED)])
+        self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+        for name, line in endings.items():
+            with self.subTest(name):
+                rc, out = self.verdict([self.jl(self.HANDED), line])
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", out)
+                self.assertNotIn("ATTEMPT IN FLIGHT\n  ZD", out)
+                # a hand-off after the ending is in flight again
+                rc, out = self.verdict([self.jl(self.HANDED), line, self.jl(self.HANDED)])
+                self.assertIn(f"{M}: ATTEMPT IN FLIGHT", out)
+                self.assertNotIn("NO ATTEMPT", out)
+
+    def test_journal_pin_an_attempt_it_cannot_place_is_unknown(self):  # fix1 S2
+        cases = {
+            "a result naming no phone": [self.jl(self.HANDED), self.jl(
+                "unlock result ok=true reason=\"\"", "lantern::daemon::ipc")],
+            "an ending naming no phone": [self.jl(self.HANDED),
+                                          self.jl("saved PIN: no unlock result in time")],
+            "a hand-off naming no phone": [self.jl("saved PIN: handed to the session")],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                rc, out = self.verdict(lines)
+                self.assertIn("UNKNOWN", out)
+                self.assertNotIn("NO ATTEMPT IN FLIGHT", out)
+
+    # fix1 S5: the filter is an allow-list; each test fails when its rule is widened.
+    def test_journal_pin_prints_only_the_named_fields(self):
+        line = self.jl('saved PIN: not stored serial="ZD222LMDFV" why=timed out '
+                       'pkg=com.example.secretchat name="Bob\'s 4711" title="x" user=10 '
+                       'text="hello"')
+        rc, out = self.verdict([line])
+        self.assertIn(f"{M} saved PIN: not stored why=timed out", out)
+        for bad in ("secretchat", "com.example", "Bob", "4711", "title", "user", "hello",
+                    "pkg", "name="):
+            self.assertNotIn(bad, out)
+
+    def test_journal_pin_prints_only_known_values(self):
+        lines = [
+            self.jl('unlock result serial="ZD222LMDFV" ok=maybe reason="lock/screen \\"x\\" 4711"',
+                    "lantern::daemon::ipc"),
+            self.jl('saved PIN: not used serial="ZD222LMDFV" why="secret word 2468"'),
+            self.jl('saved PIN: forgotten serial="ZD222LMDFV" count=1234'),
+            self.jl('remember PIN switched in Lantern serial="ZD222LMDFV" on=yes'),
+            self.jl('saved PIN: not used serial="ZD222LMDFV" why="2 items"'),
+            self.jl('saved PIN: forget failed serial="ZD222LMDFV" '
+                    'why=bus error org.freedesktop.Secret.Error.IsLocked'),
+            self.jl('saved PIN: not typed, kept serial="ZD222LMDFV" reason="lock state unknown"'),
+        ]
+        rc, out = self.verdict(lines)
+        self.assertIn("unlock result ok=? reason=?", out)
+        self.assertIn("saved PIN: not used why=?", out)
+        self.assertIn("saved PIN: forgotten count=?", out)
+        self.assertIn("remember PIN switched in Lantern on=?", out)
+        self.assertIn("saved PIN: not used why=2 items", out)
+        self.assertIn("why=bus error org.freedesktop.Secret.Error.IsLocked", out)
+        self.assertIn("reason=lock state unknown", out)
+        for bad in ("maybe", "lock/screen", "4711", "secret word", "2468", "1234", "yes"):
+            self.assertNotIn(bad, out)
+
+    def test_journal_pin_matches_a_phrase_only_as_the_message(self):
+        lines = [
+            self.jl('phone notification shown serial="ZD222LMDFV" why="unlock result" '
+                    'pkg=x.y', "lantern::notifs"),
+            self.jl('something else: saved PIN: stored serial="ZD222LMDFV"'),
+            self.jl('saved PIN: storedness serial="ZD222LMDFV"'),
+        ]
+        rc, out = self.verdict(lines)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NO PIN LINE", out)
+
+    def test_journal_pin_prints_only_known_serials(self):
+        lines = [self.jl('saved PIN: stored serial="a/b c=d 1234 secret"'),
+                 self.jl('saved PIN: stored serial="QX7700000"'),
+                 self.jl('saved PIN: stored serial="ZD222LMDFV"')]
+        rc, out = self.verdict(lines)
+        self.assertEqual(out.count("? saved PIN: stored"), 2, out)
+        self.assertIn(f"{M} saved PIN: stored", out)
+        for bad in ("a/b", "secret", "1234", "QX7700000"):
+            self.assertNotIn(bad, out)
 
     # The run sheet itself, end to end.
     SHEET_A = [  # the sheet's main path, in its order (Sahaj's Quit at 9c)

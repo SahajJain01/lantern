@@ -9,8 +9,9 @@ them during it, and puts them back at the end.
     python3 tools/acc.py --dir <backup dir> run --log x.log -- python3 -u tools/device_test.py
     python3 tools/acc.py --dir <backup dir> saved-pins ZD222LMDFV  # Plan 7: wallet item counts
 
-Plan 7 (docs/HANDOFF.md, "Plan 7 device acceptance"): `saved-pins` reads KDE Wallet's
-`kdewallet` collection's `Locked` property first and searches only an open wallet
+Plan 7 (docs/HANDOFF.md, "Plan 7 device acceptance"): `saved-pins` resolves KDE Wallet's
+default collection (`ReadAlias`), reads its `Locked` property first and searches only an open
+wallet, never starting the service
 (`SearchItems`, counting the item paths it answers: never a path, a label or a secret printed,
 never `GetSecret`, never a monitor of the Secret Service); `journal pin` prints lanternd's
 saved-PIN lines (serial, the fixed phrase and its ok/reason/why/count/on fields) and whether an
@@ -692,11 +693,15 @@ def cmd_flags(a):
         print("NO RECORDS")
     for f in files:
         # Plan 7's two keys too (the record says only whether the option is on and whether a
-        # delete is owed, never whether an item exists or what it holds)
-        three = flags(f.stem) or {}  # Unknown for a record that can't be read
-        rec = json.loads(f.read_text())
-        pin = {k: bool(rec.get(k, False)) for k in ("remember_pin", "pin_rejected")}
-        print(f.stem, " ".join(f"{k}={v}" for k, v in {**three, **pin}.items()))
+        # delete is owed, never whether an item exists or what it holds). One read per record.
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, ValueError) as e:
+            raise Unknown(f"{f.stem}'s device record: {type(e).__name__}")
+        if not isinstance(rec, dict):
+            raise Unknown(f"{f.stem}'s device record: not an object")
+        keys = ("off", "live", "notif_access", "remember_pin", "pin_rejected")
+        print(f.stem, " ".join(f"{k}={bool(rec.get(k, False))}" for k in keys))
     return 0
 
 
@@ -959,7 +964,7 @@ def cmd_journal(a):
     hits = []
     lines = journal_lines(since)
     if a.kind == "pin":
-        hits, flight = pin_report(lines)
+        hits, flight = pin_report(lines, known_serials())
         if not hits:
             print(f"NO PIN LINE since {since}")
             return 1
@@ -993,65 +998,148 @@ def cmd_journal(a):
     return 0
 
 
-# Plan 7: lanternd's saved-PIN journal lines (message text as logged; longest first so a line
-# is named by its most specific phrase). They carry the serial and fixed words, never a PIN.
-PIN_LINES = ("saved PIN: rejected by the phone; forgetting it",
+# Plan 7: lanternd's saved-PIN journal lines, as the code at the Plan 7 head logs them. `journal
+# pin` is a strict allow-list: a line is printed only when its message starts with one of these
+# phrases (longest first), with only the fields below, each value checked against what the code
+# can log, and a serial only when a device record names it. It never prints anything else of a
+# line (no package, title, text or other field).
+PIN_LINES = ("lanternd is stopping during a saved-PIN attempt; it is forgotten next time",
+             "saved PIN forgotten; pin_rejected not cleared",
+             "remember PIN refused: undo-setup is running on it",
+             "saved PIN: rejected by the phone; forgetting it",
              "saved PIN: unlock not confirmed; forgetting it",
+             "saved PIN: a new session before its result",
+             "remember PIN refused: unknown phone",
              "saved PIN: no unlock result in time", "saved PIN: handed to the session",
              "saved PIN: unlocked the phone", "saved PIN: not typed, kept",
              "saved PIN: pin_rejected not written", "saved PIN: pin_rejected not cleared",
              "saved PIN: not stored (option off)", "saved PIN: the lookup task failed",
              "saved PIN: forget failed", "saved PIN: not stored", "saved PIN: not used",
              "saved PIN: forgotten", "saved PIN: stored", "unlock result for no attempt",
-             "unlock result", "remember PIN switched in Lantern", "remember PIN refused",
+             "remember PIN switched in Lantern", "remember PIN refused", "unlock result",
              "PIN handed to the session")
-PIN_FIELDS = ("ok", "reason", "why", "count", "on")
+# How each way an automatic attempt can end is logged (with the attempt's serial).
+PIN_ENDINGS = ("unlock result", "saved PIN: no unlock result in time", "saved PIN: not used",
+               "saved PIN: a new session before its result",
+               "lanternd is stopping during a saved-PIN attempt; it is forgotten next time",
+               "saved PIN: unlocked the phone", "saved PIN: not typed, kept",
+               "saved PIN: rejected by the phone; forgetting it",
+               "saved PIN: unlock not confirmed; forgetting it")
+PIN_REASONS = {"already unlocked", "wrong PIN", "unlock not confirmed", "lock screen not reached",
+               "lock state unknown", "busy", "unlock failed"}
+PIN_WHYS = {"stretch ended", "option off", "rejected", "no saved PIN", "record not written",
+            "busy", "not sent", "no secret service", "wallet locked",
+            "a wallet prompt is needed", "timed out", "wireless connection", "generic serial"}
+PIN_VALUES = {
+    "ok": lambda v: v in ("true", "false"),
+    "on": lambda v: v in ("true", "false"),
+    "count": lambda v: re.fullmatch(r"\d{1,3}", v) is not None,
+    "reason": lambda v: v in PIN_REASONS,
+    "why": lambda v: v in PIN_WHYS or re.fullmatch(
+        r"\d{1,3} items|bus error (io|no default collection|[A-Za-z_]\w*(\.[A-Za-z_]\w*)+)",
+        v) is not None,
+}
+PIN_FIELDS = tuple(PIN_VALUES)
+# `<time> <host> lantern[<pid>]: [<tracing time>] <LEVEL> [lantern::<target>:] <message>`
+PIN_JOURNAL_LINE = re.compile(
+    r"^(?P<when>\S+) \S+ lantern\[\d+\]:\s+(?:\S*\d\S*\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+"
+    r"(?:lantern(?:::\w+)*:\s+)?(?P<msg>.*)$")
+# systemd's lines for the unit: a lanternd start or stop ends every attempt of the old process
+UNIT_LINE = re.compile(r"^(?P<when>\S+) \S+ systemd\[\d+\]: (?:(?P<what>Started|Stopped) "
+                       r"lanternd\b|lanternd\.service: (?P<exit>Main process exited))")
 # A field's value: quoted, or (a `%` Display value such as `why=a wallet prompt is needed`) up
 # to the next ` key=` or the end of the line.
 PIN_FIELD = re.compile(r'\b(\w+)=("(?:[^"\\]|\\.)*"|.*?)(?=\s+\w+=|\s*$)')
-SAFE_VALUE = re.compile(r"[\w .:;,()-]{0,80}")
 
 
-def pin_line(line):
-    """(serial, phrase, fields) of one of lanternd's saved-PIN journal lines, else None. Only
-    the fields in PIN_FIELDS, and only values made of plain words (else `…`)."""
-    phrase = next((p for p in PIN_LINES if p in line), None)
+def pin_line(line, known):
+    """(time, serial as logged or None, serial to print, phrase, fields) of one of lanternd's
+    saved-PIN journal lines, else None. `known`: the serials the device records name."""
+    m = PIN_JOURNAL_LINE.match(line)
+    if not m:
+        return None
+    msg = m["msg"]
+    phrase = next((p for p in PIN_LINES
+                   if msg == p or msg.startswith(p + " ")), None)
     if phrase is None:
         return None
-    rest = line[line.index(phrase) + len(phrase):]
-    found = {k: v[1:-1] if v.startswith('"') else v for k, v in PIN_FIELD.findall(rest)}
-    fields = [f"{k}={found[k] if SAFE_VALUE.fullmatch(found[k]) else '…'}"
+    found = {k: v[1:-1] if v.startswith('"') else v
+             for k, v in PIN_FIELD.findall(msg[len(phrase):])}
+    serial = found.get("serial") or None
+    fields = [f"{k}={found[k] if PIN_VALUES[k](found[k]) else '?'}"
               for k in PIN_FIELDS if k in found and found[k] != ""]
-    return found.get("serial", "?"), phrase, fields
+    return m["when"], serial, serial if serial in known else "?", phrase, fields
 
 
-def pin_report(lines):
-    """`journal pin`'s lines, then for every serial they name whether its last `saved PIN:
-    handed to the session` has no `unlock result` after it (an attempt in flight)."""
-    hits, flight = [], {}
+def pin_report(lines, known):
+    """`journal pin`'s lines, then for every phone they name whether an automatic attempt is in
+    flight: its last `saved PIN: handed to the session` has no ending after it (its `unlock
+    result`, the expiry, `not used`, a new session, lanternd stopping or starting).
+    An attempt it can't place (a line of it that names no phone) is UNKNOWN."""
+    hits, flight, before, shown = [], {}, {}, {}
     for line in lines:
-        got = pin_line(line)
+        u = UNIT_LINE.match(line)
+        if u:
+            hits.append(f"{u['when']} lanternd {'stopped' if u['exit'] else u['what'].lower()}")
+            for s in flight:
+                flight[s] = False
+            continue
+        got = pin_line(line, known)
         if got is None:
             continue
-        serial, phrase, fields = got
-        hits.append(" ".join([line.split(" ", 1)[0], serial, phrase, *fields]))
-        if serial == "?":
+        when, serial, show, phrase, fields = got
+        hits.append(" ".join([when, show, phrase, *fields]))
+        if serial is None:
+            if phrase == "saved PIN: handed to the session":
+                flight[None] = "unknown"
+            elif phrase in PIN_ENDINGS or phrase == "unlock result for no attempt":
+                for s, f in flight.items():
+                    if f is True:
+                        flight[s] = "unknown"
             continue
+        shown[serial] = show
         if phrase == "saved PIN: handed to the session":
             flight[serial] = True
-        elif phrase.startswith("unlock result") or serial not in flight:
+        elif phrase == "unlock result":
+            before[serial] = flight.get(serial, False)
             flight[serial] = False
-    return hits, [f"{s}: {'ATTEMPT IN FLIGHT' if f else 'NO ATTEMPT IN FLIGHT'}"
-                  for s, f in sorted(flight.items())]
+        elif phrase == "unlock result for no attempt":
+            # that result answered no attempt: one in flight before it still is
+            flight[serial] = before.pop(serial, flight.get(serial, False))
+        elif phrase in PIN_ENDINGS:
+            flight[serial] = False
+        else:
+            flight.setdefault(serial, False)
+    words = {True: "ATTEMPT IN FLIGHT", False: "NO ATTEMPT IN FLIGHT",
+             "unknown": "UNKNOWN (an attempt the journal can't place: wait 60 s and read again)"}
+    out = [f"{shown.get(s, '?')}: {words[f]}" for s, f in flight.items() if s is not None]
+    if None in flight:
+        out.append(f"?: {words['unknown']}")
+    return hits, sorted(out)
 
 
-# Plan 7: the desktop's Secret Service (KDE Wallet). Only two read-only calls ever reach it:
-# the collection's `Locked` property and `SearchItems`, which answers item paths. Never a
-# secret (`GetSecret`), never `Unlock`, never a monitor.
+def known_serials():
+    """The serials the device records name (what `flags` lists)."""
+    d = records_dir()
+    return {f.stem for f in d.glob("*.json")} if d.is_dir() else set()
+
+
+# Plan 7: the desktop's Secret Service (KDE Wallet). Only three read-only calls ever reach it,
+# each with `--auto-start=no` (never activating the service): `ReadAlias("default")` (the
+# collection lanternd uses), that collection's `Locked` property, and `SearchItems`, which
+# answers item paths. Never a secret (`GetSecret`), never `Unlock`, never a monitor.
 WALLET = "org.freedesktop.secrets"
 WALLET_SERVICE_PATH = "/org/freedesktop/secrets"
-WALLET_COLLECTION = "/org/freedesktop/secrets/collection/kdewallet"
+WALLET_SERVICE = "org.freedesktop.Secret.Service"
+BUSCTL = ("busctl", "--user", "--auto-start=no", "--json=short")
+NO_SERVICE = ("not provided by any", "NameHasNoOwner", "ServiceUnknown", "has no owner",
+              "not activatable", "does not exist")
 SERIAL_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+OBJECT_PATH = re.compile(r"/[A-Za-z0-9_]+(/[A-Za-z0-9_]+)*")
+
+
+class WalletUnknown(Exception):
+    """The wallet can't be read; the text is a fixed phrase."""
 
 
 def json_doc(out):
@@ -1061,30 +1149,44 @@ def json_doc(out):
         return None
 
 
+def wallet_call(*argv, want):
+    """One busctl call; its JSON `data` when its type is `want`, else WalletUnknown with a
+    fixed reason (no service text is ever printed)."""
+    code, out, err = run(*BUSCTL, *argv, timeout=10)
+    if code != 0:
+        raise WalletUnknown("no secret service" if any(n in err for n in NO_SERVICE)
+                            else "the Secret Service answered with an error")
+    doc = json_doc(out)
+    if not isinstance(doc, dict) or doc.get("type") != want:
+        raise WalletUnknown("an answer this tool can't read")
+    return doc.get("data")
+
+
 def wallet_locked():
-    """The `kdewallet` collection's `Locked`: True/False, None when unreadable."""
-    code, out, _ = run("busctl", "--user", "--json=short", "get-property", WALLET,
-                       WALLET_COLLECTION, "org.freedesktop.Secret.Collection", "Locked",
-                       timeout=10)
-    doc = json_doc(out) if code == 0 else None
-    if isinstance(doc, dict) and doc.get("type") == "b" and isinstance(doc.get("data"), bool):
-        return doc["data"]
-    return None
+    """The default collection's `Locked` (resolved through `ReadAlias("default")`, as lanternd
+    does): True/False; WalletUnknown when there is none or it can't be read."""
+    path = wallet_call("call", WALLET, WALLET_SERVICE_PATH, WALLET_SERVICE, "ReadAlias", "s",
+                       "default", want="o")
+    if path == "/":
+        raise WalletUnknown("no default wallet")
+    if not isinstance(path, str) or not OBJECT_PATH.fullmatch(path):
+        raise WalletUnknown("an answer this tool can't read")
+    locked = wallet_call("get-property", WALLET, path, "org.freedesktop.Secret.Collection",
+                         "Locked", want="b")
+    if not isinstance(locked, bool):
+        raise WalletUnknown("an answer this tool can't read")
+    return locked
 
 
 def saved_count(serial):
     """How many items carry Lantern's attributes for `serial` (unlocked plus locked paths);
-    None when busctl fails or answers something else. Only the count leaves this function."""
-    code, out, _ = run("busctl", "--user", "--json=short", "call", WALLET, WALLET_SERVICE_PATH,
-                       "org.freedesktop.Secret.Service", "SearchItems", "a{ss}", "--", "2",
-                       "application", "lantern", "serial", serial, timeout=10)
-    doc = json_doc(out) if code == 0 else None
-    if not isinstance(doc, dict) or doc.get("type") != "aoao":
-        return None
-    data = doc.get("data")
+    WalletUnknown when busctl fails or answers something else. Only the count leaves here."""
+    data = wallet_call("call", WALLET, WALLET_SERVICE_PATH, WALLET_SERVICE, "SearchItems",
+                       "a{ss}", "--", "2", "application", "lantern", "serial", serial,
+                       want="aoao")
     if not (isinstance(data, list) and len(data) == 2
             and all(isinstance(d, list) and all(isinstance(p, str) for p in d) for d in data)):
-        return None
+        raise WalletUnknown("an answer this tool can't read")
     return len(data[0]) + len(data[1])
 
 
@@ -1094,10 +1196,10 @@ def cmd_saved_pins(a):
     bad = [s for s in a.serials if not SERIAL_WORD.fullmatch(s)]
     if bad:
         raise Refused(f"not a serial: {len(bad)} argument(s); nothing read")
-    locked = wallet_locked()
-    if locked is None:
-        print("wallet: UNKNOWN (the collection's Locked property can't be read: is KDE Wallet "
-              "running?); nothing searched")
+    try:
+        locked = wallet_locked()
+    except WalletUnknown as e:
+        print(f"wallet: UNKNOWN ({e}); nothing searched")
         return 2
     if locked:
         print("wallet: LOCKED (nothing searched; Lantern can neither use nor save a PIN "
@@ -1106,12 +1208,11 @@ def cmd_saved_pins(a):
     print("wallet: open")
     rc = 0
     for s in a.serials:
-        n = saved_count(s)
-        if n is None:
-            print(f"{s}: UNKNOWN (SearchItems can't be read)")
+        try:
+            print(f"{s}: {saved_count(s)} saved")
+        except WalletUnknown as e:
+            print(f"{s}: UNKNOWN ({e})")
             rc = 2
-        else:
-            print(f"{s}: {n} saved")
     return rc
 
 
