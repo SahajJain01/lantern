@@ -51,8 +51,9 @@ A full automatic run prints `27/27 PASS` when everything passes.
 
 Plan 7 item 43 (manual, the Motorola only, real session bus; refused with --nested, on a locked
 desktop, with Do Not Disturb on, with its "Remember <phone>'s PIN" row already on, with
-clipboard sync off, with KDE Wallet locked or with an item already saved): Sahaj types the PIN
-once with the row on, then lanternd unlocks the phone with the saved PIN by itself after a lock
+clipboard sync off, with KDE Wallet locked or with an item already saved): the suite clicks the
+row on, Sahaj types the PIN once into Lantern's dialog (it says "Lantern will remember it"), then
+lanternd unlocks the phone with the saved PIN by itself after a lock
 and after a lanternd restart, with no unlock notice; the cleanup switches the row off and checks
 no item is left. The suite reads the wallet only through the default collection's `Locked`
 property and `SearchItems` (item paths): never a secret, never a monitor of the Secret Service.
@@ -131,7 +132,8 @@ closes a "Connect your <phone>" it showed.
 Plan 4b (phone switchboard) items: 2 checks the window's app_id from the phone's names (the
 primary phone keeps `lantern.<pkg>`, any other gets `-p<tag>`), 10/15/16 the per-phone entries
 (`Exec=... open --phone <serial>`), 11 the per-phone `windows.json` size key, 19 `lantern
-disconnect|connect <serial>` and the record's `off`, 20 the tray's phone checkmark row, 22 the
+disconnect|connect <serial>` and the record's `off`, 20 the tray's phone checkmark row (and, since
+Plan 7, that its "Remember <phone>'s PIN" checkmark row 100n+3 is there; noted, not clicked), 22 the
 per-phone Unlock row, 23 the per-phone menu folders (each phone a top-level category), 24 the `live`/`off` flags with autoconnect on,
 25 the "<phone> is plugged in" notice with autoconnect off, 26 "Connect your <phone>" opening the
 app after Connect. Other phones may stay plugged in for every item but 24, 25 and 26: the

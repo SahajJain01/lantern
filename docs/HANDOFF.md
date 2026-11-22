@@ -1,4 +1,4 @@
-# Lantern — handoff (Plans 5 and 6 implemented, device acceptance pending, 2026-11-18)
+# Lantern — handoff (Plans 5, 6 and 7 implemented, device acceptance pending, 2026-11-23)
 
 Start here in a new session. Read this file, then `README.md`, then the spec
 `docs/superpowers/specs/2026-11-07-lantern-design.md`.
@@ -172,6 +172,56 @@ Start here in a new session. Read this file, then `README.md`, then the spec
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-18-lantern-notifications/` (copy it to the main checkout before
     removing the worktree).
+  - **Plan 5 + Plan 6 device acceptance is partly done** (2026-11-22: the Xiaomi items passed;
+    the Motorola steps are still open). Its results are recorded on `plan6-notifications`, not
+    on this branch.
+- **Plan 7** (`docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`, design
+  `docs/superpowers/specs/2026-11-22-lantern-saved-pin-design.md`, whose "Amendments from
+  planning" A1–A14 win over its text): a saved phone PIN. **Implemented, device acceptance
+  pending**, on branch `plan7-saved-pin` (worktree `.worktrees/plan7`), branched from the
+  unmerged `plan6-notifications` (`be7e7f8`). **Merge order: Plan 5, Plan 6, then Plan 7**
+  (`plan7-saved-pin` contains every Plan 5 and Plan 6 commit, so each merge fast-forwards over
+  the one before). It **reverses Plan 4a's anti-goal "the PIN is stored anywhere"**, at Sahaj's
+  request (2026-11-22); the new rule: the PIN is stored only in the desktop's Secret Service
+  (KDE Wallet), only for a phone where he ticked the option, and nothing Lantern exposes can
+  read it back. Device steps were deferred by ruling R1 to one acceptance run (see "Plan 7
+  device acceptance (pending)"). Tasks 1 and 2 passed review without a fix round (their minors
+  were folded into Task 3 as binding rulings R4 and R5); Task 3 was amended once before its
+  review (design A14) and is under review while these docs are written. What changed:
+  - `secrets.rs` (new): a Secret Service client over zbus: a `plain` session on its own
+    connection per operation, the `default` collection's `Locked` read first (a locked wallet
+    is "unavailable", never searched), every call bounded at 5 s and every operation at 10 s,
+    never a `Prompt`, never `Unlock`, zbus errors mapped to a D-Bus error name before anything
+    logs them. One item per phone (`application = lantern`, `serial = <serial>`, label `Lantern
+    PIN for <phone>`); a find uses an item only if its attributes read back that serial, more
+    than one match counts as none, and a value that isn't 4–16 digits is deleted.
+    `pin_allowed` refuses wireless (`:`, `._adb-tls-`) and generic serials.
+  - Record and tray: the device record's `remember_pin` and `pin_rejected` (each removed, never
+    written `false`); tray row `100n+3` "Remember {name}'s PIN" (a checkmark; a disabled label
+    for a wireless or generic serial) → `Command::RememberPin`; off writes `pin_rejected` before
+    the delete; Remove and `lantern undo-setup` forget the PIN too (undo line `saved PIN: none`
+    / `forgotten` / `FAILED: <why>`), and lanternd then also forgets it through the prompt's
+    per-phone queue (Decision 14).
+  - Unlock prompt (`unlock.rs`): on a stretch's first `Locked` for a phone with the option on, a
+    wallet lookup off the loop; found → the PIN handed to that phone's session (tagged saved),
+    no notice; otherwise today's notice. One attempt per stretch; results attributed to the one
+    attempt in flight per phone; a typed PIN saved after a clean `ok` while the option is on;
+    `pin_rejected` written before a saved PIN is handed on and cleared only by an unlock or an
+    untyped end (Decision 16); a result after the 60 s limit belongs to no attempt (Decision
+    15). The hub reports `NotSent` and `Connected`. Folded minor: the PIN dialog's stdout is
+    read into a fixed 64-byte buffer.
+  - Suite: item 20 also checks the Remember row; new item 43 `saved_pin_unlocks` (manual,
+    Motorola). `tools/acc.py saved-pins` and `journal pin` for the run sheet.
+  - No protocol wire change (no new message or field, goldens unchanged), no helper or
+    companion change.
+  - Tests at `f0528a4` (Task 3 with amendment 1): `cargo test --workspace --offline` 769
+    passed, 0 failed, 1 ignored; helper 289 and companion 65 host-JVM tests (unchanged by this
+    plan); `tools/test_device_test.py` Ran 156. `tools/test_acc.py` Ran 60 with Task 4 (49 before it).
+  - The SDD ledger and reports are in the worktree's gitignored
+    `.superpowers/sdd/2026-11-22-lantern-saved-pin/` (copy it to the main checkout before
+    removing the worktree).
+- **MCP server** (`docs/superpowers/specs/2026-11-22-lantern-mcp-design.md`): design approved,
+  its spike S9 done (`docs/spikes/RESULTS.md`); its plan is not written yet.
 - The git remote is `origin` (`https://github.com/SahajJain01/lantern.git`, branch `main`).
 
 Lantern is **installed and running** on the PC from a build at least as new as **Plan 4c**
@@ -181,6 +231,308 @@ run sheet records it). Autoconnect is off: a plugged-in phone shows "<phone> is 
 Connect, or is switched on from its tray row. While connected it is kept awake, the Lantern keyboard is
 selected, and its screen stays on unless `screen_off = true`. Each phone's apps are a top-level
 category in the launcher, named after the phone.
+
+### Plan 7 device acceptance (pending)
+
+Not run yet. Run from `.worktrees/plan7` (the Plan 7 build contains Plans 5 and 6), with the
+desktop unlocked, both phones plugged in and Sahaj at the desk for steps 4 and 5. It follows the
+Plan 5 + Plan 6 sheet below and uses its tool, its backup directory and **all of its "Rules for
+the whole session"** (one command per line, result words, `BAD ENV`, settle, the approval gate,
+re-running one item alone, stopping a suite run, the PIN rules). It reads the item
+descriptions from the code at `f0528a4`.
+
+**When.** In the same desk session as the Plan 5 + Plan 6 sheet: run that sheet's steps 1–8,
+then this sheet's steps 1–6, then this sheet's step 7, which is that sheet's step 9 with two
+checks added. In a later session (that sheet's restore already ran): with Sahaj's OK move the
+old backup directory aside (`mv ~/lantern-acceptance ~/lantern-acceptance.old`), run that
+sheet's step 1 as written (`record-pc`, `record` for both phones, `zen` for both, the windows
+and Do Not Disturb questions), then this sheet's steps 1–7.
+
+**Rules added for this sheet:**
+
+- **KDE Wallet is read only as counts.** The one tool that reads it is `acc.py saved-pins`: it
+  reads the `kdewallet` collection's `Locked` property first and searches only an open wallet,
+  printing `wallet: open`, `wallet: LOCKED` or `wallet: UNKNOWN`, then `<serial>: N saved` per
+  phone (a count of item paths; never a path, a label or a PIN). Never run `secret-tool`,
+  `kwallet-query`, `busctl monitor` or anything else against `org.freedesktop.secrets`, never
+  open or lock his wallet, never ask him for the PIN in chat. Only Sahaj looks inside KDE Wallet
+  Manager.
+- **lanternd's journal is read through `journal pin`** (time, serial, the fixed phrase and its
+  `ok`, `reason`, `why`, `count`, `on` fields, then per phone `ATTEMPT IN FLIGHT` / `NO ATTEMPT
+  IN FLIGHT`), never raw. Mark a start time first (`mark <name>`) and read with
+  `--since-mark <name>`.
+- **Restarts.** Step 2 (install), step 3 (item 20) and step 4 (item 43: its preflight, its own
+  step 4 and its cleanup each restart lanternd) close every Lantern window on both phones. Step
+  5's `disconnect` closes the Motorola's windows and its `reboot` restarts his phone. Ask
+  before each whether he is using a Lantern window.
+- **PIN.** The Motorola's PIN is typed only in step 4 (once) and step 5 (once, only with his
+  OK), always by Sahaj into Lantern's own dialog. Every wrong PIN counts toward the Motorola's
+  lockout; a successful unlock resets its count.
+
+0. **Tell Sahaj first** (one message, before step 1):
+   > This adds the Plan 7 checks (the saved PIN) to the session. What it costs on the Motorola:
+   > you type its PIN once in item 43 (step 4), and once more in step 5 only if you agree to
+   > step 5 (a reboot of the Motorola). Lantern then unlocks the phone by itself three times
+   > (twice in item 43, once after the reboot) with the PIN you typed minutes earlier, so those
+   > cost no failed attempt unless you change the PIN on the phone during the run. Each of your
+   > own mistypes costs one attempt toward the lockout, as in item 21 (a successful unlock resets
+   > the count); item 21 of the earlier sheet already includes one deliberate wrong PIN. A wrong
+   > saved PIN on purpose (it would cost a real failed attempt) is not run; host tests cover it.
+   > The Motorola must be unlocked when item 43 starts: if it is locked then, unlock it on the
+   > phone itself the way you always do. Lantern puts one item, "Lantern PIN for edge 50 pro",
+   > into KDE Wallet and removes it again before the end; nothing else in the wallet is touched
+   > or read. KDE Wallet must be open and the PC's Do Not Disturb off. Steps 2–4 restart
+   > Lantern (its windows close on both phones) and step 5 reboots the Motorola.
+   - **Sahaj:** says whether step 5 may run. **PIN:** none.
+
+1. **Before installing** (the Plan 5 + 6 sheet's step 1 records stand; nothing is changed
+   here):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance saved-pins ZD222LMDFV 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance flags
+   ```
+
+   - Expect `wallet: open`, `ZD222LMDFV: 0 saved`, `20e9318: 0 saved`, exit 0. `flags` shows
+     `remember_pin=False pin_rejected=False` for both phones (the build before Plan 7 has no
+     such keys): both rows are **off** at step 1, and step 7 puts them back to off.
+   - **Sahaj:** nothing. **PIN:** none.
+   - **If it fails:** `wallet: LOCKED`: stop; item 43 would only show the fallback notice. Ask
+     him to open his wallet himself (any app that uses it, or KDE Wallet Manager), then run
+     `saved-pins` again; never open it from the agent's shell. `wallet: UNKNOWN`: no Secret
+     Service answers (KDE Wallet disabled?): stop and ask him. A count other than 0, or
+     `remember_pin=True` / `pin_rejected=True` in `flags`: an earlier attempt left an item or a
+     key; stop and ask him (he deletes `Lantern PIN for …` in KDE Wallet Manager; a key is
+     cleared by ticking and unticking the row once after step 2).
+
+2. **Install the Plan 7 build** (restarts lanternd: ask about open windows first):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance run --log install7.log -- python3 tools/build.py install
+   python3 tools/acc.py --dir ~/lantern-acceptance phones
+   ```
+
+   Then `settle <serial> ready` for each phone that was connected before the install (as in the
+   Plan 5 + 6 sheet's step 2).
+   - Expect `EXIT 0`. Nothing about PINs changes until a Remember row is ticked; each phone's
+     tray slot now has a "Remember {phone}'s PIN" row, unticked.
+   - **Sahaj:** nothing. **PIN:** if the Motorola connects while locked, "Unlock your edge 50
+     pro" shows; he may ignore it (nothing before step 4 needs it unlocked).
+   - **If it fails:** `EXIT` not 0: stop and report (the old build keeps running).
+     `LANTERND NOT ANSWERING`: `journal errors`, report, don't go on.
+
+3. **Item 20 on the Xiaomi** (the tray, with the Remember row; restarts lanternd):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance run --log item20.log -- python3 -u tools/device_test.py --only 20
+   python3 tools/acc.py --dir ~/lantern-acceptance settle 20e9318 ready
+   ```
+
+   - Expect `PASS` and the note `row <100n+3> "Remember Xiaomi 11T Pro's PIN" is off (not
+     clicked)` in `item20.log`. The run serves only the Xiaomi (the Motorola then reads
+     `waiting`, as after Pass A).
+   - **Sahaj:** keeps the desktop unlocked. **PIN:** none (the Xiaomi).
+   - **If it fails:** re-run it alone after settling ("Re-running one item alone"). `no
+     "Remember Xiaomi 11T Pro's PIN" checkmark row`: the installed build isn't Plan 7's; check
+     step 2's log.
+
+4. **Item 43 on the Motorola** (manual; restarts lanternd three times). First both Do Not
+   Disturbs and the wallet:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance zen ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance run -- busctl --user get-property org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications Inhibited
+   python3 tools/acc.py --dir ~/lantern-acceptance saved-pins ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance mark item43
+   ```
+
+   `zen` must print `ZD222LMDFV DND OFF` (he switches it off himself otherwise); the `busctl`
+   line must print `b false` (`b true`: ask him to switch the PC's Do Not Disturb off; the item
+   refuses it anyway); `saved-pins` must print `wallet: open` and `ZD222LMDFV: 0 saved`. Ask him
+   to unlock the Motorola on the phone if it is locked. Then start a `>>>` watcher before the
+   run, `terminal(background=true, notify=['>>>'])` on `tail -n0 -F
+   ~/lantern-acceptance/item43.log`, and run the item in the background
+   (`terminal(background=true, notify=true)`):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance run --log item43.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --manual --only 43
+   ```
+
+   Send him its steps in one message, in the item's own words:
+   > 1. Keep the Motorola (ZD222LMDFV) at hand and unlocked; the suite switches "Remember edge
+   >    50 pro's PIN" on, locks the phone and copies on the PC.
+   > 2. Type the PIN once, only when item 43's step 2 prints '>>> Click 'Enter PIN…'': click
+   >    'Enter PIN…' on 'Unlock your edge 50 pro' (the dialog says 'Lantern will remember it').
+   > 3. After that Lantern unlocks the phone by itself twice (once after a lanternd restart); a
+   >    mistyped PIN costs one attempt toward the lockout, as in item 21.
+   > 4. Nothing to answer: the suite reads the journal, the phone and KDE Wallet's item count.
+
+   Relay its `>>>` prompt when the watcher reports it. When the run has printed `EXIT`:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance journal pin --since-mark item43
+   python3 tools/acc.py --dir ~/lantern-acceptance saved-pins ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance flags
+   ```
+
+   - Expect `PASS` (step 2: `journal: saved PIN: stored`, `one item in KDE Wallet`; step 3:
+     `unlocked … after the hand-off`, the copy on the phone, `no unlock notice in step 3`; step
+     4: `unlocked … after ready`, `no unlock notice after the restart`; cleanup: `saved PIN:
+     forgotten`, `no item left in KDE Wallet`, `the record has neither key`). `journal pin`
+     shows, in order: `remember PIN switched in Lantern on=true`, his typed PIN's `unlock result
+     ok=true`, `saved PIN: stored`, then twice `saved PIN: handed to the session`, `unlock result
+     ok=true`, `saved PIN: unlocked the phone`, then `remember PIN switched in Lantern
+     on=false`, `saved PIN: forgotten count=1`, and last `ZD222LMDFV: NO ATTEMPT IN FLIGHT`.
+     `saved-pins`: `ZD222LMDFV: 0 saved`; `flags`: `remember_pin=False pin_rejected=False`.
+     After the run lanternd serves the phones as before it (the suite puts `LANTERN_SERIAL`
+     back); the Xiaomi reads `waiting` (a pinned run).
+   - **Sahaj:** keeps the Motorola at hand, unlocked at the start; types the PIN once at the
+     `>>>` prompt. **PIN:** once, in Lantern's dialog; a mistype gives "That PIN didn't unlock
+     edge 50 pro" with **Try again** and costs one attempt (the item waits for the unlock).
+   - **If it fails:**
+     - A refusal before step 1 (Do Not Disturb, locked desktop, `KDE Wallet is locked`, `a
+       saved PIN for ZD222LMDFV is already in KDE Wallet`, the row already on, clipboard sync
+       off): nothing changed; fix that and re-run (settle first, "Re-running one item alone").
+     - `Abort: the wallet refused without a prompt: see the run sheet`, with `journal pin`
+       showing `saved PIN: not stored why=a wallet prompt is needed`: this answers the open fact
+       below (ksecretd wants a prompt for `CreateItem` while the wallet is open). Nothing was
+       saved; ask him whether any KDE Wallet dialog popped up and record it. Lantern can't save
+       a PIN on this PC then: stop the Plan 7 device steps (skip step 5) and put it to him as a
+       design decision. The cleanup still unticks the row.
+     - `why=wallet locked`, `why=timed out` or `why=no secret service` instead: the wallet
+       closed or stalled during the run; record it, ask him to open it, re-run the item.
+     - Step 2 times out waiting for the Notify "Unlock your edge 50 pro" (13 s): the phone was
+       already locked when the item started (its notice was shown before the item looked).
+       Nothing was typed; ask him to unlock the phone on the phone itself and re-run.
+     - A cleanup FAIL `N item(s) left in KDE Wallet for ZD222LMDFV: delete it in KDE Wallet
+       Manager`: ask him to delete `Lantern PIN for edge 50 pro` in KDE Wallet Manager, then
+       `saved-pins ZD222LMDFV` must print `0 saved`. `ATTEMPT IN FLIGHT` in `journal pin`: wait
+       60 s and read it again (the attempt's limit), then check `saved-pins` and `flags`.
+     - Step 4's `Abort: an automatic attempt is still in flight` (before its restart): nothing
+       was forgotten yet; re-run the item.
+
+5. **Optional, only with Sahaj's explicit OK: the first unlock after a Motorola reboot.**
+   Without his OK, skip it and keep it under "Still unverified". Before the reboot part, the
+   phone must have a saved PIN again. With lanternd serving the Motorola:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance phones
+   python3 tools/acc.py --dir ~/lantern-acceptance connect ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance mark pin5
+   ```
+
+   (`connect` on a phone already `ready` changes nothing.) Then, in one message to him: "Unlock
+   the Motorola on the phone if it is locked, then tick **Remember edge 50 pro's PIN** in
+   Lantern's tray menu (in the edge 50 pro slot)." When he says done:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance flags
+   python3 tools/acc.py --dir ~/lantern-acceptance run -- adb -s ZD222LMDFV shell input keyevent KEYCODE_SLEEP
+   ```
+
+   `flags` must show `ZD222LMDFV … remember_pin=True` (else he ticks it again). The `adb` line
+   turns the Motorola's screen off, which locks it. Then ask him: "Wait five seconds, copy any
+   harmless word on the PC (Ctrl+C). When 'Unlock your edge 50 pro' shows, click **Enter
+   PIN…** and type the PIN once (the dialog says 'Lantern will remember it')." If no notice
+   shows within 15 s of his copy, the phone hadn't locked yet: he copies once more. When he says
+   done:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance journal pin --since-mark pin5
+   python3 tools/acc.py --dir ~/lantern-acceptance saved-pins ZD222LMDFV
+   ```
+
+   Expect `remember PIN switched in Lantern on=true`, `unlock result ok=true`, `saved PIN:
+   stored` and `ZD222LMDFV: NO ATTEMPT IN FLIGHT`; `ZD222LMDFV: 1 saved`. **Run the reboot
+   part only then:** after `saved PIN: stored`, with no `saved PIN: handed to the session`
+   that lacks a later `unlock result` (`NO ATTEMPT IN FLIGHT`). A session ended mid-attempt
+   leaves `pin_rejected` set, so the PIN is forgotten by design (Decision 16) and the reboot
+   would only show the notice. Then:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance disconnect ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance reboot ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance mark reboot7
+   python3 tools/acc.py --dir ~/lantern-acceptance connect ZD222LMDFV
+   ```
+
+   `reboot` refuses (`REFUSED`, no reboot) unless lanternd lists the phone `off` and it is
+   released, then waits for `BOOTED`. After `connect` prints `SETTLED`, wait 20 s, then:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance journal pin --since-mark reboot7
+   ```
+
+   - Expect, with no PIN from him and no "Unlock your edge 50 pro" on the desktop: `saved PIN:
+     handed to the session`, `unlock result ok=true`, `saved PIN: unlocked the phone`,
+     `ZD222LMDFV: NO ATTEMPT IN FLIGHT` (the first unlock after a boot needs the PIN, which is
+     what is saved). `ATTEMPT IN FLIGHT`: wait 60 s and read again.
+   - Then ask him to untick **Remember edge 50 pro's PIN** in the tray, and:
+
+     ```sh
+     python3 tools/acc.py --dir ~/lantern-acceptance journal pin --since-mark reboot7
+     python3 tools/acc.py --dir ~/lantern-acceptance saved-pins ZD222LMDFV
+     python3 tools/acc.py --dir ~/lantern-acceptance flags
+     ```
+
+     `remember PIN switched in Lantern on=false` and `saved PIN: forgotten count=1`;
+     `ZD222LMDFV: 0 saved`; `remember_pin=False pin_rejected=False`.
+   - The Motorola's on/off choice: `connect` left it connected and `live`. Step 7 (the Plan 5 +
+     6 sheet's 9b–9i) puts it back as step 1 recorded it; nothing else here. Never leave a
+     `connect` in place for a phone step 1 didn't find live other than through that restore.
+   - **Sahaj:** gives the OK; ticks the row; copies a word; types the PIN once; unticks the row.
+     **PIN:** once, in Lantern's dialog (before the reboot); a mistype costs one attempt.
+   - **If it fails:** `NOT BOOTED`: ask him to look at the phone (never `adb reconnect`). Once
+     `attached ZD222LMDFV` prints `ATTACHED`: if step 1 found the Motorola **live**, `connect
+     ZD222LMDFV`; otherwise leave it as it is (step 7 restores it), and have him untick the row
+     anyway (the PIN is then forgotten at once if the wallet is open). After the reboot, a
+     notice instead of the unlock: read `journal pin`. `saved PIN: not typed, kept
+     reason=lock screen not reached` (or `lock state unknown`): nothing was typed and the PIN is
+     kept; record it, and he types the PIN in the dialog. `saved PIN: unlock not confirmed;
+     forgetting it` or `saved PIN: no unlock result in time`: record it; the PIN is forgotten
+     (check the phone before he types it). `saved PIN: not used why=…`: record the `why`
+     (`wallet locked` means the wallet locked itself meanwhile: an open fact below). Skipped
+     or failed: record "first unlock after a reboot: unverified" with why.
+
+6. **Not on the phone by default:** a deliberately wrong saved PIN costs one real failed
+   attempt toward the lockout; the host tests cover it
+   (`wrong_saved_pin_is_forgotten_record_first`, `maybe_typed_reasons_forget` in
+   `host/lantern/tests/unlock.rs`). Only if he asks for it.
+
+7. **Restore** (the Plan 5 + 6 sheet's step 9, with lanternd still running before 9a):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance saved-pins ZD222LMDFV 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance flags
+   ```
+
+   Both rows must be as step 1 found them (off): `0 saved` for both and
+   `remember_pin=False pin_rejected=False` on both records. A row still ticked: he unticks it,
+   then read both again. `pin_rejected=True` with `0 saved` is a delete still owed whose item
+   is already gone; it clears at that phone's next connection, which 9h may give it (record
+   it). A count above 0 with the row unticked: the delete failed (wallet locked?); ask him to
+   delete `Lantern PIN for …` in KDE Wallet Manager. Then run the Plan 5 + 6 sheet's step 9
+   (9a–9j) as written; 9j also tells him that both Remember rows are off and KDE Wallet holds
+   no Lantern item.
+   - **Sahaj:** unticks a row if one is left; the 9c Quit. **PIN:** as in step 9.
+
+**Check while you're there** (open facts; record each answer, or "unverified" with why):
+- Whether `CreateItem` into `kdewallet` (and `Item.Delete`) needs a prompt while the wallet is
+  open (step 4 answers it: `saved PIN: not stored why=a wallet prompt is needed`, or a `saved
+  PIN: forget failed why=a wallet prompt is needed` at the cleanup; Lantern fails safe either
+  way).
+- Whether ksecretd shows anything for `SearchItems`/`ReadAlias`/`Properties.Get` while the
+  wallet is locked (Lantern never calls `Unlock`; finding out means locking his wallet, so it
+  stays unverified unless he wants to try).
+- Whether the wallet locks itself after idle or suspend on this PC (then the fallback notice
+  shows; `journal pin` would show `saved PIN: not used why=wallet locked`).
+- Whether ksecretd is up before lanternd's first connection at login (a `why=no secret
+  service` or `why=timed out` right after login would say no).
+- The helper attempt's duration against `ATTEMPT_LIMIT` (60 s): item 43's `unlocked … after
+  the hand-off` notes show it; typically a few seconds, the worst case from the code about 50
+  s. An attempt over the limit only forgets the PIN (its late result is logged as `unlock
+  result for no attempt` and otherwise ignored).
+- The first unlock after a phone reboot with the saved PIN (step 5).
 
 ### Plan 5 + Plan 6 device acceptance (pending)
 
@@ -1256,6 +1608,24 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
    acceptance*.
 
 ### Still unverified
+- **All of Plan 7 on a device and a real wallet** (pending acceptance above): the saved PIN is
+  host-tested only, against a fake Secret Service on a private bus. The open facts the run sheet
+  records: whether `CreateItem` into `kdewallet` (and `Item.Delete`) needs a prompt while the
+  wallet is open (item 43 answers it; Lantern fails safe either way: nothing saved, the normal
+  notice); whether ksecretd shows anything for `SearchItems`/`ReadAlias`/`Properties.Get` while
+  the wallet is locked (Lantern reads `Locked` first and never calls `Unlock`; finding out
+  means locking his wallet, so it stays unverified unless he wants to try); whether the wallet
+  locks itself after idle or suspend on this PC (then the fallback notice shows); whether
+  ksecretd is up before lanternd's first connection at login; the helper attempt's duration
+  against `ATTEMPT_LIMIT` (60 s): typically a few seconds, but from the code the worst case is
+  about 50 s (`Unlocker.unlock`: a lock read, the focus dump and a second lock read, each
+  `dumpsys` bounded at 3 s, plus 1.5 s of waits, then 12 polls of 250 ms each with a read of up
+  to 3 s); an attempt over the limit only forgets the PIN, and its late result is logged and
+  otherwise ignored (Decision 15); and the first unlock after a phone reboot with the saved PIN
+  (run sheet step 5, optional). `acc.py saved-pins` and item 43 read the `Locked` property of
+  the `kdewallet` collection by path, lanternd that of the `default` alias: on this PC both are
+  assumed to be the same collection (`SearchItems` searches every collection, so the counts
+  don't depend on it).
 - **All of Plan 6 on a device** (pending acceptance above): the listener, the grant and revoke,
   the trampoline click and the test items 38–42 are host-tested only (and spike S8 for the phone
   facts). The open facts the run sheet records: whether Plasma sends `ActivationToken` before
@@ -1311,13 +1681,13 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
 | `android/helper/` | Java helper. It runs as the shell user via `app_process` and owns the virtual displays, encoders, input, power, settings, the companion link and the phone clipboard. Built with `source ~/.local/opt/pd-toolchain/env.sh && python3 tools/build.py helper`; host-JVM tests run as part of the build. |
 | `android/companion/` | Companion APK `dev.lantern.companion`: `LinkProvider` (the link), `LanternIme` (the invisible keyboard), the launcher catalogue, the notification listener `Notifs` (pure rules in `NotifRules`, `NotifTable`, `NotifGate`) and the click trampoline `NotifOpen`, `LinkReceiver` (test-only `TEST_ACTIVITY` and `TEST_NOTIFY`) and the disabled `TestActivity`. Built without Gradle by `python3 tools/build.py companion`. |
 | `host/proto/` | Rust crate `lantern-proto`: the wire protocol v1 and golden vectors that both sides test against. |
-| `host/lantern/` | Rust crate `lantern`. `lantern daemon` is lanternd: device tracking, helper and companion deploy, session, window IPC, KDE menu catalogue for every phone (`daemon/catalog.rs`), commands and the published view (`daemon/control.rs`), PC clipboard (`clipboard/`), settings file (`settings.rs`), the tray (`tray/`: `menu.rs` pure menu model, fixed row ids 1, 4–12, 14, 15 (retired), 16 (screen off) and 17 (Show phone notifications) plus `100n`, `100n+1`, `100n+2` per phone slot and `100n+50` Remove children, `sni.rs`, `dbusmenu.rs` with submenus, `mod.rs`), desktop command env (`desktop.rs`), the unlock prompt (`unlock.rs`: PIN dialog, `Pin`, the tray's `Request` handle), notifications with actions (`notices.rs`), the connect prompt (`connect.rs`: "… is plugged in" / "Connect your …" / "Plug in your …"), phone notifications in KDE (`notifs/`: the task, `table.rs` per-phone table and rate limiter; the access step is in `daemon/companion.rs`), the pure connect rules (`daemon/phones.rs`), per-phone names and `menu.json` (`naming.rs`). `lantern open [--phone S] <pkg>` is one process per window (winit/wgpu, VA-API decode, text input; `window/resolve.rs` picks the phone without `--phone`). `lantern status` prints the daemon state; `lantern connect`/`disconnect [<serial>]` switch a phone on and off. `lantern undo-setup` reverses the phone setup. |
+| `host/lantern/` | Rust crate `lantern`. `lantern daemon` is lanternd: device tracking, helper and companion deploy, session, window IPC, KDE menu catalogue for every phone (`daemon/catalog.rs`), commands and the published view (`daemon/control.rs`), PC clipboard (`clipboard/`), settings file (`settings.rs`), the tray (`tray/`: `menu.rs` pure menu model, fixed row ids 1, 4–12, 14, 15 (retired), 16 (screen off) and 17 (Show phone notifications) plus `100n`, `100n+1`, `100n+2`, `100n+3` (Remember {name}'s PIN, Plan 7) per phone slot and `100n+50` Remove children, `sni.rs`, `dbusmenu.rs` with submenus, `mod.rs`), desktop command env (`desktop.rs`), the unlock prompt (`unlock.rs`: PIN dialog, `Pin`, the tray's `Request` handle, and the saved-PIN attempt per stretch), the saved PIN in the desktop's Secret Service (`secrets.rs`: one item per phone, `pin_allowed`), notifications with actions (`notices.rs`), the connect prompt (`connect.rs`: "… is plugged in" / "Connect your …" / "Plug in your …"), phone notifications in KDE (`notifs/`: the task, `table.rs` per-phone table and rate limiter; the access step is in `daemon/companion.rs`), the pure connect rules (`daemon/phones.rs`), per-phone names and `menu.json` (`naming.rs`). `lantern open [--phone S] <pkg>` is one process per window (winit/wgpu, VA-API decode, text input; `window/resolve.rs` picks the phone without `--phone`). `lantern status` prints the daemon state; `lantern connect`/`disconnect [<serial>]` switch a phone on and off. `lantern undo-setup` reverses the phone setup. |
 | `docs/protocol.md` | The wire spec, including the companion link. Keep it in step with both sides. |
 | `docs/spikes/RESULTS.md` | Risk-spike measurements, plus the Plan 2 IME display policy finding. |
 | `tools/build.py` | Targets: `helper`, `companion`, `all`, `install` (also the Lantern launcher `dev.lantern.Lantern.desktop`), `uninstall` (runs `lantern undo-setup` best effort, removes the launcher). |
-| `tools/acc.py` | The device-acceptance run sheet's helper ("Plan 5 + Plan 6 device acceptance"): `--dir <backup dir>` (outside the repository) then a subcommand (`--help` lists them). Records each phone's on/off choice and settings and his PC files once, checks them during the session, and puts them back; it never writes a phone setting while a session is live there, and reads every write back. Self-tests: `python3 -m unittest tools/test_acc.py`. |
+| `tools/acc.py` | The device-acceptance run sheet's helper ("Plan 5 + Plan 6 device acceptance" and "Plan 7 device acceptance"): `--dir <backup dir>` (outside the repository) then a subcommand (`--help` lists them). Records each phone's on/off choice and settings and his PC files once, checks them during the session, and puts them back; it never writes a phone setting while a session is live there, and reads every write back. Plan 7's `saved-pins` reads KDE Wallet only as counts (the collection's `Locked`, then `SearchItems` paths, never a secret) and `journal pin` lanternd's saved-PIN lines. Self-tests: `python3 -m unittest tools/test_acc.py`. |
 | `tools/key_probe.py` | Ctrl-shortcut probe for Windows App (field finding 3): types four encodings of Ctrl+Backspace through the helper jar's `KeyProbe` into the focused remote field, then `--readout "<line>"` judges which work. Needs `--serial`; never runs on its own. |
-| `tools/device_test.py` | On-device acceptance suite, items 1–42 (see its docstring; the list below dates from items 1–26; 38–42 are Plan 6's notification items, 39 runs only when named in `--only`, 42 needs `--manual`; `--restore-permissions` puts back the companion's `POST_NOTIFICATIONS` after a run): `--manual` adds the manual items (8, 14, 21, 24–27, 33, 42: replugs, PIN, clicks; each wait for Sahaj prints `>>>` and lasts up to `LANTERN_MANUAL_WAIT`, default 3600 s; the suite never uses `adb reconnect`), `--only N…` (numbers or names), `--nested` (headless KWin for a locked desktop; items 20 and 26 still need the real session bus), `--state`. The preflight pins `LANTERN_SERIAL` (restored afterwards), so other phones may stay plugged in, except for items 24–26: they lift it and refuse to run while another phone is attached (run them as their own pass). |
+| `tools/device_test.py` | On-device acceptance suite, items 1–43 (see its docstring; the list below dates from items 1–26; 38–42 are Plan 6's notification items, 39 runs only when named in `--only`, 42 and 43 need `--manual`, 43 is Plan 7's saved PIN on the Motorola; `--restore-permissions` puts back the companion's `POST_NOTIFICATIONS` after a run): `--manual` adds the manual items (8, 14, 21, 24–27, 33, 42, 43: replugs, PIN, clicks; each wait for Sahaj prints `>>>` and lasts up to `LANTERN_MANUAL_WAIT`, default 3600 s; the suite never uses `adb reconnect`), `--only N…` (numbers or names), `--nested` (headless KWin for a locked desktop; items 20 and 26 still need the real session bus), `--state`. The preflight pins `LANTERN_SERIAL` (restored afterwards), so other phones may stay plugged in, except for items 24–26: they lift it and refuse to run while another phone is attached (run them as their own pass). |
 
 ## Environment facts
 - Phone: Xiaomi 11T Pro, serial `20e9318`, Android 17 / SDK 37, LineageOS 24, swipe keyguard, USB
@@ -1749,6 +2119,78 @@ Also settled during execution (ledger rulings):
   `notif_state` on companion link loss) and R15 (above), plus tests pinning the 5 s access limit
   and the 30 s token wait, built on `plan6-wave` and merged before the final review.
 
+## Plan 7 decisions (Sahaj may override)
+The design (`docs/superpowers/specs/2026-11-22-lantern-saved-pin-design.md`, approved
+2026-11-22; its "Amendments from planning" A1–A14 win over its text) chose the Secret Service,
+one attempt per stretch, and forgetting a rejected PIN. The plan's numbering, as built:
+
+1. **`"unlock failed"` and any unknown reason count as "maybe typed"** (A1): the helper returns
+   `"unlock failed"` for any throw inside the attempt, which can come after digits or ENTER. For
+   a saved PIN they are handled like `"unlock not confirmed"` (forgotten). Only `"lock screen not
+   reached"`, `"lock state unknown"` and `"busy"` keep the item.
+2. **An automatic attempt with no result** (A2): one lanternd never sent (stretch over, phone not
+   live, helper wedged, the channel full) is reported back as `NotSent` and keeps the item; one
+   sent with no `unlock_result` within 60 s counts as maybe typed and is forgotten.
+3. **`pin_rejected` also means "forgotten on request"** (A3): unticking the row, Remove and
+   `lantern undo-setup` write it (and drop `remember_pin`) before the delete, so an owed delete
+   survives a failed wallet call and a lanternd restart. It is cleared by a typed PIN that is
+   saved while the option is on (A14), and once a delete is confirmed while the option is off.
+   The record never says whether an item exists.
+4. **The owed delete is retried** at every session start of that phone (`Connected`) and at the
+   start of every stretch, only while `pin_rejected` is set, never while that phone's own
+   automatic attempt is in flight (Decision 16).
+5. **The dialog says "Lantern will remember it." whenever the option is on** (A4): every typed
+   PIN that cleanly unlocks the phone with the option on is saved over the old item (this also
+   covers a PIN he changed on the phone).
+6. **A save deletes every existing match first, then `CreateItem(replace = true)`** (A5), so a
+   duplicate left by another tool can't keep a phone "ambiguous".
+7. **Untyped failures of a saved-PIN attempt show today's locked notice** ("Unlock your {name}"
+   with **Enter PIN…**, A6); the reason goes to the journal only.
+8. **One attempt in flight per phone** (A7): a dialog click during a saved-PIN lookup or attempt
+   waits and opens when it ends, if the stretch is still open. A new stretch that starts while an
+   earlier attempt still awaits its result gets the notice, not an automatic attempt.
+9. **Use needs both sides:** a saved PIN is used only while the tray's view says the option is
+   on, the record says `remember_pin` and not `pin_rejected`, and the prompt's in-memory reject
+   set doesn't hold the serial; the view is checked again right before the hand-off. A typed PIN
+   is saved while the view and the record say `remember_pin`.
+10. **Wireless and generic serials can't enable it** (A8): a serial containing `:` or
+    `._adb-tls-`, starting `emulator-`, empty, or (case-insensitive) `0123456789ABCDEF`,
+    `0123456789`, `0000000000000000`, `1234567890ABCDEF`, `unknown`. The row is then a disabled
+    label "Remember {name}'s PIN: not for a wireless connection" / "… not for a generic serial".
+11. **Remove and `lantern undo-setup` also turn the option off** (the phone is no longer set up).
+12. **Wallet operations for one phone run one at a time, in start order** (A9; a fair per-serial
+    `tokio::sync::Mutex`), so a rejection's delete can't remove a PIN saved right after it.
+13. **The wallet client opens its own bus connection per operation** (A9), never the prompt's
+    notification connection; every call is bounded at 5 s, every operation at 10 s; every
+    operation reads the default collection's `Locked` first and does nothing on a locked
+    wallet (A13).
+14. **Remove vs a save in flight (A10):** after every undo (tray Remove or `lantern
+    undo-setup` run by lanternd) the run loop also asks the prompt to forget the item through
+    the phone's wallet queue, unless the undo's own line said `saved PIN: none`, so a typed
+    PIN's save queued before the undo can't survive it. Best effort when the undo runs as
+    lanternd stops: the next Remove or untick deletes such an item.
+15. **A result after the 60 s limit belongs to no attempt (A11):** the phone is marked; its next
+    `unlock_result` is logged (`unlock result for no attempt`, reason only), saves and forgets
+    nothing and shows no notice (an `ok` still ends the stretch). A `"busy"` result doesn't use
+    up the marker (the helper answers `"busy"` at once for the newer PIN). The marker is dropped
+    at that phone's next session start, not at `unlocked`.
+16. **`pin_rejected` is written before a saved PIN is handed on (A12):** in the prompt's own
+    loop, right before the hand-off; if the write fails the PIN is wiped and not sent (locked
+    notice). It is cleared again, only while the record still has `remember_pin`, by an unlock
+    (`ok`, any reason), an untyped result, `NotSent`, or a failed hand-off. So a lanternd that
+    crashes or is killed mid-attempt never sends that PIN again: the next lookup or connection
+    deletes the item (cost: a correct PIN is forgotten and typed once more). The attempt holds
+    the phone's wallet queue until it ends, so an owed delete never reads the phone's own
+    pre-written flag (cost: an untick or Remove during an attempt deletes the item only after
+    it, at most 60 s).
+
+Amendments after the first build of Task 3 (design A14):
+- **(a)** A typed PIN's save clears `pin_rejected` only while `remember_pin` is still set, so an
+  untick or Remove that lands during a save leaves its delete owed until it is confirmed.
+- **(b)** The save reads the record again once it holds the phone's wallet queue and stores
+  nothing when the option was switched off meanwhile (journal `saved PIN: not stored (option
+  off)`).
+
 ## Next
 
 1. **Plan 6's final review is done** (phone side and PC side: ready for device acceptance, no
@@ -1769,6 +2211,18 @@ Also settled during execution (ledger rulings):
 4. If the probe shows `scan` doesn't work in Windows App: the "Next" item that step 3e's outcome
    names (`input keycombination`'s encoding, deviceId 0, or a real-keyboard source) in a later
    plan (out of Plan 5's scope).
+5. **Plan 7:** Task 3's review (three reviewers) and any fix round, Task 4's review (these docs,
+   `acc.py saved-pins`, the run sheet), then the final whole-branch review (its MUST-FIX /
+   OK-TO-DEFER verdict on every deferred minor below).
+6. **Plan 7 device acceptance** with Sahaj (see "Plan 7 device acceptance (pending)"): after the
+   Plan 5 + 6 sheet's steps 1–8 in the same desk session, or later with a fresh step 1; item 20
+   on the Xiaomi, item 43 on the Motorola (he types the PIN once), the optional reboot (once
+   more), then the restore. Record the results here in a separate docs commit. If item 43 shows
+   that ksecretd wants a prompt for `CreateItem`, the design needs his decision before merging.
+7. **Merge Plan 7** after Plans 5 and 6 (`plan7-saved-pin` fast-forwards over
+   `plan6-notifications`; rebase it first if Plan 5 or 6 changed at their acceptance).
+8. **The MCP server's plan** (design approved, spike S9 done), branched from the newest unmerged
+   plan branch.
 
 Still open from earlier lists (later plans):
 
@@ -2046,8 +2500,6 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
       request).
     - The tray's Remove-confirm kdialog is a plain child: it stays on screen after Quit (doesn't
       hold shutdown).
-    - The PIN dialog's stdout buffer reallocates past 64 bytes (a pasted long password), leaving
-      an unwiped copy; a real PIN never gets there (fix: read in chunks capped at 64 bytes).
   - Suite (`device_test.py`):
     - Item 27 failing before the PIN leaves a fresh "Unlock your …" prompt after its cleanup
       restarts lanternd (tell Sahaj).
@@ -2140,6 +2592,19 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
     - Test gaps in `tools/test_acc.py` (the code is right): the after-reads re-check's journal
       comparison and its helper/journal flags, `reboot`'s write guard, and an unplugged-and-off
       phone through `restore-flags` survive a deliberate break.
+- **Plan 7** (for the final review's triage; Tasks 1 and 2's review minors were folded into Task 3
+  as binding rulings R4 and R5, so the ledger has no `minor (deferred)` line yet; none of these
+  can send a PIN or leave a phone changed):
+  - Unticking the Remember row of a phone that has no device record yet (plugged, never set up)
+    writes a record holding only `pin_rejected`, so the phone becomes a "known" phone (as
+    Connect and Disconnect already do). Accepted at Task 2's review.
+  - In the undo, if the wallet delete succeeds but clearing `pin_rejected` fails, the undo line
+    still says `saved PIN: forgotten` (a warning is logged; the flag only causes one more,
+    harmless delete later). Accepted at Task 2's review.
+  - The hub hands lock events to the prompt with `try_send` (queue 16): a dropped `NotSent`
+    makes a never-sent saved PIN expire after 60 s as maybe typed (forgotten: the safe
+    direction, he types it once more); a dropped `Connected` keeps a late-result marker until
+    the next one. Open as Q1 in Task 3's review.
 - **Tests**
   - Several tests rely on fixed sleeps or timing windows (fake_adb, fake_helper, ipc, the catalogue
     debounce, CompanionLink); some assert little (`setExtrasAcceptsHandler`, the ipc mismatch step,
