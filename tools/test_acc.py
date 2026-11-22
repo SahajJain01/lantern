@@ -1949,6 +1949,12 @@ class AccTests(unittest.TestCase):
             line = next(l for l in out.splitlines() if l.startswith(M))
             return "remember_pin=True" in line
 
+        if keep:
+            restore = list(restore)
+            gate = ["journal", "pin", "--since-mark", "item43"]
+            restore.insert(restore.index(["restore-flags"]), gate)
+            restore.insert(restore.index("QUIT"), gate)
+            restore += [["flags"], ["saved-pins", M, X]]
         for step in self.SHEET_1 + steps + restore:
             if step == "QUIT":
                 w.quit()
@@ -2058,13 +2064,28 @@ class AccTests(unittest.TestCase):
             restore = [c["argv"] for c in w.calls() if c["tool"] == "lantern"]
             self.assertNotIn(["connect", M], restore)
 
-    def test_the_plan7_sheet_ends_with_the_row_he_chose(self):  # fix1 S3
+    def test_the_plan7_sheet_ends_with_the_row_he_chose(self):  # fix1 S3, fix2 N3
         with World(two_phones()) as w:
             w.record(M, live=True)
             w.fake("start", M)
-            outs, last = self.check_end_7(self.run_sheet_7(w, keep=True), keep=True,
-                                          saved_at_end=1)
+            log = self.run_sheet_7(w, keep=True)
+            outs, last = self.check_end_7(log, keep=True, saved_at_end=1)
             self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+            names = [s for s, rc, out in log]
+            # kept: a fresh in-flight read right before 9b and before 9c's Quit ...
+            for at in ("restore-flags", "wait-down ZD222LMDFV 20e9318"):
+                i = names.index(at if at != "wait-down ZD222LMDFV 20e9318" else
+                                next(n for n in names if n.startswith("wait-down")))
+                gate = [n for n in names[:i] if n == "journal pin --since-mark item43"]
+                self.assertTrue(gate)
+                self.assertEqual(names[i - 1], "journal pin --since-mark item43", at)
+                self.assertIn(f"{M}: NO ATTEMPT IN FLIGHT", log[i - 1][2])
+            # ... and the report re-reads flags and saved-pins after 9h
+            unit = names.index("unit")
+            self.assertIn("flags", names[names.index("reconnect"):])
+            self.assertTrue(any(n.startswith("saved-pins") for n in
+                                names[names.index("reconnect"):]))
+            del unit
 
     def test_the_plan7_sheet_stopped_anywhere_leaves_no_row_and_no_item(self):  # fix1 S3
         item43 = self.SHEET_7.index(["run", "--log", "item43.log", "--", "env",
@@ -2138,6 +2159,60 @@ class AccTests(unittest.TestCase):
             self.assertIn(words, sheet)
         self.assertLess(sheet.index("Finish the Plan 5 + 6 sheet"),
                         sheet.index("Then this sheet"))
+
+    def test_plan7_sheet_says_item_42_b_is_open(self):  # fix2 D8 / N1
+        text = (HERE.parent / "docs/HANDOFF.md").read_text()
+        stand = " ".join(text[:text.index("### Plan 7 device acceptance")].split())
+        sheet = " ".join(self.plan7_sheet().split())
+        nxt = " ".join(text[text.index("## Next"):text.index("## Android users")].split())
+        for where, body in (("where things stand", stand), ("the sheet", sheet),
+                            ("Next 2", nxt)):
+            with self.subTest(where):
+                self.assertIn("item 42 part A", body)
+                self.assertIn("42 B", body)
+                self.assertIn("not observed", body)
+                self.assertNotIn("items 39 and 42 on the Xiaomi passed", body)
+                self.assertNotIn("Xiaomi items passed (Pass A, items 39 and 42)", body)
+
+    def test_the_backup_directory_stays_until_the_plan7_restore(self):  # fix2 N2
+        text = (HERE.parent / "docs/HANDOFF.md").read_text()
+        sheet = " ".join(self.plan7_sheet().split())
+        self.assertIn("Keep `~/lantern-acceptance` until this sheet's step 7 has finished",
+                      sheet)
+        p56 = " ".join(text[text.index("### Plan 5 + Plan 6 device acceptance"):
+                            text.index("### Plan 4c device acceptance")].split())
+        self.assertIn("not before the Plan 7 sheet's step 7 has finished", p56)
+
+    def test_plan7_sheet_keep_branch_gates_the_restore(self):  # fix2 N3
+        step7 = " ".join(self.plan7_step(self.plan7_sheet(), 7).split())
+        keep = step7[step7.index("**On (his choice):**"):]
+        for words in ("before 9b", "before 9c", "`journal pin --since-mark item43`",
+                      "After 9h", "`flags`", "`saved-pins ZD222LMDFV`", "types it once more"):
+            self.assertIn(words, keep)
+
+    def test_plan7_sheet_quotes_item_43s_texts_of_the_base(self):  # fix2 refresh
+        sheet = " ".join(self.plan7_sheet().split())
+        dt = (HERE / "device_test.py").read_text()
+        name = "edge 50 pro"
+        quoted = {
+            f"\"Remember {name}'s PIN\" is still on: untick it in Lantern's tray menu.":
+                "is still on: untick it in Lantern's tray menu.",
+            f"A saved PIN for {name} is still in KDE Wallet: lanternd deletes it at {name}'s "
+            f"next connection, or tick and untick \"Remember {name}'s PIN\" in Lantern's tray "
+            "menu once.": "is still in KDE Wallet: lanternd deletes it at",
+            "Plug edge 50 pro in first: its row is not listed while it is off adb.":
+                "in first: its row is not listed while it is off adb.",
+        }
+        for text, fragment in quoted.items():
+            self.assertIn(fragment, dt)
+            self.assertIn(text, sheet)
+        self.assertIn("75 s", sheet)
+        for gone in ("kwalletmanager5", "item(s) for ZD222LMDFV left in KDE Wallet",
+                     "WARNING: … is still on"):
+            self.assertNotIn(gone, sheet)
+        # a reconnect mid-attempt: no `unlock result`, the attempt ends as the code logs it
+        self.assertIn("`saved PIN: a new session before its result`", sheet)
+        self.assertIn("`saved PIN: not used why=not sent`", sheet)
 
     def test_plan7_sheet_quotes_journal_pin_without_its_mark(self):  # fix2 item 5 (N2')
         with World() as w:

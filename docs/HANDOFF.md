@@ -173,11 +173,12 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     `.superpowers/sdd/2026-11-18-lantern-notifications/` (copy it to the main checkout before
     removing the worktree).
   - **Plan 5 + Plan 6 device acceptance is partly done** (started 2026-11-22, backup directory
-    `~/lantern-acceptance`): its step 1 records, the install, Pass A (27/27), item 39 and item
-    42 on the Xiaomi passed. Still open: 3c (`undo-probe`), 3d (Pass B), 3e (the Ctrl probe),
-    3f (item 26), step 4 (item 38 on the Motorola), the optional step 8 and the step 9 restore
-    (its 9f must revoke the Xiaomi's `POST_NOTIFICATIONS`, whose original the suite state file
-    now holds). The results are not committed on any branch yet: they are only in the Plan 6
+    `~/lantern-acceptance`): its step 1 records and the install; on the Xiaomi, Pass A (27/27),
+    item 39 and item 42 part A passed. Item 42 B (the click from the notification history) was
+    not observed and needs `--only 42` again. Not run: 3c (`undo-probe`), 3d (Pass B), 3e (the
+    Ctrl probe), 3f (item 26), step 4 (item 38 on the Motorola), the optional step 8 and the
+    step 9 restore. The suite's state file holds the Xiaomi's original notification-permission
+    state (not granted), which the restore (9f) must put back. The results are not committed on any branch yet: they are only in the Plan 6
     worktree's gitignored ledger
     (`.worktrees/plan6/.superpowers/sdd/2026-11-18-lantern-notifications/progress.md`); record
     them on `plan6-notifications` before its merge.
@@ -253,18 +254,22 @@ desktop unlocked, both phones plugged in and Sahaj at the desk for steps 4, 5 an
 Plan 5 + Plan 6 sheet's tool, its backup directory and **all of its "Rules for the whole
 session"** (one command per line, result words, `BAD ENV`, settle, the approval gate, re-running
 one item alone, stopping a suite run, the PIN rules). It reads the item descriptions from the
-code at `8267f0d`.
+code at `f937009`.
 
 **Where the Plan 5 + 6 acceptance stands, and the one order.** That sheet was started on
 2026-11-22 with the backup directory `~/lantern-acceptance` (its step 1 records were written
-then). Its Xiaomi items passed (Pass A, items 39 and 42). Its Motorola steps (3c, 3d, 3e, 3f,
-step 4, the optional step 8) and its step 9 restore (with 9f's revoke of the Xiaomi's
-`POST_NOTIFICATIONS`) have not run, and none of its results is committed on a branch yet; they
-are in the Plan 6 ledger only. So, in this order:
+then). On the Xiaomi, Pass A (27/27), item 39 and item 42 part A passed; item 42 B (the click
+from the notification history) was not observed and needs `--only 42` again. Not run: 3c, 3d,
+3e, 3f, step 4, the optional step 8 and the step 9 restore. The suite's state file holds the
+Xiaomi's original notification-permission state, which the restore (9f) must put back. None of
+its results is committed on a branch yet; they are in the Plan 6 ledger only. So, in this
+order:
 
-1. Finish the Plan 5 + 6 sheet in `~/lantern-acceptance`: its open steps, then its step 9.
-   Never re-run its step 1 there (it refuses, and those records are the only originals).
-2. Record its results and merge Plans 5 and 6.
+1. Finish the Plan 5 + 6 sheet in `~/lantern-acceptance`: its open steps (42 B, 3c, 3d, 3e,
+   3f, step 4, optionally step 8), then its step 9. Never re-run its step 1 there (it refuses,
+   and those records are the only originals).
+2. Record its results and merge Plans 5 and 6. Keep `~/lantern-acceptance` until this sheet's
+   step 7 has finished (that sheet's 9j says to delete it after the merge: not yet).
 3. If its step 3e ended in its partial revert, rebase `plan7-saved-pin` onto the result.
 4. Run the full gate on the Plan 7 tree.
 5. Then this sheet, in the same backup directory with its own marks and logs.
@@ -280,8 +285,9 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
 > **If you stop before the end** (any step, any reason: a failure, his time, the turn ends),
 > do this, in this order, before anything else:
 >
-> 1. If item 43 is still running: stop it as "Stopping a suite run" says (its cleanup switches
->    the row off and removes the item).
+> 1. If item 43 is still running: stop it as "Stopping a suite run" says (its cleanup, or its
+>    final cleanup's backstop, switches the row off and waits up to 75 s for lanternd's
+>    delete; anything left is printed as a `WARNING:` line in words, see step 4).
 > 2. If item 43 has started: `journal pin --since-mark item43` until it prints `ZD222LMDFV: NO
 >    ATTEMPT IN FLIGHT` (on `ATTEMPT IN FLIGHT` or `UNKNOWN`: wait 60 s and read it again; lock,
 >    unplug, disconnect and restart nothing meanwhile).
@@ -309,7 +315,9 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
   `reason`, `why`, `count`, `on` fields with known values only, `?` otherwise) and lanternd's
   starts and stops, then per phone `ATTEMPT IN FLIGHT`, `NO ATTEMPT IN FLIGHT` or `UNKNOWN`. An
   attempt ends with its `unlock result`, `saved PIN: no unlock result in time`, `saved PIN: not
-  used`, `saved PIN: a new session before its result` or a lanternd stop or start. The verdict
+  used`, `saved PIN: a new session before its result` or a lanternd stop or start (systemd's
+  line for the unit, or a lanternd line with a new pid; when neither is seen the attempt stays
+  in flight). Lines of other processes are never read. The verdict
   covers only hand-offs after the mark: mark a start time first (`mark <name>`) and read with
   `--since-mark <name>`.
 - **No lock, sleep, disconnect, reboot or restart while `journal pin` says `ATTEMPT IN FLIGHT`
@@ -497,11 +505,23 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
        forgot it."); `saved PIN: unlock not confirmed; forgetting it` or `saved PIN: a new
        session before its result` means the PIN may have been typed ("Couldn't unlock edge 50
        pro"). Record it and have him check the phone before any re-run.
-     - A cleanup `WARNING: 1 saved PIN item(s) for ZD222LMDFV left in KDE Wallet: delete
-       'Lantern PIN for edge 50 pro' in kwalletmanager5`: ask him to delete it, then
-       `saved-pins ZD222LMDFV` must print `0 saved`. A `WARNING: … is still on`: he unticks
-       **Remember edge 50 pro's PIN** in the tray. `ATTEMPT IN FLIGHT` or `UNKNOWN` in
-       `journal pin`: wait 60 s and read it again, then check `saved-pins` and `flags`.
+     - A cleanup failure `the Remember row for edge 50 pro did not read off within 15 tries …`
+       or `N item(s) in KDE Wallet after the row-off; the final cleanup checks again`: the
+       final cleanup's backstop then switches the row off, waits up to 75 s for lanternd's
+       confirmed delete, and prints what is still left as `WARNING:` lines, in words, never
+       a command. Relay them as they are:
+       - `WARNING: "Remember edge 50 pro's PIN" is still on: untick it in Lantern's tray
+         menu.`: he unticks it.
+       - `WARNING: A saved PIN for edge 50 pro is still in KDE Wallet: lanternd deletes it at
+         edge 50 pro's next connection, or tick and untick "Remember edge 50 pro's PIN" in
+         Lantern's tray menu once.`: he does the second (or leaves it for the next
+         connection); then `saved-pins ZD222LMDFV` must print `0 saved`.
+       - Either line may end with `Plug edge 50 pro in first: its row is not listed while it
+         is off adb.`
+       - `WARNING: KDE Wallet unreadable (…): a saved PIN for edge 50 pro may still be
+         there.`: ask him to open his wallet, then `saved-pins`.
+       Never run a tray click for him. `ATTEMPT IN FLIGHT` or `UNKNOWN` in `journal pin`: wait
+       60 s and read it again, then check `saved-pins` and `flags`.
      - Step 4's `Abort: an automatic attempt is still in flight: a restart now forgets the PIN
        by design (Decision 16)` (before its restart): nothing was forgotten; the cleanup
        still ran. Re-run the item only with his OK.
@@ -586,9 +606,15 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
        it.". He checks the phone first, then types the PIN once in the dialog.
      - `saved PIN: not typed, kept reason=lock screen not reached` (or `lock state unknown`):
        nothing was typed and the PIN is kept; he types the PIN in the dialog.
-     - `saved PIN: unlock not confirmed; forgetting it`, `saved PIN: no unlock result in time`
-       or `saved PIN: a new session before its result`: the PIN is forgotten and may have been
-       typed ("Couldn't unlock edge 50 pro"); he checks the phone before he types it.
+     - `saved PIN: unlock not confirmed; forgetting it` or `saved PIN: no unlock result in
+       time`: the PIN is forgotten and may have been typed ("Couldn't unlock edge 50 pro"); he
+       checks the phone before he types it.
+     - A reconnect (a cable blip) while it was unlocking: no `unlock result`. `saved PIN: a new
+       session before its result`, then `saved PIN: unlock not confirmed; forgetting it` and
+       `saved PIN: forgotten count=1`: the PIN is forgotten, typed or not (a PIN meant for the
+       old session is never sent into the new one); he checks the phone, then types it in the
+       dialog. `saved PIN: not used why=not sent` instead: the PIN never left the PC and is
+       kept; he types it in the dialog this time.
      - `saved PIN: not used why=…`: record the `why` (`wallet locked` means the wallet locked
        itself meanwhile: an open fact below).
      Skipped or failed: record "first unlock after a reboot: unverified" with why.
@@ -620,7 +646,14 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
    - **On (his choice):** if the row is unticked, he ticks it; his next PIN typed in Lantern's
      dialog is saved (not now: nothing more is asked of him here). Expect `remember_pin=True`
      and `ZD222LMDFV: 1 saved` (step 5 ran) or `0 saved` (until he next types it). Record
-     "Remember PIN on for the Motorola, by his choice".
+     "Remember PIN on for the Motorola, by his choice". With the row kept, any lock during the
+     restore makes an automatic attempt, so: run `journal pin --since-mark item43` again right
+     before 9b and right before 9c's Quit (and before any other step of 9 that restarts, quits
+     or disconnects), and go on only with `ZD222LMDFV: NO ATTEMPT IN FLIGHT`. After 9h, read
+     `flags` and `saved-pins ZD222LMDFV` again and report those, not the reads above: if the
+     count is now `0 saved` where it was `1 saved` (an attempt during the restore failed and
+     Lantern forgot it), tell him so: he types it once more at the next unlock and it is saved
+     again.
    - The Xiaomi's row is never ticked by this sheet: `20e9318: 0 saved`, its keys as step 1
      found them.
    - `pin_rejected` must be as step 1 found it. `pin_rejected=True` where step 1 found
@@ -654,7 +687,8 @@ written into a fresh `~/lantern-acceptance`, which this sheet then owns.
   handed to the session` and its `unlock result` in `journal pin`; typically a few seconds, the
   worst case from the code about 50 s. An attempt over the limit only forgets the PIN (its late
   result is logged as `unlock result for no attempt`, and a PIN typed meanwhile is dropped
-  unsaved).
+  unsaved). A reconnect mid-attempt ends it at once with `saved PIN: a new session before its
+  result` (no `unlock result`).
 - The first unlock after a phone reboot with the saved PIN (step 5).
 
 ### Plan 5 + Plan 6 device acceptance (pending)
@@ -1485,7 +1519,8 @@ off stays off, and the tool prints the one action that gets it back.
      unplugged again (its flags are as found); that Lantern now shows his phones' notifications
      (the tray row "Show phone notifications" switches it off); Start at login as he had it.
      The backup directory `~/lantern-acceptance` names his apps: delete it once the merge is
-     done, or keep it outside any repository.
+     done, but not before the Plan 7 sheet's step 7 has finished (it uses the same records),
+     or keep it outside any repository.
    - **Sahaj:** answers the windows question; clicks Quit in 9c; nothing else unless a hand
      restore or a replug is needed. **PIN:** only at a Motorola connect (9b, 9h), optional.
      **If it fails:** each sub-step says what to do; anything left changed is told to him in
@@ -2355,12 +2390,13 @@ Amendments after Task 3's review (design A15; the plan's Task 3 (c)–(h)):
    fix rounds (the last is round 4).
 2. **Finish the Plan 5 + Plan 6 device acceptance** with Sahaj (see "Plan 5 + Plan 6 device
    acceptance (pending)"; started 2026-11-22 in `~/lantern-acceptance`, whose step 1 records
-   stand: never re-run step 1 there). Done: the install, Pass A (27/27), item 39 and item 42 on
-   the Xiaomi. Open: 3c (`undo-probe`), 3d (Pass B), 3e (the Ctrl probe and the Plan 5 Task 5
+   stand: never re-run step 1 there). Done: the install; on the Xiaomi, Pass A (27/27), item 39
+   and item 42 part A. Open: 42 B (the click from the notification history, not observed:
+   `--only 42` again), 3c (`undo-probe`), 3d (Pass B), 3e (the Ctrl probe and the Plan 5 Task 5
    keep/partial-revert decision), 3f (item 26, click Connect promptly), step 4 (item 38 on the
    Motorola), the optional step 8 reboot, then the step 9 restore (each phone's flags, his click
-   on Quit, his settings, `--restore-permissions` with 9f's revoke of the Xiaomi's
-   `POST_NOTIFICATIONS`, lanternd started with only the phones he had connected). Record the
+   on Quit, his settings, `--restore-permissions`, whose 9f puts back the Xiaomi's original
+   notification-permission state held in the suite's state file, lanternd started with only the phones he had connected). Record the
    results (the 2026-11-22 ones are only in the Plan 6 ledger) on `plan6-notifications` in a
    separate docs commit.
 3. **Merge:** Plan 5 first (`plan5-field-fixes`, fast-forward into `main`), then Plan 6
