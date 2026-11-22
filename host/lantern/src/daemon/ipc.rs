@@ -445,6 +445,9 @@ pub struct Hub {
     configured: Option<String>,
     /// Where `locked`/`unlocked`/`unlock_result` go (the unlock prompt), if anywhere.
     lock_events: Option<mpsc::UnboundedSender<LockEvent>>,
+    /// The unlock prompt has gone (its receiver closed): logged once, then events are dropped
+    /// silently.
+    prompt_gone: std::sync::atomic::AtomicBool,
     /// Windows that got `opened` (an `error` before it is a failed open).
     opened: HashSet<u32>,
     /// Opens the lock blocked, oldest first, one per app and phone (serial, pkg, user, when):
@@ -502,6 +505,7 @@ impl Hub {
             state_dir: None,
             configured: None,
             lock_events: None,
+            prompt_gone: std::sync::atomic::AtomicBool::new(false),
             opened: HashSet::new(),
             reopens: Vec::new(),
             connect_prompt: false,
@@ -767,6 +771,7 @@ impl Hub {
         // The prompt retries an owed delete here and drops its late-result marker.
         self.lock_event(LockEvent::Connected {
             serial: serial.to_owned(),
+            session: self.sessions,
         });
         self.sessions
     }
@@ -809,12 +814,20 @@ impl Hub {
     }
 
     /// Hands `event` to the unlock prompt without waiting. The channel is unbounded (design
-    /// A15, (f)): lock events are edges (per lock, per attempt, per session start), so none is
-    /// lost to a full queue; none carries a PIN.
+    /// A15, (f)), so none is lost to a full queue, and none carries a PIN. Most events are edges
+    /// (a stretch's start, a session's start, a hand-off not sent, a forget), but `Unlocked` and
+    /// `Result` go out once per helper frame: while the prompt is stalled the queue grows only
+    /// as fast as the helper sends those frames. A prompt that has gone is logged once.
     fn lock_event(&self, event: LockEvent) {
         if let Some(events) = &self.lock_events {
             if let Err(error) = events.send(event) {
-                tracing::warn!(%error, "unlock prompt not listening; lock event dropped");
+                use std::sync::atomic::Ordering;
+                if !self.prompt_gone.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        %error,
+                        "unlock prompt gone; lock events are dropped from now on"
+                    );
+                }
             }
         }
     }
@@ -862,15 +875,24 @@ impl Hub {
     }
 
     /// Sends `pin` to phone `serial`'s helper as one `unlock` frame on stream 0, only while
-    /// that phone's session is up and its lock stretch is open. `Ok(false)`: not sent (no link,
-    /// no stretch, or its helper queue already closed); the PIN is wiped either way. Every path
+    /// that phone's live session is `session` (the one the PIN was asked in, design A16) and its
+    /// lock stretch is open. `Ok(false)`: not sent (no link, another session, no stretch, or its
+    /// helper queue already closed); the PIN is wiped either way. Every path
     /// that does not send (`Ok(false)` and `Err`) also tells the prompt
     /// [`LockEvent::NotSent`], so a saved PIN that never left lanternd is kept. Neither the
     /// frame nor the PIN is logged.
-    pub async fn send_unlock(&mut self, serial: &str, pin: Pin) -> Result<bool, HelperWedged> {
+    pub async fn send_unlock(
+        &mut self,
+        serial: &str,
+        session: u64,
+        pin: Pin,
+    ) -> Result<bool, HelperWedged> {
+        // Design A16: only the session the PIN was asked for. The check and the queueing below
+        // happen in this one `&mut self` call, and the helper sender is that session's own, so
+        // a new session can never receive it.
         let Some(helper) = self
             .link(serial)
-            .filter(|link| link.locked)
+            .filter(|link| link.locked && link.session == session)
             .map(|link| link.helper.clone())
         else {
             drop(pin);
@@ -2168,7 +2190,10 @@ mod tests {
         let _a = link(&mut hub, "a");
         assert_eq!(
             rx.try_recv(),
-            Ok(LockEvent::Connected { serial: "a".into() })
+            Ok(LockEvent::Connected {
+                serial: "a".into(),
+                session: 1
+            })
         );
         lock(&mut hub, "a");
         hub.blocked_open("a", "com.a".into(), 0);
@@ -2181,7 +2206,10 @@ mod tests {
         let _b = link(&mut hub, "b");
         assert_eq!(
             rx.try_recv(),
-            Ok(LockEvent::Connected { serial: "b".into() })
+            Ok(LockEvent::Connected {
+                serial: "b".into(),
+                session: 2
+            })
         );
         lock(&mut hub, "b");
         hub.blocked_open("b", "com.b".into(), 10);
@@ -2200,7 +2228,10 @@ mod tests {
         let _a = link(&mut hub, "a");
         assert_eq!(
             rx.try_recv(),
-            Ok(LockEvent::Connected { serial: "a".into() })
+            Ok(LockEvent::Connected {
+                serial: "a".into(),
+                session: 3
+            })
         );
         hub.unlocked("a");
         assert_eq!(

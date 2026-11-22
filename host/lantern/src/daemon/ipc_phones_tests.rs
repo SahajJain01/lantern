@@ -323,6 +323,11 @@ async fn wedged_helper_is_reported_alone() {
     assert_eq!(clip_text(b.try_recv().unwrap()), "y");
 }
 
+/// Phone `serial`'s live session number (0: none), as the prompt would stamp a PIN for it.
+fn live(hub: &Hub, serial: &str) -> u64 {
+    hub.link(serial).map_or(0, |link| link.session)
+}
+
 fn pin(digits: &str) -> Pin {
     Pin::parse(digits.to_owned()).unwrap()
 }
@@ -330,9 +335,15 @@ fn pin(digits: &str) -> Pin {
 #[tokio::test]
 async fn send_unlock_only_while_that_phone_is_locked() {
     let (mut hub, mut a, mut b) = two();
-    assert_eq!(hub.send_unlock("B", pin("1234")).await, Ok(false));
+    assert_eq!(
+        hub.send_unlock("B", live(&hub, "B"), pin("1234")).await,
+        Ok(false)
+    );
     assert_helper_quiet(&mut b, "B");
-    assert_eq!(hub.send_unlock("C", pin("1234")).await, Ok(false));
+    assert_eq!(
+        hub.send_unlock("C", live(&hub, "C"), pin("1234")).await,
+        Ok(false)
+    );
     let locked = control(
         0,
         Control::Locked {
@@ -340,7 +351,10 @@ async fn send_unlock_only_while_that_phone_is_locked() {
         },
     );
     hub.on_helper("B", locked).await.unwrap();
-    assert_eq!(hub.send_unlock("B", pin("2468")).await, Ok(true));
+    assert_eq!(
+        hub.send_unlock("B", live(&hub, "B"), pin("2468")).await,
+        Ok(true)
+    );
     let frame = b.try_recv().unwrap();
     assert_eq!(frame.stream, 0);
     match decode(&frame) {
@@ -350,13 +364,19 @@ async fn send_unlock_only_while_that_phone_is_locked() {
     assert_helper_quiet(&mut b, "B");
     assert_helper_quiet(&mut a, "A");
     // A isn't locked: nothing for it.
-    assert_eq!(hub.send_unlock("A", pin("1234")).await, Ok(false));
+    assert_eq!(
+        hub.send_unlock("A", live(&hub, "A"), pin("1234")).await,
+        Ok(false)
+    );
     assert_helper_quiet(&mut a, "A");
     // The stretch ends: B gets no PIN either.
     hub.on_helper("B", control(0, Control::Unlocked))
         .await
         .unwrap();
-    assert_eq!(hub.send_unlock("B", pin("1234")).await, Ok(false));
+    assert_eq!(
+        hub.send_unlock("B", live(&hub, "B"), pin("1234")).await,
+        Ok(false)
+    );
     assert_helper_quiet(&mut b, "B");
 }
 
@@ -372,10 +392,16 @@ async fn send_unlock_not_sent_reports_not_sent() {
         serial: serial.into(),
     };
     // No link.
-    assert_eq!(hub.send_unlock("C", pin("1234")).await, Ok(false));
+    assert_eq!(
+        hub.send_unlock("C", live(&hub, "C"), pin("1234")).await,
+        Ok(false)
+    );
     assert_eq!(events.try_recv(), Ok(not_sent("C")));
     // A link that isn't locked.
-    assert_eq!(hub.send_unlock("A", pin("1234")).await, Ok(false));
+    assert_eq!(
+        hub.send_unlock("A", live(&hub, "A"), pin("1234")).await,
+        Ok(false)
+    );
     assert_eq!(events.try_recv(), Ok(not_sent("A")));
     // A locked link whose helper receiver is gone.
     let locked = control(
@@ -387,7 +413,10 @@ async fn send_unlock_not_sent_reports_not_sent() {
     hub.on_helper("B", locked).await.unwrap();
     assert!(matches!(events.try_recv(), Ok(LockEvent::Locked { .. })));
     drop(b);
-    assert_eq!(hub.send_unlock("B", pin("1234")).await, Ok(false));
+    assert_eq!(
+        hub.send_unlock("B", live(&hub, "B"), pin("1234")).await,
+        Ok(false)
+    );
     assert_eq!(events.try_recv(), Ok(not_sent("B")));
     assert!(events.try_recv().is_err());
 }
@@ -403,7 +432,10 @@ async fn session_up_reports_connected() {
     hub.session_up("A", a_tx, "shaA");
     assert_eq!(
         events.try_recv(),
-        Ok(LockEvent::Connected { serial: "A".into() })
+        Ok(LockEvent::Connected {
+            serial: "A".into(),
+            session: 1
+        })
     );
     assert!(events.try_recv().is_err());
 }
@@ -485,7 +517,7 @@ async fn no_lock_event_is_dropped() {
             },
             "unlocked" => LockEvent::Unlocked { serial },
             "not_sent" => LockEvent::NotSent { serial },
-            "connected" => LockEvent::Connected { serial },
+            "connected" => LockEvent::Connected { serial, session: 0 },
             _ => LockEvent::Forget { serial },
         }
     };
@@ -509,7 +541,11 @@ async fn no_lock_event_is_dropped() {
             hub.on_helper(serial, control(0, Control::Unlocked))
                 .await
                 .unwrap();
-            assert_eq!(hub.send_unlock(serial, pin("1234")).await, Ok(false));
+            assert_eq!(
+                hub.send_unlock(serial, live(&hub, serial), pin("1234"))
+                    .await,
+                Ok(false)
+            );
             let (helper_tx, helper) = mpsc::channel(64);
             helpers.push(helper);
             hub.session_up(serial, helper_tx, "sha");
@@ -528,7 +564,13 @@ async fn no_lock_event_is_dropped() {
                 "locked",
                 "unlocked",
             ] {
-                want.push(event(kind, serial));
+                want.push(match event(kind, serial) {
+                    LockEvent::Connected { serial, .. } => {
+                        let session = live(&hub, &serial);
+                        LockEvent::Connected { serial, session }
+                    }
+                    other => other,
+                });
             }
         }
     }
@@ -568,7 +610,7 @@ async fn send_unlock_on_a_wedged_helper_is_not_sent() {
     while events.try_recv().is_ok() {}
     let pin = pin("1357");
     let watched = pin.watch();
-    let sent = hub.send_unlock("C", pin).await;
+    let sent = hub.send_unlock("C", live(&hub, "C"), pin).await;
     assert!(watched.wiped(), "the PIN wiped");
     assert!(matches!(sent, Err(HelperWedged { ref serial }) if serial == "C"));
     assert_eq!(
@@ -594,7 +636,7 @@ async fn send_unlock_when_the_queue_closes_is_not_sent() {
     let pin = pin("1357");
     let watched = pin.watch();
     let started = std::time::Instant::now();
-    let sent = hub.send_unlock("C", pin).await;
+    let sent = hub.send_unlock("C", live(&hub, "C"), pin).await;
     assert!(watched.wiped(), "the PIN wiped");
     assert_eq!(sent, Ok(false));
     assert!(
@@ -606,4 +648,63 @@ async fn send_unlock_when_the_queue_closes_is_not_sent() {
         Ok(LockEvent::NotSent { serial: "C".into() })
     );
     assert!(events.try_recv().is_err());
+}
+
+/// Fix round 2, item 1 (design A16): a PIN stamped with session N while phone C's live session
+/// is N+1 and locked: no `unlock` frame reaches the new session's helper, the prompt hears
+/// `NotSent`, and the PIN is wiped. The same PIN with N+1 is sent.
+#[tokio::test]
+async fn a_pin_for_an_ended_session_is_not_sent() {
+    let mut hub = Hub::new(None);
+    let (tx, mut events) = lock_channel();
+    hub.set_lock_events(tx);
+    let (old_tx, _old) = mpsc::channel(4);
+    let old = hub.session_up("C", old_tx, "shaC");
+    let (new_tx, mut new) = mpsc::channel(4);
+    let now = hub.session_up("C", new_tx, "shaC");
+    assert_eq!(now, old + 1);
+    let locked = control(
+        0,
+        Control::Locked {
+            reason: LockReason::Clipboard,
+        },
+    );
+    hub.on_helper("C", locked).await.unwrap();
+    while events.try_recv().is_ok() {}
+    let stale = pin("1357");
+    let watched = stale.watch();
+    assert_eq!(hub.send_unlock("C", old, stale).await, Ok(false));
+    assert!(watched.wiped(), "the PIN wiped");
+    assert!(
+        new.try_recv().is_err(),
+        "no unlock frame for the new session"
+    );
+    assert_eq!(
+        events.try_recv(),
+        Ok(LockEvent::NotSent { serial: "C".into() })
+    );
+    assert!(events.try_recv().is_err());
+    // Its own session's PIN goes through.
+    assert_eq!(hub.send_unlock("C", now, pin("2468")).await, Ok(true));
+    assert!(matches!(
+        decode(&new.try_recv().unwrap()),
+        Control::Unlock { .. }
+    ));
+}
+
+/// Fix round 2, item 5 (B-N3): a prompt that is gone is logged once, not once per event.
+#[test]
+fn a_gone_prompt_is_logged_once() {
+    crate::test_log::logs(|log| {
+        let mut hub = Hub::new(None);
+        let (tx, events) = lock_channel();
+        hub.set_lock_events(tx);
+        drop(events);
+        for serial in ["A", "B", "A", "C"] {
+            hub.forget_pin(serial);
+        }
+        let (a_tx, _a) = mpsc::channel(4);
+        hub.session_up("A", a_tx, "shaA");
+        assert_eq!(log.count("WARN", "unlock prompt"), 1, "{}", log.text());
+    });
 }

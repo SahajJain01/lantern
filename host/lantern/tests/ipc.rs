@@ -3444,12 +3444,14 @@ async fn status_lists_every_phone() {
 
 use lantern::unlock::{LockEvent, Pin, PinFor};
 
-/// A dialog's PIN for phone `serial`, as the prompt hands it on.
-fn typed(serial: &str, pin: Pin) -> PinFor {
+/// A dialog's PIN for phone `serial`, asked in a stretch of its session `session`, as the
+/// prompt hands it on.
+fn typed(serial: &str, session: u64, pin: Pin) -> PinFor {
     PinFor {
         serial: serial.into(),
         pin,
         saved: false,
+        session,
     }
 }
 use lantern_proto::LockReason;
@@ -3505,6 +3507,19 @@ impl Locky {
         .unwrap();
     }
 
+    /// The number of the next session that comes up (other events before it are skipped).
+    async fn connected(&mut self) -> u64 {
+        loop {
+            let event = timeout(STEP, self.events.recv())
+                .await
+                .expect("no Connected")
+                .unwrap();
+            if let LockEvent::Connected { session, .. } = event {
+                return session;
+            }
+        }
+    }
+
     /// The next lock event that isn't a session's `Connected`.
     async fn event(&mut self) -> LockEvent {
         loop {
@@ -3533,7 +3548,7 @@ async fn unlock_frame_reaches_helper_once() {
     locky.locked_until(true).await;
     locky
         .pins
-        .send(typed("dev", Pin::parse("24680\n".into()).unwrap()))
+        .send(typed("dev", 1, Pin::parse("24680\n".into()).unwrap()))
         .await
         .unwrap();
     let frame = helper.next().await;
@@ -3576,7 +3591,7 @@ async fn unlock_without_session_is_dropped_with_a_notice() {
         },
         fast_policy(),
     ));
-    pins.send(typed("dev", Pin::parse("1357".into()).unwrap()))
+    pins.send(typed("dev", 1, Pin::parse("1357".into()).unwrap()))
         .await
         .unwrap();
     let deadline = Instant::now() + STEP;
@@ -3632,6 +3647,7 @@ async fn saved_pin_not_sent_shows_no_notice() {
         serial: "dev".into(),
         pin: Pin::parse("1357".into()).unwrap(),
         saved: true,
+        session: 1,
     })
     .await
     .unwrap();
@@ -3641,7 +3657,7 @@ async fn saved_pin_not_sent_shows_no_notice() {
         "a notice for a saved PIN: {:?}",
         notes.lock().unwrap()
     );
-    pins.send(typed("dev", Pin::parse("1357".into()).unwrap()))
+    pins.send(typed("dev", 1, Pin::parse("1357".into()).unwrap()))
         .await
         .unwrap();
     let deadline = Instant::now() + STEP;
@@ -3696,7 +3712,7 @@ async fn unlock_frame_not_logged() {
     locky.locked_until(true).await;
     locky
         .pins
-        .send(typed("dev", Pin::parse(format!("{DIGITS}\n")).unwrap()))
+        .send(typed("dev", 1, Pin::parse(format!("{DIGITS}\n")).unwrap()))
         .await
         .unwrap();
     let frame = helper.next().await;
@@ -3940,6 +3956,7 @@ async fn pin_for_an_unlocked_phone_is_dropped() {
     let (mut dev, dev_port) = FakeHelper::spawn().await;
     let (mut b, b_port) = FakeHelper::spawn().await;
     let (pins, pins_rx) = mpsc::channel::<PinFor>(1);
+    let (events_tx, mut events) = mpsc::unbounded_channel();
     let mut ctl = start_ctl_ports(
         {
             let ports = [("dev", dev_port), ("b", b_port)];
@@ -3947,12 +3964,26 @@ async fn pin_for_an_unlocked_phone_is_dropped() {
         },
         &["dev", "b"],
         Opts::default(),
-        |parts| parts.unlock = Some(pins_rx),
+        |parts| {
+            parts.unlock = Some(pins_rx);
+            parts.lock_events = Some(events_tx);
+        },
     );
     dev.next_session().await;
     b.next_session().await;
     ctl.ready("dev").await;
     ctl.ready("b").await;
+    // Each phone's session number, as the prompt learns it.
+    let mut sessions = std::collections::HashMap::new();
+    while sessions.len() < 2 {
+        if let LockEvent::Connected { serial, session } = timeout(STEP, events.recv())
+            .await
+            .expect("no Connected")
+            .unwrap()
+        {
+            sessions.insert(serial, session);
+        }
+    }
     b.send(control(
         0,
         Control::Locked {
@@ -3961,24 +3992,76 @@ async fn pin_for_an_unlocked_phone_is_dropped() {
     ));
     ctl.view_until(|v| v.phone("b").is_some_and(|p| p.locked))
         .await;
-    pins.send(typed("dev", Pin::parse("1357".into()).unwrap()))
-        .await
-        .unwrap();
+    pins.send(typed(
+        "dev",
+        sessions["dev"],
+        Pin::parse("1357".into()).unwrap(),
+    ))
+    .await
+    .unwrap();
     dev.assert_quiet().await;
     b.assert_quiet().await;
     assert!(
         ctl.notes.lock().unwrap().is_empty(),
         "dev is live: no notice"
     );
-    pins.send(typed("b", Pin::parse("2468".into()).unwrap()))
-        .await
-        .unwrap();
+    pins.send(typed(
+        "b",
+        sessions["b"],
+        Pin::parse("2468".into()).unwrap(),
+    ))
+    .await
+    .unwrap();
     match decode(&b.next().await) {
         Control::Unlock { pin } => assert_eq!(pin.expose(), "2468"),
         other => panic!("expected unlock, got {other:?}"),
     }
     dev.assert_quiet().await;
     ctl.shutdown().await;
+}
+
+/// Fix round 2, item 1 (design A16), through the run loop: a dialog's PIN (`saved: false`)
+/// asked in session N reaches no helper once the phone's live session is N+1, even though that
+/// one is locked; the prompt hears `NotSent`. The same PIN stamped N+1 is sent.
+#[tokio::test]
+async fn a_typed_pin_for_an_ended_session_is_not_sent() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let mut locky = start_locky(port).await;
+    let old = locky.connected().await;
+    helper.die();
+    helper.next_session().await;
+    let now = locky.connected().await;
+    assert_eq!(now, old + 1);
+    helper.send(control(
+        0,
+        Control::Locked {
+            reason: LockReason::Clipboard,
+        },
+    ));
+    locky.locked_until(true).await;
+    assert!(matches!(locky.event().await, LockEvent::Locked { .. }));
+    locky
+        .pins
+        .send(typed("dev", old, Pin::parse("1357".into()).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        locky.event().await,
+        LockEvent::NotSent {
+            serial: "dev".into()
+        }
+    );
+    helper.assert_quiet().await;
+    locky
+        .pins
+        .send(typed("dev", now, Pin::parse("2468".into()).unwrap()))
+        .await
+        .unwrap();
+    match decode(&helper.next().await) {
+        Control::Unlock { pin } => assert_eq!(pin.expose(), "2468"),
+        other => panic!("expected unlock, got {other:?}"),
+    }
+    locky.daemon.shutdown().await;
 }
 
 /// R7: only the start of a locked stretch is forwarded, so a burst of `locked` cannot fill the

@@ -193,8 +193,9 @@ pub enum LockEvent {
     /// The hub did not send a PIN it was handed for phone `serial` (no live link, its stretch
     /// is over, its helper queue closed or wedged): nothing reached the phone.
     NotSent { serial: String },
-    /// Phone `serial`'s session came up (a new session: no result crosses it).
-    Connected { serial: String },
+    /// Phone `serial`'s session came up (a new session: no result crosses it). `session` is the
+    /// hub's number for it: every PIN asked in one of its stretches carries it (design A16).
+    Connected { serial: String, session: u64 },
 }
 
 /// A PIN on its way to the run loop, pinned to the phone it is for. `saved`: it came from the
@@ -204,6 +205,9 @@ pub struct PinFor {
     pub serial: String,
     pub pin: Pin,
     pub saved: bool,
+    /// The hub's number of the session whose stretch it was asked in: the hub sends it only
+    /// while that phone's live session has this number (design A16).
+    pub session: u64,
 }
 
 /// A cheap, cloneable handle that asks the unlock prompt for its PIN dialog for one phone: the
@@ -560,6 +564,10 @@ struct PhoneLock {
     /// An attempt of this phone expired with no `Connected` since its hand-off: its next
     /// non-`"busy"` result belongs to no attempt (Decision 15, design A15).
     orphan: bool,
+    /// The hub's number of its latest session (`Connected`; 0 before any).
+    session: u64,
+    /// The session its open (or last) stretch began in: the number its PINs carry.
+    stretch_session: u64,
 }
 
 /// Phones whose saved PIN failed (or may have been typed) in this run: never used again
@@ -602,6 +610,8 @@ struct Asking {
     serial: String,
     /// That phone's `ended` count at the click: an answer after its stretch ended is wiped.
     stretch: u64,
+    /// The session that stretch began in (design A16).
+    session: u64,
 }
 
 /// `serial`'s device record, read off the async workers.
@@ -768,6 +778,7 @@ impl Run {
             return None;
         }
         let stretch = lock.ended;
+        let session = lock.stretch_session;
         let name = phone_name(&self.view, serial);
         let remember = if self.remember(serial) && pin_allowed(serial).is_ok() {
             REMEMBER
@@ -780,6 +791,7 @@ impl Run {
             task: tokio::spawn(async move { ask(prompt, name, remember).await }),
             serial: serial.to_owned(),
             stretch,
+            session,
         })
     }
 
@@ -823,6 +835,7 @@ impl Run {
             return;
         }
         lock.stretch = true;
+        lock.stretch_session = lock.session;
         let stretch = lock.ended;
         let ready = !lock.auto.busy() && lock.typed.is_none();
         let try_saved = self.saved.is_some()
@@ -888,6 +901,7 @@ impl Run {
                         serial: serial.clone(),
                         pin,
                         saved: true,
+                        session: self.lock(&serial).stretch_session,
                     };
                     match self.pins.try_send(handed) {
                         Ok(()) => {
@@ -1276,6 +1290,7 @@ impl Run {
         let Asking {
             serial,
             stretch: asked_in,
+            session,
             ..
         } = self.asking.take().expect("guarded");
         let ended = self.locks.get(&serial).map_or(0, |lock| lock.ended);
@@ -1294,6 +1309,7 @@ impl Run {
                     serial: serial.clone(),
                     pin,
                     saved: false,
+                    session,
                 };
                 match self.pins.try_send(handed) {
                     Ok(()) => {
@@ -1336,7 +1352,10 @@ impl Run {
             LockEvent::Unlocked { serial } => self.end_stretch(&serial).await,
             LockEvent::Reopen { serial, apps } => reopen(exe, &serial, apps),
             LockEvent::NotSent { serial } => self.on_not_sent(serial).await,
-            LockEvent::Connected { serial } => self.on_connected(serial).await,
+            LockEvent::Connected { serial, session } => {
+                self.lock(&serial).session = session;
+                self.on_connected(serial).await
+            }
             LockEvent::Forget { serial } => self.tidy(serial, true),
         }
     }
