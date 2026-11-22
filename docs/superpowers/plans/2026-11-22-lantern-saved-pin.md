@@ -971,6 +971,38 @@ Flow:
   `save_queued_before_untick_stores_nothing`: the option is switched off while the save waits on
   the queue; no `CreateItem` reaches the fake.
 
+**Amendments after Task 3's review (2026-11-23; where they differ from the rules above they win).**
+
+- **(c) A new session ends the old session's attempts (design A15).** At `Connected` for a phone,
+  every attempt of that phone still in flight belongs to a session that can no longer answer:
+  a saved-PIN attempt in `Auto::Sent` takes the "maybe typed" path at once (the PIN is
+  forgotten, the queue guard released, a waiting dialog opened) and a typed PIN awaiting its
+  result is dropped unsaved. Neither arms the late-result marker. The marker is armed only by a
+  60 s expiry with no `Connected` since the hand-off. Why: a cable blip mid-attempt let the
+  expiry arm the marker after `Connected`, and the new session's first real result was swallowed
+  (a typed PIN's clean `ok` not saved, a wrong PIN shown no notice).
+- **(d) The marker never re-arms itself.** When the marker swallows a non-`"busy"` result while a
+  typed PIN awaits its result, that typed PIN is dropped unsaved, so its expiry can't arm the
+  marker again.
+- **(e) One attempt in flight per phone, typed ones included.** A dialog click (notice or tray)
+  while a typed PIN awaits its result waits like a click during a saved-PIN attempt; its dialog
+  opens when that result (or its expiry) is handled. A result is never credited to a PIN typed
+  after the one it answers. Why: a second dialog replaced the pending PIN, and in a short window
+  the first PIN's `ok` saved the second PIN's digits, which the next lock would then type.
+- **(f) No lock event is dropped.** The hub hands lock events to the prompt on an unbounded
+  channel (they are edges: per lock, per attempt, per session start, never per message). No
+  `Locked`, `Unlocked`, `Result`, `NotSent`, `Connected`, `Reopen` or `Forget` can be lost to a
+  full queue. No lock event carries a PIN. The prompt-to-run-loop `pins` channel stays bounded.
+- **(g) Riders:** a save's completion removes the phone from the in-memory reject set only when
+  no rejection of that phone was recorded since the save was spawned; `PhoneLock::auto_done` is
+  removed; `send_unlock`'s full-queue paths (`HelperWedged`, the queue closing during the wait)
+  have tests that see `NotSent` and a wiped PIN; the dead-bus `undo-setup` CLI test asserts its
+  `adb` stub marker.
+- **(h) Device item 43** is corrected as ruled in the fix round's findings file (the result of
+  each automatic attempt is awaited before any "no notice" check; the option is off and the
+  wallet item gone on every exit path).
+- Not changed: the shutdown-time forget after an undo stays best effort (design A10).
+
 ### Task 4: Docs, `acc.py saved-pins` and the acceptance run sheet
 
 **Files:**

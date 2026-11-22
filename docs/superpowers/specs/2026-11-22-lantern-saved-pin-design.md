@@ -237,6 +237,18 @@ plan" in `docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`.
   an untick or Remove that lands during a save always leaves its delete owed until it is
   confirmed. This narrows A3's "cleared by a typed PIN that is saved".
 
+- **A15 (Task 3's review).** This narrows A11 and A7.
+  - A phone's new session ends that phone's attempts from the old session at once: a saved PIN
+    still awaiting its result is forgotten as "maybe typed" (an `unlock` frame queued to a
+    session that then ended counts as sent), and a typed PIN awaiting its result is not saved.
+    Cost: a cable blip in the seconds an automatic unlock takes forgets a correct PIN, and
+    Sahaj types it once more. The late-result marker is armed only by a 60 s expiry within one
+    session, and a result it swallows also drops a typed PIN that was waiting.
+  - One attempt in flight per phone covers typed PINs too: a second dialog waits for the first
+    PIN's result, so a result is never credited to a PIN typed after it.
+  - Lock events from the hub to the prompt are never dropped (an unbounded queue; they are
+    edges and carry no PIN).
+
 ## Left to the builder
 
 - Where the wallet client lives (a `secrets` module beside `notices`) and how it shares the
