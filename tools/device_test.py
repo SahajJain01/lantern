@@ -56,8 +56,10 @@ with clipboard sync off, with no default wallet, with KDE Wallet locked or unrea
 item already saved): the suite clicks the row on, Sahaj types the PIN once into Lantern's dialog
 (it says "Lantern will remember it"), then lanternd unlocks the phone with the saved PIN by
 itself after a lock and after a lanternd restart, each result awaited, with no unlock notice;
-the cleanup switches the row off and checks no item is left, and the final cleanup switches the
-row off too if the item could not. The suite reads the wallet only through
+the cleanup switches the row off and checks no item is left; if it could not, the final
+cleanup's backstop switches the row off, waits (up to 75 s) for lanternd's confirmed delete
+before it counts wallet items and before its restart, and reports anything left in words, never
+as a command. The suite reads the wallet only through
 `ReadAlias("default")`, that collection's `Locked` property and `SearchItems` (item paths):
 never a secret, never a monitor of the Secret Service.
 

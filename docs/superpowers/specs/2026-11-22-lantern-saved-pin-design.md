@@ -212,7 +212,8 @@ plan" in `docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`.
   untick deletes it. As built, `lantern undo-setup` refuses whenever lanternd answers, so it
   runs only while lanternd is down, no save can be in flight then, and only the tray's Remove
   gets this extra forget.
-- **A11 (plan check, ruling 2).** After an attempt's 60 s limit expires, that phone's next
+- **A11 (plan check, ruling 2).** A15, A16 and A17 below refine this; where they differ they
+  win. After an attempt's 60 s limit expires, that phone's next
   `unlock_result` belongs to no attempt: it is logged (reason only) and nothing is saved or
   forgotten because of it, and no notice is shown for it (an `ok` still ends the stretch). A
   `"busy"` result does not use up the marker: the helper answers `"busy"` at once for a PIN

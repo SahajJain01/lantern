@@ -293,8 +293,11 @@ row does the same. Each phone has its own; one phone's lock never affects anothe
   digits there and ENTER, and turns the screen back off. One attempt, no retry. Only one dialog
   is open at a time across phones: a click for another phone waits and its dialog opens after
   the first is answered (if that phone is still locked). A click for a phone whose last PIN is
-  still waiting for its result waits too, until that result comes (or 60 s pass). A PIN typed
-  after its phone unlocked by itself goes nowhere.
+  still waiting for its result waits too, until that attempt ends: its result comes, 60 s
+  pass, the PIN turns out not to have been sent, the phone reconnects, or a late result drops
+  it (also when a saved-PIN lookup ends without handing a PIN on). A PIN typed after its phone
+  unlocked by itself goes nowhere, and a PIN is only ever sent into the connection it was
+  asked for: if the phone reconnected meanwhile, it is wiped unsent.
 - The latest PC copy made while the phone was locked is held and lands on the phone right
   after the unlock. Apps whose window failed to open because of the lock in the last 2 minutes open again.
 - A wrong PIN gives "That PIN didn't unlock {phone}" with **Try again**. If Lantern couldn't
@@ -343,7 +346,9 @@ locked spell, and shows nothing when it works.
   {phone}" / "Lantern forgot it." with **Enter PIN…**. The PIN you type then is saved again. If
   Lantern can't tell whether the PIN was typed (the result can't be read, doesn't come within 60
   s, or the phone's connection drops first), it forgets the PIN as well, never tries it again,
-  and shows "Couldn't unlock {phone}" (check the phone before you type). If nothing was typed
+  and shows "Couldn't unlock {phone}" (check the phone before you type). A connection that drops
+  in the moment Lantern looks the PIN up can make it forget a correct PIN that was never typed;
+  you then type it once more. If nothing was typed
   (the lock screen wasn't reached), the PIN is kept and you get the usual notice for this time.
 - **lanternd stopped while unlocking:** if lanternd stops, crashes or is killed while it is
   unlocking that phone with the saved PIN, it forgets the PIN (it can't know whether the PIN

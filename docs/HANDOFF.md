@@ -184,7 +184,7 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     them on `plan6-notifications` before its merge.
 - **Plan 7** (`docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`, design
   `docs/superpowers/specs/2026-11-22-lantern-saved-pin-design.md`, whose "Amendments from
-  planning" A1–A15 win over its text): a saved phone PIN. **Implemented, device acceptance
+  planning" A1–A17 win over its text): a saved phone PIN. **Implemented, device acceptance
   pending**, on branch `plan7-saved-pin` (worktree `.worktrees/plan7`), branched from the
   unmerged `plan6-notifications` (`be7e7f8`). **Merge order: Plan 5, Plan 6, then Plan 7**
   (`plan7-saved-pin` contains every Plan 5 and Plan 6 commit, so each merge fast-forwards over
@@ -194,9 +194,10 @@ Start here in a new session. Read this file, then `README.md`, then the spec
   read it back. Device steps were deferred by ruling R1 to one acceptance run (see "Plan 7
   device acceptance (pending)"). Tasks 1 and 2 passed review without a fix round (their minors
   were folded into Task 3 as binding rulings R4 and R5); Task 3 was amended once before its
-  review (design A14), had one fix round after it (plan amendments (c)–(h), design A15; merged
-  as `8267f0d`), whose re-review was running when these docs were written; Task 4 (these docs,
-  `acc.py`) had one fix round. What changed:
+  review (design A14) and had three fix rounds after it (plan amendments (c)–(h), design A15,
+  merged as `8267f0d`; (i)–(k), A16, `201f082`; (l), A17, `f937009`), the last of which was
+  being re-reviewed when these docs were written; Task 4 (these docs, `acc.py`) had two fix
+  rounds. What changed:
   - `secrets.rs` (new): a Secret Service client over zbus: a `plain` session on its own
     connection per operation, the `default` collection's `Locked` read first (a locked wallet
     is "unavailable", never searched), every call bounded at 5 s and every operation at 10 s,
@@ -218,20 +219,23 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     flight per phone, typed ones included (a second dialog waits for the first PIN's result),
     and results attributed to it; a typed PIN saved after a clean `ok` in the session it was
     sent in while the option is on; `pin_rejected` written before a saved PIN is handed on and
-    cleared as Decision 16 lists; a new session ends the old session's attempts at once (a
-    saved PIN forgotten as maybe typed, a typed one dropped unsaved), and within a session a
-    result after the 60 s limit belongs to no attempt (Decision 15, design A15). The hub
-    reports `NotSent` and `Connected` and never drops a lock event (an unbounded queue). An
-    owed delete is also retried at a stretch start with the option off. Folded minor: the PIN
+    cleared as Decision 16 lists; a new session ends the old session's attempts at once (a saved
+    PIN forgotten as maybe typed, a typed one dropped unsaved), and within a session a result
+    after the 60 s limit belongs to no attempt (Decision 15, design A15). Every PIN, saved or
+    typed, carries the number of the session it was asked in and is sent only into that session;
+    otherwise it is wiped unsent (design A16), and the "not sent" answer names that number, so
+    only the attempt it belongs to takes it (A17). The hub reports `NotSent` and `Connected` and
+    never drops a lock event (an unbounded queue; a prompt that is gone is logged once). An owed
+    delete is also retried at a stretch start with the option off. Folded minor: the PIN
     dialog's stdout is read into a fixed 64-byte buffer.
   - Suite: item 20 also checks the Remember row; new item 43 `saved_pin_unlocks` (manual,
     Motorola). `tools/acc.py saved-pins` and `journal pin` for the run sheet.
   - No protocol wire change (no new message or field, goldens unchanged), no helper or
     companion change.
-  - Tests at `8267f0d` (Task 3's fix round merged): `cargo test --workspace --offline` 777
+  - Tests at `f937009` (Task 3's fix round 3 merged): `cargo test --workspace --offline` 784
     passed, 0 failed, 1 ignored; helper 289 and companion 65 host-JVM tests (unchanged by this
-    plan); `tools/test_device_test.py` Ran 175. `tools/test_acc.py` Ran 75 after Task 4's fix
-    round (49 before Task 4).
+    plan); `tools/test_device_test.py` Ran 185. `tools/test_acc.py` Ran 82 after Task 4's fix
+    round 2 (49 before Task 4).
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-22-lantern-saved-pin/` (copy it to the main checkout before
     removing the worktree).
@@ -2282,18 +2286,22 @@ Also settled during execution (ledger rulings):
 
 ## Plan 7 decisions (Sahaj may override)
 The design (`docs/superpowers/specs/2026-11-22-lantern-saved-pin-design.md`, approved
-2026-11-22; its "Amendments from planning" A1–A15 win over its text) chose the Secret Service,
+2026-11-22; its "Amendments from planning" A1–A17 win over its text) chose the Secret Service,
 one attempt per stretch, and forgetting a rejected PIN. The plan's numbering, as built:
 
 1. **`"unlock failed"` and any unknown reason count as "maybe typed"** (A1): the helper returns
    `"unlock failed"` for any throw inside the attempt, which can come after digits or ENTER. For
    a saved PIN they are handled like `"unlock not confirmed"` (forgotten). Only `"lock screen not
    reached"`, `"lock state unknown"` and `"busy"` keep the item.
-2. **An automatic attempt with no result** (A2): one lanternd never sent (stretch over, phone not
-   live, helper wedged, the channel full) is reported back as `NotSent` and keeps the item; one
+2. **An automatic attempt with no result** (A2, A16, A17): one lanternd never sent (stretch
+   over, phone not live, helper wedged, the channel full, or the session it was asked in no
+   longer live) is reported back as `NotSent`, stamped with that PIN's session number, and
+   keeps the item; a `NotSent` whose stamp matches no attempt in flight changes nothing. One
    sent with no `unlock_result` within 60 s, or whose phone starts a new session before its
    result (an `unlock` queued to the ended session counts as sent; amendment (c)), counts as
-   maybe typed and is forgotten.
+   maybe typed and is forgotten. When the new session is already live as the PIN is refused,
+   its `Connected` has reached the prompt first, so the attempt is forgotten even though its
+   PIN was wiped unsent (A16's cost); with no session live, the refusal keeps the item.
 3. **`pin_rejected` also means "forgotten on request"** (A3): unticking the row, Remove and
    `lantern undo-setup` write it (and drop `remember_pin`) before the delete, so an owed delete
    survives a failed wallet call and a lanternd restart. It is cleared by a typed PIN that is
@@ -2346,13 +2354,14 @@ one attempt per stretch, and forgetting a rejected PIN. The plan's numbering, as
 16. **`pin_rejected` is written before a saved PIN is handed on (A12):** in the prompt's own
     loop, right before the hand-off; if the write fails the PIN is wiped and not sent (locked
     notice). It is cleared again, only while the record still has `remember_pin`, by an unlock
-    (`ok`, any reason), an untyped result, `NotSent`, a failed hand-off, or a typed PIN's save;
-    and, only once the option is off, by a confirmed delete (Decision 3). So a lanternd that
-    crashes or is killed mid-attempt never sends that PIN again: the next lookup or connection
-    deletes the item (cost: a correct PIN is forgotten and typed once more). The attempt holds
-    the phone's wallet queue until it ends, so an owed delete never reads the phone's own
-    pre-written flag (cost: an untick or Remove during an attempt deletes the item only after
-    it: about a minute at most, at once when the phone reconnects meanwhile).
+    (`ok`, any reason), an untyped result, a `NotSent` for that attempt's stamp, a failed
+    hand-off, or a typed PIN's save; and, only once the option is off, by a confirmed delete
+    (Decision 3). So a lanternd that crashes or is killed mid-attempt never sends that PIN
+    again: the next lookup or connection deletes the item (cost: a correct PIN is forgotten and
+    typed once more). The attempt holds the phone's wallet queue until it ends, so an owed
+    delete never reads the phone's own pre-written flag (cost: an untick or Remove during an
+    attempt deletes the item only after it: about a minute at most, at once when the phone
+    reconnects meanwhile).
 
 Amendments after the first build of Task 3 (design A14):
 - **(a)** A typed PIN's save clears `pin_rejected` only while `remember_pin` is still set, so an
@@ -2369,18 +2378,40 @@ Amendments after Task 3's review (design A15; the plan's Task 3 (c)–(h)):
   PIN that was waiting.
 - **(e)** One attempt in flight per phone, typed ones included (Decision 8).
 - **(f)** The hub hands lock events to the prompt on an unbounded queue: no `Locked`,
-  `Unlocked`, `Result`, `NotSent`, `Connected`, `Reopen` or `Forget` is ever dropped (they are
-  edges and carry no PIN); the `pins` channel stays bounded.
+  `Unlocked`, `Result`, `NotSent`, `Connected`, `Reopen` or `Forget` is ever dropped while the
+  prompt runs (they carry no PIN; most are edges, `Unlocked` and `Result` go out once per
+  helper frame); the `pins` channel stays bounded. Once the prompt has stopped, events go
+  nowhere and that is logged once (`unlock prompt gone; lock events are dropped from now on`,
+  amendment (j)).
 - **(g)** Riders: a save's completion lifts the in-memory rejection only when no rejection of
   that phone was recorded since the save started; tests for `send_unlock`'s full-queue paths
   and for the dead-bus `undo-setup`.
 - **(h)** Device item 43 awaits each automatic attempt's result before its "no notice" check,
   resolves the wallet through `ReadAlias("default")`, refuses a locked phone, and leaves the
-  option off and no item on every exit path (a final-cleanup backstop for the row).
+  option off and no item on every exit path (a final-cleanup backstop for the row; see (k)).
 - Also in that fix round: `unlock result for no attempt` carries `serial`; an owed delete is
   retried at a stretch start while the option is off (Decision 4's text stays: the code now
   matches it).
 - Not changed: the shutdown-time forget after an undo stays best effort (A10).
+
+Amendments after Task 3's second and third reviews (design A16, A17; the plan's Task 3
+(i)–(l)):
+- **(i)** A PIN, saved or typed, carries the number of the session it was asked in; lanternd
+  sends it only while that phone's live session has that number, otherwise wipes it, sends no
+  frame and answers "not sent". A "not sent" or a result for a phone with no attempt in flight
+  changes nothing. Cost (A16): a correct saved PIN caught by a cable blip in the moment of the
+  wallet lookup is forgotten without having been typed, and Sahaj types it once more.
+- **(j)** Riders: the lock-event channel's comment says the truth; a prompt that is gone is
+  logged once.
+- **(k)** Item 43 never prints a command that clicks the Remember row (a dbusmenu click
+  toggles it). A leftover is reported only after the final cleanup's backstop, in words: the
+  row still on (untick it in Lantern's tray, after plugging the phone in if its row is not
+  listed), or an item with the row off (lanternd deletes it at the phone's next connection, or
+  tick and untick the row once). The backstop waits (up to 75 s) for lanternd's confirmed
+  delete before it counts wallet items and before the final cleanup's restart.
+- **(l)** A "not sent" names the session number of the PIN it refused; the prompt applies it
+  only to the attempt, or the typed PIN awaiting its result, with that number (A17); any other
+  is logged at debug level and changes nothing.
 
 ## Next
 
@@ -2405,7 +2436,7 @@ Amendments after Task 3's review (design A15; the plan's Task 3 (c)–(h)):
 4. If the probe shows `scan` doesn't work in Windows App: the "Next" item that step 3e's outcome
    names (`input keycombination`'s encoding, deviceId 0, or a real-keyboard source) in a later
    plan (out of Plan 5's scope).
-5. **Plan 7:** the re-review of Task 3's fix round and of Task 4's fix round (these docs,
+5. **Plan 7:** the re-review of Task 3's fix round 3 and of Task 4's fix round 2 (these docs,
    `acc.py`, the run sheet), then the final whole-branch review (its MUST-FIX / OK-TO-DEFER
    verdict on every deferred minor below).
 6. **Plan 7 device acceptance** with Sahaj (see "Plan 7 device acceptance (pending)"): only
@@ -2800,9 +2831,28 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
   - B3 (Task 3's review, not changed by ruling): the extra forget lanternd queues after an undo
     is best effort when the undo runs as lanternd stops (its chore is aborted; design A10); the
     next Remove or untick deletes such an item.
-  - B4 (Task 3's review, not changed; its cost is written into A15): an `unlock` frame queued
-    to a session that then ends counts as sent, so a cable blip in those seconds forgets a
-    correct saved PIN and he types it once more.
+  - B4 (Task 3's review, not changed; its cost is written into A15 and A16): an `unlock` frame
+    queued to a session that then ends counts as sent, and a PIN wiped unsent because a new
+    session was already live is forgotten too (that session's `Connected` reached the prompt
+    first), so a cable blip in those seconds forgets a correct saved PIN and he types it once
+    more.
+  - B-R3-1 (Task 3's third review, Minor, recorded, not fixed): two lock stretches of one
+    session carry the same stamp. Only if lanternd's run loop stalls for 60 s or more (no await
+    in its turn can do that; it would take a bug, a starved PC or a debugger) can an old "not
+    sent" answer end the tracking of a PIN he typed later. That typed PIN is then not saved,
+    the wait that keeps a second dialog's PIN apart lapses, and a PIN mistyped in that window
+    could be saved; the next lock's one automatic attempt then fails as a wrong PIN and
+    forgets it: at most one wasted attempt toward the phone's lockout. Also: an earlier
+    stretch's saved PIN still unprocessed by a stalled run loop can be typed in a later
+    stretch of the same session; it is then that stretch's only automatic PIN, and its result
+    is credited to it. If ever fixed: a hand-off counter from the prompt, carried with the PIN
+    and echoed in the "not sent" answer.
+  - From Task 4's reviews (out of scope there): an extra device record left by a wireless-adb
+    trial phone on 2026-11-22 (Lantern knows that phone as switched off; Remove it from the
+    tray or leave it); `acc.py saved-pins` tells a missing Secret Service from other errors
+    by busctl's error wording, unverified on his bus (any other wording still reads
+    `UNKNOWN`, which stops the sheet's step 1); `journal pin` recognises a lanternd start by
+    systemd's unit line or a new lanternd pid, and otherwise keeps the attempt in flight.
   - (Q1, the hub's `try_send` for lock events, is closed by amendment (f): an unbounded queue.
     The ledger has no Plan 7 `minor (deferred)` line.)
 - **Tests**
