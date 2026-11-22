@@ -955,6 +955,22 @@ Flow:
 
 ---
 
+**Amendments after the first build of Task 3 (2026-11-23; where they differ from the rules above they win).**
+
+- **(a) A save never drops an owed delete (design A14).** The task that saves a typed PIN clears
+  `pin_rejected` with `companion::clear_pin_rejected_if_on` (only while `remember_pin` is still
+  set), not unconditionally. Why: typed PIN unlocks, the save task reads the option as on; he
+  unticks the row or clicks Remove (record: `pin_rejected`, no `remember_pin`); the save stores
+  the item and cleared the flag; the following delete fails (wallet locked meanwhile); the item
+  stayed in the wallet with nothing owed. Test (must fail first):
+  `save_after_untick_keeps_the_delete_owed`: with the fake's delete failing, after the sequence
+  above the record still has `pin_rejected: true`, and a later `Connected` deletes the item.
+- **(b) The save re-checks the option.** Once the save task holds that phone's wallet queue it
+  reads the record again and stores nothing when `remember_pin` is no longer set (journal:
+  `saved PIN: not stored (option off)`). Test (must fail first):
+  `save_queued_before_untick_stores_nothing`: the option is switched off while the save waits on
+  the queue; no `CreateItem` reaches the fake.
+
 ### Task 4: Docs, `acc.py saved-pins` and the acceptance run sheet
 
 **Files:**

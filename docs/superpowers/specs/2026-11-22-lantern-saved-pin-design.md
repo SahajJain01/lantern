@@ -232,6 +232,11 @@ plan" in `docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`.
   as unlocked and shows its own dialog on a search, Lantern can't prevent that dialog: the
   call times out and the normal notice follows. The acceptance run sheet checks for it.
 
+- **A14 (first build of Task 3).** A typed PIN's save clears `pin_rejected` only while `remember_pin`
+  is still set, and stores nothing when the option was switched off while the save waited. So
+  an untick or Remove that lands during a save always leaves its delete owed until it is
+  confirmed. This narrows A3's "cleared by a typed PIN that is saved".
+
 ## Left to the builder
 
 - Where the wallet client lives (a `secrets` module beside `notices`) and how it shares the
