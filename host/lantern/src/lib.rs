@@ -8,6 +8,7 @@ pub mod naming;
 pub mod notices;
 pub mod notifs;
 pub mod notify;
+pub mod secrets;
 pub mod settings;
 #[cfg(test)]
 pub(crate) mod test_log;

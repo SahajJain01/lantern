@@ -317,6 +317,492 @@ pub async fn emit_token(conn: &Connection, id: u32, token: &str) {
     .unwrap();
 }
 
+pub const SECRETS: &str = "org.freedesktop.secrets";
+pub const SECRETS_PATH: &str = "/org/freedesktop/secrets";
+pub const KDEWALLET: &str = "/org/freedesktop/secrets/collection/kdewallet";
+
+/// An attribute key prefix only the fake reads: an item with `fake-search:serial = s1` is
+/// found by a search for `serial = s1` whatever its own `serial` says, and the prefixed keys
+/// are left out of its `Attributes` property. This is how a test makes the service return an
+/// item that names another phone.
+pub const SEARCH_AS: &str = "fake-search:";
+
+/// The fake `org.freedesktop.secrets` (Secret Service API 0.2, as `ksecretd` answers it): one
+/// collection, `kdewallet`, under the alias `default`. Never prints or `Debug`-formats an
+/// item's value.
+#[derive(Default)]
+pub struct FakeSecrets {
+    pub items: Vec<FakeItem>,
+    pub collection_locked: bool,
+    /// `CreateItem` answers with a prompt path (and creates nothing).
+    pub prompt_on_create: bool,
+    /// `Delete` answers with a prompt path (and deletes nothing).
+    pub prompt_on_delete: bool,
+    /// Slept before every method reply (property reads included).
+    pub delay: Option<Duration>,
+    pub calls: Vec<SecretCall>,
+    /// Runs inside `Delete`, before it answers (and without the state locked).
+    pub on_delete: Option<Box<dyn Fn() + Send>>,
+}
+
+/// One stored item. No `Debug`: the value must never be printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FakeItem {
+    pub label: String,
+    pub attrs: BTreeMap<String, String>,
+    pub value: Vec<u8>,
+    pub locked: bool,
+}
+
+impl FakeItem {
+    /// An unlocked item `{application: lantern, serial}` holding `value`.
+    pub fn lantern(serial: &str, value: &[u8]) -> Self {
+        Self {
+            label: format!("Lantern PIN for {serial}"),
+            attrs: attrs(serial),
+            value: value.to_vec(),
+            locked: false,
+        }
+    }
+}
+
+/// `{application: lantern, serial}`.
+pub fn attrs(serial: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("application".to_owned(), "lantern".to_owned()),
+        ("serial".to_owned(), serial.to_owned()),
+    ])
+}
+
+/// What the fake was asked, in order. Indices are into `FakeSecrets::items` at the time of
+/// the call; a secret value is never part of a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretCall {
+    OpenSession(String),
+    ReadAlias(String),
+    Search(BTreeMap<String, String>),
+    GetSecret(usize),
+    Create {
+        label: String,
+        attrs: BTreeMap<String, String>,
+        replace: bool,
+        content_type: String,
+    },
+    Delete(usize),
+    Unlock,
+    Prompt,
+    CloseSession,
+}
+
+impl Bus {
+    /// The fake Secret Service on its own connection, owning `org.freedesktop.secrets`.
+    pub async fn serve_secrets(&self, state: Arc<Mutex<FakeSecrets>>) -> Connection {
+        let shared = Arc::new(Shared::default());
+        connection::Builder::address(self.address.as_str())
+            .unwrap()
+            .serve_at(
+                SECRETS_PATH,
+                SecretService {
+                    state: state.clone(),
+                    shared: shared.clone(),
+                },
+            )
+            .unwrap()
+            .serve_at(KDEWALLET, Collection { state, shared })
+            .unwrap()
+            .name(SECRETS)
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+    }
+}
+
+/// The fake's own bookkeeping (object path numbers, open sessions).
+#[derive(Default)]
+struct Shared {
+    next: AtomicUsize,
+    sessions: Mutex<std::collections::HashSet<String>>,
+}
+
+impl Shared {
+    fn number(&self) -> usize {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.Secret.Error")]
+pub enum SecretError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    IsLocked(String),
+    NoSession(String),
+    NoSuchObject(String),
+}
+
+type Path = zbus::zvariant::OwnedObjectPath;
+
+/// How an item object finds its item: label and attributes.
+type ItemKey = (String, BTreeMap<String, String>);
+
+fn path(s: &str) -> Path {
+    Path::try_from(s.to_owned()).unwrap()
+}
+
+fn root() -> Path {
+    path("/")
+}
+
+async fn pause(state: &Mutex<FakeSecrets>) {
+    let delay = state.lock().unwrap().delay;
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+fn record(state: &Mutex<FakeSecrets>, call: SecretCall) {
+    state.lock().unwrap().calls.push(call);
+}
+
+/// Registers a new prompt object and returns its path.
+async fn new_prompt(
+    server: &zbus::ObjectServer,
+    state: &Arc<Mutex<FakeSecrets>>,
+    shared: &Shared,
+) -> Path {
+    let at = format!("{SECRETS_PATH}/prompt/{}", shared.number());
+    server
+        .at(
+            at.as_str(),
+            Prompt {
+                state: state.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    path(&at)
+}
+
+/// Registers an item object for `key` (label and attributes; it finds its item by them, so
+/// deleting another item doesn't move it) and returns its path.
+async fn new_item_path(
+    server: &zbus::ObjectServer,
+    state: &Arc<Mutex<FakeSecrets>>,
+    shared: &Arc<Shared>,
+    key: ItemKey,
+) -> Path {
+    let at = format!("{KDEWALLET}/{}", shared.number());
+    server
+        .at(
+            at.as_str(),
+            ItemObject {
+                state: state.clone(),
+                shared: shared.clone(),
+                key,
+            },
+        )
+        .await
+        .unwrap();
+    path(&at)
+}
+
+fn matches(item: &FakeItem, query: &BTreeMap<String, String>) -> bool {
+    query.iter().all(|(k, v)| {
+        item.attrs
+            .get(&format!("{SEARCH_AS}{k}"))
+            .or_else(|| item.attrs.get(k))
+            == Some(v)
+    })
+}
+
+struct SecretService {
+    state: Arc<Mutex<FakeSecrets>>,
+    shared: Arc<Shared>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Service")]
+impl SecretService {
+    async fn open_session(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        algorithm: String,
+        _input: OwnedValue,
+    ) -> Result<(OwnedValue, Path), SecretError> {
+        pause(&self.state).await;
+        record(&self.state, SecretCall::OpenSession(algorithm.clone()));
+        if algorithm != "plain" {
+            return Err(SecretError::ZBus(zbus::Error::Unsupported));
+        }
+        let at = format!("{SECRETS_PATH}/session/{}", self.shared.number());
+        server
+            .at(
+                at.as_str(),
+                Session {
+                    state: self.state.clone(),
+                    shared: self.shared.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        self.shared.sessions.lock().unwrap().insert(at.clone());
+        // ksecretd answers `plain` with an empty byte array.
+        let output = OwnedValue::try_from(zbus::zvariant::Value::from(Vec::<u8>::new())).unwrap();
+        Ok((output, path(&at)))
+    }
+
+    async fn search_items(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        attributes: HashMap<String, String>,
+    ) -> (Vec<Path>, Vec<Path>) {
+        pause(&self.state).await;
+        let query: BTreeMap<String, String> = attributes.into_iter().collect();
+        let found: Vec<(bool, ItemKey)> = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(SecretCall::Search(query.clone()));
+            state
+                .items
+                .iter()
+                .filter(|item| matches(item, &query))
+                .map(|item| (item.locked, (item.label.clone(), item.attrs.clone())))
+                .collect()
+        };
+        let (mut unlocked, mut locked) = (Vec::new(), Vec::new());
+        for (is_locked, key) in found {
+            let at = new_item_path(server, &self.state, &self.shared, key).await;
+            if is_locked {
+                locked.push(at);
+            } else {
+                unlocked.push(at);
+            }
+        }
+        (unlocked, locked)
+    }
+
+    async fn read_alias(&self, name: String) -> Path {
+        pause(&self.state).await;
+        record(&self.state, SecretCall::ReadAlias(name.clone()));
+        if name == "default" {
+            path(KDEWALLET)
+        } else {
+            root()
+        }
+    }
+
+    async fn unlock(&self, _objects: Vec<Path>) -> (Vec<Path>, Path) {
+        pause(&self.state).await;
+        record(&self.state, SecretCall::Unlock);
+        (Vec::new(), root())
+    }
+}
+
+struct Collection {
+    state: Arc<Mutex<FakeSecrets>>,
+    shared: Arc<Shared>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Collection")]
+impl Collection {
+    async fn create_item(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        properties: HashMap<String, OwnedValue>,
+        secret: (Path, Vec<u8>, Vec<u8>, String),
+        replace: bool,
+    ) -> Result<(Path, Path), SecretError> {
+        pause(&self.state).await;
+        let label = properties
+            .get("org.freedesktop.Secret.Item.Label")
+            .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+            .unwrap_or_default();
+        let attrs: BTreeMap<String, String> = properties
+            .get("org.freedesktop.Secret.Item.Attributes")
+            .and_then(|v| HashMap::<String, String>::try_from(v.try_clone().ok()?).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let (session, _params, value, content_type) = secret;
+        let (locked, prompt) = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(SecretCall::Create {
+                label: label.clone(),
+                attrs: attrs.clone(),
+                replace,
+                content_type,
+            });
+            (state.collection_locked, state.prompt_on_create)
+        };
+        if locked {
+            return Err(SecretError::IsLocked("collection locked".into()));
+        }
+        if !self
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .contains(session.as_str())
+        {
+            return Err(SecretError::NoSession("no such session".into()));
+        }
+        if prompt {
+            let prompt = new_prompt(server, &self.state, &self.shared).await;
+            return Ok((root(), prompt));
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            let item = FakeItem {
+                label: label.clone(),
+                attrs: attrs.clone(),
+                value,
+                locked: false,
+            };
+            match state.items.iter().position(|i| replace && i.attrs == attrs) {
+                Some(at) => state.items[at] = item,
+                None => state.items.push(item),
+            }
+        }
+        let at = new_item_path(server, &self.state, &self.shared, (label, attrs)).await;
+        Ok((at, root()))
+    }
+
+    #[zbus(property)]
+    async fn locked(&self) -> bool {
+        pause(&self.state).await;
+        self.state.lock().unwrap().collection_locked
+    }
+}
+
+struct ItemObject {
+    state: Arc<Mutex<FakeSecrets>>,
+    shared: Arc<Shared>,
+    key: ItemKey,
+}
+
+impl ItemObject {
+    fn index(&self, state: &FakeSecrets) -> Result<usize, SecretError> {
+        state
+            .items
+            .iter()
+            .position(|i| i.label == self.key.0 && i.attrs == self.key.1)
+            .ok_or_else(|| SecretError::NoSuchObject("no such item".into()))
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Item")]
+impl ItemObject {
+    async fn get_secret(
+        &self,
+        session: Path,
+    ) -> Result<(Path, Vec<u8>, Vec<u8>, String), SecretError> {
+        pause(&self.state).await;
+        if !self
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .contains(session.as_str())
+        {
+            return Err(SecretError::NoSession("no such session".into()));
+        }
+        let mut state = self.state.lock().unwrap();
+        let at = self.index(&state)?;
+        state.calls.push(SecretCall::GetSecret(at));
+        if state.items[at].locked {
+            return Err(SecretError::IsLocked("item locked".into()));
+        }
+        let value = state.items[at].value.clone();
+        Ok((session, Vec::new(), value, "text/plain".into()))
+    }
+
+    async fn delete(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+    ) -> Result<Path, SecretError> {
+        pause(&self.state).await;
+        let hook = {
+            let mut state = self.state.lock().unwrap();
+            let at = self.index(&state)?;
+            state.calls.push(SecretCall::Delete(at));
+            state.on_delete.take()
+        };
+        if let Some(hook) = hook {
+            hook();
+            let mut state = self.state.lock().unwrap();
+            if state.on_delete.is_none() {
+                state.on_delete = Some(hook);
+            }
+        }
+        let prompt = self.state.lock().unwrap().prompt_on_delete;
+        if prompt {
+            return Ok(new_prompt(server, &self.state, &self.shared).await);
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Ok(at) = self.index(&state) {
+            state.items.remove(at);
+        }
+        Ok(root())
+    }
+
+    #[zbus(property)]
+    async fn attributes(&self) -> zbus::fdo::Result<HashMap<String, String>> {
+        pause(&self.state).await;
+        let state = self.state.lock().unwrap();
+        let at = self
+            .index(&state)
+            .map_err(|_| zbus::fdo::Error::UnknownObject("no such item".into()))?;
+        Ok(state.items[at]
+            .attrs
+            .iter()
+            .filter(|(k, _)| !k.starts_with(SEARCH_AS))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    #[zbus(property)]
+    async fn locked(&self) -> zbus::fdo::Result<bool> {
+        pause(&self.state).await;
+        let state = self.state.lock().unwrap();
+        let at = self
+            .index(&state)
+            .map_err(|_| zbus::fdo::Error::UnknownObject("no such item".into()))?;
+        Ok(state.items[at].locked)
+    }
+}
+
+struct Session {
+    state: Arc<Mutex<FakeSecrets>>,
+    shared: Arc<Shared>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Session")]
+impl Session {
+    async fn close(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
+        pause(&self.state).await;
+        record(&self.state, SecretCall::CloseSession);
+        if let Some(at) = header.path() {
+            self.shared.sessions.lock().unwrap().remove(at.as_str());
+        }
+    }
+}
+
+struct Prompt {
+    state: Arc<Mutex<FakeSecrets>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Prompt")]
+impl Prompt {
+    async fn prompt(&self, _window_id: String) {
+        pause(&self.state).await;
+        record(&self.state, SecretCall::Prompt);
+    }
+
+    async fn dismiss(&self) {
+        pause(&self.state).await;
+        record(&self.state, SecretCall::Prompt);
+    }
+}
+
 pub async fn wait_for<T>(what: &str, within: Duration, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + within;
     loop {

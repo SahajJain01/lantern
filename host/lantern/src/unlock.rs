@@ -48,6 +48,27 @@ impl Pin {
         }
     }
 
+    /// A value read from the Secret Service: exactly 4 to 16 ASCII digits, nothing trimmed.
+    /// Anything else is refused with [`PIN_FORMAT`], and `value` is wiped either way.
+    pub(crate) fn from_secret(value: Vec<u8>) -> Result<Pin, &'static str> {
+        // Wrapped first, so every return path wipes `value`.
+        let pin = Pin(ManuallyDrop::new(value));
+        if (4..=16).contains(&pin.0.len()) && pin.0.iter().all(u8::is_ascii_digit) {
+            Ok(pin)
+        } else {
+            Err(PIN_FORMAT)
+        }
+    }
+
+    /// The same digits in a buffer of its own, wiped when that copy drops.
+    // Used by the saved-PIN prompt (a later task); until then only by tests.
+    #[allow(dead_code)]
+    pub(crate) fn duplicate(&self) -> Pin {
+        let mut copy = Vec::with_capacity(self.0.len());
+        copy.extend_from_slice(&self.0);
+        Pin(ManuallyDrop::new(copy))
+    }
+
     /// The digits. Never log them.
     pub(crate) fn digits(&self) -> &str {
         // Only ASCII digits pass `parse`.
@@ -660,6 +681,51 @@ mod tests {
         // SAFETY: the leaked buffer, freed once here.
         drop(unsafe { Vec::from_raw_parts(ptr as *mut u8, 0, cap) });
         assert!(bytes.iter().all(|b| *b == 0), "{bytes:?}");
+    }
+
+    #[test]
+    fn pin_from_secret_takes_exact_digits() {
+        assert_eq!(Pin::from_secret(b"2468".to_vec()).unwrap().digits(), "2468");
+        let sixteen = b"1234567890123456".to_vec();
+        assert_eq!(
+            Pin::from_secret(sixteen).unwrap().digits(),
+            "1234567890123456"
+        );
+        for bad in [
+            &b"2468\n"[..],
+            b"12a4",
+            b"123",
+            b"12345678901234567",
+            b" 2468",
+            b"",
+        ] {
+            assert_eq!(
+                Pin::from_secret(bad.to_vec()),
+                Err(PIN_FORMAT),
+                "case of length {}",
+                bad.len()
+            );
+        }
+    }
+
+    #[test]
+    fn pin_duplicate_is_a_separate_wiped_buffer() {
+        LEAK.with(|leak| leak.set(true));
+        let pin = Pin::from_secret(b"2468".to_vec()).unwrap();
+        let copy = pin.duplicate();
+        assert_eq!(copy, pin);
+        let (ptr, cap) = pin.buffer();
+        assert_ne!(copy.buffer().0, ptr, "a separate buffer");
+        drop(pin);
+        // SAFETY: LEAK kept the allocation alive; every byte of it was written.
+        let bytes: Vec<u8> = (0..cap)
+            .map(|i| unsafe { std::ptr::read_volatile(ptr.add(i)) })
+            .collect();
+        LEAK.with(|leak| leak.set(false));
+        // SAFETY: the leaked buffer, freed once here.
+        drop(unsafe { Vec::from_raw_parts(ptr as *mut u8, 0, cap) });
+        assert!(bytes.iter().all(|b| *b == 0), "original not wiped");
+        assert_eq!(copy.digits(), "2468");
     }
 
     #[test]
