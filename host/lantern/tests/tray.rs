@@ -600,11 +600,12 @@ async fn unlock_row_click_prompts() {
     assert_eq!(rows[2], (102, "Unlock Test Phone…".to_owned()));
     tray.click(102).await;
     tray.click(102).await;
-    let unlock::PinFor { serial, pin, saved } =
-        tokio::time::timeout(Duration::from_secs(5), pins.recv())
-            .await
-            .expect("no PIN within 5 s")
-            .unwrap();
+    let unlock::PinFor {
+        serial, pin, saved, ..
+    } = tokio::time::timeout(Duration::from_secs(5), pins.recv())
+        .await
+        .expect("no PIN within 5 s")
+        .unwrap();
     assert!(!saved, "a dialog's PIN");
     assert_eq!(serial, "s1");
     assert_eq!(pin, Pin::parse("1234".into()).unwrap());
@@ -663,11 +664,12 @@ async fn unlock_row_click_names_its_phone() {
         ])
     );
     tray.click(202).await;
-    let unlock::PinFor { serial, pin, saved } =
-        tokio::time::timeout(Duration::from_secs(5), pins.recv())
-            .await
-            .expect("no PIN within 5 s")
-            .unwrap();
+    let unlock::PinFor {
+        serial, pin, saved, ..
+    } = tokio::time::timeout(Duration::from_secs(5), pins.recv())
+        .await
+        .expect("no PIN within 5 s")
+        .unwrap();
     assert!(!saved, "a dialog's PIN");
     assert_eq!(serial, "b");
     assert_eq!(pin, Pin::parse("1234".into()).unwrap());

@@ -2071,10 +2071,7 @@ async fn an_owed_delete_waits_for_the_attempt_in_flight() {
     .await;
     rig.send(locked("s1")).await;
     rig.next_saved_pin().await;
-    rig.send(LockEvent::Connected {
-        serial: "s1".into(),
-    })
-    .await;
+    rig.send(connected("s1")).await;
     rig.items_until("s1", 0).await;
     assert!(rig.record("s1").pin_rejected);
     assert_unconfirmed_notice(&rig, 1).await;
@@ -2226,10 +2223,7 @@ async fn orphan_marker_ends_with_the_session() {
     assert_unconfirmed_notice(&rig, 1).await;
     rig.items_until("s1", 0).await;
     rig.send(unlocked("s1")).await;
-    rig.send(LockEvent::Connected {
-        serial: "s1".into(),
-    })
-    .await;
+    rig.send(connected("s1")).await;
     rig.send(locked("s1")).await;
     assert_locked_notice(&rig, 2).await;
     let id = rig.notify_id(2).await;
@@ -2344,17 +2338,11 @@ async fn connected_tidies_a_rejected_item() {
     )
     .await;
     // Nothing owed: a connection touches no wallet.
-    rig.send(LockEvent::Connected {
-        serial: "s1".into(),
-    })
-    .await;
+    rig.send(connected("s1")).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(rig.secret_calls().is_empty(), "{:?}", rig.secret_calls());
     companion::set_pin_rejected(&rig.state, "s1").unwrap();
-    rig.send(LockEvent::Connected {
-        serial: "s1".into(),
-    })
-    .await;
+    rig.send(connected("s1")).await;
     rig.items_until("s1", 0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let record = rig.record("s1");
@@ -2598,10 +2586,7 @@ async fn save_after_untick_keeps_the_delete_owed() {
     );
     // The wallet works again; the next connection pays the owed delete.
     rig.fake().prompt_on_delete = false;
-    rig.send(LockEvent::Connected {
-        serial: "s1".into(),
-    })
-    .await;
+    rig.send(connected("s1")).await;
     wait_for("the item deleted", Duration::from_secs(10), || {
         fake.lock().unwrap().items.is_empty().then_some(())
     })
@@ -2651,9 +2636,12 @@ fn sequence_prompt() -> Prompt {
     }
 }
 
+/// A new session of `serial`, numbered as the hub numbers them (from 1, never reused).
 fn connected(serial: &str) -> LockEvent {
+    static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     LockEvent::Connected {
         serial: serial.into(),
+        session: SESSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
     }
 }
 
@@ -2837,4 +2825,85 @@ async fn owed_delete_is_retried_at_a_stretch_start_with_the_option_off() {
     assert_locked_notice(&rig, 2).await;
     rig.assert_no_pin().await;
     assert_eq!(rig.secret_calls().len(), calls, "{:?}", rig.secret_calls());
+}
+
+// --- Fix round 2 (design A16): a PIN reaches only the session it was asked for ----------------
+
+/// Item 2: the lookup's result is handled before a blip's `Unlocked` and `Connected` (still
+/// queued): the saved PIN goes on stamped with the old session; then the queue drains, rule (c)
+/// ends the attempt as maybe typed, and the hub's `NotSent` for that PIN changes nothing.
+#[tokio::test]
+async fn a_lookup_finished_across_a_blip_types_nothing() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    let first = connected("s1");
+    let LockEvent::Connected { session: old, .. } = first else {
+        unreachable!()
+    };
+    rig.send(first).await;
+    rig.send(locked("s1")).await;
+    let handed = rig.next_pin_for().await;
+    assert!(handed.saved);
+    assert_eq!(
+        handed.session, old,
+        "stamped with the session its stretch began in"
+    );
+    // The blip, queued behind the lookup: the old session ends, a new one comes up.
+    rig.send(unlocked("s1")).await;
+    rig.send(connected("s1")).await;
+    rig.items_until("s1", 0).await;
+    assert!(rig.record("s1").pin_rejected, "forgotten as maybe typed");
+    // `Connected` also runs the owed delete (a second forget): wait until the wallet is quiet.
+    let mut calls = rig.secret_calls().len();
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let now = rig.secret_calls().len();
+        if now == calls {
+            break;
+        }
+        calls = now;
+    }
+    // The hub didn't send it (the live session is the new one).
+    rig.send(LockEvent::NotSent {
+        serial: "s1".into(),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(rig.record("s1").pin_rejected, "NotSent clears nothing");
+    assert_eq!(rig.secret_calls().len(), calls, "{:?}", rig.secret_calls());
+}
+
+/// Item 3: a `NotSent` and a `Result` for a phone with no attempt in flight leave the record
+/// and the wallet as they were.
+#[tokio::test]
+async fn not_sent_for_no_attempt_changes_nothing() {
+    let rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    companion::set_pin_rejected(&rig.state, "s1").unwrap();
+    let before = rig.record("s1");
+    for event in [
+        LockEvent::NotSent {
+            serial: "s1".into(),
+        },
+        result(true, None),
+        result(false, Some("wrong PIN")),
+        result(false, Some("lock screen not reached")),
+        LockEvent::NotSent {
+            serial: "s1".into(),
+        },
+    ] {
+        rig.send(event).await;
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(rig.record("s1"), before);
+    assert!(rig.secret_calls().is_empty(), "{:?}", rig.secret_calls());
+    assert_eq!(rig.values("s1").len(), 1);
 }
