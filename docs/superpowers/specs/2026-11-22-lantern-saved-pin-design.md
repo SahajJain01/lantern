@@ -209,7 +209,9 @@ plan" in `docs/superpowers/plans/2026-11-22-lantern-saved-pin.md`.
   that phone's item through the prompt's one-at-a-time queue (`hub.forget_pin(serial)`),
   unless the undo's own line said `saved PIN: none`. When the undo runs as lanternd stops,
   this is best effort: a save already sent to the wallet can survive, and the next Remove or
-  untick deletes it.
+  untick deletes it. As built, `lantern undo-setup` refuses whenever lanternd answers, so it
+  runs only while lanternd is down, no save can be in flight then, and only the tray's Remove
+  gets this extra forget.
 - **A11 (plan check, ruling 2).** After an attempt's 60 s limit expires, that phone's next
   `unlock_result` belongs to no attempt: it is logged (reason only) and nothing is saved or
   forgotten because of it, and no notice is shown for it (an `ok` still ends the stretch). A

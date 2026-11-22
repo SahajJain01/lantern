@@ -1543,7 +1543,8 @@ def parser():
     add("record", cmd_record, "step 1: one phone's choice, settings, listeners (once)", "serial")
     add("show", cmd_show, "what step 1 recorded for a phone", "serial")
     add("phones", cmd_phones, "what lanternd lists now (read only)")
-    add("flags", cmd_flags, "each device record's off/live/notif_access (read only)")
+    add("flags", cmd_flags,
+        "each device record's off/live/notif_access/remember_pin/pin_rejected (read only)")
     add("env", cmd_env, "LANTERN_ variables in the systemd user environment (read only)")
     add("attached", cmd_attached, "whether adb lists the phone (read only)", "serial")
     p = add("released", cmd_released, "no helper and no session journal on the phone (read only)")
