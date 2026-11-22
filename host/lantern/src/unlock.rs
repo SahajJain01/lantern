@@ -520,14 +520,46 @@ struct PhoneLock {
     /// Its notification on screen (0: none).
     shown: u32,
     auto: Auto,
-    /// This stretch had its automatic attempt, or none was possible.
-    auto_done: bool,
     typed: Option<Typed>,
-    /// A dialog click came during the automatic attempt: it opens when the attempt ends.
+    /// A dialog click came during an attempt in flight (saved or typed): it opens when that
+    /// attempt ends.
     dialog_waiting: bool,
-    /// An attempt of this phone expired: its next non-`"busy"` result belongs to no attempt
-    /// (Decision 15).
+    /// An attempt of this phone expired with no `Connected` since its hand-off: its next
+    /// non-`"busy"` result belongs to no attempt (Decision 15, design A15).
     orphan: bool,
+}
+
+/// Phones whose saved PIN failed (or may have been typed) in this run: never used again
+/// until a typed PIN is saved. Each phone's rejections are counted, so a save spawned before
+/// a newer rejection doesn't lift it (design A15, (g)).
+#[derive(Debug, Default)]
+struct Rejections {
+    now: HashSet<String>,
+    count: HashMap<String, u64>,
+}
+
+impl Rejections {
+    fn insert(&mut self, serial: &str) {
+        self.now.insert(serial.to_owned());
+        *self.count.entry(serial.to_owned()).or_default() += 1;
+    }
+
+    fn contains(&self, serial: &str) -> bool {
+        self.now.contains(serial)
+    }
+
+    /// The phone's rejections so far: taken when a save is spawned.
+    fn mark(&self, serial: &str) -> u64 {
+        self.count.get(serial).copied().unwrap_or(0)
+    }
+
+    /// A save spawned at `mark` stored the PIN: the phone may be tried again, unless it was
+    /// rejected since.
+    fn saved(&mut self, serial: &str, mark: u64) {
+        if self.mark(serial) == mark {
+            self.now.remove(serial);
+        }
+    }
 }
 
 /// A PIN dialog in flight.
@@ -612,15 +644,14 @@ struct Run {
     prompt: Prompt,
     pins: mpsc::Sender<PinFor>,
     saved: Option<Saved>,
-    /// Phones whose saved PIN failed (or may have been typed) in this run: never used again
-    /// until a typed PIN is saved.
-    rejected: HashSet<String>,
+    rejected: Rejections,
     /// Wallet lookups, each with its serial and the stretch it was started for.
     lookups: JoinSet<(String, u64, Lookup)>,
     /// A lookup task's serial, for a lookup that died.
     lookup_ids: HashMap<tokio::task::Id, String>,
-    /// Saves, forgets and record writes; a save that stored the PIN returns its serial.
-    chores: JoinSet<Option<String>>,
+    /// Saves, forgets and record writes; a save that stored the PIN returns its serial and
+    /// the phone's rejection count when it was spawned.
+    chores: JoinSet<Option<(String, u64)>>,
     /// Per serial: every wallet task locks it first (Decision 12), in start order.
     mutexes: HashMap<String, Arc<AsyncMutex<()>>>,
 }
@@ -672,8 +703,8 @@ impl Run {
     }
 
     /// Starts the PIN dialog for phone `serial` (its serial pinned to the answer), if its
-    /// stretch is open and no automatic attempt of it is in flight (then the click waits for
-    /// it, Decision 8). The caller makes sure no other dialog is open.
+    /// stretch is open and no attempt of it (saved or typed) is in flight (then the click
+    /// waits for it, Decision 8, design A15). The caller makes sure no other dialog is open.
     fn begin_asking(&mut self, serial: &str, from: &str) -> Option<Asking> {
         let Some(lock) = self.locks.get_mut(serial).filter(|lock| lock.stretch) else {
             tracing::info!(
@@ -688,6 +719,17 @@ impl Run {
                 serial,
                 from,
                 "the saved PIN is being tried; the PIN dialog waits for it"
+            );
+            lock.dialog_waiting = true;
+            return None;
+        }
+        // One attempt in flight per phone (design A15): a result is never credited to a PIN
+        // typed after the one it answers.
+        if lock.typed.is_some() {
+            tracing::info!(
+                serial,
+                from,
+                "a typed PIN awaits its result; the PIN dialog waits for it"
             );
             lock.dialog_waiting = true;
             return None;
@@ -731,8 +773,8 @@ impl Run {
         }
     }
 
-    /// The automatic attempt of `serial` ended with nothing handed on: a dialog clicked during
-    /// it opens now (Decision 8).
+    /// An attempt of `serial` (saved or typed) ended: a dialog clicked during it opens now
+    /// (Decision 8, design A15).
     fn attempt_over(&mut self, serial: &str) {
         let Some(lock) = self.locks.get_mut(serial) else {
             return;
@@ -748,7 +790,6 @@ impl Run {
             return;
         }
         lock.stretch = true;
-        lock.auto_done = false;
         let stretch = lock.ended;
         let ready = !lock.auto.busy() && lock.typed.is_none();
         let try_saved = self.saved.is_some()
@@ -771,7 +812,6 @@ impl Run {
             self.lookup_ids.insert(task.id(), serial);
         } else {
             tracing::info!(serial, ?reason, "phone locked: asking for its PIN");
-            self.lock(&serial).auto_done = true;
             self.show_locked(&serial).await;
         }
     }
@@ -786,7 +826,6 @@ impl Run {
                 Auto::Looking { stretch } => stretch,
                 _ => stretch,
             };
-            lock.auto_done = true;
             if !lock.stretch || lock.ended != recorded || recorded != stretch {
                 Err("stretch ended")
             } else if !remember {
@@ -854,7 +893,6 @@ impl Run {
         if let Some(serial) = serial {
             let lock = self.lock(&serial);
             lock.auto = Auto::Idle;
-            lock.auto_done = true;
             self.show_locked(&serial).await;
             self.attempt_over(&serial);
         }
@@ -885,7 +923,7 @@ impl Run {
         held: OwnedMutexGuard<()>,
     ) {
         let saved = self.saved.clone().expect("an automatic attempt");
-        self.rejected.insert(serial.to_owned());
+        self.rejected.insert(serial);
         if outcome == AutoOutcome::Wrong {
             tracing::info!(serial, "saved PIN: rejected by the phone; forgetting it");
         } else {
@@ -921,12 +959,21 @@ impl Run {
         // answers the newest PIN, so it doesn't use up the marker.
         if lock.orphan && reason.as_deref() != Some("busy") {
             lock.orphan = false;
+            // The PIN typed meanwhile can't be credited with anything now: dropped unsaved,
+            // so its expiry can't arm the marker again (design A15).
+            let dropped = lock.typed.take().is_some();
             tracing::info!(
+                serial,
                 reason = reason.as_deref().unwrap_or(""),
                 "unlock result for no attempt"
             );
+            if dropped {
+                tracing::info!(serial, "the typed PIN's result is unknown; it is dropped");
+            }
             if ok {
                 self.end_stretch(&serial).await;
+            } else if dropped {
+                self.attempt_over(&serial);
             }
             return;
         }
@@ -963,10 +1010,15 @@ impl Run {
             self.attempt_over(&serial);
             return;
         }
-        if let Some(typed) = lock.typed.take() {
+        let typed = lock.typed.take();
+        let was_typed = typed.is_some();
+        if let Some(typed) = typed {
             self.typed_result(&serial, ok, reason.as_deref(), typed);
         }
-        self.result_as_today(serial, ok, reason).await;
+        self.result_as_today(serial.clone(), ok, reason).await;
+        if was_typed {
+            self.attempt_over(&serial);
+        }
     }
 
     /// A typed PIN's result: saved after a clean `ok` with the option on (Decision 9).
@@ -980,6 +1032,7 @@ impl Run {
             return;
         }
         let label = format!("Lantern PIN for {}", phone_name(&self.view, serial));
+        let mark = self.rejected.mark(serial);
         let mutex = self.mutex(serial);
         let serial = serial.to_owned();
         self.chores.spawn(async move {
@@ -1006,7 +1059,7 @@ impl Run {
                     )
                     .await;
                     tracing::info!(serial, "saved PIN: stored");
-                    Some(serial)
+                    Some((serial, mark))
                 }
                 Err(error) => {
                     tracing::warn!(serial, why = %error, "saved PIN: not stored");
@@ -1056,6 +1109,7 @@ impl Run {
             self.attempt_over(&serial);
         } else if lock.typed.take().is_some() {
             tracing::debug!(serial, "the typed PIN was not sent");
+            self.attempt_over(&serial);
         }
     }
 
@@ -1093,10 +1147,12 @@ impl Run {
         for serial in due {
             let lock = self.lock(&serial);
             lock.orphan = true;
-            if lock.typed.as_ref().is_some_and(|t| t.since + limit <= now) {
+            let typed_due = lock.typed.as_ref().is_some_and(|t| t.since + limit <= now);
+            if typed_due {
                 lock.typed = None;
                 tracing::info!(serial, "no unlock result in time; the typed PIN is dropped");
             }
+            let lock = self.lock(&serial);
             if matches!(&lock.auto, Auto::Sent { since, .. } if *since + limit <= now) {
                 let Auto::Sent { held, .. } = std::mem::take(&mut lock.auto) else {
                     unreachable!("checked");
@@ -1106,7 +1162,37 @@ impl Run {
                     .await;
                 self.attempt_over(&serial);
             }
+            if typed_due {
+                self.attempt_over(&serial);
+            }
         }
+    }
+
+    /// A new session of `serial`: no result crosses it (Decision 15, design A15). Its attempts
+    /// still in flight belong to a session that can no longer answer: a saved one takes the
+    /// "maybe typed" path now, a typed one is dropped unsaved; neither arms the marker. Then
+    /// an owed delete.
+    async fn on_connected(&mut self, serial: String) {
+        if let Some(lock) = self.locks.get_mut(&serial) {
+            lock.orphan = false;
+            if lock.typed.take().is_some() {
+                tracing::info!(serial, "a new session: the typed PIN is dropped unsaved");
+            }
+            let sent = match std::mem::take(&mut lock.auto) {
+                Auto::Sent { held, .. } => Some(held),
+                other => {
+                    lock.auto = other;
+                    None
+                }
+            };
+            if let Some(held) = sent {
+                tracing::info!(serial, "saved PIN: a new session before its result");
+                self.saved_failed(&serial, AutoOutcome::MaybeTyped, held)
+                    .await;
+            }
+            self.attempt_over(&serial);
+        }
+        self.tidy(serial, false);
     }
 
     /// `Connected` or `Forget`: an owed delete (or a requested one) under the serial's mutex,
@@ -1193,13 +1279,7 @@ impl Run {
             LockEvent::Unlocked { serial } => self.end_stretch(&serial).await,
             LockEvent::Reopen { serial, apps } => reopen(exe, &serial, apps),
             LockEvent::NotSent { serial } => self.on_not_sent(serial).await,
-            LockEvent::Connected { serial } => {
-                // A new session: no result crosses it (Decision 15).
-                if let Some(lock) = self.locks.get_mut(&serial) {
-                    lock.orphan = false;
-                }
-                self.tidy(serial, false);
-            }
+            LockEvent::Connected { serial } => self.on_connected(serial).await,
             LockEvent::Forget { serial } => self.tidy(serial, true),
         }
     }
@@ -1248,7 +1328,7 @@ pub async fn run(
         prompt,
         pins,
         saved,
-        rejected: HashSet::new(),
+        rejected: Rejections::default(),
         lookups: JoinSet::new(),
         lookup_ids: HashMap::new(),
         chores: JoinSet::new(),
@@ -1307,8 +1387,8 @@ pub async fn run(
             }
             done = run.chores.join_next(), if !run.chores.is_empty() => {
                 // A save that stored the PIN: its phone may be tried again.
-                if let Some(Ok(Some(serial))) = done {
-                    run.rejected.remove(&serial);
+                if let Some(Ok(Some((serial, mark)))) = done {
+                    run.rejected.saved(&serial, mark);
                 }
             }
             () = sleep_until(expiry.unwrap_or_else(Instant::now)), if expiry.is_some() => {
@@ -1418,6 +1498,26 @@ pub async fn spawn(
 
 #[cfg(test)]
 mod tests {
+    /// (g): a save's completion handled after a newer rejection of that phone keeps it
+    /// rejected; one spawned after the last rejection lifts it.
+    #[test]
+    fn late_save_completion_keeps_a_newer_rejection() {
+        let mut rejected = super::Rejections::default();
+        rejected.insert("s1");
+        let early = rejected.mark("s1");
+        rejected.insert("s1");
+        rejected.saved("s1", early);
+        assert!(rejected.contains("s1"), "a newer rejection stays");
+        let late = rejected.mark("s1");
+        rejected.saved("s1", late);
+        assert!(!rejected.contains("s1"));
+        // Another phone's rejection doesn't hold this one.
+        let mark = rejected.mark("s1");
+        rejected.insert("s2");
+        rejected.saved("s1", mark);
+        assert!(!rejected.contains("s1") && rejected.contains("s2"));
+    }
+
     use super::*;
 
     #[test]
