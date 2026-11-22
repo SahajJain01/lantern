@@ -845,6 +845,11 @@ impl Run {
             self.lookup_ids.insert(task.id(), serial);
         } else {
             tracing::info!(serial, ?reason, "phone locked: asking for its PIN");
+            // Design A3: an owed delete is retried at each stretch start too, whether or not
+            // the option is on, while no attempt of this phone is in flight.
+            if ready {
+                self.retry_owed(serial.clone());
+            }
             self.show_locked(&serial).await;
         }
     }
@@ -1226,6 +1231,25 @@ impl Run {
             self.attempt_over(&serial);
         }
         self.tidy(serial, false);
+    }
+
+    /// A stretch start without a lookup: the delete owed on record (`pin_rejected`) runs under
+    /// the serial's mutex; a record without it touches no wallet.
+    fn retry_owed(&mut self, serial: String) {
+        let Some(saved) = self.saved.clone() else {
+            return;
+        };
+        let mutex = self.mutex(&serial);
+        self.chores.spawn(async move {
+            let _queue = mutex.lock().await;
+            let owed = read_record(&saved.state_dir, &serial)
+                .await
+                .is_some_and(|record| record.pin_rejected);
+            if owed {
+                forget_logged(&saved.wallet, &saved.state_dir, &serial).await;
+            }
+            None
+        });
     }
 
     /// `Connected` or `Forget`: an owed delete (or a requested one) under the serial's mutex,

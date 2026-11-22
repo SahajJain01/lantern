@@ -2795,3 +2795,46 @@ async fn click_during_a_typed_attempt_waits() {
     assert!(rig.values("s1") == [b"2468".to_vec()]);
     assert_eq!(rig.creates(), 1);
 }
+
+/// Fix round 1, item 11 (design A3): an owed delete is retried at a stretch start too, with
+/// the option off; a record with neither key never touches the wallet.
+#[tokio::test]
+async fn owed_delete_is_retried_at_a_stretch_start_with_the_option_off() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.fake().prompt_on_delete = true;
+    untick(&rig).await;
+    let fake = rig.secrets.clone().unwrap();
+    wait_for("the failed delete", Duration::from_secs(5), || {
+        fake.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| matches!(c, SecretCall::Delete(_)))
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rig.values("s1").len(), 1);
+    let record = rig.record("s1");
+    assert!(record.pin_rejected && !record.remember_pin, "{record:?}");
+    // The wallet works again; a lock, with no `Connected` in between.
+    rig.fake().prompt_on_delete = false;
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 1).await;
+    rig.items_until("s1", 0).await;
+    rig.record_until("nothing owed", "s1", |r| !r.pin_rejected)
+        .await;
+    rig.assert_no_pin().await;
+    // Neither key now: the next stretch touches no wallet.
+    rig.send(unlocked("s1")).await;
+    let calls = rig.secret_calls().len();
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 2).await;
+    rig.assert_no_pin().await;
+    assert_eq!(rig.secret_calls().len(), calls, "{:?}", rig.secret_calls());
+}
