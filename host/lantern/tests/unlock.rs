@@ -2857,7 +2857,16 @@ async fn a_lookup_finished_across_a_blip_types_nothing() {
     rig.send(connected("s1")).await;
     rig.items_until("s1", 0).await;
     assert!(rig.record("s1").pin_rejected, "forgotten as maybe typed");
-    let calls = rig.secret_calls().len();
+    // `Connected` also runs the owed delete (a second forget): wait until the wallet is quiet.
+    let mut calls = rig.secret_calls().len();
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let now = rig.secret_calls().len();
+        if now == calls {
+            break;
+        }
+        calls = now;
+    }
     // The hub didn't send it (the live session is the new one).
     rig.send(LockEvent::NotSent {
         serial: "s1".into(),
