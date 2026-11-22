@@ -194,7 +194,13 @@ pub enum LockEvent {
     /// is over, its helper queue closed or wedged): nothing reached the phone.
     /// `session` is the stamp of the PIN it refused ([`PinFor::session`]): only the attempt or
     /// typed PIN of that phone with that stamp is affected (design A17).
-    NotSent { serial: String, session: u64 },
+    /// `handoff` is the prompt's number for that hand-off ([`PinFor::handoff`]), echoed
+    /// unchanged.
+    NotSent {
+        serial: String,
+        session: u64,
+        handoff: u64,
+    },
     /// Phone `serial`'s session came up (a new session: no result crosses it). `session` is the
     /// hub's number for it: every PIN asked in one of its stretches carries it (design A16).
     Connected { serial: String, session: u64 },
@@ -210,6 +216,10 @@ pub struct PinFor {
     /// The hub's number of the session whose stretch it was asked in: the hub sends it only
     /// while that phone's live session has this number (design A16).
     pub session: u64,
+    /// The prompt's own number for this hand-off (from 1, never reused in a run): the hub
+    /// echoes it in [`LockEvent::NotSent`], and the prompt applies a "not sent" only to the
+    /// attempt with this number (design A18).
+    pub handoff: u64,
 }
 
 /// A cheap, cloneable handle that asks the unlock prompt for its PIN dialog for one phone: the
@@ -456,6 +466,9 @@ async fn ask(prompt: Prompt, name: String, remember: &str) -> Result<Option<Pin>
 /// attempt (Decision 15).
 pub const ATTEMPT_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long a PIN waits for the run loop's one slot before the full-queue path (rule (n)).
+pub const HANDOFF_WAIT: Duration = Duration::from_secs(2);
+
 /// The saved-PIN side of the prompt: the wallet, the device records, the attempt limit.
 #[derive(Debug, Clone)]
 pub struct Saved {
@@ -518,8 +531,8 @@ enum Auto {
     Sent {
         since: Instant,
         held: OwnedMutexGuard<()>,
-        /// The stamp the saved PIN was handed on with (design A17).
-        session: u64,
+        /// Its hand-off number: only a "not sent" with this number ends it (design A18).
+        handoff: u64,
     },
 }
 
@@ -535,8 +548,8 @@ struct Typed {
     /// A copy to save after a clean `ok` (the option was on when it was handed on).
     keep: Option<Pin>,
     since: Instant,
-    /// The stamp it was handed on with (design A17).
-    session: u64,
+    /// Its hand-off number: only a "not sent" with this number drops it (design A18).
+    handoff: u64,
 }
 
 /// What a wallet lookup found. Every variant but `Found` releases the serial's mutex when the
@@ -703,6 +716,8 @@ struct Run {
     chores: JoinSet<Option<(String, u64)>>,
     /// Per serial: every wallet task locks it first (Decision 12), in start order.
     mutexes: HashMap<String, Arc<AsyncMutex<()>>>,
+    /// The last hand-off number given (design A18).
+    handoffs: u64,
 }
 
 impl Run {
@@ -904,25 +919,28 @@ impl Run {
                     "record not written".to_owned()
                 } else {
                     let session = self.lock(&serial).stretch_session;
+                    self.handoffs += 1;
+                    let handoff = self.handoffs;
                     let handed = PinFor {
                         serial: serial.clone(),
                         pin,
                         saved: true,
                         session,
+                        handoff,
                     };
-                    match self.pins.try_send(handed) {
+                    match self.hand_on(handed).await {
                         Ok(()) => {
                             self.lock(&serial).auto = Auto::Sent {
                                 since: Instant::now(),
                                 held: guard,
-                                session,
+                                handoff,
                             };
                             tracing::info!(serial, "saved PIN: handed to the session");
                             return;
                         }
-                        Err(error) => {
-                            // The PinFor inside is dropped (wiped) here.
-                            drop(error);
+                        Err(handed) => {
+                            // The PIN is dropped (wiped) here.
+                            drop(handed);
                             write_record(&dir, &serial, companion::clear_pin_rejected_if_on).await;
                             drop(guard);
                             "busy".to_owned()
@@ -1153,26 +1171,24 @@ impl Run {
         self.show(&serial, notice, "Try again").await;
     }
 
-    /// The hub did not send the PIN stamped `session`: only the attempt (or typed PIN) of this
-    /// phone with that stamp is affected; any other changes nothing (design A17). A lookup
-    /// still running has handed nothing on, so it never matches.
-    async fn on_not_sent(&mut self, serial: String, session: u64) {
+    /// The hub did not send the PIN of hand-off `handoff` (session `session`): only the saved
+    /// attempt or typed PIN of this phone with that hand-off number is affected; any other
+    /// changes nothing (design A18; two stretches of one session share the session number).
+    /// A lookup still running has handed nothing on, so it never matches.
+    async fn on_not_sent(&mut self, serial: String, session: u64, handoff: u64) {
         let lock = self.lock(&serial);
-        let in_flight = match (&lock.auto, &lock.typed) {
-            (Auto::Sent { session: stamp, .. }, _) => Some(*stamp),
-            (_, Some(typed)) => Some(typed.session),
-            _ => None,
-        };
-        if in_flight != Some(session) {
+        let saved = matches!(lock.auto, Auto::Sent { handoff: h, .. } if h == handoff);
+        let typed = matches!(&lock.typed, Some(typed) if typed.handoff == handoff);
+        if !saved && !typed {
             tracing::debug!(
                 serial,
-                refused = session,
-                in_flight = ?in_flight,
+                session,
+                handoff,
                 "a PIN not sent belongs to no attempt in flight; nothing changes"
             );
             return;
         }
-        if matches!(lock.auto, Auto::Sent { .. }) {
+        if saved {
             let Auto::Sent { held, .. } = std::mem::take(&mut lock.auto) else {
                 unreachable!("checked");
             };
@@ -1301,6 +1317,13 @@ impl Run {
         let mutex = self.mutex(&serial);
         self.chores.spawn(async move {
             let _queue = mutex.lock().await;
+            // Design A19: a forget that was asked for is owed until the wallet confirms it, so
+            // one that meets a closed wallet is retried at the next session or stretch start
+            // (only when the record exists; the confirmed delete clears it, the option off).
+            if forget && !write_record(&saved.state_dir, &serial, companion::set_pin_rejected).await
+            {
+                tracing::debug!(serial, "saved PIN: the forget is not on record");
+            }
             let owed = read_record(&saved.state_dir, &serial)
                 .await
                 .is_some_and(|record| record.pin_rejected);
@@ -1309,6 +1332,19 @@ impl Run {
             }
             None
         });
+    }
+
+    /// Hands a PIN to the run loop: the queue has one slot; a PIN that finds it full waits up
+    /// to [`HANDOFF_WAIT`] for it (rule (n)), and the prompt handles no other event meanwhile.
+    /// Not taken in time (or the run loop gone): the PIN comes back for the caller to wipe.
+    async fn hand_on(&self, handed: PinFor) -> Result<(), PinFor> {
+        match tokio::time::timeout(HANDOFF_WAIT, self.pins.reserve()).await {
+            Ok(Ok(permit)) => {
+                permit.send(handed);
+                Ok(())
+            }
+            _ => Err(handed),
+        }
     }
 
     async fn on_answer(&mut self, answer: Result<Result<Option<Pin>, String>, JoinError>) {
@@ -1330,18 +1366,21 @@ impl Run {
             Ok(Ok(Some(pin))) => {
                 let keep =
                     (self.saved.is_some() && self.remember(&serial)).then(|| pin.duplicate());
+                self.handoffs += 1;
+                let handoff = self.handoffs;
                 let handed = PinFor {
                     serial: serial.clone(),
                     pin,
                     saved: false,
                     session,
+                    handoff,
                 };
-                match self.pins.try_send(handed) {
+                match self.hand_on(handed).await {
                     Ok(()) => {
                         self.lock(&serial).typed = Some(Typed {
                             keep,
                             since: Instant::now(),
-                            session,
+                            handoff,
                         });
                         tracing::info!(serial, "PIN handed to the session");
                     }
@@ -1377,7 +1416,11 @@ impl Run {
             LockEvent::Result { serial, ok, reason } => self.on_result(serial, ok, reason).await,
             LockEvent::Unlocked { serial } => self.end_stretch(&serial).await,
             LockEvent::Reopen { serial, apps } => reopen(exe, &serial, apps),
-            LockEvent::NotSent { serial, session } => self.on_not_sent(serial, session).await,
+            LockEvent::NotSent {
+                serial,
+                session,
+                handoff,
+            } => self.on_not_sent(serial, session, handoff).await,
             LockEvent::Connected { serial, session } => {
                 self.lock(&serial).session = session;
                 self.on_connected(serial).await
@@ -1435,6 +1478,7 @@ pub async fn run(
         lookup_ids: HashMap::new(),
         chores: JoinSet::new(),
         mutexes: HashMap::new(),
+        handoffs: 0,
     };
     let mut requests = requests.0;
     // Whether `requests` can still deliver (every Request dropped: stop polling it).

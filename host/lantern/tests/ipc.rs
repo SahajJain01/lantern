@@ -3452,6 +3452,7 @@ fn typed(serial: &str, session: u64, pin: Pin) -> PinFor {
         pin,
         saved: false,
         session,
+        handoff: 1,
     }
 }
 use lantern_proto::LockReason;
@@ -3648,6 +3649,7 @@ async fn saved_pin_not_sent_shows_no_notice() {
         pin: Pin::parse("1357".into()).unwrap(),
         saved: true,
         session: 1,
+        handoff: 1,
     })
     .await
     .unwrap();
@@ -4049,7 +4051,8 @@ async fn a_typed_pin_for_an_ended_session_is_not_sent() {
         locky.event().await,
         LockEvent::NotSent {
             serial: "dev".into(),
-            session: old
+            session: old,
+            handoff: 1
         }
     );
     helper.assert_quiet().await;

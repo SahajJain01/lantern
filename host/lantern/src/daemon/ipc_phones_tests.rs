@@ -336,12 +336,12 @@ fn pin(digits: &str) -> Pin {
 async fn send_unlock_only_while_that_phone_is_locked() {
     let (mut hub, mut a, mut b) = two();
     assert_eq!(
-        hub.send_unlock("B", live(&hub, "B"), pin("1234")).await,
+        hub.send_unlock("B", live(&hub, "B"), 0, pin("1234")).await,
         Ok(false)
     );
     assert_helper_quiet(&mut b, "B");
     assert_eq!(
-        hub.send_unlock("C", live(&hub, "C"), pin("1234")).await,
+        hub.send_unlock("C", live(&hub, "C"), 0, pin("1234")).await,
         Ok(false)
     );
     let locked = control(
@@ -352,7 +352,7 @@ async fn send_unlock_only_while_that_phone_is_locked() {
     );
     hub.on_helper("B", locked).await.unwrap();
     assert_eq!(
-        hub.send_unlock("B", live(&hub, "B"), pin("2468")).await,
+        hub.send_unlock("B", live(&hub, "B"), 0, pin("2468")).await,
         Ok(true)
     );
     let frame = b.try_recv().unwrap();
@@ -365,7 +365,7 @@ async fn send_unlock_only_while_that_phone_is_locked() {
     assert_helper_quiet(&mut a, "A");
     // A isn't locked: nothing for it.
     assert_eq!(
-        hub.send_unlock("A", live(&hub, "A"), pin("1234")).await,
+        hub.send_unlock("A", live(&hub, "A"), 0, pin("1234")).await,
         Ok(false)
     );
     assert_helper_quiet(&mut a, "A");
@@ -374,7 +374,7 @@ async fn send_unlock_only_while_that_phone_is_locked() {
         .await
         .unwrap();
     assert_eq!(
-        hub.send_unlock("B", live(&hub, "B"), pin("1234")).await,
+        hub.send_unlock("B", live(&hub, "B"), 0, pin("1234")).await,
         Ok(false)
     );
     assert_helper_quiet(&mut b, "B");
@@ -389,19 +389,21 @@ async fn send_unlock_not_sent_reports_not_sent() {
     let (tx, mut events) = lock_channel();
     hub.set_lock_events(tx);
     // Each `NotSent` carries the stamp of the PIN it refused (fix round 3, design A17).
-    let not_sent = |serial: &str, session: u64| LockEvent::NotSent {
+    // ... and the hand-off number of that PIN, echoed unchanged (design A18).
+    let not_sent = |serial: &str, session: u64, handoff: u64| LockEvent::NotSent {
         serial: serial.into(),
         session,
+        handoff,
     };
     // No link (a stamp of a session C never had).
-    assert_eq!(hub.send_unlock("C", 7, pin("1234")).await, Ok(false));
-    assert_eq!(events.try_recv(), Ok(not_sent("C", 7)));
+    assert_eq!(hub.send_unlock("C", 7, 41, pin("1234")).await, Ok(false));
+    assert_eq!(events.try_recv(), Ok(not_sent("C", 7, 41)));
     // A link that isn't locked.
     assert_eq!(
-        hub.send_unlock("A", live(&hub, "A"), pin("1234")).await,
+        hub.send_unlock("A", live(&hub, "A"), 42, pin("1234")).await,
         Ok(false)
     );
-    assert_eq!(events.try_recv(), Ok(not_sent("A", 1)));
+    assert_eq!(events.try_recv(), Ok(not_sent("A", 1, 42)));
     // A locked link whose helper receiver is gone.
     let locked = control(
         0,
@@ -413,10 +415,10 @@ async fn send_unlock_not_sent_reports_not_sent() {
     assert!(matches!(events.try_recv(), Ok(LockEvent::Locked { .. })));
     drop(b);
     assert_eq!(
-        hub.send_unlock("B", live(&hub, "B"), pin("1234")).await,
+        hub.send_unlock("B", live(&hub, "B"), 43, pin("1234")).await,
         Ok(false)
     );
-    assert_eq!(events.try_recv(), Ok(not_sent("B", 2)));
+    assert_eq!(events.try_recv(), Ok(not_sent("B", 2, 43)));
     assert!(events.try_recv().is_err());
 }
 
@@ -515,7 +517,11 @@ async fn no_lock_event_is_dropped() {
                 reason: Some("wrong PIN".into()),
             },
             "unlocked" => LockEvent::Unlocked { serial },
-            "not_sent" => LockEvent::NotSent { serial, session: 0 },
+            "not_sent" => LockEvent::NotSent {
+                serial,
+                session: 0,
+                handoff: 9,
+            },
             "connected" => LockEvent::Connected { serial, session: 0 },
             _ => LockEvent::Forget { serial },
         }
@@ -541,7 +547,10 @@ async fn no_lock_event_is_dropped() {
                 .await
                 .unwrap();
             let stamp = live(&hub, serial);
-            assert_eq!(hub.send_unlock(serial, stamp, pin("1234")).await, Ok(false));
+            assert_eq!(
+                hub.send_unlock(serial, stamp, 9, pin("1234")).await,
+                Ok(false)
+            );
             let (helper_tx, helper) = mpsc::channel(64);
             helpers.push(helper);
             hub.session_up(serial, helper_tx, "sha");
@@ -568,6 +577,7 @@ async fn no_lock_event_is_dropped() {
                     LockEvent::NotSent { serial, .. } => LockEvent::NotSent {
                         serial,
                         session: stamp,
+                        handoff: 9,
                     },
                     other => other,
                 });
@@ -611,14 +621,15 @@ async fn send_unlock_on_a_wedged_helper_is_not_sent() {
     let pin = pin("1357");
     let watched = pin.watch();
     let stamp = live(&hub, "C");
-    let sent = hub.send_unlock("C", stamp, pin).await;
+    let sent = hub.send_unlock("C", stamp, 44, pin).await;
     assert!(watched.wiped(), "the PIN wiped");
     assert!(matches!(sent, Err(HelperWedged { ref serial }) if serial == "C"));
     assert_eq!(
         events.try_recv(),
         Ok(LockEvent::NotSent {
             serial: "C".into(),
-            session: stamp
+            session: stamp,
+            handoff: 44
         })
     );
     assert!(events.try_recv().is_err());
@@ -641,7 +652,7 @@ async fn send_unlock_when_the_queue_closes_is_not_sent() {
     let watched = pin.watch();
     let started = std::time::Instant::now();
     let stamp = live(&hub, "C");
-    let sent = hub.send_unlock("C", stamp, pin).await;
+    let sent = hub.send_unlock("C", stamp, 45, pin).await;
     assert!(watched.wiped(), "the PIN wiped");
     assert_eq!(sent, Ok(false));
     assert!(
@@ -652,7 +663,8 @@ async fn send_unlock_when_the_queue_closes_is_not_sent() {
         events.try_recv(),
         Ok(LockEvent::NotSent {
             serial: "C".into(),
-            session: stamp
+            session: stamp,
+            handoff: 45
         })
     );
     assert!(events.try_recv().is_err());
@@ -681,7 +693,7 @@ async fn a_pin_for_an_ended_session_is_not_sent() {
     while events.try_recv().is_ok() {}
     let stale = pin("1357");
     let watched = stale.watch();
-    assert_eq!(hub.send_unlock("C", old, stale).await, Ok(false));
+    assert_eq!(hub.send_unlock("C", old, 46, stale).await, Ok(false));
     assert!(watched.wiped(), "the PIN wiped");
     assert!(
         new.try_recv().is_err(),
@@ -691,12 +703,13 @@ async fn a_pin_for_an_ended_session_is_not_sent() {
         events.try_recv(),
         Ok(LockEvent::NotSent {
             serial: "C".into(),
-            session: old
+            session: old,
+            handoff: 46
         })
     );
     assert!(events.try_recv().is_err());
     // Its own session's PIN goes through.
-    assert_eq!(hub.send_unlock("C", now, pin("2468")).await, Ok(true));
+    assert_eq!(hub.send_unlock("C", now, 0, pin("2468")).await, Ok(true));
     assert!(matches!(
         decode(&new.try_recv().unwrap()),
         Control::Unlock { .. }

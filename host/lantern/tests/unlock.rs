@@ -58,6 +58,8 @@ struct Rig {
     _secrets_server: Option<Connection>,
     /// The state dir the records live in.
     state: PathBuf,
+    /// The hand-off number of the last PIN handed on (design A18).
+    handoff: u64,
 }
 
 impl Drop for Rig {
@@ -189,6 +191,7 @@ impl Rig {
             secrets,
             _secrets_server: secrets_server,
             state,
+            handoff: 0,
         }
     }
 
@@ -315,10 +318,12 @@ impl Rig {
     }
 
     async fn next_pin_for(&mut self) -> PinFor {
-        tokio::time::timeout(Duration::from_secs(5), self.pins.recv())
+        let got = tokio::time::timeout(Duration::from_secs(5), self.pins.recv())
             .await
             .expect("no PIN within 5 s")
-            .unwrap()
+            .unwrap();
+        self.handoff = got.handoff;
+        got
     }
 
     /// The fake Secret Service's state.
@@ -911,11 +916,12 @@ fn locked(serial: &str) -> LockEvent {
     }
 }
 
-/// The hub's "not sent" for the PIN of phone `serial` stamped `session`.
-fn not_sent(serial: &str, session: u64) -> LockEvent {
+/// The hub's "not sent" for the PIN of phone `serial` stamped `session`, hand-off `handoff`.
+fn not_sent(serial: &str, session: u64, handoff: u64) -> LockEvent {
     LockEvent::NotSent {
         serial: serial.into(),
         session,
+        handoff,
     }
 }
 
@@ -1872,8 +1878,8 @@ async fn not_sent_keeps_the_item() {
     .await;
     rig.send(locked("s1")).await;
     rig.next_saved_pin().await;
-    // Its stamp: the stretch began with no `Connected` seen (0).
-    rig.send(not_sent("s1", 0)).await;
+    // Its stamp: the stretch began with no `Connected` seen (0); its hand-off: the last.
+    rig.send(not_sent("s1", 0, rig.handoff)).await;
     assert_locked_notice(&rig, 1).await;
     rig.record_until("the pre-write cleared", "s1", |r| {
         !r.pin_rejected && r.remember_pin
@@ -1978,8 +1984,8 @@ async fn ok_clears_rejected_and_keeps_the_item() {
 /// A12 test 3.
 #[tokio::test]
 async fn untyped_clears_rejected_and_keeps_the_item() {
-    // The saved attempt's stamp: no `Connected` seen (0).
-    let not_sent = not_sent("s1", 0);
+    // The saved attempt's stamp: no `Connected` seen (0); its hand-off: the rig's first (1).
+    let not_sent = not_sent("s1", 0, 1);
     for end in [
         result(false, Some("lock screen not reached")),
         result(false, Some("lock state unknown")),
@@ -2777,8 +2783,8 @@ async fn click_during_a_typed_attempt_waits() {
     let id = rig.notify_id(1).await;
     rig.click(id, "unlock").await;
     assert_eq!(rig.next_pin().await, pin("1357"));
-    // A's stamp: no `Connected` seen (0).
-    rig.send(not_sent("s1", 0)).await;
+    // A's stamp: no `Connected` seen (0); its hand-off: the last.
+    rig.send(not_sent("s1", 0, rig.handoff)).await;
     rig.click(id, "unlock").await;
     assert_eq!(rig.next_pin().await, pin("2468"));
     rig.send(result(true, None)).await;
@@ -2871,7 +2877,7 @@ async fn a_lookup_finished_across_a_blip_types_nothing() {
         calls = now;
     }
     // The hub didn't send it (the live session is the new one): its stamp is the old one.
-    rig.send(not_sent("s1", old)).await;
+    rig.send(not_sent("s1", old, handed.handoff)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(rig.record("s1").pin_rejected, "NotSent clears nothing");
     assert_eq!(rig.secret_calls().len(), calls, "{:?}", rig.secret_calls());
@@ -2890,11 +2896,11 @@ async fn not_sent_for_no_attempt_changes_nothing() {
     companion::set_pin_rejected(&rig.state, "s1").unwrap();
     let before = rig.record("s1");
     for event in [
-        not_sent("s1", 0),
+        not_sent("s1", 0, 1),
         result(true, None),
         result(false, Some("wrong PIN")),
         result(false, Some("lock screen not reached")),
-        not_sent("s1", 0),
+        not_sent("s1", 0, 0),
     ] {
         rig.send(event).await;
     }
@@ -2933,7 +2939,7 @@ async fn a_refusal_of_an_old_sessions_pin_leaves_the_new_attempt_alone() {
     let handed = rig.next_pin_for().await;
     assert!(handed.saved);
     assert_eq!(handed.session, new);
-    rig.send(not_sent("s1", old)).await;
+    rig.send(not_sent("s1", old, 0)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         rig.record("s1").pin_rejected,
@@ -2963,7 +2969,7 @@ async fn a_refusal_of_an_old_sessions_pin_keeps_the_typed_pin_tracked() {
     assert!(!handed.saved);
     assert_eq!(handed.session, new);
     assert_eq!(handed.pin, pin("1357"));
-    rig.send(not_sent("s1", old)).await;
+    rig.send(not_sent("s1", old, 0)).await;
     rig.click(id, "unlock").await;
     rig.request.ask("s1".into());
     rig.assert_no_pin_within(Duration::from_secs(1)).await;
@@ -2971,4 +2977,260 @@ async fn a_refusal_of_an_old_sessions_pin_keeps_the_typed_pin_tracked() {
     rig.items_until("s1", 1).await;
     assert!(rig.values("s1") == [b"1357".to_vec()]);
     rig.assert_no_pin().await;
+}
+
+// --- Final review (design A18): every hand-off has its own number --------------------------
+
+/// Item 1 (SEAMS-1): a typed PIN T of session s expires; in the next stretch of the same
+/// session the saved PIN P is handed on (same stamp s). T's late "not sent" (hand-off of T)
+/// leaves P's attempt in flight: `pin_rejected` stays set, P's "wrong PIN" deletes the item,
+/// and the next stretch hands on nothing.
+#[tokio::test]
+async fn a_late_not_sent_of_an_earlier_typed_pin_leaves_the_saved_attempt_alone() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts {
+            attempt_limit: Duration::from_millis(500),
+            ..Default::default()
+        },
+    )
+    .await;
+    let c = connected("s1");
+    let s = stamp(&c);
+    rig.send(c).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    let typed = rig.next_pin_for().await; // the run loop took T ...
+    assert!(!typed.saved);
+    assert_eq!(typed.session, s);
+    tokio::time::sleep(Duration::from_millis(800)).await; // ... T expires
+    rig.send(result(true, None)).await; // a late result: swallowed, the stretch ends
+    rig.fake().items = item_2468();
+    rig.send(locked("s1")).await;
+    let p = rig.next_pin_for().await;
+    assert!(p.saved);
+    assert_eq!(p.session, s, "same stamp as T");
+    assert_ne!(p.handoff, typed.handoff, "a hand-off number of its own");
+    rig.record_until("pre-write", "s1", |r| r.pin_rejected)
+        .await;
+    rig.send(not_sent("s1", s, typed.handoff)).await; // T's refusal arrives now
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        rig.record("s1").pin_rejected,
+        "T's NotSent cleared P's pre-write"
+    );
+    rig.send(result(false, Some("wrong PIN"))).await; // P was typed: wrong
+    rig.items_until("s1", 0).await;
+    assert!(rig.record("s1").pin_rejected);
+    rig.send(unlocked("s1")).await;
+    rig.send(locked("s1")).await;
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+}
+
+/// Item 2 (B-R3-1, typed variant): a typed PIN T1 of session s expires; in the next stretch
+/// of the same session a typed T2 (same stamp) awaits its result when T1's late "not sent"
+/// arrives: T2 stays tracked (a click meanwhile still waits, rule (e)) and its good result
+/// saves it.
+#[tokio::test]
+async fn a_late_not_sent_of_an_earlier_hand_off_keeps_the_typed_pin_tracked() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        sequence_prompt(),
+        SavedOpts {
+            // Long enough that T2 is still in flight through the checks below.
+            attempt_limit: Duration::from_millis(2000),
+            ..Default::default()
+        },
+    )
+    .await;
+    let c = connected("s1");
+    let s = stamp(&c);
+    rig.send(c).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    let first = rig.next_pin_for().await;
+    assert_eq!(first.pin, pin("1357"));
+    tokio::time::sleep(Duration::from_millis(2300)).await; // T1 expires
+    rig.send(result(true, None)).await; // its late result: swallowed, the stretch ends
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(2).await;
+    rig.click(id, "unlock").await;
+    let second = rig.next_pin_for().await;
+    assert!(!second.saved);
+    assert_eq!(second.session, s, "same stamp as T1");
+    assert_eq!(second.pin, pin("2468"));
+    rig.send(not_sent("s1", s, first.handoff)).await; // T1's refusal arrives now
+    rig.click(id, "unlock").await;
+    rig.request.ask("s1".into());
+    rig.assert_no_pin_within(Duration::from_millis(600)).await;
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"2468".to_vec()]);
+    rig.assert_no_pin().await;
+}
+
+// --- Final review (n): a PIN waits briefly for the run loop's one slot ---------------------
+
+fn items_two() -> Vec<FakeItem> {
+    vec![
+        FakeItem::lantern("s1", b"2468"),
+        FakeItem::lantern("s2", b"1357"),
+    ]
+}
+
+/// Item 4 (SEAMS-2): two phones with items lock together; the run loop takes nothing for
+/// 500 ms: both saved PINs are handed on and neither phone shows the notice.
+#[tokio::test]
+async fn two_phones_locking_together_both_get_their_saved_pin() {
+    let mut rig = Rig::start_saved(
+        remember_two(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(items_two()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.send(locked("s2")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // the run loop is busy
+    let first = rig.next_pin_for().await;
+    let second = rig.next_pin_for().await;
+    assert!(first.saved && second.saved);
+    let mut serials = [first.serial.clone(), second.serial.clone()];
+    serials.sort();
+    assert_eq!(serials, ["s1".to_owned(), "s2".to_owned()]);
+    assert_eq!(
+        if first.serial == "s1" {
+            &second.pin
+        } else {
+            &first.pin
+        },
+        &pin("1357")
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rig.notifies().is_empty(), "{:?}", rig.notifies());
+    assert!(rig.record("s1").pin_rejected && rig.record("s2").pin_rejected);
+}
+
+/// Item 4, twin: the run loop takes nothing for longer than the wait: the second phone takes
+/// the busy path (its pre-write lifted, the notice shown); the first keeps its attempt.
+#[tokio::test]
+async fn a_second_saved_pin_past_the_wait_takes_the_busy_path() {
+    let mut rig = Rig::start_saved(
+        remember_two(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(items_two()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.send(locked("s2")).await;
+    // Both lookups end and the second waits past HANDOFF_WAIT with the slot still full.
+    tokio::time::sleep(unlock::HANDOFF_WAIT + Duration::from_millis(1500)).await;
+    let first = rig.next_pin_for().await;
+    assert!(first.saved);
+    rig.assert_no_pin_within(Duration::from_millis(500)).await;
+    let (other, name) = if first.serial == "s1" {
+        ("s2", "Other")
+    } else {
+        ("s1", "Test Phone")
+    };
+    let (summary, ..) = rig.notice(1).await;
+    assert_eq!(summary, format!("Unlock your {name}"));
+    rig.record_until("the busy phone's pre-write lifted", other, |r| {
+        !r.pin_rejected && r.remember_pin
+    })
+    .await;
+    assert!(rig.record(&first.serial).pin_rejected, "the first's stays");
+}
+
+/// Item 4, typed: a dialog's PIN that finds the slot full (another phone's saved PIN not yet
+/// taken) for 500 ms is handed on, not dropped.
+#[tokio::test]
+async fn a_typed_pin_waits_for_the_slot() {
+    let mut rig = Rig::start_saved(
+        remember_two(),
+        echo_prompt("2580"),
+        SavedOpts::with_items(vec![FakeItem::lantern("s1", b"2468")]),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.record_until("s1's pre-write", "s1", |r| r.pin_rejected)
+        .await;
+    rig.send(locked("s2")).await; // no item: the notice
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // the slot holds s1's PIN
+    let first = rig.next_pin_for().await;
+    assert!(first.saved);
+    assert_eq!(first.serial, "s1");
+    let typed = rig.next_pin_for().await;
+    assert!(!typed.saved);
+    assert_eq!(typed.serial, "s2");
+    assert_eq!(typed.pin, pin("2580"));
+}
+
+// --- Final review (o) / A19: a forget that was asked for is owed until confirmed ------------
+
+/// Item 5 (SEAMS-3): Remove (lanternd's undo) deletes and clears `pin_rejected` while a typed
+/// save is queued; the save stores after it; the follow-up Forget meets a closed wallet: the
+/// forget is still owed (`pin_rejected` set), and the next `Connected` with the wallet open
+/// deletes the item and, the option being off, clears the key.
+#[tokio::test]
+async fn a_forget_that_meets_a_closed_wallet_stays_owed() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                delay: Some(Duration::from_millis(300)),
+                ..Default::default()
+            }),
+            call: Duration::from_secs(2),
+            op: Duration::from_secs(4),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    let alias = |calls: &[SecretCall]| {
+        calls
+            .iter()
+            .filter(|c| matches!(c, SecretCall::ReadAlias(_)))
+            .count()
+    };
+    let before = alias(&rig.secret_calls());
+    rig.send(result(true, None)).await;
+    let fake = rig.secrets.clone().unwrap();
+    wait_for("the save's ReadAlias", Duration::from_secs(5), || {
+        (alias(&fake.lock().unwrap().calls) > before).then_some(())
+    })
+    .await;
+    // undo.rs forget_saved_pin, as lanternd runs it for the tray's Remove:
+    companion::forget_pin_record(&rig.state, "s1").unwrap();
+    rig.fake().items.clear();
+    companion::clear_pin_rejected(&rig.state, "s1", true).unwrap();
+    rig.items_until("s1", 1).await; // the queued save lands after the undo's delete
+    rig.fake().collection_locked = true; // the wallet closes
+    rig.send(LockEvent::Forget {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.record_until("the forget owed", "s1", |r| {
+        r.pin_rejected && !r.remember_pin
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await; // the forget meets the closed wallet
+    assert_eq!(rig.values("s1").len(), 1, "the item is still there");
+    assert!(rig.record("s1").pin_rejected, "and still owed");
+    rig.fake().collection_locked = false; // the wallet opens
+    rig.send(connected("s1")).await;
+    rig.items_until("s1", 0).await;
+    rig.record_until("cleared once confirmed", "s1", |r| {
+        !r.pin_rejected && !r.remember_pin
+    })
+    .await;
 }
