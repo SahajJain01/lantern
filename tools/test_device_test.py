@@ -1630,6 +1630,7 @@ class RealClickRidersTests(unittest.TestCase):
 
     def test_locked_desktop_warning_lists_40_to_42(self):
         self.assertIn("40-42", dt.LOCKED_WARNING)
+        self.assertIn("item 43 refuses", dt.LOCKED_WARNING)
 
     def test_never_notified_checks_every_kept_notify(self):
         """B10: the hold-back check is made again once a later notification has arrived."""
@@ -1754,7 +1755,7 @@ class CleanupRidersTests(unittest.TestCase):
         self.assertEqual(dt.click_window_pids(procs, "S2"), [])
 
     def test_manual_help_lists_the_current_items(self):
-        self.assertEqual(dt.manual_numbers(), "8, 14, 21, 24-27, 31-33, 42")
+        self.assertEqual(dt.manual_numbers(), "8, 14, 21, 24-27, 31-33, 42-43")
 
 
 # --- Task 6 fix round 2: N1-N5 -------------------------------------------------------------
@@ -2535,6 +2536,129 @@ class RestorePermissionsRound3Tests(unittest.TestCase):
         self.assertIn("systemctl --user stop lanternd", p1[0])
         self.assertIn("disconnect it in the tray first", p2[0])
         self.assertFalse([c for c in calls if c[1] == self.REVOKE])
+
+
+class SavedPinItemTests(unittest.TestCase):
+    """Item 43 (Plan 7): the saved PIN on the Motorola."""
+
+    def test_wallet_count(self):
+        parse = dt.parse_search_items
+        self.assertEqual(parse('{"type":"aoao","data":[[],[]]}'), 0)
+        self.assertEqual(parse('{"type":"aoao","data":[["/org/x/1"],[]]}'), 1)
+        self.assertEqual(parse('{"type":"aoao","data":[["/a"],["/b","/c"]]}\n'), 3)
+        for bad in ("", "not json", "Call failed: no such service", "[]", "{}",
+                    '{"type":"ao","data":[["/a"]]}', '{"type":"aoao","data":[["/a"]]}',
+                    '{"type":"aoao","data":[[1],[]]}', '{"type":"aoao","data":"x"}', None):
+            self.assertIsNone(parse(bad), repr(bad))
+
+    def test_wallet_count_searches_paths_only(self):
+        calls = []
+
+        def sh(*args, **kwargs):
+            calls.append(args)
+            return '{"type":"aoao","data":[["/p"],[]]}'
+        with patched(dt, sh=sh, SERIAL="ZD222LMDFV"):
+            self.assertEqual(dt.wallet_count(), 1)
+        self.assertEqual(len(calls), 1)
+        args = calls[0]
+        self.assertIn("SearchItems", args)
+        self.assertEqual(args[-6:], ("--", "2", "application", "lantern", "serial", "ZD222LMDFV"))
+        with patched(dt, sh=lambda *a, **k: "garbage"):
+            with self.assertRaises(dt.Fail):
+                dt.wallet_count("S")
+
+    def test_wallet_locked_reads_the_property(self):
+        self.assertIs(dt.parse_bool_property('{"type":"b","data":false}'), False)
+        self.assertIs(dt.parse_bool_property('{"type":"b","data":true}'), True)
+        for bad in ("", "x", '{"type":"s","data":"false"}', '{"type":"b","data":0}', None):
+            self.assertIsNone(dt.parse_bool_property(bad), repr(bad))
+
+        def fails(*a, **k):
+            raise dt.Fail("busctl -> 1")
+        with patched(dt, sh=fails):
+            self.assertIsNone(dt.wallet_locked())
+
+    def test_the_wallet_is_never_read_or_monitored(self):
+        """Only `Locked` and `SearchItems`: no GetSecret, no Unlock, and no monitor of it."""
+        text = (HERE / "device_test.py").read_text()
+        for word in ("GetSecret", "OpenSession", "Secret.Item", "Secret.Prompt"):
+            self.assertFalse(word in text, f"device_test.py mentions {word}")
+        for line in text.splitlines():
+            if "monitor" in line and "busctl" in line:
+                self.assertFalse("secrets" in line or "WALLET" in line, line)
+            if "WALLET" in line:
+                self.assertFalse("Unlock" in line, line)
+
+    def test_item_43_registered(self):
+        self.assertEqual(dt.ITEMS.index("saved_pin_unlocks") + 1, 43)
+        self.assertIn("saved_pin_unlocks", dt.MANUAL)
+        self.assertNotIn("saved_pin_unlocks", dt.PAIR)
+        self.assertNotIn("saved_pin_unlocks", dt.EXPLICIT)
+        self.assertIn("saved_pin_unlocks", dt.STEPS)
+        plan = dt.manual_plan(["saved_pin_unlocks"])
+        self.assertEqual(plan[0], "[43] saved_pin_unlocks:")
+        self.assertNotIn("saved_pin_unlocks", dt.default_items(manual=False, pair=False))
+        self.assertIn("saved_pin_unlocks", dt.default_items(manual=True, pair=False))
+        suite = dt.Suite.__new__(dt.Suite)
+        with patched(dt, NESTED=object(), MANUAL_RUN=True, SERIAL="ZD222LMDFV"):
+            with self.assertRaises(dt.Fail) as refused:
+                suite.saved_pin_unlocks()
+        self.assertIn("item 43", str(refused.exception))
+        self.assertIn("--nested", str(refused.exception))
+
+    def test_item_43_steps(self):
+        text = " ".join(dt.STEPS["saved_pin_unlocks"])
+        for want in ("ZD222LMDFV", "once", ">>>", "by itself twice", "lockout", "item 21",
+                     "Nothing to answer"):
+            self.assertIn(want, text)
+
+    def test_item_43_refuses_before_touching_anything(self):
+        """Refused up front: no --manual, a locked desktop, Do Not Disturb, another phone."""
+        suite = dt.Suite.__new__(dt.Suite)
+        touched = []
+        cases = (
+            (dict(MANUAL_RUN=False), "--manual"),
+            (dict(desktop_locked=lambda: True), "locked"),
+            (dict(do_not_disturb=lambda: True), "Do Not Disturb"),
+            (dict(SERIAL="20e9318"), "ZD222LMDFV"),
+        )
+        for over, want in cases:
+            base = dict(NESTED=None, MANUAL_RUN=True, SERIAL="ZD222LMDFV",
+                        desktop_locked=lambda: False, do_not_disturb=lambda: False,
+                        settle=lambda *a, **k: touched.append("settle"),
+                        wait_ready=lambda *a, **k: touched.append("wait_ready"),
+                        adb=lambda *a, **k: touched.append("adb"),
+                        tray_click=lambda *a, **k: touched.append("tray"))
+            base.update(over)
+            with patched(dt, **base):
+                with self.assertRaises(dt.Fail) as cm:
+                    suite.saved_pin_unlocks()
+            self.assertIn(want, str(cm.exception))
+        self.assertEqual(touched, [])
+
+    def test_attempt_in_flight(self):
+        f = dt.attempt_in_flight
+        self.assertFalse(f([]))
+        self.assertTrue(f(["saved PIN: handed to the session serial=Z"]))
+        self.assertFalse(f(["saved PIN: handed to the session serial=Z",
+                            "unlock result serial=Z ok=true"]))
+        self.assertTrue(f(["unlock result serial=Z ok=true",
+                           "saved PIN: handed to the session serial=Z"]))
+        self.assertFalse(f(["unlock result serial=Z ok=true"]))
+
+    def test_clipboard_sync_setting(self):
+        self.assertTrue(dt.clipboard_sync_from(None))
+        self.assertTrue(dt.clipboard_sync_from(""))
+        self.assertTrue(dt.clipboard_sync_from("clipboard_sync = true\n"))
+        self.assertFalse(dt.clipboard_sync_from("screen_off = true\nclipboard_sync = false\n"))
+        self.assertFalse(dt.clipboard_sync_from("  clipboard_sync=false # off\n"))
+        self.assertTrue(dt.clipboard_sync_from("# clipboard_sync = false\n"))
+
+    def test_unlock_notices_cover_every_unlock_title(self):
+        for title in ("Unlock your P", "Couldn't unlock P", "That PIN didn't unlock P",
+                      "The saved PIN didn't unlock P"):
+            self.assertTrue(title.startswith(dt.UNLOCK_NOTICES), title)
+        self.assertFalse("Lantern test 42 x".startswith(dt.UNLOCK_NOTICES))
 
 
 if __name__ == "__main__":
