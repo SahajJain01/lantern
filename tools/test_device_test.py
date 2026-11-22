@@ -2688,6 +2688,8 @@ class FakeSavedPinWorld:
         self.in_flight_before_restart = False
         self.tray_fails = 0  # tray reads that fail first
         self.settings = Path(tempfile.mkdtemp(dir=SCRATCH)) / "settings.toml"
+        self.adb_state = "device"
+        self.notes = []  # everything the item noted (its printed lines)
 
     # --- the fakes ---------------------------------------------------------------------------
     def adb(self, *args, **kwargs):
@@ -2734,6 +2736,7 @@ class FakeSavedPinWorld:
 
     def systemctl(self, *args, **kwargs):
         self.calls.append(("systemctl",) + args)
+        # A restart aborts a delete lanternd hasn't run yet (it stays owed).
         if args[0] == "restart" and self.locked:
             self.saved_attempt()
         return "1234\n" if args[0] == "show" else ""
@@ -2752,12 +2755,22 @@ class FakeSavedPinWorld:
             if self.remember:
                 self.record["remember_pin"] = True
             else:
+                # lanternd deletes the item later, in its own task (`lanternd_runs`).
                 self.record.pop("remember_pin", None)
-                self.lines.append("saved PIN: forgotten serial=ZD222LMDFV count=1")
-                self.items = 0
+                self.delete_pending = True
+
+    def lanternd_runs(self):
+        """lanternd gets to its queued delete."""
+        if getattr(self, "delete_pending", False):
+            self.delete_pending = False
+            self.calls.append("lanternd_deletes")
+            self.lines.append('saved PIN: forgotten serial="ZD222LMDFV" count=1')
+            self.items = 0
 
     def wait_journal(self, pattern, since, timeout):
         import re
+        if "forgotten" in pattern:
+            self.lanternd_runs()  # lanternd runs while the suite waits for it
         if getattr(self, "pending", False) and ("unlock result" in pattern
                                                 or "unlocked the phone" in pattern):
             self.result_arrives()
@@ -2815,10 +2828,11 @@ class FakeSavedPinWorld:
             NotifyMonitor=self.monitor, wallet_count=self.wallet_count,
             wallet_collection=self.wallet_collection, wallet_locked=self.wallet_locked,
             settings_file=lambda: world.settings,
+            adb_state=lambda serial=None: world.adb_state,
             logcat_since=lambda since, tags, serial=None: [
                 (0, "text=" + world.pasted)] if hasattr(world, "pasted") else [],
             test_activity=lambda *a, **k: world.calls.append("test_activity"),
-            note=lambda msg: None)
+            note=self.notes.append)
         base.update(over)
         return patched(dt, **base)
 
@@ -3006,9 +3020,9 @@ class SavedPinFix1Tests(unittest.TestCase):
         self.assertEqual(world.remember, 0)
         self.assertIsNone(world.remember_on_after)
 
-    def test_row_left_on_says_so_and_how_to_switch_it_off(self):
-        """C6: a tray that never answers: the failure names what is still there and the one
-        command that removes it; the final cleanup tries again."""
+    def test_row_left_on_is_reported_only_by_the_backstop(self):
+        """C-N1/(k): a tray that never answers during the item: the item's own output says
+        nothing is left (the backstop checks); the backstop then switches the row off."""
         world = FakeSavedPinWorld()
         world.saved_unlocks = False
 
@@ -3019,9 +3033,9 @@ class SavedPinFix1Tests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             error = world.run(REMEMBER_TRIES=2)
         self.assertIsInstance(error, dt.Fail)
-        text = out.getvalue()
-        self.assertIn(f"Remember {world.NAME}'s PIN is still on", text)
-        self.assertIn("com.canonical.dbusmenu Event isvu -- 103 clicked", text)
+        text = "\n".join([out.getvalue(), str(error)] + world.notes)
+        self.assertNotIn("is still on", text)
+        self.assertNotIn("still in KDE Wallet", text)
         self.assertEqual(world.remember_on_after, world.NAME)
         # The final cleanup's backstop, once the tray answers again.
         world.tray_fails = 0
@@ -3032,13 +3046,130 @@ class SavedPinFix1Tests(unittest.TestCase):
         self.assertEqual(world.remember, 0)
         self.assertEqual(world.items, 0)
 
-    def test_backstop_reports_an_item_left(self):
+    def test_backstop_texts(self):
+        """C-N1/C-N3/(k): what is left and what removes it, in words, with the phone's name."""
+        name = FakeSavedPinWorld.NAME
+        row_on = (f"\"Remember {name}'s PIN\" is still on: untick it in Lantern's tray "
+                  "menu.")
+        plug = f"Plug {name} in first: its row is not listed while it is off adb."
+        item = (f"A saved PIN for {name} is still in KDE Wallet: lanternd deletes it at "
+                f"{name}'s next connection, or tick and untick \"Remember {name}'s PIN\" in "
+                "Lantern's tray menu once.")
+        cases = [
+            ("row on, plugged", dict(remember=1, tray_fails=10 ** 6), [row_on]),
+            ("row on, off adb", dict(remember=1, tray_fails=10 ** 6, adb_state=None),
+             [row_on + " " + plug]),
+            ("item, row off", dict(items=1), [item]),
+            ("item, row off, off adb", dict(items=1, adb_state="unauthorized"),
+             [item + " " + plug]),
+            ("nothing", {}, []),
+        ]
+        for what, state, want in cases:
+            with self.subTest(what):
+                world = FakeSavedPinWorld()
+                for k, v in state.items():
+                    setattr(world, k, v)
+                with world.patches(REMEMBER_ON=world.NAME, REMEMBER_TRIES=2):
+                    lines = dt.saved_pin_backstop()
+                self.assertEqual(lines, want)
+
+    def test_backstop_waits_for_the_confirmed_delete(self):
+        """C-N2/(k): the click only asks lanternd to delete; the backstop waits for its
+        confirmation before it counts, and the final cleanup's restart comes after."""
         world = FakeSavedPinWorld()
-        world.items = 1
-        with world.patches(REMEMBER_ON=world.NAME):
-            lines = dt.saved_pin_backstop()
-        self.assertTrue(any("left in KDE Wallet" in l and "kwalletmanager5" in l
-                            for l in lines), lines)
+        world.remember, world.items = 1, 1
+        world.record["remember_pin"] = True
+        out = io.StringIO()
+        with suite_process(), contextlib.redirect_stdout(out):
+            with world.patches(REMEMBER_ON=world.NAME, systemd_env=lambda: {},
+                               final_notif_cleanup=lambda *a, **k: [],
+                               enter_cleanup=lambda: None):
+                dt.final_cleanup(["saved_pin_unlocks"], previous=None)
+        self.assertNotIn("WARNING", out.getvalue())
+        self.assertEqual(world.items, 0)
+        restart = world.calls.index(("systemctl", "restart", dt.UNIT))
+        self.assertLess(world.calls.index("lanternd_deletes"), restart)
+
+    def test_no_output_ever_prints_a_row_click(self):
+        """C-N1/(k): on no path does the item, its cleanup or the backstop print a command
+        that clicks the Remember row (a dbusmenu click is a toggle)."""
+        def dead(world):
+            def hook(at):
+                world.tray_fails = 10 ** 6
+            world.after_result = hook
+        scenarios = {
+            "passes": lambda w: None,
+            "no credit": lambda w: setattr(w, "saved_unlocks", False),
+            "tray dead": lambda w: (setattr(w, "saved_unlocks", False), dead(w)),
+            "off adb": lambda w: (setattr(w, "saved_unlocks", False), dead(w),
+                                  setattr(w, "adb_state", None)),
+            "in flight": lambda w: setattr(w, "in_flight_before_restart", True),
+            "refused": lambda w: setattr(w, "items", 1),
+        }
+        for what, setup in scenarios.items():
+            with self.subTest(what):
+                world = FakeSavedPinWorld()
+                setup(world)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    error = world.run(REMEMBER_TRIES=2)
+                    with world.patches(REMEMBER_ON=world.remember_on_after,
+                                       REMEMBER_TRIES=2):
+                        lines = dt.saved_pin_backstop()
+                text = "\n".join([out.getvalue(), str(error)] + world.notes + lines)
+                for word in ("busctl", "dbusmenu", "Event", "clicked", "isvu"):
+                    self.assertNotIn(word, text, what)
+        source = (HERE / "device_test.py").read_text()
+        self.assertNotIn("remember_click_command", source)
+
+    def test_step_4_rereads_the_wallet(self):
+        """C-N4: a wallet locked after step 3 refuses step 4 before its lock and restart."""
+        world = FakeSavedPinWorld()
+        world.after_result = lambda at: setattr(world, "lock_wallet_at_paste", at == 2)
+
+        def logcat(since, tags, serial=None):
+            if getattr(world, "lock_wallet_at_paste", False):
+                world.wallet_is_locked = True
+            return [(0, "text=" + world.pasted)]
+        error = world.run(logcat_since=logcat)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("KDE Wallet is locked", str(error))
+        self.assertEqual(world.calls.count("lock"), 2, "no step-4 lock")
+        self.assertNotIn(("systemctl", "restart", dt.UNIT), world.calls)
+
+    def test_a_notice_between_step_4s_lock_and_the_restart_fails(self):
+        """C-N4: step 4's notice count is taken before its lock."""
+        world = FakeSavedPinWorld()
+        original = world.adb
+
+        def adb(*args, **kwargs):
+            out = original(*args, **kwargs)
+            if args[-1] == "KEYCODE_SLEEP" and world.step == 3:
+                world.notices.append(f"Unlock your {world.NAME}")
+            return out
+        error = world.run(adb=adb)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("unlock notices after the restart", str(error))
+
+    def test_read_alias_and_tray_click_vectors(self):
+        """C-N4: the exact argument vectors."""
+        calls = []
+
+        def sh(*args, **kwargs):
+            calls.append(args)
+            return '{"type":"o","data":"/c"}'
+        with patched(dt, sh=sh):
+            dt.wallet_collection()
+            dt.tray_click("org.kde.StatusNotifierItem-1-1", 103)
+            dt.tray_click("org.kde.StatusNotifierItem-1-1", -5)
+        self.assertEqual(calls[0], (
+            "busctl", "--user", "--json=short", "call", "org.freedesktop.secrets",
+            "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "ReadAlias", "s",
+            "default"))
+        for args, cid in zip(calls[1:], ("103", "-5")):
+            self.assertEqual(args, (
+                "busctl", "--user", "call", "org.kde.StatusNotifierItem-1-1", "/MenuBar",
+                "com.canonical.dbusmenu", "Event", "isvu", "--", cid, "clicked", "i", "0", "0"))
 
     def test_final_cleanup_runs_the_backstop_for_item_43(self):
         import ast

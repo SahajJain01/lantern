@@ -1325,8 +1325,9 @@ def remember_row(rows, row, device):
 WALLET = "org.freedesktop.secrets"
 WALLET_SERVICE_PATH = "/org/freedesktop/secrets"
 WALLET_SERVICE = "org.freedesktop.Secret.Service"
-# Item 43: the phone name whose "Remember <phone>'s PIN" row the suite switched on and has not
-# yet seen off again (the final cleanup's backstop switches it off).
+# Item 43: the phone name whose "Remember <phone>'s PIN" row the suite switched on, until its
+# cleanup has seen the row off and no wallet item left; the final cleanup's backstop then checks
+# again and reports, in words, anything still there.
 REMEMBER_ON = None
 # Item 43: that row's tray id when last seen.
 REMEMBER_ID = 103
@@ -1442,20 +1443,17 @@ def journal_lines(since):
         timeout=30).splitlines()]
 
 
-def remember_click_command(cid):
-    """The one command that clicks lanternd's tray row `cid` (for a failure text)."""
-    return (f"busctl --user call org.kde.StatusNotifierItem-$(systemctl --user show -p MainPID "
-            f"--value {UNIT})-1 /MenuBar com.canonical.dbusmenu Event isvu -- {cid} clicked "
-            "i 0 0")
+def forgotten_pattern(serial=None):
+    """The journal regex for lanternd's `saved PIN: forgotten` for phone `serial`."""
+    return rf'saved PIN: forgotten.*\bserial="?{re.escape(serial or SERIAL)}"?(\s|$)'
 
 
 def remember_off(name, cid=103):
     """Switches the phone's "Remember <name>'s PIN" row (tray id `cid` when last seen) off
     through the tray: the tray is read again (lanternd may be restarting) up to REMEMBER_TRIES
-    times, REMEMBER_PAUSE s apart, and the row found by its label. Returns True when it clicked the row, False when it was already off; clears
-    REMEMBER_ON once the row reads off. Raises Fail with the one command that switches it off
-    when it can't."""
-    global REMEMBER_ON
+    times, REMEMBER_PAUSE s apart, and the row found by its label. Returns True when it clicked
+    the row, False when it was already off. Raises Fail (in words, never a command: a dbusmenu
+    click is a toggle) when it never read off."""
     last, clicked = None, False
     for n in range(REMEMBER_TRIES):
         if n:
@@ -1467,44 +1465,60 @@ def remember_off(name, cid=103):
             check(found is not None, f"no checkmark row {name!r} in the tray")
             row, rows = found
             remember = remember_row(rows, row, name)
-            check(remember is not None, f"no \"Remember {name}'s PIN\" row")
-            cid = remember[0]
+            check(remember is not None, f"no Remember row for {name}")
             if remember[1] == 0:
-                REMEMBER_ON = None
                 return clicked
-            tray_click(tray, cid)
+            tray_click(tray, remember[0])
             clicked = True
         except Fail as e:
             last = e
-    raise Fail(f"Remember {name}'s PIN is still on: switch it off with: "
-               f"{remember_click_command(cid)} ({last})")
+    raise Fail(f"the Remember row for {name} did not read off within {REMEMBER_TRIES} tries "
+               f"({last})")
 
 
-def wallet_left_text(n, name):
-    return (f"{n} saved PIN item(s) for {SERIAL} left in KDE Wallet: delete 'Lantern PIN for "
-            f"{name}' in kwalletmanager5")
+def off_adb():
+    """Whether SERIAL is known to be off adb (unknown counts as on)."""
+    try:
+        return adb_state() != "device"
+    except (Fail, OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def saved_pin_backstop():
-    """The final cleanup's item-43 step: with REMEMBER_ON set (the item switched the row on and
-    never saw it off), switches it off and checks no wallet item is left. Returns the lines that
-    say what is still there (empty: nothing)."""
+    """The final cleanup's item-43 step, before its restart: with REMEMBER_ON set (the item
+    switched the row on and never saw it off with no item left), switches the row off, waits
+    (bounded) for lanternd's delete to be confirmed, then counts wallet items. Returns the lines
+    that say, in words, what is left and what removes it (empty: nothing); never a command."""
+    global REMEMBER_ON
     name = REMEMBER_ON
     if name is None:
         return []
-    left = []
+    REMEMBER_ON = None
+    plug = (f" Plug {name} in first: its row is not listed while it is off adb."
+            if off_adb() else "")
+    since = journal_now()
     try:
-        if remember_off(name, REMEMBER_ID):
-            note("final cleanup: switched \"Remember … PIN\" off")
-    except Fail as e:
-        left.append(str(e))
+        clicked = remember_off(name, REMEMBER_ID)
+    except Fail:
+        return [f"\"Remember {name}'s PIN\" is still on: untick it in Lantern's tray menu."
+                + plug]
+    if clicked:
+        note(f"final cleanup: \"Remember {name}'s PIN\" is off now")
+        try:
+            # The click only asks lanternd to delete; its task does it (an attempt in flight
+            # holds it, 60 s at most). A restart before that would leave it owed.
+            wait_journal(forgotten_pattern(), since, 75)
+        except Fail:
+            pass
     try:
         n = wallet_count()
-        if n:
-            left.append(wallet_left_text(n, name))
     except Fail as e:
-        left.append(f"KDE Wallet unreadable, an item for {SERIAL} may be left: {e}")
-    return left
+        return [f"KDE Wallet unreadable ({e}): a saved PIN for {name} may still be there."]
+    if n:
+        return [f"A saved PIN for {name} is still in KDE Wallet: lanternd deletes it at "
+                f"{name}'s next connection, or tick and untick \"Remember {name}'s PIN\" in "
+                "Lantern's tray menu once." + plug]
+    return []
 
 
 def clipboard_sync_from(text):
@@ -4953,19 +4967,26 @@ class Suite:
                         klipper("setClipboardContents", saved)
                         note("restored the PC clipboard text")
 
+                row_is_off = []
+
                 def row_off():
                     since = journal_now()
                     if remember_off(name, remember[0]):
                         # An attempt in flight holds the delete until it ends (60 s at most).
-                        wait_journal(r"saved PIN: forgotten", since, 75)
+                        wait_journal(forgotten_pattern(), since, 75)
                         note("journal: saved PIN: forgotten")
                     else:
                         note("the row is off")
+                    row_is_off.append(True)
 
                 def no_item():
+                    global REMEMBER_ON
                     n = wallet_count()
-                    check(n == 0, wallet_left_text(n, name))
+                    check(n == 0, f"{n} item(s) in KDE Wallet after the row-off; the final "
+                                  "cleanup checks again")
                     note("no item left in KDE Wallet")
+                    if row_is_off:
+                        REMEMBER_ON = None  # nothing for the final cleanup's backstop
 
                 def record_as_found():
                     def found():
@@ -4985,9 +5006,8 @@ class Suite:
                                  ("the record's keys", record_as_found),
                                  ("stop the notification monitor", stop_monitor),
                                  ("disable the test screen", lambda: test_activity(False)))
-                for e in errors:
-                    if "still on" in e or "left in KDE Wallet" in e:
-                        print(f"WARNING: {e}", flush=True)
+                # What is left, if anything, is reported by the final cleanup's backstop
+                # (after it has tried again), never from here.
                 if ok and errors:
                     raise Fail("cleanup: " + "; ".join(errors))
 
