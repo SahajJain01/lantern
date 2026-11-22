@@ -10,9 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{emit_action, emit_token, wait_for, Bus, Call};
+use common::{
+    attrs, emit_action, emit_token, wait_for, Bus, Call, FakeItem, FakeSecrets, SecretCall,
+};
+use lantern::daemon::companion;
 use lantern::daemon::control::{PhoneView, View};
-use lantern::unlock::{self, LockEvent, Pin, Prompt};
+use lantern::secrets::Wallet;
+use lantern::unlock::{self, LockEvent, Pin, PinFor, Prompt, Saved};
 use lantern_proto::{CompanionState, LockReason, PhoneState};
 use tokio::sync::{mpsc, watch};
 use zbus::Connection;
@@ -32,19 +36,28 @@ fn locked_view() -> View {
     }
 }
 
-/// `unlock::run` on a private bus, with or without a notification server.
+/// `unlock::run` on a private bus, with or without a notification server, and with or without
+/// the saved-PIN side (a fake Secret Service on the same private bus and a scratch state dir).
 struct Rig {
     bus: Bus,
     server: Option<Connection>,
     calls: Arc<Mutex<Vec<Call>>>,
     events: Option<mpsc::Sender<LockEvent>>,
     view: watch::Sender<View>,
-    pins: mpsc::Receiver<(String, Pin)>,
+    pins: mpsc::Receiver<PinFor>,
     /// The tray's handle on the prompt.
     request: unlock::Request,
     /// Where the fake `exe` appends one line per run.
     reopened: PathBuf,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    exe: PathBuf,
+    prompt: Prompt,
+    saved: Option<Saved>,
+    /// The fake Secret Service's state (when there is one).
+    secrets: Option<Arc<Mutex<FakeSecrets>>>,
+    _secrets_server: Option<Connection>,
+    /// The state dir the records live in.
+    state: PathBuf,
 }
 
 impl Drop for Rig {
@@ -73,17 +86,62 @@ fn echo_prompt(text: &str) -> Prompt {
     }
 }
 
+/// The saved-PIN side of a rig.
+struct SavedOpts {
+    /// The fake Secret Service, or none on the bus at all.
+    fake: Option<FakeSecrets>,
+    call: Duration,
+    op: Duration,
+    attempt_limit: Duration,
+    /// Write a record with `remember_pin` for every view phone whose option is on.
+    records: bool,
+}
+
+impl Default for SavedOpts {
+    fn default() -> Self {
+        Self {
+            fake: Some(FakeSecrets::default()),
+            call: Duration::from_millis(300),
+            op: Duration::from_millis(600),
+            attempt_limit: Duration::from_secs(60),
+            records: true,
+        }
+    }
+}
+
+impl SavedOpts {
+    fn with_items(items: Vec<FakeItem>) -> Self {
+        Self {
+            fake: Some(FakeSecrets {
+                items,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
 impl Rig {
     async fn start(with_server: bool, prompt: Prompt) -> Self {
-        Self::start_full(with_server, locked_view(), prompt).await
+        Self::start_full(with_server, locked_view(), prompt, None).await
     }
 
     /// With a notification server, showing `view`.
     async fn start_view(view: View, prompt: Prompt) -> Self {
-        Self::start_full(true, view, prompt).await
+        Self::start_full(true, view, prompt, None).await
     }
 
-    async fn start_full(with_server: bool, view: View, prompt: Prompt) -> Self {
+    /// With a notification server and the saved-PIN side.
+    async fn start_saved(view: View, prompt: Prompt, opts: SavedOpts) -> Self {
+        Self::start_full(true, view, prompt, Some(opts)).await
+    }
+
+    async fn start_full(
+        with_server: bool,
+        view: View,
+        prompt: Prompt,
+        opts: Option<SavedOpts>,
+    ) -> Self {
         let bus = Bus::start();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let server = if with_server {
@@ -92,14 +150,29 @@ impl Rig {
             None
         };
         let (exe, reopened) = fake_exe(&bus.dir);
-        let (events, events_rx) = mpsc::channel(32);
-        let (view, view_rx) = watch::channel(view);
-        let (pins_tx, pins) = mpsc::channel(1);
-        let conn = bus.connect().await;
-        let (request, requests) = unlock::Request::channel();
-        let task = tokio::spawn(unlock::run(
-            conn, events_rx, requests, view_rx, pins_tx, exe, prompt,
-        ));
+        let state = bus.dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let (mut secrets, mut secrets_server, mut saved) = (None, None, None);
+        if let Some(opts) = opts {
+            if opts.records {
+                for phone in view.phones.iter().filter(|p| p.remember_pin) {
+                    companion::set_remember_pin(&state, &phone.serial).unwrap();
+                }
+            }
+            if let Some(fake) = opts.fake {
+                let fake = Arc::new(Mutex::new(fake));
+                secrets_server = Some(bus.serve_secrets(fake.clone()).await);
+                secrets = Some(fake);
+            }
+            saved = Some(Saved {
+                wallet: Wallet::at(&bus.address).with_limits(opts.call, opts.op),
+                state_dir: state.clone(),
+                attempt_limit: opts.attempt_limit,
+            });
+        }
+        let (view, _) = watch::channel(view);
+        let (events, pins, request, task) =
+            Self::spawn_run(&bus, &view, exe.clone(), prompt.clone(), saved.clone()).await;
         Self {
             bus,
             server,
@@ -110,7 +183,77 @@ impl Rig {
             request,
             reopened,
             task,
+            exe,
+            prompt,
+            saved,
+            secrets,
+            _secrets_server: secrets_server,
+            state,
         }
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn spawn_run(
+        bus: &Bus,
+        view: &watch::Sender<View>,
+        exe: PathBuf,
+        prompt: Prompt,
+        saved: Option<Saved>,
+    ) -> (
+        mpsc::Sender<LockEvent>,
+        mpsc::Receiver<PinFor>,
+        unlock::Request,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let (events, events_rx) = mpsc::channel(32);
+        let (pins_tx, pins) = mpsc::channel(1);
+        let conn = bus.connect().await;
+        let (request, requests) = unlock::Request::channel();
+        let task = tokio::spawn(unlock::run(
+            conn,
+            events_rx,
+            requests,
+            view.subscribe(),
+            pins_tx,
+            exe,
+            prompt,
+            saved,
+        ));
+        (events, pins, request, task)
+    }
+
+    /// lanternd stops (its events sender dropped) and `run` returns.
+    async fn stop(&mut self) {
+        self.events.take();
+        let task = std::mem::replace(&mut self.task, tokio::spawn(async { Ok(()) }));
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run did not end")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// lanternd is killed: `run` is aborted where it stands.
+    async fn kill(&mut self) {
+        self.task.abort();
+        let task = std::mem::replace(&mut self.task, tokio::spawn(async { Ok(()) }));
+        let _ = task.await;
+    }
+
+    /// A new `run` over the same bus, fake, records and view (lanternd started again).
+    async fn restart(&mut self) {
+        let (events, pins, request, task) = Self::spawn_run(
+            &self.bus,
+            &self.view,
+            self.exe.clone(),
+            self.prompt.clone(),
+            self.saved.clone(),
+        )
+        .await;
+        self.events = Some(events);
+        self.pins = pins;
+        self.request = request;
+        self.task = task;
     }
 
     async fn send(&self, event: LockEvent) {
@@ -149,18 +292,111 @@ impl Rig {
         emit_action(self.server.as_ref().unwrap(), id, action).await;
     }
 
-    /// The next PIN handed on, for the phone `s1` (the view's).
+    /// The next PIN handed on, for the phone `s1` (the view's), from the dialog.
     async fn next_pin(&mut self) -> Pin {
         let (serial, pin) = self.next_tagged_pin().await;
         assert_eq!(serial, "s1");
         pin
     }
 
+    /// The next dialog PIN handed on, with its serial.
     async fn next_tagged_pin(&mut self) -> (String, Pin) {
+        let got = self.next_pin_for().await;
+        assert!(!got.saved, "a saved PIN where a dialog's was expected");
+        (got.serial, got.pin)
+    }
+
+    /// The next saved PIN handed on, for `s1`.
+    async fn next_saved_pin(&mut self) -> Pin {
+        let got = self.next_pin_for().await;
+        assert!(got.saved, "a dialog's PIN where the saved one was expected");
+        assert_eq!(got.serial, "s1");
+        got.pin
+    }
+
+    async fn next_pin_for(&mut self) -> PinFor {
         tokio::time::timeout(Duration::from_secs(5), self.pins.recv())
             .await
             .expect("no PIN within 5 s")
             .unwrap()
+    }
+
+    /// The fake Secret Service's state.
+    fn fake(&self) -> std::sync::MutexGuard<'_, FakeSecrets> {
+        self.secrets.as_ref().expect("a fake").lock().unwrap()
+    }
+
+    fn secret_calls(&self) -> Vec<SecretCall> {
+        self.fake().calls.clone()
+    }
+
+    fn deletes(&self) -> usize {
+        self.secret_calls()
+            .iter()
+            .filter(|c| matches!(c, SecretCall::Delete(_)))
+            .count()
+    }
+
+    fn creates(&self) -> usize {
+        self.secret_calls()
+            .iter()
+            .filter(|c| matches!(c, SecretCall::Create { .. }))
+            .count()
+    }
+
+    /// The values of the fake's items for `serial` (never printed).
+    fn values(&self, serial: &str) -> Vec<Vec<u8>> {
+        self.fake()
+            .items
+            .iter()
+            .filter(|i| i.attrs == attrs(serial))
+            .map(|i| i.value.clone())
+            .collect()
+    }
+
+    fn record(&self, serial: &str) -> companion::Record {
+        companion::read_record(&self.state, serial).expect("a record")
+    }
+
+    /// Waits until `serial`'s record satisfies `f`.
+    async fn record_until(&self, what: &str, serial: &str, f: impl Fn(&companion::Record) -> bool) {
+        let state = self.state.clone();
+        wait_for(what, Duration::from_secs(5), || {
+            companion::read_record(&state, serial)
+                .filter(|r| f(r))
+                .map(|_| ())
+        })
+        .await;
+    }
+
+    /// Waits until the fake holds `n` items for `serial`.
+    async fn items_until(&self, serial: &str, n: usize) {
+        let fake = self.secrets.clone().expect("a fake");
+        wait_for(&format!("{n} items"), Duration::from_secs(5), || {
+            let count = fake
+                .lock()
+                .unwrap()
+                .items
+                .iter()
+                .filter(|i| i.attrs == attrs(serial))
+                .count();
+            (count == n).then_some(())
+        })
+        .await;
+    }
+
+    /// The `n`th `Notify`'s (summary, body, actions).
+    async fn notice(&self, n: usize) -> (String, String, Vec<String>) {
+        self.notify_id(n).await;
+        match self.notifies()[n - 1].clone() {
+            Call::Notify {
+                summary,
+                body,
+                actions,
+                ..
+            } => (summary, body, actions),
+            _ => unreachable!(),
+        }
     }
 
     async fn assert_no_pin(&mut self) {
@@ -1102,4 +1338,1126 @@ async fn activation_token_is_not_an_action() {
     // The notice still works.
     rig.click(id, "unlock").await;
     assert_eq!(rig.next_pin().await, pin("1234"));
+}
+
+// --- the saved PIN (Plan 7) ------------------------------------------------------------------
+
+/// `s1` ("Test Phone"), locked, with "Remember Test Phone's PIN" on.
+fn remember_view() -> View {
+    let mut view = locked_view();
+    view.phones[0].remember_pin = true;
+    view
+}
+
+/// `s1` ("Test Phone") and `s2` ("Other"), both with the option on.
+fn remember_two() -> View {
+    let mut view = remember_view();
+    let mut other = view.phones[0].clone();
+    other.serial = "s2".into();
+    other.name = Some("Other".into());
+    view.phones.push(other);
+    view
+}
+
+fn result(ok: bool, reason: Option<&str>) -> LockEvent {
+    LockEvent::Result {
+        serial: "s1".into(),
+        ok,
+        reason: reason.map(str::to_owned),
+    }
+}
+
+fn item_2468() -> Vec<FakeItem> {
+    vec![FakeItem::lantern("s1", b"2468")]
+}
+
+/// The `n`th notice is today's "Unlock your Test Phone" with **Enter PIN…**.
+async fn assert_locked_notice(rig: &Rig, n: usize) {
+    let (summary, _, actions) = rig.notice(n).await;
+    assert_eq!(summary, "Unlock your Test Phone");
+    assert_eq!(actions, ["unlock", "Enter PIN…"]);
+}
+
+/// The `n`th notice is the "couldn't confirm" text with **Enter PIN…**.
+async fn assert_unconfirmed_notice(rig: &Rig, n: usize) {
+    let (summary, body, actions) = rig.notice(n).await;
+    assert_eq!(summary, "Couldn't unlock Test Phone");
+    assert_eq!(
+        body,
+        "Lantern couldn't confirm Test Phone unlocked. Check the phone before trying again."
+    );
+    assert_eq!(actions, ["unlock", "Enter PIN…"]);
+}
+
+fn no_unlock_no_prompt(rig: &Rig) {
+    let calls = rig.secret_calls();
+    assert!(!calls.contains(&SecretCall::Unlock), "{calls:?}");
+    assert!(!calls.contains(&SecretCall::Prompt), "{calls:?}");
+}
+
+#[tokio::test]
+async fn saved_pin_unlocks_without_a_notice() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    assert_eq!(rig.next_saved_pin().await, pin("2468"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(rig.notifies().is_empty(), "{:?}", rig.calls());
+    rig.send(result(true, None)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(rig.notifies().is_empty(), "{:?}", rig.calls());
+    no_unlock_no_prompt(&rig);
+}
+
+#[tokio::test]
+async fn saved_pin_only_for_its_serial() {
+    let mut rig = Rig::start_saved(
+        remember_two(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s2")).await;
+    let (summary, ..) = rig.notice(1).await;
+    assert_eq!(summary, "Unlock your Other");
+    rig.assert_no_pin().await;
+    rig.send(locked("s1")).await;
+    assert_eq!(rig.next_saved_pin().await, pin("2468"));
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn one_automatic_attempt_per_stretch() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(result(false, Some("lock screen not reached")))
+        .await;
+    assert_locked_notice(&rig, 1).await;
+    rig.record_until("the pre-write cleared", "s1", |r| !r.pin_rejected)
+        .await;
+    assert!(rig.record("s1").remember_pin);
+    assert_eq!(rig.values("s1").len(), 1, "the item is kept");
+    // More locks in the same stretch: no second attempt.
+    for _ in 0..3 {
+        rig.send(locked("s1")).await;
+    }
+    rig.assert_no_pin().await;
+    // A new stretch: a new attempt.
+    rig.send(unlocked("s1")).await;
+    rig.send(locked("s1")).await;
+    assert_eq!(rig.next_saved_pin().await, pin("2468"));
+}
+
+#[tokio::test]
+async fn wrong_saved_pin_is_forgotten_record_first() {
+    let saw = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    {
+        let (state, saw) = (rig.state.clone(), saw.clone());
+        rig.fake().on_delete = Some(Box::new(move || {
+            let rejected = companion::read_record(&state, "s1").is_some_and(|r| r.pin_rejected);
+            saw.lock().unwrap().push(rejected);
+        }));
+    }
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    let (summary, body, actions) = rig.notice(1).await;
+    assert_eq!(summary, "The saved PIN didn't unlock Test Phone");
+    assert_eq!(body, "Lantern forgot it.");
+    assert_eq!(actions, ["unlock", "Enter PIN…"]);
+    rig.items_until("s1", 0).await;
+    assert_eq!(
+        *saw.lock().unwrap(),
+        [true],
+        "the record said so before the delete"
+    );
+    assert!(rig.record("s1").pin_rejected);
+    // The next stretch hands on nothing.
+    rig.send(unlocked("s1")).await;
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 2).await;
+    rig.assert_no_pin().await;
+}
+
+#[tokio::test]
+async fn maybe_typed_reasons_forget() {
+    for reason in [
+        Some("unlock not confirmed"),
+        Some("unlock failed"),
+        Some("something new"),
+        None,
+    ] {
+        let mut rig = Rig::start_saved(
+            remember_view(),
+            echo_prompt("1234"),
+            SavedOpts::with_items(item_2468()),
+        )
+        .await;
+        rig.send(locked("s1")).await;
+        rig.next_saved_pin().await;
+        rig.send(result(false, reason)).await;
+        assert_unconfirmed_notice(&rig, 1).await;
+        rig.items_until("s1", 0).await;
+        assert!(rig.record("s1").pin_rejected, "{reason:?}");
+        rig.send(unlocked("s1")).await;
+        rig.send(locked("s1")).await;
+        assert_locked_notice(&rig, 2).await;
+        rig.assert_no_pin().await;
+    }
+}
+
+#[tokio::test]
+async fn untyped_reasons_keep_the_item() {
+    for reason in ["lock screen not reached", "lock state unknown", "busy"] {
+        let mut rig = Rig::start_saved(
+            remember_view(),
+            echo_prompt("1234"),
+            SavedOpts::with_items(item_2468()),
+        )
+        .await;
+        rig.send(locked("s1")).await;
+        rig.next_saved_pin().await;
+        rig.send(result(false, Some(reason))).await;
+        assert_locked_notice(&rig, 1).await;
+        rig.record_until(reason, "s1", |r| !r.pin_rejected && r.remember_pin)
+            .await;
+        assert_eq!(rig.values("s1").len(), 1, "{reason}: the item is kept");
+        assert_eq!(rig.deletes(), 0, "{reason}");
+        rig.send(unlocked("s1")).await;
+        rig.send(locked("s1")).await;
+        assert_eq!(rig.next_saved_pin().await, pin("2468"), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn failed_delete_then_restart_sends_nothing() {
+    let mut opts = SavedOpts::with_items(item_2468());
+    opts.fake.as_mut().unwrap().prompt_on_delete = true;
+    let mut rig = Rig::start_saved(remember_view(), echo_prompt("1234"), opts).await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    let fake = rig.secrets.clone().unwrap();
+    let deletes = |fake: &Arc<Mutex<FakeSecrets>>| {
+        fake.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| matches!(c, SecretCall::Delete(_)))
+            .count()
+    };
+    wait_for("the failed delete", Duration::from_secs(5), || {
+        (deletes(&fake) == 1).then_some(())
+    })
+    .await;
+    assert_eq!(rig.values("s1").len(), 1, "the delete needed a prompt");
+    rig.stop().await;
+    rig.restart().await;
+    rig.send(locked("s1")).await;
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+    let (summary, ..) = rig.notice(2).await;
+    assert_eq!(summary, "Unlock your Test Phone");
+    wait_for("another delete", Duration::from_secs(5), || {
+        (deletes(&fake) == 2).then_some(())
+    })
+    .await;
+    no_unlock_no_prompt(&rig);
+}
+
+#[tokio::test]
+async fn wallet_unavailable_falls_back_and_runs_no_prompt() {
+    let mut locked_item = FakeItem::lantern("s1", b"2468");
+    locked_item.locked = true;
+    let cases: Vec<(&str, Option<FakeSecrets>)> = vec![
+        (
+            "collection locked",
+            Some(FakeSecrets {
+                items: item_2468(),
+                collection_locked: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "item locked",
+            Some(FakeSecrets {
+                items: vec![locked_item],
+                ..Default::default()
+            }),
+        ),
+        (
+            "slow",
+            Some(FakeSecrets {
+                items: item_2468(),
+                delay: Some(Duration::from_secs(2)),
+                ..Default::default()
+            }),
+        ),
+        ("no service", None),
+    ];
+    for (case, fake) in cases {
+        let has_fake = fake.is_some();
+        let mut rig = Rig::start_saved(
+            remember_view(),
+            echo_prompt("1234"),
+            SavedOpts {
+                fake,
+                ..Default::default()
+            },
+        )
+        .await;
+        let started = std::time::Instant::now();
+        rig.send(locked("s1")).await;
+        assert_locked_notice(&rig, 1).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1600),
+            "{case}: {:?}",
+            started.elapsed()
+        );
+        rig.assert_no_pin().await;
+        if has_fake {
+            no_unlock_no_prompt(&rig);
+        }
+        assert!(!rig.record("s1").pin_rejected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn two_items_for_one_serial_use_none() {
+    let mut second = FakeItem::lantern("s1", b"1357");
+    second.label = "another tool's copy".into();
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(vec![FakeItem::lantern("s1", b"2468"), second]),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 1).await;
+    rig.assert_no_pin().await;
+    assert!(
+        !rig.secret_calls()
+            .iter()
+            .any(|c| matches!(c, SecretCall::GetSecret(_))),
+        "no secret read"
+    );
+}
+
+/// The dialog's PIN typed for `serial` (record on, no item; `pre_rejected` sets the record's
+/// `pin_rejected` first), then the helper's `answer`.
+async fn typed_then(view: View, answer: LockEvent, serial: &str, pre_rejected: bool) -> Rig {
+    let mut rig = Rig::start_saved(view, echo_prompt("1357"), SavedOpts::default()).await;
+    // The record says on (the view may not).
+    companion::set_remember_pin(&rig.state, serial).unwrap();
+    if pre_rejected {
+        companion::set_pin_rejected(&rig.state, serial).unwrap();
+    }
+    rig.send(locked(serial)).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    let got = rig.next_pin_for().await;
+    assert_eq!((got.serial.as_str(), got.saved), (serial, false));
+    assert_eq!(got.pin, pin("1357"));
+    rig.send(answer).await;
+    rig
+}
+
+#[tokio::test]
+async fn typed_pin_saved_only_after_clean_ok() {
+    let rig = typed_then(remember_view(), result(true, None), "s1", true).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"1357".to_vec()], "the typed digits");
+    assert_eq!(rig.fake().items[0].label, "Lantern PIN for Test Phone");
+    rig.record_until("pin_rejected removed", "s1", |r| {
+        !r.pin_rejected && r.remember_pin
+    })
+    .await;
+
+    // No save: "already unlocked", a failure, the option off in the view, a wireless serial.
+    let mut off = remember_view();
+    off.phones[0].remember_pin = false;
+    let mut wireless = remember_view();
+    wireless.phones[0].serial = "192.168.1.5:5555".into();
+    let wireless_result = LockEvent::Result {
+        serial: "192.168.1.5:5555".into(),
+        ok: true,
+        reason: None,
+    };
+    let cases = [
+        (
+            remember_view(),
+            result(true, Some("already unlocked")),
+            "s1",
+        ),
+        (remember_view(), result(false, Some("wrong PIN")), "s1"),
+        (off, result(true, None), "s1"),
+        (wireless, wireless_result, "192.168.1.5:5555"),
+    ];
+    for (view, answer, serial) in cases {
+        let rig = typed_then(view, answer, serial, false).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(rig.creates(), 0, "{serial}");
+    }
+}
+
+/// A `/bin/sh` dialog that writes its arguments to `log` and answers 1234.
+fn recording_prompt(log: &Path) -> Prompt {
+    let mut args = vec![
+        "-c".to_owned(),
+        format!("printf '%s\\n' \"$@\" > '{}'; echo 1234", log.display()),
+        "sh".to_owned(),
+    ];
+    args.extend(Prompt::kdialog().args);
+    Prompt {
+        program: "/bin/sh".into(),
+        args,
+    }
+}
+
+#[tokio::test]
+async fn dialog_says_it_will_remember() {
+    for (on, want) in [
+        (
+            true,
+            "<qt>Enter the PIN for Test Phone. Lantern will remember it.</qt>",
+        ),
+        (false, "<qt>Enter the PIN for Test Phone</qt>"),
+    ] {
+        let mut view = remember_view();
+        view.phones[0].remember_pin = on;
+        let log = std::env::temp_dir().join(format!(
+            "lantern-unlock-remember-{}-{on}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let mut rig = Rig::start_saved(view, recording_prompt(&log), SavedOpts::default()).await;
+        rig.send(locked("s1")).await;
+        let id = rig.notify_id(1).await;
+        rig.click(id, "unlock").await;
+        rig.next_pin().await;
+        let args = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(args.lines().last(), Some(want), "option {on}");
+    }
+}
+
+#[tokio::test]
+async fn click_during_automatic_attempt_waits() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.request.ask("s1".into());
+    rig.assert_no_pin().await;
+    rig.send(result(false, Some("lock screen not reached")))
+        .await;
+    assert_eq!(rig.next_pin().await, pin("1234"), "the dialog ran after it");
+
+    // During the lookup.
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                delay: Some(Duration::from_millis(300)),
+                ..Default::default()
+            }),
+            call: Duration::from_secs(2),
+            op: Duration::from_secs(4),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.request.ask("s1".into());
+    rig.assert_no_pin().await;
+    assert_eq!(rig.next_pin().await, pin("1234"));
+    assert!(
+        rig.secret_calls()
+            .contains(&SecretCall::Search(attrs("s1"))),
+        "the lookup ended first"
+    );
+}
+
+/// A rig with item `s1` = 2468, the fake's replies delayed by 300 ms and limits 2 s / 10 s.
+async fn slow_rig() -> Rig {
+    Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                items: item_2468(),
+                delay: Some(Duration::from_millis(300)),
+                ..Default::default()
+            }),
+            call: Duration::from_secs(2),
+            op: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rejection_is_recorded_before_shutdown() {
+    let mut rig = slow_rig().await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    rig.stop().await;
+    assert!(
+        rig.record("s1").pin_rejected,
+        "the loop wrote it before the chore"
+    );
+
+    // Handed on, then lanternd stops with no result: the pre-write stays, the item too.
+    let mut rig = slow_rig().await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.stop().await;
+    let record = rig.record("s1");
+    assert!(record.pin_rejected && record.remember_pin, "{record:?}");
+    assert_eq!(
+        rig.values("s1").len(),
+        1,
+        "the delete is owed to the next start"
+    );
+}
+
+#[tokio::test]
+async fn not_sent_keeps_the_item() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(LockEvent::NotSent {
+        serial: "s1".into(),
+    })
+    .await;
+    assert_locked_notice(&rig, 1).await;
+    rig.record_until("the pre-write cleared", "s1", |r| {
+        !r.pin_rejected && r.remember_pin
+    })
+    .await;
+    assert_eq!(rig.values("s1").len(), 1);
+    assert_eq!(rig.deletes(), 0);
+}
+
+/// Decision 16 / A12 test 1.
+#[tokio::test]
+async fn rejected_is_written_before_the_hand_off() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    let record = rig.record("s1");
+    assert!(record.pin_rejected && record.remember_pin, "{record:?}");
+    // The reject set is not involved: the dialog is not refused afterwards.
+    rig.send(result(false, Some("lock screen not reached")))
+        .await;
+    rig.notify_id(1).await;
+    rig.request.ask("s1".into());
+    assert_eq!(rig.next_pin().await, pin("1234"));
+}
+
+/// A12 test 2.
+#[tokio::test]
+async fn ok_clears_rejected_and_keeps_the_item() {
+    for reason in [None, Some("already unlocked")] {
+        let mut rig = Rig::start_saved(
+            remember_view(),
+            echo_prompt("1234"),
+            SavedOpts::with_items(item_2468()),
+        )
+        .await;
+        rig.send(locked("s1")).await;
+        rig.next_saved_pin().await;
+        rig.send(result(true, reason)).await;
+        rig.record_until("cleared", "s1", |r| !r.pin_rejected && r.remember_pin)
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rig.values("s1").len(), 1, "{reason:?}");
+        assert_eq!(rig.deletes(), 0, "{reason:?}");
+    }
+
+    // The option switched off during the attempt, as the run loop does it.
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.view.send_modify(|v| v.phones[0].remember_pin = false);
+    companion::forget_pin_record(&rig.state, "s1").unwrap();
+    rig.send(LockEvent::Forget {
+        serial: "s1".into(),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.deletes(), 0, "the delete waits for the attempt");
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 0).await;
+    rig.record_until("neither key", "s1", |r| !r.pin_rejected && !r.remember_pin)
+        .await;
+}
+
+/// A12 test 3.
+#[tokio::test]
+async fn untyped_clears_rejected_and_keeps_the_item() {
+    let not_sent = LockEvent::NotSent {
+        serial: "s1".into(),
+    };
+    for end in [
+        result(false, Some("lock screen not reached")),
+        result(false, Some("lock state unknown")),
+        result(false, Some("busy")),
+        not_sent,
+    ] {
+        let mut rig = Rig::start_saved(
+            remember_view(),
+            echo_prompt("1234"),
+            SavedOpts::with_items(item_2468()),
+        )
+        .await;
+        rig.send(locked("s1")).await;
+        rig.next_saved_pin().await;
+        rig.send(end.clone()).await;
+        assert_locked_notice(&rig, 1).await;
+        rig.record_until("cleared", "s1", |r| !r.pin_rejected && r.remember_pin)
+            .await;
+        assert_eq!(rig.values("s1").len(), 1, "{end:?}");
+        assert_eq!(rig.deletes(), 0, "{end:?}");
+        rig.send(unlocked("s1")).await;
+        rig.send(locked("s1")).await;
+        assert_eq!(rig.next_saved_pin().await, pin("2468"), "{end:?}");
+    }
+}
+
+/// A12 test 4: lanternd killed mid-attempt.
+#[tokio::test]
+async fn killed_mid_attempt_sends_nothing_and_forgets() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.kill().await;
+    let record = rig.record("s1");
+    assert!(record.pin_rejected, "{record:?}");
+    assert_eq!(rig.values("s1").len(), 1);
+    rig.restart().await;
+    rig.send(locked("s1")).await;
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+    assert_locked_notice(&rig, 1).await;
+    rig.items_until("s1", 0).await;
+    assert!(rig.deletes() >= 1);
+    let record = rig.record("s1");
+    assert!(record.pin_rejected && record.remember_pin, "{record:?}");
+
+    // The same from a record written by hand.
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    companion::set_pin_rejected(&rig.state, "s1").unwrap();
+    rig.send(locked("s1")).await;
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+    assert_locked_notice(&rig, 1).await;
+    rig.items_until("s1", 0).await;
+    let record = rig.record("s1");
+    assert!(record.pin_rejected && record.remember_pin, "{record:?}");
+}
+
+/// A12 test 5.
+#[tokio::test]
+async fn connected_during_an_attempt_deletes_nothing() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(LockEvent::Connected {
+        serial: "s1".into(),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.deletes(), 0);
+    rig.send(result(true, None)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.deletes(), 0, "{:?}", rig.secret_calls());
+    assert_eq!(rig.values("s1").len(), 1);
+    assert!(!rig.record("s1").pin_rejected);
+
+    // Contrast: no result at all; the expiry ends the attempt (maybe typed), so the wait is
+    // on the attempt, not forever.
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts {
+            attempt_limit: Duration::from_millis(500),
+            ..SavedOpts::with_items(item_2468())
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    rig.send(LockEvent::Connected {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.items_until("s1", 0).await;
+    assert_unconfirmed_notice(&rig, 1).await;
+}
+
+/// The devices directory read-only for the test's lifetime (restored on drop).
+struct ReadOnly(PathBuf);
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// A12 test 6.
+#[tokio::test]
+async fn record_write_failure_sends_no_pin() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root ignores the directory mode");
+        return;
+    }
+    let capture = common::capture::start();
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    let devices = rig.state.join("devices");
+    assert!(devices.join(".lock").exists());
+    std::fs::set_permissions(&devices, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _restore = ReadOnly(devices);
+    rig.send(locked("s1")).await;
+    rig.assert_no_pin_within(Duration::from_secs(1)).await;
+    assert_locked_notice(&rig, 1).await;
+    assert_eq!(rig.values("s1").len(), 1);
+    assert_eq!(rig.deletes(), 0);
+    let text = capture.log.text();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("saved PIN: not used") && l.contains("record not written")),
+        "{text}"
+    );
+}
+
+/// Decision 15 / A11 test 1.
+#[tokio::test]
+async fn late_result_is_not_credited_to_a_typed_pin() {
+    let limited = || SavedOpts {
+        attempt_limit: Duration::from_millis(500),
+        ..SavedOpts::with_items(item_2468())
+    };
+    // The saved attempt expires; the dialog's PIN is handed on; the first attempt's late ok.
+    let capture = common::capture::start();
+    let mut rig = Rig::start_saved(remember_view(), echo_prompt("1357"), limited()).await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    assert_unconfirmed_notice(&rig, 1).await;
+    rig.items_until("s1", 0).await;
+    assert!(rig.record("s1").pin_rejected);
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.send(result(true, None)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.creates(), 0);
+    assert!(rig.record("s1").pin_rejected);
+    let text = capture.log.text();
+    let line = text
+        .lines()
+        .find(|l| l.contains("unlock result for no attempt"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("reason") && !line.contains("s1"), "{line}");
+    drop(capture);
+
+    // The helper still busy with the first attempt: "busy" answers the typed PIN, the late ok
+    // is the orphan's.
+    let mut rig = Rig::start_saved(remember_view(), echo_prompt("1357"), limited()).await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.send(result(false, Some("busy"))).await;
+    rig.send(result(true, None)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.creates(), 0);
+
+    // The typed attempt expired; a later saved attempt is not blamed for its late result.
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts {
+            attempt_limit: Duration::from_millis(500),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    rig.fake().items = item_2468();
+    rig.send(unlocked("s1")).await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    let shown = rig.notifies().len();
+    rig.send(result(false, Some("wrong PIN"))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rig.values("s1").len(), 1, "the late result forgot nothing");
+    assert_eq!(rig.notifies().len(), shown, "no notice for it");
+    rig.send(result(true, None)).await;
+    rig.record_until("the pre-write cleared", "s1", |r| !r.pin_rejected)
+        .await;
+    assert_eq!(rig.values("s1").len(), 1);
+}
+
+/// A11 test 2.
+#[tokio::test]
+async fn orphan_marker_ends_with_the_session() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts {
+            attempt_limit: Duration::from_millis(500),
+            ..SavedOpts::with_items(item_2468())
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    assert_unconfirmed_notice(&rig, 1).await;
+    rig.items_until("s1", 0).await;
+    rig.send(unlocked("s1")).await;
+    rig.send(LockEvent::Connected {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.send(locked("s1")).await;
+    assert_locked_notice(&rig, 2).await;
+    let id = rig.notify_id(2).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.send(result(true, None)).await;
+    rig.items_until("s1", 1).await;
+    assert!(rig.values("s1") == [b"1357".to_vec()]);
+    rig.record_until("cleared by the save", "s1", |r| !r.pin_rejected)
+        .await;
+}
+
+/// Decision 14 / A10.
+#[tokio::test]
+async fn remove_after_a_queued_save_leaves_no_item() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                delay: Some(Duration::from_millis(300)),
+                ..Default::default()
+            }),
+            call: Duration::from_secs(2),
+            op: Duration::from_secs(4),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    let alias = |calls: &[SecretCall]| {
+        calls
+            .iter()
+            .filter(|c| matches!(c, SecretCall::ReadAlias(_)))
+            .count()
+    };
+    let before = alias(&rig.secret_calls());
+    rig.send(result(true, None)).await;
+    let fake = rig.secrets.clone().unwrap();
+    wait_for("the save's ReadAlias", Duration::from_secs(5), || {
+        (alias(&fake.lock().unwrap().calls) > before).then_some(())
+    })
+    .await;
+    // What Remove does: the record, the undo's own delete, then the run loop's Forget.
+    companion::forget_pin_record(&rig.state, "s1").unwrap();
+    rig.fake().items.clear();
+    rig.send(LockEvent::Forget {
+        serial: "s1".into(),
+    })
+    .await;
+    wait_for("the save, then the delete", Duration::from_secs(10), || {
+        let state = fake.lock().unwrap();
+        let create = state
+            .calls
+            .iter()
+            .position(|c| matches!(c, SecretCall::Create { .. }))?;
+        let delete = state
+            .calls
+            .iter()
+            .rposition(|c| matches!(c, SecretCall::Delete(_)))?;
+        (create < delete && state.items.is_empty()).then_some(())
+    })
+    .await;
+    assert!(!rig.record("s1").remember_pin);
+}
+
+#[tokio::test]
+async fn no_result_within_attempt_limit_counts_as_unconfirmed() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts {
+            attempt_limit: Duration::from_millis(500),
+            ..SavedOpts::with_items(item_2468())
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    rig.next_saved_pin().await;
+    assert_unconfirmed_notice(&rig, 1).await;
+    rig.items_until("s1", 0).await;
+    assert!(rig.record("s1").pin_rejected);
+}
+
+#[tokio::test]
+async fn forget_event_deletes_and_clears_rejected_when_off() {
+    let rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    companion::forget_pin_record(&rig.state, "s1").unwrap();
+    rig.send(LockEvent::Forget {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.items_until("s1", 0).await;
+    rig.record_until("neither key", "s1", |r| !r.pin_rejected && !r.remember_pin)
+        .await;
+}
+
+#[tokio::test]
+async fn connected_tidies_a_rejected_item() {
+    let rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts::with_items(item_2468()),
+    )
+    .await;
+    // Nothing owed: a connection touches no wallet.
+    rig.send(LockEvent::Connected {
+        serial: "s1".into(),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rig.secret_calls().is_empty(), "{:?}", rig.secret_calls());
+    companion::set_pin_rejected(&rig.state, "s1").unwrap();
+    rig.send(LockEvent::Connected {
+        serial: "s1".into(),
+    })
+    .await;
+    rig.items_until("s1", 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let record = rig.record("s1");
+    assert!(record.pin_rejected && record.remember_pin, "{record:?}");
+}
+
+#[tokio::test]
+async fn off_during_lookup_sends_nothing() {
+    let mut rig = slow_rig().await;
+    rig.send(locked("s1")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.view.send_modify(|v| v.phones[0].remember_pin = false);
+    assert_locked_notice(&rig, 1).await;
+    rig.assert_no_pin().await;
+    assert!(!rig.record("s1").pin_rejected, "nothing was written");
+}
+
+#[tokio::test]
+async fn stretch_ended_during_lookup_wipes_the_pin() {
+    let mut rig = slow_rig().await;
+    rig.send(locked("s1")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.send(unlocked("s1")).await;
+    let fake = rig.secrets.clone().unwrap();
+    wait_for("the lookup's end", Duration::from_secs(5), || {
+        fake.lock()
+            .unwrap()
+            .calls
+            .contains(&SecretCall::CloseSession)
+            .then_some(())
+    })
+    .await;
+    rig.assert_no_pin().await;
+    assert!(rig.notifies().is_empty(), "{:?}", rig.calls());
+    assert!(!rig.record("s1").pin_rejected);
+}
+
+/// The saved-PIN paths with a recognisable PIN: no log line, `Debug` of an event or a
+/// `PinFor` carries it.
+#[tokio::test]
+async fn pin_never_logged_on_wallet_paths() {
+    const PIN: &str = "86420975";
+    let capture = common::capture::start();
+    let mut seen = Vec::new();
+    let item = || vec![FakeItem::lantern("s1", PIN.as_bytes())];
+    let send = |seen: &mut Vec<String>, event: LockEvent| {
+        seen.push(format!("{event:?}"));
+        event
+    };
+    // Found, then the phone refuses it (forgotten).
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt(PIN),
+        SavedOpts::with_items(item()),
+    )
+    .await;
+    rig.send(send(&mut seen, locked("s1"))).await;
+    let got = rig.next_pin_for().await;
+    seen.push(format!("{got:?}"));
+    assert!(got.pin == pin(PIN));
+    drop(got);
+    rig.send(send(&mut seen, result(false, Some("wrong PIN"))))
+        .await;
+    rig.items_until("s1", 0).await;
+    // Typed and saved.
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    let got = rig.next_pin_for().await;
+    seen.push(format!("{got:?}"));
+    drop(got);
+    rig.send(send(&mut seen, result(true, None))).await;
+    rig.items_until("s1", 1).await;
+    // Forgotten on request.
+    companion::forget_pin_record(&rig.state, "s1").unwrap();
+    rig.send(send(
+        &mut seen,
+        LockEvent::Forget {
+            serial: "s1".into(),
+        },
+    ))
+    .await;
+    rig.items_until("s1", 0).await;
+    // A timeout.
+    let rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt(PIN),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                items: item(),
+                delay: Some(Duration::from_secs(2)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(send(&mut seen, locked("s1"))).await;
+    rig.notify_id(1).await;
+    // Expired after the hand-off.
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt(PIN),
+        SavedOpts {
+            attempt_limit: Duration::from_millis(300),
+            ..SavedOpts::with_items(item())
+        },
+    )
+    .await;
+    rig.send(send(&mut seen, locked("s1"))).await;
+    let got = rig.next_pin_for().await;
+    seen.push(format!("{got:?}"));
+    drop(got);
+    rig.items_until("s1", 0).await;
+    let text = capture.log.without_timestamps();
+    assert!(
+        text.contains("saved PIN: handed to the session"),
+        "captured"
+    );
+    assert!(text.contains("saved PIN: stored"), "captured");
+    assert!(!text.contains(PIN), "the log carries the PIN");
+    let seen = seen.join("\n");
+    assert!(seen.contains("Pin(<redacted>)"), "{seen}");
+    assert!(!seen.contains(PIN), "a Debug carries the PIN");
+}
+
+#[tokio::test]
+async fn shutdown_with_a_hung_wallet_ends_promptly() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                items: item_2468(),
+                delay: Some(Duration::from_secs(30)),
+                ..Default::default()
+            }),
+            call: Duration::from_secs(20),
+            op: Duration::from_secs(25),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(locked("s1")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    rig.events.take();
+    let task = std::mem::replace(&mut rig.task, tokio::spawn(async { Ok(()) }));
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("run held by the wallet")
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
 }

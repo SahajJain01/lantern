@@ -3442,7 +3442,16 @@ async fn status_lists_every_phone() {
 
 // --- the PIN lock: locked/unlocked, unlock{pin}, opens the lock blocked ---------------------
 
-use lantern::unlock::{LockEvent, Pin};
+use lantern::unlock::{LockEvent, Pin, PinFor};
+
+/// A dialog's PIN for phone `serial`, as the prompt hands it on.
+fn typed(serial: &str, pin: Pin) -> PinFor {
+    PinFor {
+        serial: serial.into(),
+        pin,
+        saved: false,
+    }
+}
 use lantern_proto::LockReason;
 
 /// The view's ready phone, if any.
@@ -3455,7 +3464,7 @@ struct Locky {
     daemon: Daemon,
     view: watch::Receiver<View>,
     /// PINs, each with the serial of the phone it was asked for (the fake helper's is `dev`).
-    pins: mpsc::Sender<(String, Pin)>,
+    pins: mpsc::Sender<PinFor>,
     events: mpsc::Receiver<LockEvent>,
 }
 
@@ -3496,11 +3505,17 @@ impl Locky {
         .unwrap();
     }
 
+    /// The next lock event that isn't a session's `Connected`.
     async fn event(&mut self) -> LockEvent {
-        timeout(STEP, self.events.recv())
-            .await
-            .expect("no lock event")
-            .unwrap()
+        loop {
+            let event = timeout(STEP, self.events.recv())
+                .await
+                .expect("no lock event")
+                .unwrap();
+            if !matches!(event, LockEvent::Connected { .. }) {
+                return event;
+            }
+        }
     }
 }
 
@@ -3518,7 +3533,7 @@ async fn unlock_frame_reaches_helper_once() {
     locky.locked_until(true).await;
     locky
         .pins
-        .send(("dev".into(), Pin::parse("24680\n".into()).unwrap()))
+        .send(typed("dev", Pin::parse("24680\n".into()).unwrap()))
         .await
         .unwrap();
     let frame = helper.next().await;
@@ -3561,7 +3576,7 @@ async fn unlock_without_session_is_dropped_with_a_notice() {
         },
         fast_policy(),
     ));
-    pins.send(("dev".into(), Pin::parse("1357".into()).unwrap()))
+    pins.send(typed("dev", Pin::parse("1357".into()).unwrap()))
         .await
         .unwrap();
     let deadline = Instant::now() + STEP;
@@ -3573,6 +3588,68 @@ async fn unlock_without_session_is_dropped_with_a_notice() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].0, "dev isn't connected");
     assert!(!notes[0].0.contains("1357") && !notes[0].1.contains("1357"));
+    let _ = stop.send(());
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// Task 3: a saved PIN the hub doesn't send is the prompt's business (it gets `NotSent` and
+/// shows its own notice): the run loop shows no "isn't connected" notice for it. A dialog's PIN
+/// still gets that notice.
+#[tokio::test]
+async fn saved_pin_not_sent_shows_no_notice() {
+    let rt = runtime_dir();
+    let listener = ipc::bind(&rt).unwrap();
+    let notes = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let noted = notes.clone();
+    let (pins, pins_rx) = mpsc::channel(1);
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(serve_with(
+        listener,
+        Parts {
+            unlock: Some(pins_rx),
+            notify: Some(Arc::new(move |summary: &str, body: &str| {
+                noted
+                    .lock()
+                    .unwrap()
+                    .push((summary.to_owned(), body.to_owned()));
+            })),
+            ..Default::default()
+        },
+        None,
+        stream::pending::<DeviceEvent>(),
+        |_serial: String| async move { anyhow::bail!("no phone in this test") },
+        async move {
+            let _ = stop_rx.await;
+            "test-stop"
+        },
+        fast_policy(),
+    ));
+    pins.send(PinFor {
+        serial: "dev".into(),
+        pin: Pin::parse("1357".into()).unwrap(),
+        saved: true,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        notes.lock().unwrap().is_empty(),
+        "a notice for a saved PIN: {:?}",
+        notes.lock().unwrap()
+    );
+    pins.send(typed("dev", Pin::parse("1357".into()).unwrap()))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + STEP;
+    while notes.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no notice for the dialog's PIN");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(notes.lock().unwrap()[0].0, "dev isn't connected");
     let _ = stop.send(());
     timeout(Duration::from_secs(5), task)
         .await
@@ -3619,7 +3696,7 @@ async fn unlock_frame_not_logged() {
     locky.locked_until(true).await;
     locky
         .pins
-        .send(("dev".into(), Pin::parse(format!("{DIGITS}\n")).unwrap()))
+        .send(typed("dev", Pin::parse(format!("{DIGITS}\n")).unwrap()))
         .await
         .unwrap();
     let frame = helper.next().await;
@@ -3862,7 +3939,7 @@ async fn open_failed_while_locked_gets_phone_locked() {
 async fn pin_for_an_unlocked_phone_is_dropped() {
     let (mut dev, dev_port) = FakeHelper::spawn().await;
     let (mut b, b_port) = FakeHelper::spawn().await;
-    let (pins, pins_rx) = mpsc::channel::<(String, Pin)>(1);
+    let (pins, pins_rx) = mpsc::channel::<PinFor>(1);
     let mut ctl = start_ctl_ports(
         {
             let ports = [("dev", dev_port), ("b", b_port)];
@@ -3884,7 +3961,7 @@ async fn pin_for_an_unlocked_phone_is_dropped() {
     ));
     ctl.view_until(|v| v.phone("b").is_some_and(|p| p.locked))
         .await;
-    pins.send(("dev".into(), Pin::parse("1357".into()).unwrap()))
+    pins.send(typed("dev", Pin::parse("1357".into()).unwrap()))
         .await
         .unwrap();
     dev.assert_quiet().await;
@@ -3893,7 +3970,7 @@ async fn pin_for_an_unlocked_phone_is_dropped() {
         ctl.notes.lock().unwrap().is_empty(),
         "dev is live: no notice"
     );
-    pins.send(("b".into(), Pin::parse("2468".into()).unwrap()))
+    pins.send(typed("b", Pin::parse("2468".into()).unwrap()))
         .await
         .unwrap();
     match decode(&b.next().await) {

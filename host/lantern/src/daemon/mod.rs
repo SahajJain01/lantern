@@ -293,7 +293,7 @@ pub struct Parts {
     /// PINs from the unlock prompt, each with the serial of the phone it was asked for: it goes
     /// to the helper as one `unlock` frame only while that phone's session is live (otherwise it
     /// is dropped, i.e. wiped, with a notice).
-    pub unlock: Option<mpsc::Receiver<(String, unlock::Pin)>>,
+    pub unlock: Option<mpsc::Receiver<unlock::PinFor>>,
     /// Gets the helper's `locked`/`unlocked`/`unlock_result` and the opens to redo.
     pub lock_events: Option<mpsc::Sender<LockEvent>>,
     /// The device records (`devices/<serial>.json`) holding each phone's `off`/`live` flags.
@@ -327,7 +327,7 @@ struct Controls {
     names: Option<Names>,
     undo: Option<UndoRunner>,
     notify: Option<Notifier>,
-    unlock: Option<mpsc::Receiver<(String, unlock::Pin)>>,
+    unlock: Option<mpsc::Receiver<unlock::PinFor>>,
     /// `autoconnect` (without settings it counts as on).
     settings: Option<watch::Receiver<Settings>>,
     state_dir: Option<PathBuf>,
@@ -1103,8 +1103,13 @@ where
             pin = async { unlock.as_mut().expect("guarded").recv().await }, if unlock.is_some() => {
                 match pin {
                     // Only the phone the PIN was asked for gets it, and only in its stretch.
-                    Some((serial, pin)) => match hub.send_unlock(&serial, pin).await {
+                    Some(unlock::PinFor { serial, pin, saved }) => match hub.send_unlock(&serial, pin).await {
                         Ok(true) => {}
+                        // The prompt's automatic attempt: the hub told it `NotSent`, and it
+                        // shows its own notice. Nothing for the user to retry here.
+                        Ok(false) if saved => {
+                            tracing::info!(serial, "unlock: the saved PIN was not sent");
+                        }
                         Ok(false) if hub.live_serials().contains(&serial) => {
                             tracing::info!(serial, "unlock: {serial}'s lock stretch is over; PIN dropped");
                         }
@@ -1656,7 +1661,7 @@ pub async fn run() -> Result<()> {
     let (view_tx, view_rx) = watch::channel(View::default());
     // The unlock prompt on its own bus connection: PINs come back on `pin_rx` (one at a time),
     // lock events go to it. Without a session bus there is neither.
-    let (pin_tx, pin_rx) = mpsc::channel::<(String, unlock::Pin)>(1);
+    let (pin_tx, pin_rx) = mpsc::channel::<unlock::PinFor>(1);
     let (lock_tx, lock_rx) = mpsc::channel(16);
     let prompt = crate::unlock::spawn(lock_rx, view_rx.clone(), pin_tx).await;
     // The prompts' tasks: quitting waits for them to close their notices.

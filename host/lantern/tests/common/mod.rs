@@ -889,5 +889,37 @@ pub mod capture {
                 .filter(|l| l.contains(level) && l.contains(needle))
                 .count()
         }
+
+        /// The text with each line's leading fmt timestamp removed (its microseconds can
+        /// spell any digits). Only a token shaped like one is removed: a line that starts
+        /// with anything else (a continuation line starting with a PIN) is kept whole.
+        pub fn without_timestamps(&self) -> String {
+            self.text()
+                .lines()
+                .map(strip_timestamp)
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    /// `line` without a leading `2026-11-23T10:00:00.123456Z ` token, if it has one.
+    pub fn strip_timestamp(line: &str) -> &str {
+        let Some((first, rest)) = line.split_once(' ') else {
+            return line;
+        };
+        let shape = first.len() >= 20
+            && first.ends_with('Z')
+            && first.char_indices().all(|(i, c)| match i {
+                4 | 7 => c == '-',
+                10 => c == 'T',
+                13 | 16 => c == ':',
+                19 => c == '.' || c == 'Z',
+                _ => c.is_ascii_digit() || (i == first.len() - 1 && c == 'Z'),
+            });
+        if shape {
+            rest
+        } else {
+            line
+        }
     }
 }

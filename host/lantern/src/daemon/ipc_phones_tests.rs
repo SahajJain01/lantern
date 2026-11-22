@@ -352,6 +352,54 @@ async fn send_unlock_only_while_that_phone_is_locked() {
     assert_helper_quiet(&mut b, "B");
 }
 
+/// Task 3: every path that doesn't send a PIN it was handed tells the prompt `NotSent`, so a
+/// saved PIN that never left lanternd is kept (design A2): no link, a link not locked, and a
+/// locked link whose helper queue is already closed (the session is ending).
+#[tokio::test]
+async fn send_unlock_not_sent_reports_not_sent() {
+    let (mut hub, _a, b) = two();
+    let (tx, mut events) = mpsc::channel(16);
+    hub.set_lock_events(tx);
+    let not_sent = |serial: &str| LockEvent::NotSent {
+        serial: serial.into(),
+    };
+    // No link.
+    assert_eq!(hub.send_unlock("C", pin("1234")).await, Ok(false));
+    assert_eq!(events.try_recv(), Ok(not_sent("C")));
+    // A link that isn't locked.
+    assert_eq!(hub.send_unlock("A", pin("1234")).await, Ok(false));
+    assert_eq!(events.try_recv(), Ok(not_sent("A")));
+    // A locked link whose helper receiver is gone.
+    let locked = control(
+        0,
+        Control::Locked {
+            reason: LockReason::Session,
+        },
+    );
+    hub.on_helper("B", locked).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(LockEvent::Locked { .. })));
+    drop(b);
+    assert_eq!(hub.send_unlock("B", pin("1234")).await, Ok(false));
+    assert_eq!(events.try_recv(), Ok(not_sent("B")));
+    assert!(events.try_recv().is_err());
+}
+
+/// Task 3: a phone's session coming up is reported to the prompt as `Connected` (the owed
+/// delete is retried there, and the late-result marker ends).
+#[tokio::test]
+async fn session_up_reports_connected() {
+    let mut hub = Hub::new(None);
+    let (tx, mut events) = mpsc::channel(16);
+    hub.set_lock_events(tx);
+    let (a_tx, _a) = mpsc::channel(4);
+    hub.session_up("A", a_tx, "shaA");
+    assert_eq!(
+        events.try_recv(),
+        Ok(LockEvent::Connected { serial: "A".into() })
+    );
+    assert!(events.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn status_top_level_is_the_latest_ready_phone() {
     let (mut hub, mut a, _b) = two();
