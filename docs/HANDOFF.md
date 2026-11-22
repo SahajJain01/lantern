@@ -238,9 +238,10 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     Motorola). `tools/acc.py saved-pins` and `journal pin` for the run sheet.
   - No protocol wire change (no new message or field, goldens unchanged), no helper or
     companion change.
-  - Tests after the final fix wave: `cargo test --workspace --offline` CARGO_COUNT; helper 289
+  - Tests after the final fix wave: `cargo test --workspace --offline` 793 passed, 0 failed, 1
+    ignored; helper 289
     and companion 65 host-JVM tests (unchanged by this plan); `tools/test_device_test.py`
-    DEVICE_TEST_COUNT; `tools/test_acc.py` Ran 95 (49 before Task 4).
+    Ran 188; `tools/test_acc.py` Ran 95 (49 before Task 4).
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-22-lantern-saved-pin/` (copy it to the main checkout before
     removing the worktree).
