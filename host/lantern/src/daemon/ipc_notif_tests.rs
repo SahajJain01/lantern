@@ -34,6 +34,7 @@ fn view_phone(serial: &str, name: Option<&str>) -> PhoneView {
         off: false,
         locked: false,
         companion: None,
+        remember_pin: false,
     }
 }
 

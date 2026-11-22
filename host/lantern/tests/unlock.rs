@@ -27,6 +27,7 @@ fn locked_view() -> View {
             off: false,
             locked: true,
             companion: Some((CompanionState::Ready, None)),
+            remember_pin: false,
         }],
     }
 }

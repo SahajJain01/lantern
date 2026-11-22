@@ -2156,6 +2156,7 @@ async fn online_while_paused_starts_nothing() {
             off: true,
             locked: false,
             companion: None,
+            remember_pin: false,
         })
     );
     assert_eq!(status(&ctl.sock).await.state, SessionState::Paused);
@@ -5047,4 +5048,204 @@ async fn session_end_reaches_a_full_notifications_channel_once_drained() {
         other => panic!("expected SessionEnded, got {other:?}"),
     }
     ctl.shutdown().await;
+}
+
+// --- Plan 7: the saved phone PIN's record keys, the tray command and the undo -----------------
+
+fn remember_pin(serial: &str, on: bool) -> Command {
+    Command::RememberPin {
+        serial: serial.into(),
+        on,
+    }
+}
+
+/// `serial`'s raw device record (`{}` when there is none).
+fn raw_record(state: &Path, serial: &str) -> serde_json::Value {
+    std::fs::read_to_string(companion::record_path(state, serial))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Polls `serial`'s raw record until `ok` holds.
+async fn raw_record_until(state: &Path, serial: &str, ok: impl Fn(&serde_json::Value) -> bool) {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let json = raw_record(state, serial);
+        if ok(&json) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "record never matched: {json}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The next `Forget` among the lock events within `within` (other events are skipped).
+async fn next_forget(events: &mut mpsc::Receiver<LockEvent>, within: Duration) -> Option<String> {
+    timeout(within, async {
+        while let Some(event) = events.recv().await {
+            if let LockEvent::Forget { serial } = event {
+                return Some(serial);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A [`Ctl`] on `state` (autoconnect off, so nothing starts) whose lock events the test reads.
+fn pin_ctl(port: u16, online: &[&str], state: &Path) -> (Ctl, mpsc::Receiver<LockEvent>) {
+    let (events_tx, events) = mpsc::channel(16);
+    let ctl = start_ctl_opts(port, online, rules(state, false), |parts| {
+        parts.lock_events = Some(events_tx);
+    });
+    (ctl, events)
+}
+
+#[tokio::test]
+async fn remember_pin_on_writes_record_and_view() {
+    let (_helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    let (mut ctl, mut events) = pin_ctl(port, &["dev"], &state);
+    ctl.state_until("dev", PhoneState::Waiting).await;
+    assert!(!ctl.phone("dev").unwrap().remember_pin);
+    ctl.command(remember_pin("dev", true)).await;
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| p.remember_pin))
+        .await;
+    let json = raw_record(&state, "dev");
+    assert_eq!(json["remember_pin"], serde_json::json!(true), "{json}");
+    assert!(json.get("pin_rejected").is_none(), "{json}");
+    assert_eq!(
+        next_forget(&mut events, Duration::from_millis(300)).await,
+        None
+    );
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Multi-threaded, so the check runs while the run loop is still in its turn: the record must
+/// be written before the event is handed over, not merely within the same turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn remember_pin_off_writes_rejected_then_forgets() {
+    let (_helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    let (mut ctl, mut events) = pin_ctl(port, &["dev"], &state);
+    ctl.state_until("dev", PhoneState::Waiting).await;
+    ctl.command(remember_pin("dev", true)).await;
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| p.remember_pin))
+        .await;
+    ctl.command(remember_pin("dev", false)).await;
+    let serial = next_forget(&mut events, STEP).await.expect("no Forget");
+    assert_eq!(serial, "dev");
+    // When the prompt gets it, the owed delete is already on record.
+    let json = raw_record(&state, "dev");
+    assert_eq!(json["pin_rejected"], serde_json::json!(true), "{json}");
+    assert!(json.get("remember_pin").is_none(), "{json}");
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| !p.remember_pin))
+        .await;
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn remember_pin_refused_for_unknown_or_wireless_serial() {
+    let (_helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    let wireless = "192.168.1.5:5555";
+    let (mut ctl, mut events) = pin_ctl(port, &["dev", wireless], &state);
+    ctl.state_until(wireless, PhoneState::Waiting).await;
+    for cmd in [
+        remember_pin("ghost", true),
+        remember_pin("ghost", false),
+        remember_pin(wireless, true),
+        remember_pin(wireless, false),
+    ] {
+        ctl.command(cmd).await;
+    }
+    // Commands run in order: once dev's record is written, the refused ones were handled.
+    ctl.command(remember_pin("dev", true)).await;
+    raw_record_until(&state, "dev", |j| {
+        j["remember_pin"] == serde_json::json!(true)
+    })
+    .await;
+    assert!(
+        !companion::record_path(&state, "ghost").exists(),
+        "a record was created for an unknown serial"
+    );
+    assert!(
+        !companion::record_path(&state, wireless).exists(),
+        "a record was written for a wireless serial"
+    );
+    assert!(ctl.phone("ghost").is_none(), "{:?}", ctl.phone("ghost"));
+    assert!(!ctl.phone(wireless).unwrap().remember_pin);
+    assert_eq!(
+        next_forget(&mut events, Duration::from_millis(500)).await,
+        None
+    );
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// `lantern status` never says whether a phone has the option on or a PIN owed a delete.
+#[tokio::test]
+async fn status_reveals_no_pin_state() {
+    let (_helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    companion::update_record(&state, "dev", |map| {
+        map.insert("remember_pin".to_owned(), true.into());
+        map.insert("pin_rejected".to_owned(), true.into());
+    })
+    .unwrap();
+    let (mut ctl, _events) = pin_ctl(port, &["dev"], &state);
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| p.remember_pin))
+        .await;
+    let mut client = UnixStream::connect(&ctl.sock).await.unwrap();
+    send(&mut client, &control(0, Control::Status)).await;
+    let reply = recv(&mut client).await.expect("a status report");
+    assert!(matches!(decode(&reply), Control::StatusReport(_)));
+    let text = String::from_utf8(reply.payload.clone()).unwrap();
+    assert!(text.contains("\"dev\""), "{text}");
+    assert!(!text.to_lowercase().contains("remember"), "{text}");
+    assert!(!text.to_lowercase().contains("pin"), "{text}");
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// An undo runner that answers `output` at once.
+fn undo_saying(output: &'static str) -> UndoRunner {
+    Arc::new(move |_serial: String| Box::pin(async move { (true, output.to_owned()) }))
+}
+
+/// Decision 14: after an undo, the prompt is asked to forget the phone's PIN once more,
+/// unless the undo found no saved-PIN keys.
+#[tokio::test]
+async fn undo_asks_the_prompt_to_forget_unless_none() {
+    for (output, forgets) in [
+        ("saved PIN: forgotten\n", true),
+        ("saved PIN: none\n", false),
+    ] {
+        let (mut helper, port) = FakeHelper::spawn().await;
+        let (events_tx, mut events) = mpsc::channel(16);
+        let mut ctl = start_ctl_with(port, &["dev"], Some(undo_saying(output)), |parts| {
+            parts.lock_events = Some(events_tx);
+        });
+        helper.next_session().await;
+        ctl.ready("dev").await;
+        ctl.command(undo_setup("dev")).await;
+        if forgets {
+            let serial = next_forget(&mut events, STEP).await.expect("no Forget");
+            assert_eq!(serial, "dev", "{output}");
+        } else {
+            ctl.state_until("dev", PhoneState::Off).await;
+            assert_eq!(
+                next_forget(&mut events, Duration::from_millis(500)).await,
+                None,
+                "{output}"
+            );
+        }
+        ctl.state_until("dev", PhoneState::Off).await;
+        ctl.shutdown().await;
+    }
 }

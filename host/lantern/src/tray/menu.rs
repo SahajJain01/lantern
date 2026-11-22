@@ -2,8 +2,8 @@
 //! Pure, so every state's menu is unit-tested; `dbusmenu` turns it into D-Bus properties.
 //!
 //! Every row has a fixed id, so a click on an id stays valid across layout updates. A phone's
-//! rows take their ids from its [`Slots`] slot `n` (`100n`, `100n+1`, `100n+2`, and `100n+50`
-//! in the Remove submenu), which stays bound to that serial for the tray's lifetime: a click
+//! rows take their ids from its [`Slots`] slot `n` (`100n`, `100n+1`, `100n+2`, `100n+3`, and
+//! `100n+50` in the Remove submenu), which stays bound to that serial for the tray's lifetime: a click
 //! on a row never reaches another phone after phones were plugged or unplugged.
 
 use std::collections::HashMap;
@@ -37,6 +37,12 @@ pub enum Action {
     /// path).
     Unlock {
         serial: String,
+    },
+    /// "Remember {name}'s PIN": `on` is the state the click asks for (the opposite of the
+    /// row's when it was built).
+    RememberPin {
+        serial: String,
+        on: bool,
     },
     Quit,
 }
@@ -217,6 +223,27 @@ pub fn sni_status(view: &View) -> &'static str {
     }
 }
 
+/// Row `100n+3`: "Remember {name}'s PIN" (a checkmark from the view), or a disabled label
+/// saying why the phone can't have a saved PIN (Decision 10).
+fn remember_row(phone: &PhoneView, id: i32) -> Item {
+    let name = phone.display_name();
+    match crate::secrets::pin_allowed(&phone.serial) {
+        Ok(()) => Item::Check {
+            id,
+            text: format!("Remember {name}'s PIN"),
+            on: phone.remember_pin,
+            action: Action::RememberPin {
+                serial: phone.serial.clone(),
+                on: !phone.remember_pin,
+            },
+        },
+        Err(refused) => Item::Label {
+            id,
+            text: format!("Remember {name}'s PIN: not for a {}", refused.reason()),
+        },
+    }
+}
+
 /// The menu's rows for this state. `login` is whether lanternd starts at login (`None`: the
 /// row is hidden); `settings_error` shows that the settings file doesn't parse. Every phone in
 /// the view gets its slot from `slots`.
@@ -254,6 +281,9 @@ pub fn items(
                     serial: phone.serial.clone(),
                 },
             });
+        }
+        if phone.state != PhoneState::Undoing {
+            rows.push(remember_row(phone, base + 3));
         }
     }
     // Row 15 ("Lantern connects one phone at a time") is retired; its id is never reused.
@@ -400,6 +430,7 @@ mod tests {
             off: state == PhoneState::Off,
             locked: false,
             companion: (state == PhoneState::Ready).then_some((CompanionState::Ready, None)),
+            remember_pin: false,
         }
     }
 
@@ -451,6 +482,24 @@ mod tests {
         Action::UndoSetup {
             serial: serial.into(),
         }
+    }
+
+    /// Row `id`: "Remember {name}'s PIN", ticked when `on`; a click asks for the opposite.
+    fn remember(id: i32, name: &str, serial: &str, on: bool) -> Item {
+        check(
+            id,
+            &format!("Remember {name}'s PIN"),
+            on,
+            Action::RememberPin {
+                serial: serial.into(),
+                on: !on,
+            },
+        )
+    }
+
+    /// "Remember Test Phone's PIN" (`s1`, slot 1), off.
+    fn remember_s1() -> Item {
+        remember(103, "Test Phone", "s1", false)
     }
 
     /// The Remove child for "Test Phone" (`s1`, slot 1).
@@ -549,7 +598,10 @@ mod tests {
     #[test]
     fn waiting() {
         let v = one(PhoneState::Waiting);
-        let mut want = vec![check(100, "Test Phone", false, connect("s1"))];
+        let mut want = vec![
+            check(100, "Test Phone", false, connect("s1")),
+            remember_s1(),
+        ];
         want.extend(tail(vec![remove_s1(true, true)]));
         assert_eq!(rows(&v), want);
         assert_eq!(status_line(&v), "1 phone plugged in, none connected");
@@ -560,7 +612,10 @@ mod tests {
     #[test]
     fn switched_off() {
         let v = one(PhoneState::Off);
-        let mut want = vec![check(100, "Test Phone", false, connect("s1"))];
+        let mut want = vec![
+            check(100, "Test Phone", false, connect("s1")),
+            remember_s1(),
+        ];
         want.extend(tail(vec![remove_s1(true, true)]));
         assert_eq!(rows(&v), want);
         assert_eq!(status_line(&v), "1 phone plugged in, none connected");
@@ -574,6 +629,7 @@ mod tests {
         let mut want = vec![
             check(100, "Test Phone", true, disconnect("s1")),
             label(101, "Connecting…"),
+            remember_s1(),
         ];
         want.extend(tail(vec![remove_s1(true, true)]));
         assert_eq!(rows(&v), want);
@@ -585,7 +641,10 @@ mod tests {
     #[test]
     fn ready() {
         let v = one(PhoneState::Ready);
-        let mut want = vec![check(100, "Test Phone", true, disconnect("s1"))];
+        let mut want = vec![
+            check(100, "Test Phone", true, disconnect("s1")),
+            remember_s1(),
+        ];
         want.extend(tail(vec![remove_s1(true, true)]));
         assert_eq!(rows(&v), want);
         assert_eq!(status_line(&v), "Connected to Test Phone");
@@ -603,6 +662,7 @@ mod tests {
         let mut want = vec![
             check(100, "Test Phone", true, disconnect("s1")),
             label(101, "Companion: install failed"),
+            remember_s1(),
         ];
         want.extend(tail(vec![remove_s1(true, true)]));
         assert_eq!(rows(&v), want);
@@ -625,6 +685,7 @@ mod tests {
         let mut want = vec![
             check(100, "Test Phone", true, disconnect("s1")),
             label(101, "Reconnecting…"),
+            remember_s1(),
         ];
         want.extend(tail(vec![remove_s1(true, true)]));
         assert_eq!(rows(&v), want);
@@ -640,6 +701,7 @@ mod tests {
         let mut want = vec![
             check(100, "Test Phone", true, disconnect("s1")),
             label(101, "Reconnecting…"),
+            remember_s1(),
         ];
         want.extend(tail(vec![remove_s1(false, false)]));
         assert_eq!(rows(&v), want);
@@ -663,6 +725,7 @@ mod tests {
                     serial: "s1".into(),
                 },
             ),
+            remember_s1(),
         ];
         want.extend(tail(vec![remove_s1(true, true)]));
         assert_eq!(rows(&v), want);
@@ -701,7 +764,9 @@ mod tests {
         };
         let mut want = vec![
             check(100, "Xiaomi 11T Pro", true, disconnect("s1")),
+            remember(103, "Xiaomi 11T Pro", "s1", false),
             check(200, "edge 50 pro", false, connect("s2")),
+            remember(203, "edge 50 pro", "s2", false),
         ];
         want.extend(tail(vec![
             button(150, "Xiaomi 11T Pro", true, undo("s1")),
@@ -850,11 +915,11 @@ mod tests {
         };
         v.phones[1].locked = true;
         let got = rows(&v);
-        let ids: Vec<i32> = got.iter().map(Item::id).take(4).collect();
-        assert_eq!(ids, [100, 200, 201, 202]);
-        assert_eq!(got[2], label(201, "Locked"));
+        let ids: Vec<i32> = got.iter().map(Item::id).take(6).collect();
+        assert_eq!(ids, [100, 103, 200, 201, 202, 203]);
+        assert_eq!(got[3], label(201, "Locked"));
         assert_eq!(
-            got[3],
+            got[4],
             button(
                 202,
                 "Unlock b…",
@@ -875,7 +940,10 @@ mod tests {
             ],
         };
         let got = rows(&v);
-        let mut want = vec![check(100, "Test Phone", true, disconnect("s1"))];
+        let mut want = vec![
+            check(100, "Test Phone", true, disconnect("s1")),
+            remember_s1(),
+        ];
         want.extend(tail(vec![
             remove_s1(true, true),
             button(250, "Old Phone (not plugged in)", false, undo("s2")),
@@ -926,6 +994,87 @@ mod tests {
         }
     }
 
+    /// Plan 7: every listed phone has its "Remember {name}'s PIN" row `100n+3`, ticked from
+    /// the view; a click asks for the other state.
+    #[test]
+    fn remember_row_per_phone() {
+        let mut v = one(PhoneState::Ready);
+        let got = rows(&v);
+        assert_eq!(find(&got, 103), Some(&remember_s1()));
+        assert_eq!(
+            find(&got, 103),
+            Some(&check(
+                103,
+                "Remember Test Phone's PIN",
+                false,
+                Action::RememberPin {
+                    serial: "s1".into(),
+                    on: true
+                }
+            ))
+        );
+        assert_eq!(
+            action(&got, 103),
+            Some(Action::RememberPin {
+                serial: "s1".into(),
+                on: true
+            })
+        );
+        v.phones[0].remember_pin = true;
+        let got = rows(&v);
+        assert!(
+            matches!(find(&got, 103), Some(Item::Check { on: true, .. })),
+            "{got:?}"
+        );
+        assert_eq!(
+            action(&got, 103),
+            Some(Action::RememberPin {
+                serial: "s1".into(),
+                on: false
+            })
+        );
+        // Not live (waiting, switched off): the row is still there.
+        for state in [PhoneState::Waiting, PhoneState::Off] {
+            assert_eq!(
+                action(&rows(&one(state)), 103),
+                Some(Action::RememberPin {
+                    serial: "s1".into(),
+                    on: true
+                }),
+                "{state:?}"
+            );
+        }
+    }
+
+    /// Decision 10: a wireless or generic serial gets a disabled label saying why.
+    #[test]
+    fn remember_row_refused_for_wireless_and_generic() {
+        for (serial, why) in [
+            ("192.168.1.5:5555", "wireless connection"),
+            ("0123456789ABCDEF", "generic serial"),
+        ] {
+            let mut v = one(PhoneState::Ready);
+            v.phones[0].serial = serial.into();
+            v.phones[0].name = None;
+            let got = rows(&v);
+            assert_eq!(
+                find(&got, 103),
+                Some(&label(
+                    103,
+                    &format!("Remember {serial}'s PIN: not for a {why}")
+                ))
+            );
+            assert_eq!(action(&got, 103), None);
+        }
+    }
+
+    #[test]
+    fn no_remember_row_while_undoing() {
+        let got = rows(&one(PhoneState::Undoing));
+        assert!(find(&got, 103).is_none(), "{got:?}");
+        assert_eq!(action(&got, 103), None);
+    }
+
     #[test]
     fn ids_stay_with_their_phone() {
         let mut slots = Slots::default();
@@ -959,7 +1108,7 @@ mod tests {
         assert_eq!(action(&third, 100), Some(disconnect("a")));
         assert_eq!(action(&third, 350), Some(undo("c")));
         let ids: Vec<i32> = third.iter().map(Item::id).take(4).collect();
-        assert_eq!(ids, [300, 200, 100, 4]);
+        assert_eq!(ids, [300, 303, 200, 203]);
     }
 
     #[test]
@@ -988,12 +1137,12 @@ mod tests {
         let got = items(&v, &settings, None, true, &mut Slots::default());
         let ids: Vec<i32> = got.iter().map(Item::id).collect();
         // Row 12 right after the phone rows; row 7 hidden without a login state.
-        assert_eq!(ids, [100, 101, 12, 4, 5, 17, 6, 16, 14, 8, 9, 10, 11]);
+        assert_eq!(ids, [100, 101, 103, 12, 4, 5, 17, 6, 16, 14, 8, 9, 10, 11]);
         assert_eq!(
-            got[2],
+            got[3],
             label(12, "Settings file has an error; using defaults")
         );
-        for (index, id) in [(4, 5), (5, 17), (6, 6)] {
+        for (index, id) in [(5, 5), (6, 17), (7, 6)] {
             assert!(
                 matches!(&got[index], Item::Check { id: i, on: false, .. } if *i == id),
                 "{:?}",
@@ -1001,7 +1150,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            &got[7],
+            &got[8],
             Item::Check {
                 id: 16,
                 on: true,
@@ -1009,7 +1158,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &got[8],
+            &got[9],
             Item::Check {
                 id: 14,
                 on: true,

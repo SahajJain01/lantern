@@ -117,6 +117,7 @@ fn one(state: PhoneState) -> View {
             off: state == PhoneState::Off,
             locked: false,
             companion: (state == PhoneState::Ready).then_some((CompanionState::Ready, None)),
+            remember_pin: false,
         }],
     }
 }
@@ -330,6 +331,7 @@ async fn registers_and_serves_layout() {
         without_login(rows),
         owned(&[
             (100, "Test Phone"),
+            (103, "Remember Test Phone's PIN"),
             (4, ""),
             (5, "Sync clipboard"),
             (17, "Show phone notifications"),
@@ -391,6 +393,34 @@ async fn click_phone_row_sends_connect_or_disconnect() {
         Command::Connect {
             serial: "s1".into(),
             open: None
+        }
+    );
+}
+
+/// Plan 7: a click on "Remember Test Phone's PIN" (103) asks the run loop to switch the
+/// option to the other state; the row is a checkmark that follows the view.
+#[tokio::test(flavor = "multi_thread")]
+async fn remember_click_sends_the_command() {
+    let mut tray = Tray::start().await;
+    assert_eq!(tray.toggle_state(103).await, 0);
+    tray.click(103).await;
+    assert_eq!(
+        tray.command(Duration::from_secs(2)).await,
+        Command::RememberPin {
+            serial: "s1".into(),
+            on: true
+        }
+    );
+    let mut on = ready();
+    on.phones[0].remember_pin = true;
+    tray.view.send_replace(on);
+    wait_for_toggle(&tray, 103, 1).await;
+    tray.click(103).await;
+    assert_eq!(
+        tray.command(Duration::from_secs(2)).await,
+        Command::RememberPin {
+            serial: "s1".into(),
+            on: false
         }
     );
 }
@@ -620,12 +650,14 @@ async fn unlock_row_click_names_its_phone() {
         .unwrap();
     let (_, rows) = tray.layout().await;
     assert_eq!(
-        &rows[..4],
+        &rows[..6],
         owned(&[
             (100, "Test Phone"),
+            (103, "Remember Test Phone's PIN"),
             (200, "Other"),
             (201, "Locked"),
             (202, "Unlock Other…"),
+            (203, "Remember Other's PIN"),
         ])
     );
     tray.click(202).await;

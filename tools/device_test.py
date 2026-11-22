@@ -1298,6 +1298,14 @@ def tray_phone_row(name, device):
     return (ids[0], r) if ids else None
 
 
+def remember_row(rows, row, device):
+    """(id, toggle-state) of the phone's "Remember <device>'s PIN" checkmark row (`row` + 3,
+    `row` being the phone's row 100n) in `rows` (tray_rows' dict), else None. Pure."""
+    want = f"Remember {device}'s PIN".replace("_", "__")  # dbusmenu escapes mnemonics
+    label, toggle = rows.get(row + 3, ("", None))
+    return (row + 3, toggle) if label == want and toggle is not None else None
+
+
 def edit_settings(saved_file, key, value):
     """Writes settings.toml as `saved_file` (bytes or None) with `key = value` instead of any
     line setting `key`."""
@@ -2874,7 +2882,9 @@ class Suite:
     def tray_menu(self):
         """The tray (real session bus, desktop unlocked): lanternd's StatusNotifierItem is
         registered with the watcher, its menu has a checked row named after the phone (id
-        100n), `Quit Lantern` (11) and the Autoconnect row (14). Clicking the phone row switches
+        100n), its "Remember <phone>'s PIN" checkmark row (100n+3; its state is noted, it is
+        not clicked: item 43 covers what it does), `Quit Lantern` (11) and the Autoconnect row
+        (14). Clicking the phone row switches
         it off (state `off`) and restores the phone within 5 s and unchecks the row; clicking
         it again makes it ready within 15 s. Opening the menu by hand stays a manual check; a
         screenshot is saved for it."""
@@ -2905,6 +2915,11 @@ class Suite:
         check(menu[row][1] == 1, f"row {row} is not checked: {menu[row]}")
         check(menu.get(11, ("",))[0] == "Quit Lantern", f"no Quit Lantern row: {menu}")
         check(14 in menu, f"no Autoconnect row (14): {menu}")
+        remember = remember_row(menu, row, device)
+        check(remember is not None,
+              f"no \"Remember {device}'s PIN\" checkmark row ({row + 3}): {menu}")
+        note(f"row {remember[0]} \"Remember {device}'s PIN\" is "
+             f"{'on' if remember[1] == 1 else 'off'} (not clicked)")
         connected = False
         try:
             click(row)

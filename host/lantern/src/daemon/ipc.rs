@@ -813,6 +813,15 @@ impl Hub {
         }
     }
 
+    /// Asks the unlock prompt to forget phone `serial`'s saved PIN ([`LockEvent::Forget`]),
+    /// without waiting; a full queue drops it (the owed delete stays on record and is retried
+    /// at that phone's next connection).
+    pub fn forget_pin(&self, serial: &str) {
+        self.lock_event(LockEvent::Forget {
+            serial: serial.to_owned(),
+        });
+    }
+
     /// Phone `serial`'s stretch ended in an unlock: the opens it blocked on that phone within
     /// [`REOPEN_WITHIN`] go to the prompt to be reopened.
     fn unlocked(&mut self, serial: &str) {

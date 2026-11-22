@@ -502,11 +502,12 @@ impl NameCache {
 /// The phone being undone and its undo.
 type Undoing = Option<(String, BoxFuture<'static, (bool, String)>)>;
 
-/// A phone's `off`/`live` flags (see [`companion::Record`]).
+/// A phone's `off`/`live`/`remember_pin` flags (see [`companion::Record`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct Flags {
     off: bool,
     live: bool,
+    remember_pin: bool,
 }
 
 /// A connect request for a phone that wasn't ready: connect it when it is plugged in, and open
@@ -573,6 +574,7 @@ impl Table {
             .map(|r| Flags {
                 off: r.off,
                 live: r.live,
+                remember_pin: r.remember_pin,
             })
             .unwrap_or_default();
         self.flags.insert(serial.to_owned(), flags);
@@ -599,6 +601,28 @@ impl Table {
         if let Some(dir) = &self.state_dir {
             let written = companion::set_live(dir, serial, live);
             self.written(serial, "live", live, written);
+        }
+    }
+
+    fn remember_pin(&self, serial: &str) -> bool {
+        self.flags.get(serial).is_some_and(|f| f.remember_pin)
+    }
+
+    /// Switches "Remember {name}'s PIN" for `serial`, in memory first, then in its record: on
+    /// sets `remember_pin`; off removes it and records the owed delete (`pin_rejected`). A
+    /// failed write is logged; the memory value still applies for this run.
+    fn set_remember_pin(&mut self, serial: &str, on: bool) {
+        self.flags
+            .entry(serial.to_owned())
+            .or_default()
+            .remember_pin = on;
+        if let Some(dir) = &self.state_dir {
+            let written = if on {
+                companion::set_remember_pin(dir, serial)
+            } else {
+                companion::forget_pin_record(dir, serial)
+            };
+            self.written(serial, "remember_pin", on, written);
         }
     }
 
@@ -790,6 +814,7 @@ where
                         off: table.off(serial),
                         locked: hub.locked(serial),
                         companion: hub.companion(serial),
+                        remember_pin: table.remember_pin(serial),
                     })
                     .collect(),
             }
@@ -847,6 +872,10 @@ where
                         tracing::info!(serial, "waiting for undo-setup to finish");
                         let (ok, output) = undo.await;
                         undo_done(&serial, ok, &output, &mut names, notify.as_ref());
+                        // Best effort: the prompt may have stopped already.
+                        if forget_after_undo(&output) {
+                            hub.forget_pin(&serial);
+                        }
                     }
                     bail!("adb track-devices ended");
                 };
@@ -1062,7 +1091,13 @@ where
             (ok, output) = async { undoing.as_mut().expect("guarded").1.as_mut().await }, if undoing.is_some() => {
                 let (serial, _) = undoing.take().expect("guarded");
                 undo_done(&serial, ok, &output, &mut names, notify.as_ref());
-                // The phone stays off (set before the undo); nothing starts for it.
+                // Decision 14: a save queued behind the undo's own delete is deleted too.
+                if forget_after_undo(&output) {
+                    hub.forget_pin(&serial);
+                }
+                // The phone stays off (set before the undo); nothing starts for it. Its flags
+                // are read again: the undo turned "Remember {name}'s PIN" off.
+                table.read(&serial);
                 table.refresh_known();
             }
             pin = async { unlock.as_mut().expect("guarded").recv().await }, if unlock.is_some() => {
@@ -1168,6 +1203,10 @@ where
                 tracing::info!(serial, "waiting for undo-setup to finish before quitting");
                 let (ok, output) = undo.await;
                 undo_done(&serial, ok, &output, &mut names, notify.as_ref());
+                // Best effort: the prompt may have stopped already.
+                if forget_after_undo(&output) {
+                    hub.forget_pin(&serial);
+                }
             }
             return Ok(());
         }
@@ -1193,7 +1232,8 @@ where
             let serial = match &cmd {
                 Command::Connect { serial, .. }
                 | Command::Disconnect { serial }
-                | Command::UndoSetup { serial } => serial.clone(),
+                | Command::UndoSetup { serial }
+                | Command::RememberPin { serial, .. } => serial.clone(),
                 Command::Quit => unreachable!("Quit is handled when it arrives"),
             };
             if configured.is_some_and(|c| c != serial) {
@@ -1335,10 +1375,42 @@ where
                         }),
                     ));
                 }
+                Command::RememberPin { serial, on } => {
+                    // A typo must not create a record (and a tray row).
+                    if !table.plugged(&serial) && !table.others().contains(&serial) {
+                        tracing::info!(serial, on, "remember PIN refused: unknown phone");
+                        continue;
+                    }
+                    if being_undone.as_ref() == Some(&serial) {
+                        tracing::info!(
+                            serial,
+                            on,
+                            "remember PIN refused: undo-setup is running on it"
+                        );
+                        continue;
+                    }
+                    if let Err(refused) = crate::secrets::pin_allowed(&serial) {
+                        tracing::info!(serial, on, why = refused.reason(), "remember PIN refused");
+                        continue;
+                    }
+                    tracing::info!(serial, on, "remember PIN switched in Lantern");
+                    table.set_remember_pin(&serial, on);
+                    if !on {
+                        // After the owed delete is on record.
+                        hub.forget_pin(&serial);
+                    }
+                }
                 Command::Quit => unreachable!("Quit is handled when it arrives"),
             }
         }
     }
+}
+
+/// Whether the unlock prompt must be asked to forget the phone's saved PIN after an undo with
+/// this output (Decision 14): always, unless a line is exactly `saved PIN: none` (the record
+/// had neither key, so nothing can have been saved).
+pub fn forget_after_undo(output: &str) -> bool {
+    !output.lines().any(|line| line == "saved PIN: none")
 }
 
 /// Logs the undo's result and notifies the user (one body line per step).
@@ -1388,9 +1460,19 @@ fn undo_runner() -> UndoRunner {
             let remove_entries = |serial: &str| {
                 tokio::task::block_in_place(|| crate::undo::remove_catalogue_entries(serial))
             };
+            let forget_pin = |serial: String| -> BoxFuture<'static, Result<usize, String>> {
+                Box::pin(crate::secrets::forget_saved(serial))
+            };
             let mut out = Vec::new();
             let adb = Adb::new(serial);
-            let ok = match crate::undo::run_steps(&adb, &state_dir, &remove_entries, &mut out).await
+            let ok = match crate::undo::run_steps(
+                &adb,
+                &state_dir,
+                &remove_entries,
+                &forget_pin,
+                &mut out,
+            )
+            .await
             {
                 Ok(ok) => ok,
                 Err(error) => {
@@ -1699,6 +1781,22 @@ mod tests {
             .filter(|(k, _)| *k == "XDG_ACTIVATION_TOKEN")
             .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
             .collect()
+    }
+
+    /// Decision 14: only an undo that says it had no saved PIN skips the prompt's `Forget`.
+    #[test]
+    fn forget_after_undo_unless_none() {
+        assert!(!forget_after_undo("companion: removed\nsaved PIN: none\n"));
+        assert!(!forget_after_undo("saved PIN: none"));
+        assert!(forget_after_undo(
+            "companion: removed\nsaved PIN: forgotten\n"
+        ));
+        assert!(forget_after_undo("saved PIN: FAILED: timed out"));
+        // An undo that stopped before its saved-PIN step.
+        assert!(forget_after_undo("undo: FAILED: boom"));
+        assert!(forget_after_undo(""));
+        // Only the whole line counts.
+        assert!(forget_after_undo("saved PIN: none, really\n"));
     }
 
     /// A5: a click's activation token goes into the child's environment only, never into

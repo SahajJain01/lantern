@@ -150,6 +150,9 @@ pub enum LockEvent {
         serial: String,
         apps: Vec<(String, u32)>,
     },
+    /// Forget phone `serial`'s saved PIN: the option was switched off, or the phone was
+    /// removed (Decision 14). Ignored by the prompt until the saved-PIN path is built.
+    Forget { serial: String },
 }
 
 /// A cheap, cloneable handle that asks the unlock prompt for its PIN dialog for one phone: the
@@ -499,6 +502,7 @@ pub async fn run(
                         queued.retain(|s| *s != serial);
                     }
                     LockEvent::Reopen { serial, apps } => reopen(&exe, &serial, apps),
+                    LockEvent::Forget { .. } => {}
                 }
             }
             message = actions.next() => {

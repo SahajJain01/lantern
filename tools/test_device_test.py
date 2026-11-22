@@ -190,6 +190,25 @@ class DeviceTestSelfTests(unittest.TestCase):
         self.assertFalse(dt.released(released_state(forwards=["x tcp:1 localabstract:lantern"])))
         self.assertFalse(dt.released(released_state(helper_pids=["123"])))
 
+    def test_remember_row(self):
+        rows = {
+            100: ("My_Phone", 1),
+            101: ("Locked", None),
+            103: ("Remember My__Phone's PIN", 0),
+            200: ("Other", 0),
+            203: ("Remember Other's PIN", 1),
+            303: ("Remember Third's PIN: not for a wireless connection", None),
+        }
+        self.assertEqual(dt.remember_row(rows, 100, "My_Phone"), (103, 0))
+        self.assertEqual(dt.remember_row(rows, 200, "Other"), (203, 1))
+        # Another phone's row, a refused label, a missing row: None.
+        self.assertIsNone(dt.remember_row(rows, 100, "Other"))
+        self.assertIsNone(dt.remember_row(rows, 200, "My_Phone"))
+        self.assertIsNone(dt.remember_row(rows, 300, "Third"))
+        self.assertIsNone(dt.remember_row({100: ("Phone", 1)}, 100, "Phone"))
+        # A label without a toggle-state is not the checkmark row.
+        self.assertIsNone(dt.remember_row({103: ("Remember Phone's PIN", None)}, 100, "Phone"))
+
     def test_unknown_wakefulness_is_not_released(self):
         self.assertTrue(dt.released(released_state(wakefulness="Dreaming")))
         for raw in ("?", "Unknown"):
