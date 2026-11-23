@@ -263,3 +263,59 @@ unlocks.**
 - Tool names, argument and result JSON shapes, the tree size cap, the idle-detach time.
 - The exact host-only frame names and fields (following protocol.md's conventions).
 - How `lantern mcp` is registered with Hermes/Claude Code (a README snippet).
+
+## Amendments from planning (2026-11-23; these win over the text above)
+
+The plan was written and then checked against the code by a second reader. Where they found the
+text above wrong or not buildable, the rule is changed here. My calls unless marked.
+
+1. **Three consecutive plans.** 8a: the server, phones, apps, the element tree, the screenshot,
+   input, and his input pausing the phone, with the PC unlocked. 8b: the unlock tool, clipboard,
+   notifications. 8c: the locked PC, see 7. Plans:
+   `docs/superpowers/plans/2026-11-23-lantern-mcp-a.md` and `…-mcp-outline.md`.
+2. **No detach "in Cleanup".** Cleanup is a separate process and cannot hold or drop the
+   helper's UiAutomation connection. The helper detaches 2 s after the last tree read and at
+   session end; when the helper dies, Android drops the registration itself (S9: about 155 ms).
+3. **No `user_input` message from the window.** Every input frame of his already passes through
+   lanternd, which marks the phone "in use" from those frames (pointer down, up, move, cancel,
+   scroll, key, `ime`; a hover does not count). A separate report could arrive after the input
+   it reports.
+4. **His window gets the phone's focus back.** The Lantern keyboard belongs to one display at a
+   time and drops text typed for another. After an agent action in window A of a phone whose
+   PC-focused Lantern window is another window B of that phone, lanternd sends `focus` for B to
+   the helper (300 ms after typed text, so the text is not cut off). Nothing is sent to his
+   window on the PC.
+5. **One agent action per phone at a time.** A second action on any window of a phone while one
+   is running gets `busy`, for the same reason as 4. Reads are not limited by it.
+6. **What the pause covers.** Besides taps, swipes, scrolls, keys and text: open, close and
+   disconnect are actions and wait for the 3 s too. Reads and connect always run. An agent
+   gesture in flight when his input arrives is cancelled before his input is forwarded.
+7. **Locked PC: the section above is the design of Plan 8c, which is written only if it is
+   needed.** Its sentence "a new window never finishes coming up" overstates the evidence:
+   in Plan 2's acceptance on a locked desktop, `lantern open` got `opened`, its phone display
+   and a KWin entry; frames and configure acks were what was missing, and the window's reader
+   thread decodes without drawing. So 8a opens apps the same way whatever the PC's screen lock,
+   and 8a's acceptance step R7 shows whether an agent's window opens, answers tree, screenshot
+   and input on a locked PC and appears after he unlocks. If it does, his decision ("agents
+   keep working on a locked pc") is met without agent-held windows and 8c shrinks to what R7
+   shows missing. If not, 8c builds the section above. Cost until R7 has run: on a locked PC an
+   agent's open either works or ends in `timeout` after 20 s with no reason; it never hangs.
+8. **Window ids restart when lanternd restarts.** `lantern mcp` refuses a window id it has not
+   been given since it last reconnected, so an id from before a restart cannot name another
+   app or phone.
+9. **Limits the builder set** (the text above left them open): tree at most 2000 nodes, 1 KiB
+   per text, 3 MiB in all, the walk at most 3 s, then `truncated`; a password field's text is
+   never read; screenshot PNG at most 5 MiB, halved up to twice above that; tree 10 s,
+   screenshot 5 s, open 20 s, close 5 s; 16 agent connections, 8 requests in flight each; long
+   press 2000 ms by default.
+10. **Typing** is refused with a reason while that phone is locked or the Lantern keyboard is
+    off, instead of being sent into the keyguard or nowhere.
+11. **OPEN, Sahaj's call: keys that act on the whole phone.** The tools table says "press a key
+    (Back, Home, Enter, any keycode)" and Non-goals says "no allow/deny lists". The plan as
+    written refuses Home, power, volume, media, call, camera, assistant, brightness, app-switch
+    and app-launcher keys (`refused_key`), because Android handles them for the whole phone
+    whatever display they are sent to (the phone locks, its volume changes, another app starts
+    on the phone's own screen), which meets "nothing on display 0" and "no phone setting
+    changed"; Home because a Lantern display has no home screen and where it lands is not
+    verified. Until he answers, the plan keeps the refusal; this item is replaced by his answer.
+
