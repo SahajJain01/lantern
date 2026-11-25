@@ -80,6 +80,10 @@
 //!                     [{"i":0,"p":-1,"c":"android.widget.FrameLayout","b":[0,0,720,1440],"f":"n"},{"i":1,"p":0,"c":"android.widget.TextView","t":"Lantern test ✓ \"q\"","b":[24,96,696,160],"f":"cn"}]
 //!                     payload = {"t":"ui_tree_result","id":41,"win":3,"w":720,"h":1440,"nodes":"<N as a JSON string>","truncated":true}
 //!                     (helper -> lanternd; raw UTF-8 ✓, no \u escapes)
+//!                     On the phone the helper's org.json writes `/` as `\/` (every resource
+//!                     id has one), so its bytes then differ from this golden; the meaning is
+//!                     the same (Control::decode reads `\/` as `/`). The Java test matches the
+//!                     envelope with a test-only encoder, not the device's org.json.
 //! control_shot.bin  : kind=Control(1), stream=3, Control::Shot { id: 42 }
 //!                     payload = {"t":"shot","id":42}  (host-only: lanternd -> window)
 //! control_shot_result_err.bin : kind=Control(1), stream=3,

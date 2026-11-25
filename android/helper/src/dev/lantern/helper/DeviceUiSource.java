@@ -10,6 +10,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -38,6 +39,15 @@ final class DeviceUiSource implements UiTree.Source {
      * it once.
      */
     private volatile UiAutomation half;
+    /**
+     * The UiAutomation the system just refused as in use: nothing of ours is registered, but the
+     * platform's {@code connectWithTimeout} started its own {@code HandlerThread("UiAutomation")}
+     * ({@code mRemoteCallbackThread}) before calling the system, and only {@code disconnect()}
+     * quits it, which refuses while the state is stuck at CONNECTING. {@link #stopRefused} quits it.
+     */
+    private volatile UiAutomation refused;
+    /** connect registered, then disconnected it itself after a setServiceInfo failure. */
+    private volatile boolean removedInConnect;
 
     DeviceUiSource() {
         thread.setDaemon(true);
@@ -63,7 +73,8 @@ final class DeviceUiSource implements UiTree.Source {
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             if (inUse(cause)) {
-                // Refused: nothing of ours is registered.
+                // Refused: nothing of ours is registered, but its looper thread runs (see stopRefused).
+                refused = u;
                 throw new UiTree.InUseException();
             }
             half = u;
@@ -82,6 +93,7 @@ final class DeviceUiSource implements UiTree.Source {
             // Registered but unusable: never leave it attached.
             try {
                 disconnect(u);
+                removedInConnect = true;
             } catch (RuntimeException ignored) {
                 // the setServiceInfo failure is what UiTree reports
             }
@@ -124,15 +136,39 @@ final class DeviceUiSource implements UiTree.Source {
         return out;
     }
 
+    /**
+     * Quits the refused UiAutomation's {@code mRemoteCallbackThread} by reflection (the platform's
+     * own field), so no live thread is left per refusal. Best effort: a missing or blocked field
+     * throws, and {@link UiTree} logs the class only (its 1 s cool-down then bounds the leak).
+     */
     @Override
-    public void disconnect() {
+    public void stopRefused() throws ReflectiveOperationException {
+        UiAutomation u = refused;
+        refused = null;
+        if (u == null) {
+            return;
+        }
+        Field f = UiAutomation.class.getDeclaredField("mRemoteCallbackThread");
+        f.setAccessible(true);
+        Object t = f.get(u);
+        if (t instanceof HandlerThread) {
+            ((HandlerThread) t).quit();
+        }
+    }
+
+    @Override
+    public boolean disconnect() {
         UiAutomation h = half;
         half = null;
+        boolean removed = removedInConnect;
+        removedInConnect = false;
         if (h != null) {
             // Half-connected: it may never have registered ("Cannot call disconnect() while
-            // connecting"), so whatever this throws is expected and dropped.
+            // connecting"), so whatever this throws is expected and dropped. Returning normally
+            // means the platform's connection really unregistered it (a bind timeout).
             try {
                 disconnect(h);
+                removed = true;
             } catch (Throwable ignored) {
                 // nothing more to do; the registration, if any, dies with the process
             }
@@ -141,7 +177,9 @@ final class DeviceUiSource implements UiTree.Source {
         ua = null;
         if (u != null) {
             disconnect(u);
+            removed = true;
         }
+        return removed;
     }
 
     private static void disconnect(UiAutomation u) {
