@@ -3652,11 +3652,9 @@ class AgentItemsTests(unittest.TestCase):
         helper, _ = _method_source("a11y_enabled")
         self.assertIn("a11y_enabled()", item)
         self.assertIn('"settings", "get", "secure", "accessibility_enabled"', helper)
-        self.assertNotIn("settings put", src.replace('"settings", "put"', "settings put")
-                         [src.index("# --- Plan 8a"):src.index("class Suite")])
         for text in (item, helper):
             self.assertNotIn('"put"', text)
-            self.assertNotIn("put ", text)
+            self.assertNotRegex(text, r"settings\W+put")
         # Nothing in the agent part of the suite writes the setting.
         agent_part = src[src.index("# --- Plan 8a: the agent connection"):src.index("class Suite")]
         agent_items = src[src.index("# --- Plan 8a: AI agents"):src.index("\nITEMS = [")]
@@ -3711,8 +3709,11 @@ class AgentItemsTests(unittest.TestCase):
                 src = ast.unparse(stmt)
                 for started in ("McpClient(", "Window(", "start_holder(", "agent_open("):
                     self.assertNotIn(started, src, f"{name} starts something before its try")
-        steps = dt.agent_window_steps(lambda: None, [3, 5])
-        self.assertEqual([w for w, _ in steps], ["close window 3", "close window 5",
+        entries = [{"serial": "s", "pkg": dt.SETTINGS, "before": [], "lanternd": "1"},
+                   {"serial": "s", "pkg": dt.COMPANION, "before": [3], "lanternd": "1"}]
+        steps = dt.agent_window_steps(lambda: None, entries)
+        self.assertEqual([w for w, _ in steps], [f"close new {dt.SETTINGS} windows",
+                                                 f"close new {dt.COMPANION} windows",
                                                  "stop lantern mcp"])
         # The final cleanup is the backstop: windows lanternd opened for an agent item, the
         # holders item 49 started, the test screen after 46 and 47.
@@ -3800,6 +3801,9 @@ class FakeAgentWorld:
         self.uia_pids = set()
         self.foreign_after_start = set()  # another tool's uiautomator appearing with the holder
         self.holders = []  # every local holder child started
+        self.dump_out = f"UI hierchary dumped to: {dt.UI_DUMP_44}\n"
+        self.state_path = Path(tempfile.mkdtemp(dir=SCRATCH)) / "state.json"
+        self.lanternd = "1000"
         self.active = "org.kde.konsole"
         self.paused_until = 0.0
         self.his = None
@@ -3867,7 +3871,9 @@ class FakeAgentWorld:
             return "1\n" if time.monotonic() < self.attached_until else f"{self.a11y}\n"
         if args[:3] == ("shell", "dumpsys", "window"):
             return "  Display: mDisplayId=0\n    mFocusedApp=ActivityRecord{launcher}\n"
-        if args[:2] in (("shell", "uiautomator"), ("shell", "rm")):
+        if args[:2] == ("shell", "uiautomator"):
+            return self.dump_out
+        if args[:2] == ("shell", "rm"):
             return ""
         if args[:2] == ("shell", "kill"):
             self.uia_pids.discard(int(args[2]))
@@ -3955,7 +3961,9 @@ class FakeAgentWorld:
                  kwin_on=lambda *a, **k: ["count=1"],
                  debug_steps_sent=lambda w: [w.t0 + 0.05 * i for i in range(4)],
                  A11Y_SETTLE=0.1, A11Y_DURING=1.0, UI_RELEASED_AFTER=0.05, HIS_QUIET=0.6,
-                 A11Y_ORIGINAL=None, LAST_TREE_READ=None, HOLDER_PIDS=set(), HOLDERS=[])
+                 A11Y_ORIGINAL=None, LAST_TREE_READ=None, HOLDER_PIDS=set(), HOLDERS=[],
+                 suite_state_file=lambda: self.state_path, lanternd_pid=lambda: self.lanternd,
+                 HIS_SETTLE=0.05)
         p.update(extra)
         return patched(dt, **p)
 
@@ -4011,8 +4019,9 @@ class AgentFlowTests(unittest.TestCase):
         world.mcp_call = never
         _, error, _ = self.run_item(44, world)
         self.assertIn("want 1", str(error))
-        # The dump file is deleted whatever happened.
-        self.assertIn(("adb", "shell", "rm", "-f", dt.UI_DUMP_44), world.calls)
+        # No dump was made before that failure: nothing to delete (a dump made is deleted:
+        # LeftoverFix1Tests).
+        self.assertNotIn(("adb", "shell", "rm", "-f", dt.UI_DUMP_44), world.calls)
         # A text in the helper's log fails without printing it.
         world = FakeAgentWorld()
         world.logcat.append(("lantern", "leak Battery here"))
@@ -4172,7 +4181,7 @@ class AgentFlowTests(unittest.TestCase):
         world.refuse["type_text"] = {"error": "busy", "message": "m"}
         world, error, out = self.run_item(46, world)
         self.assertIn("busy", str(error))
-        self.assertIn("cleanup failed: close window 7", out)
+        self.assertIn(f"cleanup failed: close new {dt.COMPANION} windows", out)
         self.assertIn(("mcp close",), world.calls)
         self.assertEqual(world.calls[-1], ("test screen", False))
 
@@ -4375,6 +4384,175 @@ class HolderFix1Tests(unittest.TestCase):
             raise dt.Fail("adb -s x shell kill 4242 -> 1: error: closed")
         with patched(dt, adb=adb2), self.assertRaises(dt.Fail):
             dt.kill_phone_pid(4242)
+
+
+class LeftoverFix1Tests(unittest.TestCase):
+    """Fix round 1, group 2 (S3, S4, S6, S7; J2): the dump file and agent-opened windows have a
+    final backstop that also works for a lost open_app answer and a killed run; 44, 45, 49
+    refuse an open Settings window; 47 lets his first step settle; 44 needs "dumped to"."""
+
+    def run_item(self, n, world, **extra):
+        out = io.StringIO()
+        with world.patches(**extra), contextlib.redirect_stdout(out):
+            try:
+                getattr(dt.Suite.__new__(dt.Suite), AGENT_ITEMS[n])()
+                return None, out.getvalue()
+            except dt.Fail as e:
+                return e, out.getvalue()
+
+    def owed(self, world):
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            return dt.read_agent_owed()
+
+    def heal(self, world, **extra):
+        out = io.StringIO()
+        with world.patches(**extra), contextlib.redirect_stdout(out):
+            warnings = dt.heal_agent_leftovers()
+        return warnings, out.getvalue()
+
+    def test_the_dump_is_owed_before_it_is_made_and_healed_by_the_final_cleanup(self):
+        world = FakeAgentWorld()
+        seen = {}
+        real = world.adb
+
+        def adb(*args, **kw):
+            if args[:2] == ("shell", "uiautomator"):
+                seen["owed"] = self.owed(world)["dumps"]
+            if args[:2] == ("shell", "rm"):
+                raise dt.Fail("adb: error: closed")  # the item's own delete fails
+            return real(*args, **kw)
+        error, out = self.run_item(44, world, adb=adb)
+        self.assertEqual(seen["owed"], ["20e9318"], "the dump was made before it was owed")
+        self.assertIsNotNone(error)  # the cleanup step failed after a pass: reported
+        self.assertEqual(self.owed(world)["dumps"], ["20e9318"])
+        warnings, out = self.heal(world)
+        self.assertEqual(warnings, [])
+        self.assertIn(("adb", "shell", "rm", "-f", dt.UI_DUMP_44), world.calls)
+        self.assertEqual(self.owed(world)["dumps"], [])
+        # A clean run owes nothing afterwards.
+        world = FakeAgentWorld()
+        self.assertIsNone(self.run_item(44, world)[0])
+        self.assertEqual(self.owed(world), {"dumps": [], "windows": []})
+
+    def test_final_cleanup_runs_the_backstop_whatever_the_items(self):
+        final, _ = _method_source("final_cleanup")
+        self.assertIn("heal_agent_leftovers()", final)
+        heal, _ = _method_source("heal_agent_leftovers")
+        self.assertIn("delete_dump(serial)", heal)
+        delete, _ = _method_source("delete_dump")
+        self.assertIn('"rm", "-f", UI_DUMP_44', delete)
+
+    def test_a_window_whose_open_answer_was_lost_is_closed(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def lost(name, args):
+            r = real(name, args)
+            if name == "open_app":
+                raise dt.Fail("lantern mcp: no answer to tools/call within 40 s")
+            return r
+        world.mcp_call = lost
+        error, _ = self.run_item(45, world)
+        self.assertIn("no answer", str(error))
+        self.assertEqual(world.windows, {}, "the window whose answer was lost stayed open")
+        self.assertEqual(self.owed(world)["windows"], [])
+
+    def test_his_window_in_the_before_set_is_never_closed(self):
+        world = FakeAgentWorld()
+        world.windows = {3: dt.COMPANION}  # his companion window: open_app reuses it
+        error, _ = self.run_item(46, world)
+        self.assertIsNone(error)
+        self.assertEqual(world.windows, {3: dt.COMPANION})
+        self.assertNotIn(("mcp", "close_window", {"window": 3}), world.calls)
+
+    def test_a_killed_runs_windows_are_closed_by_the_next_run(self):
+        world = FakeAgentWorld()
+        world.windows = {3: dt.SETTINGS, 9: dt.SETTINGS}
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            dt.update_agent_owed(lambda o: o["windows"].append(
+                {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [3], "lanternd": "1000"}))
+        warnings, _ = self.heal(world)
+        self.assertEqual(warnings, [])
+        self.assertEqual(world.windows, {3: dt.SETTINGS}, "closed his window or kept the agent's")
+        self.assertIn(("mcp close",), world.calls)
+        self.assertEqual(self.owed(world)["windows"], [])
+        # After a lanternd restart its windows are gone (ids restart): nothing is closed.
+        world = FakeAgentWorld()
+        world.windows = {9: dt.SETTINGS}
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            dt.update_agent_owed(lambda o: o["windows"].append(
+                {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [], "lanternd": "999"}))
+        warnings, _ = self.heal(world)
+        self.assertEqual(world.windows, {9: dt.SETTINGS})
+        self.assertFalse([c for c in world.calls if c[0] == "mcp start"])
+        self.assertEqual(self.owed(world)["windows"], [])
+        # A close that fails keeps the entry owed and is reported.
+        world = FakeAgentWorld()
+        world.windows = {9: dt.SETTINGS}
+        world.refuse["close_window"] = {"error": "not_connected", "message": "gone"}
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            dt.update_agent_owed(lambda o: o["windows"].append(
+                {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [], "lanternd": "1000"}))
+        warnings, _ = self.heal(world)
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(len(self.owed(world)["windows"]), 1)
+
+    def test_each_close_is_guarded_on_its_own(self):
+        world = FakeAgentWorld()
+        world.windows = {8: dt.SETTINGS, 9: dt.SETTINGS}
+        real = world.mcp_call
+
+        def first_fails(name, args):
+            if name == "close_window" and args["window"] == 8:
+                return False, {"error": "busy", "message": "m"}
+            return real(name, args)
+        world.mcp_call = first_fails
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            dt.update_agent_owed(lambda o: o["windows"].append(
+                {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [], "lanternd": "1000"}))
+        warnings, _ = self.heal(world)
+        self.assertEqual(world.windows, {8: dt.SETTINGS})
+        self.assertIn("window 8", warnings[0])
+
+    def test_a_corrupt_state_file_is_never_overwritten(self):
+        world = FakeAgentWorld()
+        world.state_path.write_text("{corrupt")
+        with patched(dt, suite_state_file=lambda: world.state_path), \
+                self.assertRaises(dt.Fail):
+            dt.update_agent_owed(lambda o: o["dumps"].append("x"))
+        self.assertEqual(world.state_path.read_text(), "{corrupt")
+
+    def test_44_45_49_refuse_an_open_settings_window(self):
+        for n in (44, 45, 49):
+            world = FakeAgentWorld()
+            world.windows = {3: dt.SETTINGS}
+            error, _ = self.run_item(n, world)
+            self.assertIn("Settings already has a Lantern window", str(error), n)
+            self.assertFalse([c for c in world.calls if c[0] in ("mcp start", "start holder")
+                              or c[:2] == ("adb", "shell")], n)
+
+    def test_47_lets_his_first_step_settle_before_the_tap(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+        at = {}
+
+        def timed(name, args):
+            if name == "tap" and "first" not in at:
+                at["first"] = time.time() - world.his.t0
+            return real(name, args)
+        world.mcp_call = timed
+        error, _ = self.run_item(47, world, HIS_SETTLE=0.25,
+                                 debug_steps_sent=lambda w: [w.t0 + 0.05 * i for i in range(4)])
+        self.assertIsNone(error)
+        self.assertGreaterEqual(at["first"], 0.25, "the tap did not wait for his step to settle")
+        self.assertEqual(dt.HIS_SETTLE, 0.5)
+
+    def test_44_needs_the_dumped_to_line(self):
+        world = FakeAgentWorld()
+        world.dump_out = "ERROR: could not get idle state.\n"
+        error, out = self.run_item(44, world)
+        self.assertIn("without saying it dumped", str(error))
+        self.assertNotIn("idle state", str(error) + out)
 
 
 if __name__ == "__main__":

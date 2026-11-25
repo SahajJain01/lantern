@@ -2413,6 +2413,7 @@ TEXT_46 = "lantern agent 46 ✓"
 # Item 47: "his" window's input, one step every 2 s (the window's DEBUG_STEP).
 HIS_STEPS = "scroll:0.5,0.5,-1;scroll:0.5,0.5,1;scroll:0.5,0.5,-1;scroll:0.5,0.5,1"
 HIS_QUIET = 4.0  # s after his last step: lanternd's 3 s pause is over
+HIS_SETTLE = 0.5  # s after his first step is logged before the agent's tap (well inside the pause)
 
 # What the agent items read, kept for the run (never printed): accessibility_enabled as it was
 # before the suite's first agent tree read, and when the last one ended (time.monotonic()).
@@ -2668,9 +2669,58 @@ def lantern_open_pids(procs, pkg, serial=None):
     return found
 
 
-def agent_open(mcp, pkg):
-    """An agent `open_app` of `pkg` on SERIAL: (window id, reused). The `lantern open` process
-    lanternd started for it is recorded (AGENT_PIDS) so the final cleanup can stop it."""
+def update_agent_owed(change):
+    """Applies `change` (a function on the `agent_owed` dict: {"dumps": [serial], "windows":
+    [entry]}) to the suite's state file (the one --restore-permissions uses), so what an agent
+    item still owes is known to the next run's cleanup when this run was killed. A state file
+    that can't be read is never overwritten (Fail)."""
+    path = suite_state_file()
+    state, why = read_suite_state(path)
+    if state is None:
+        raise Fail(f"the suite's state file {path} is {why}; not writing to it")
+    owed = state.get("agent_owed")
+    owed = dict(owed) if isinstance(owed, dict) else {}
+    owed.setdefault("dumps", [])
+    owed.setdefault("windows", [])
+    change(owed)
+    state = dict(state, agent_owed=owed)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=1) + "\n")
+
+
+def read_agent_owed():
+    """The state file's `agent_owed` ({"dumps": [], "windows": []} when nothing is owed)."""
+    state, why = read_suite_state(suite_state_file())
+    if state is None:
+        raise Fail(f"the suite's state file is {why}")
+    owed = state.get("agent_owed") if isinstance(state.get("agent_owed"), dict) else {}
+    return {"dumps": list(owed.get("dumps", [])), "windows": list(owed.get("windows", []))}
+
+
+def lanternd_pid():
+    """lanternd's MainPID ("" or "0" when it is not running). A window belongs to one lanternd
+    run: a restart closes every window."""
+    return systemctl("show", "-p", "MainPID", "--value", UNIT).strip()
+
+
+def window_ids(mcp, pkg, serial=None):
+    """The ids of `pkg`'s Lantern windows on `serial` (default SERIAL), from list_windows."""
+    serial = serial or SERIAL
+    body = tool_ok(mcp, "list_windows", serial=serial)
+    return sorted(w["win"] for w in body.get("windows", [])
+                  if w.get("pkg") == pkg and w.get("serial", serial) == serial)
+
+
+def agent_open(mcp, pkg, owed):
+    """An agent `open_app` of `pkg` on SERIAL: (window id, reused). Before it is sent, the ids of
+    `pkg`'s windows on SERIAL (list_windows) and lanternd's pid are recorded as an entry owed a
+    close (in `owed`, the item's list, and in the state file), so every window of `pkg` on SERIAL
+    not in that set is closed by the item's cleanup or the final one even when open_app's
+    answer is lost. The `lantern open` process lanternd started is also recorded (AGENT_PIDS)."""
+    entry = {"serial": SERIAL, "pkg": pkg, "before": window_ids(mcp, pkg),
+             "lanternd": lanternd_pid()}
+    update_agent_owed(lambda o: o["windows"].append(entry))
+    owed.append(entry)
     before = lantern_open_pids(proc_cmdlines(), pkg)
     body = tool_ok(mcp, "open_app", serial=SERIAL, package=pkg)
     win, reused = body["win"], body["reused"]
@@ -2691,15 +2741,81 @@ def close_agent_window(mcp, win):
                interval=0.3)
 
 
-def agent_window_steps(get_mcp, wins):
-    """Cleanup steps: close each window an agent item opened (`wins`: a list it appends to),
-    then stop its `lantern mcp`. Each step guarded on its own (`cleanup`)."""
+def close_new_windows(mcp, entry):
+    """Closes every window of the entry's package on its phone that is not in its before-set
+    (each close guarded on its own), then forgets the entry (state file) when none failed."""
+    errors = []
+    for win in window_ids(mcp, entry["pkg"], entry["serial"]):
+        if win in entry["before"]:
+            continue
+        try:
+            close_agent_window(mcp, win)
+            note(f"closed window {win}")
+        except Exception as e:
+            errors.append(f"window {win}: {e}")
+    if errors:
+        raise Fail("; ".join(errors))
+    update_agent_owed(lambda o: o["windows"].remove(entry) if entry in o["windows"] else None)
+
+
+def agent_window_steps(get_mcp, owed):
+    """Cleanup steps: close the new windows of each entry the item owes (`owed`: the list
+    agent_open appends to), then stop its `lantern mcp`. Each step guarded on its own."""
     steps = []
-    for win in list(wins):
-        steps.append((f"close window {win}",
-                      lambda win=win: get_mcp() and close_agent_window(get_mcp(), win)))
+    for entry in list(owed):
+        steps.append((f"close new {entry['pkg']} windows",
+                      lambda entry=entry: get_mcp() and close_new_windows(get_mcp(), entry)))
     steps.append(("stop lantern mcp", lambda: get_mcp() and get_mcp().close()))
     return steps
+
+
+def owe_dump():
+    update_agent_owed(lambda o: o["dumps"].append(SERIAL) if SERIAL not in o["dumps"] else None)
+
+
+def delete_dump(serial=None):
+    """`rm -f` of item 44's dump file (that exact path only) on `serial`; then it is no longer
+    owed."""
+    serial = serial or SERIAL
+    adb("shell", "rm", "-f", UI_DUMP_44, serial=serial)
+    update_agent_owed(lambda o: o["dumps"].remove(serial) if serial in o["dumps"] else None)
+
+
+def heal_agent_leftovers():
+    """Final cleanup backstop (also for an earlier run that was killed): item 44's dump file is
+    deleted on each phone it is owed on; each owed window entry has its new windows closed
+    through a fresh `lantern mcp` while the same lanternd runs (after a lanternd restart its
+    windows are gone and the entry is dropped). Each step guarded; returns the warnings."""
+    warnings = []
+    owed = read_agent_owed()
+    for serial in owed["dumps"]:
+        try:
+            delete_dump(serial)
+            print(f"deleted item 44's dump file on {serial}", flush=True)
+        except Exception as e:
+            warnings.append(f"could not delete {UI_DUMP_44} on {serial}: {e}")
+    if not owed["windows"]:
+        return warnings
+    mcp = None
+    try:
+        now = lanternd_pid()
+        for entry in owed["windows"]:
+            try:
+                if now in ("", "0") or entry.get("lanternd") != now:
+                    update_agent_owed(lambda o, e=entry: o["windows"].remove(e)
+                                      if e in o["windows"] else None)
+                    continue
+                if mcp is None:
+                    mcp = McpClient("agent-backstop")
+                    mcp.start()
+                close_new_windows(mcp, entry)
+            except Exception as e:
+                warnings.append(f"could not close the agent's {entry.get('pkg')} windows: {e}")
+    finally:
+        with cleanup_block():
+            if mcp is not None:
+                mcp.close()
+    return warnings
 
 
 def stop_agent_windows():
@@ -5512,18 +5628,19 @@ class Suite:
         text (compared in memory, never printed)."""
         mcp = None
         wins = []
+        dumped = []  # the dump file is owed once its command may have run
         ok = False
         try:
             wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (the "
+                                                  "agent would act in it): close it and run again")
             before = a11y_enabled()
             a11y_original()
             note(f"accessibility_enabled before the item: {before}")
             since = phone_now()
             mcp = McpClient("agent-44")
             mcp.start()
-            win, reused = agent_open(mcp, SETTINGS)
-            if not reused:
-                wins.append(win)
+            win, reused = agent_open(mcp, SETTINGS, wins)
             got, tree = read_tree(mcp, win)
             done = time.monotonic()
             check(got, f"read_tree: {tool_refusal(tree)}")
@@ -5544,8 +5661,12 @@ class Suite:
             after = a11y_enabled()
             check(after == before, f"accessibility_enabled reads {after!r} {A11Y_SETTLE:.0f} s "
                                    f"after the read, want {before!r} (as before the item)")
-            adb("shell", "uiautomator", "dump", UI_DUMP_44, timeout=30)
-            note("uiautomator dump exits 0: the connection was released")
+            owe_dump()
+            dumped.append(SERIAL)
+            out = adb("shell", "uiautomator", "dump", UI_DUMP_44, timeout=30)
+            check("dumped to" in out, "uiautomator dump exited 0 without saying it dumped "
+                                      "(its output is not printed)")
+            note("uiautomator dump worked: the connection was released")
             helper = [m for _, m in logcat_since(since, ["lantern"])]
             check("ui: attached" in helper, "the helper logged no `ui: attached`")
             check("ui: detached" in helper, "the helper logged no `ui: detached`")
@@ -5557,7 +5678,7 @@ class Suite:
             ok = True
         finally:
             with cleanup_block():
-                cleanup(ok, ("delete the dump file", lambda: adb("shell", "rm", "-f", UI_DUMP_44)),
+                cleanup(ok, ("delete the dump file", lambda: dumped and delete_dump()),
                         *agent_window_steps(lambda: mcp, wins))
 
     def agent_taps_and_goes_back(self):
@@ -5571,11 +5692,11 @@ class Suite:
         ok = False
         try:
             wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (the "
+                                                  "agent would act in it): close it and run again")
             mcp = McpClient("agent-45")
             mcp.start()
-            win, reused = agent_open(mcp, SETTINGS)
-            if not reused:
-                wins.append(win)
+            win, reused = agent_open(mcp, SETTINGS, wins)
             got, top = read_tree(mcp, win)
             check(got, f"read_tree: {tool_refusal(top)}")
             target = element_with_text(top, TARGETS)
@@ -5629,9 +5750,7 @@ class Suite:
             since = phone_now()
             mcp = McpClient("agent-46")
             mcp.start()
-            win, reused = agent_open(mcp, COMPANION)
-            if not reused:
-                wins.append(win)
+            win, reused = agent_open(mcp, COMPANION, wins)
             check(test_activity_listed(), "the test screen was disabled again after it was "
                                           "enabled (a new companion link resets it); run again")
 
@@ -5675,9 +5794,7 @@ class Suite:
             companion_ready_with_test_screen()
             mcp = McpClient("agent-47")
             mcp.start()
-            win, reused = agent_open(mcp, COMPANION)
-            if not reused:
-                wins.append(win)
+            win, reused = agent_open(mcp, COMPANION, wins)
             check(test_activity_listed(), "the test screen was disabled again after it was "
                                           "enabled (a new companion link resets it); run again")
             listed = [w for w in tool_ok(mcp, "list_windows", serial=SERIAL)["windows"]
@@ -5694,6 +5811,7 @@ class Suite:
                 abort_if(his.p.poll() is not None, "his window exited")
                 return len(sent := [t for t in debug_steps_sent(his)]) >= n and sent
             wait_until("his first step", 15, lambda: his_steps(1 + bool(NESTED)), interval=0.05)
+            time.sleep(HIS_SETTLE)  # his first step's frame reaches lanternd (logged just before)
             got, body = mcp.call("tap", window=win, x=x, y=y)
             check(not got and body.get("error") == "user_active",
                   "an agent tap while he scrolls was not refused user_active: "
@@ -5733,9 +5851,7 @@ class Suite:
             before = active_class()
             mcp = McpClient("agent-48")
             mcp.start()
-            win, reused = agent_open(mcp, SETTINGS)
-            if not reused:
-                wins.append(win)
+            win, reused = agent_open(mcp, SETTINGS, wins)
             check(not reused, "open_app reused a window")
             wait_until("KWin lists the window", 10,
                        lambda: (d := kwin_on(SETTINGS, FIND, "lantern_count")) and "count=1" in d[0],
@@ -5744,7 +5860,6 @@ class Suite:
                                             "(KWin's active window changed; not printed)")
             note("KWin's active window unchanged")
             close_agent_window(mcp, win)
-            wins.remove(win)
             note(f"close_window closed window {win}")
             ok = True
         finally:
@@ -5762,11 +5877,11 @@ class Suite:
         ok = False
         try:
             wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (the "
+                                                  "agent would act in it): close it and run again")
             mcp = McpClient("agent-49")
             mcp.start()
-            win, reused = agent_open(mcp, SETTINGS)
-            if not reused:
-                wins.append(win)
+            win, reused = agent_open(mcp, SETTINGS, wins)
             original = a11y_original()
 
             def released():
@@ -6330,6 +6445,11 @@ def final_cleanup(items, previous, running=False):
                 close_click_windows()
             except Exception as e:
                 print(f"WARNING: could not close the click-opened windows: {e}", flush=True)
+        try:
+            for line in heal_agent_leftovers():
+                print(f"WARNING: {line}", flush=True)
+        except Exception as e:
+            print(f"WARNING: could not check what the agent items owe: {e}", flush=True)
         if AGENT_ITEMS & set(items):
             # Item 49's holder never outlives the run (by pid, only those it started), and
             # no window lanternd opened for an agent item stays open.
