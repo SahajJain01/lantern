@@ -17,8 +17,13 @@ var LANTERN_INTERFACE = "dev.lantern.AgentFocus";
 var LANTERN_WATCHDOG_MS = 30000;
 
 // `ws` is KWin's `workspace`, `call` its `callDBus`, `newTimer` makes a QTimer. Returns the
-// state (for the tests).
+// state (for the tests). Windows are compared by `internalId`, never by identity: KWin need not
+// hand out the same wrapper object for a window each time.
 function lanternAgentFocus(ws, call, newTimer) {
+    function same(a, b) {
+        return !!a && !!b && a.internalId === b.internalId;
+    }
+
     var state = {
         generation: "",
         pids: {},
@@ -81,18 +86,18 @@ function lanternAgentFocus(ws, call, newTimer) {
 
     ws.windowRemoved.connect(function (window) {
         delete state.known[window.internalId];
-        if (state.last === window) {
+        if (same(state.last, window)) {
             state.last = null;
         }
     });
 
     ws.windowAdded.connect(function (window) {
         state.known[window.internalId] = true;
-        if (!state.pids[String(window.pid)] || ws.activeWindow !== window) {
+        if (!state.pids[String(window.pid)] || !same(ws.activeWindow, window)) {
             return;
         }
         var previous = state.last;
-        if (!previous || previous === window || !state.known[previous.internalId]) {
+        if (!previous || same(previous, window) || !state.known[previous.internalId]) {
             return;
         }
         ws.activeWindow = previous;
