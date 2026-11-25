@@ -564,11 +564,12 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      ends `SAVED: windows-r1.json: N windows (…)`: the windows he has open now.
    - Item notes to copy into the results (counts only): 44's element count and
      `accessibility_enabled` readings, 45's PNG size, 49's `ui_in_use`. Item 48 needs the real,
-     unlocked desktop. If it fails after fix round 2 (Lantern's KWin script), run
-     `qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded lantern-agent-focus`
-     (expect `true` while lanternd runs after an agent open) and `journalctl --user -u lanternd |
-     grep "KWin script"` (expect `loaded`, no `not loaded`) and record both. After the sheet's
-     last lanternd stop the same `isScriptLoaded` must print `false`.
+     unlocked desktop. If it fails after fix round 2 (Lantern's KWin script), record what
+     `python3 tools/acc.py --dir ~/lantern-acceptance-8a run -- qdbus6 org.kde.KWin /Scripting
+     org.kde.kwin.Scripting.isScriptLoaded lantern-agent-focus` prints: `true` while lanternd
+     runs after an agent open; `false` means lanternd could not load it (its log then has one
+     warning "Lantern's KWin script is not loaded"). After R10's Quit the same command must
+     print `false` (lanternd unloads it when it stops).
    - **Sahaj:** keeps the desktop unlocked; leaves the Xiaomi alone. **PIN:** none (the Xiaomi).
    - **If it fails:** an install `EXIT` not 0: stop (the old build keeps running). An item
      `FAIL`: record its line, then re-run it alone once (the Plan 5 + 6 sheet's "Re-running one
