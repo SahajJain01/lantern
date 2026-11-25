@@ -1578,23 +1578,49 @@ pub async fn run(
     Ok(())
 }
 
-/// Runs `exe open --phone serial [--user N] -- pkg` for each app (not waiting for the windows).
+/// The command that reopens one of his blocked apps: `exe open --phone serial [--user N] --
+/// pkg` built by `base`, as one of his opens ([`crate::daemon::open_command`]): no activation
+/// token, and an agent marker or token inherited from lanternd's environment is removed (an
+/// agent's blocked open is reopened by the run loop as an agent's, never here).
+pub(crate) fn reopen_command(
+    base: impl FnOnce(&std::path::Path, &[String]) -> std::process::Command,
+    exe: &std::path::Path,
+    serial: &str,
+    pkg: &str,
+    user: u32,
+) -> std::process::Command {
+    crate::daemon::open_command(base, exe, serial, pkg, user, None, false)
+}
+
+/// Runs `exe open --phone serial [--user N] -- pkg` for each of his apps (not waiting for the
+/// windows), built by [`reopen_command`].
 fn reopen(exe: &std::path::Path, serial: &str, apps: Vec<(String, u32)>) {
     for (pkg, user) in apps {
         let exe = exe.to_owned();
         let serial = serial.to_owned();
         tokio::spawn(async move {
-            let args = reopen_args(&pkg, user, Some(&serial));
             tracing::info!(pkg, user, serial, "reopening after the unlock");
-            // desktop::spawn's systemctl lookup blocks: keep it off the async workers.
-            let spawned =
-                tokio::task::spawn_blocking(move || crate::desktop::spawn(&exe, &args)).await;
+            let log_pkg = pkg.clone();
+            // desktop::command's systemctl lookup blocks: keep it off the async workers.
+            let spawned = tokio::task::spawn_blocking(move || {
+                let command = reopen_command(
+                    |exe, args| crate::desktop::command(exe, args),
+                    &exe,
+                    &serial,
+                    &pkg,
+                    user,
+                );
+                tokio::process::Command::from(command)
+                    .kill_on_drop(false)
+                    .spawn()
+            })
+            .await;
             match spawned {
                 Ok(Ok(mut child)) => {
                     let _ = child.wait().await;
                 }
-                Ok(Err(error)) => tracing::warn!(%error, pkg, "could not reopen"),
-                Err(error) => tracing::warn!(%error, pkg, "reopen task failed"),
+                Ok(Err(error)) => tracing::warn!(%error, pkg = log_pkg, "could not reopen"),
+                Err(error) => tracing::warn!(%error, pkg = log_pkg, "reopen task failed"),
             }
         });
     }
@@ -1808,6 +1834,37 @@ mod tests {
         let args: Vec<&str> = args[1..].iter().map(String::as_str).collect();
         let id = crate::window::identity::Identity::parse_args(&args).unwrap();
         assert_eq!((id.pkg.as_str(), id.user), ("com.foo", 10));
+    }
+
+    /// Fix 4 N1: the unlock reopens only his blocked opens, as his: an agent marker or an
+    /// activation token inherited from lanternd's own environment is removed, and the arguments
+    /// are the usual ones.
+    #[test]
+    fn his_reopen_drops_an_inherited_agent_marker_and_token() {
+        let inherited = |exe: &std::path::Path, args: &[String]| {
+            let mut command = std::process::Command::new(exe);
+            command
+                .args(args)
+                .env(crate::window::AGENT_WINDOW_ENV, "1")
+                .env("XDG_ACTIVATION_TOKEN", "tok-inherited");
+            command
+        };
+        let exe = std::path::Path::new("/usr/bin/lantern-test");
+        let command = reopen_command(inherited, exe, "S1", "com.foo", 10);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, reopen_args("com.foo", 10, Some("S1")));
+        let env = |name: &str| -> Vec<Option<String>> {
+            command
+                .get_envs()
+                .filter(|(k, _)| *k == name)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                .collect()
+        };
+        assert_eq!(env(crate::window::AGENT_WINDOW_ENV), [None], "marker kept");
+        assert_eq!(env("XDG_ACTIVATION_TOKEN"), [None], "token kept");
     }
 
     #[test]

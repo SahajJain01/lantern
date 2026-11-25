@@ -285,7 +285,10 @@ today's acceptance records its results on its own branches, not here.
   resize his Settings window on the Xiaomi once and close it (not maximized), or, with no Settings
   window of that phone open, delete the key `"com.android.settings@20e9318"` from
   `~/.local/state/lantern/windows.json` (it then opens at the 1280x800 default). Nothing was changed
-  for him. Item 45 is to be re-run (plus 44–49 as a regression), then R1b–R9 with Sahaj). Self-test
+  for him. Fix round 4, group A: an agent's `open_app` that the phone's lock blocked is reopened
+  after the unlock as an agent's window (marker, KWin listing, no token; it was reopened as his),
+  the unlock prompt's reopen of his own opens removes an inherited marker or token, and an agent's
+  window he reuses stays non-saving (amendment 18). Item 45 is to be re-run (plus 44–49 as a regression), then R1b–R9 with Sahaj). Self-test
   leak, found 26 Nov while gating fix round 2: under `env -i` the self-tests' fake tools had an
   empty `#!` (no `sys.executable`), so `acc run -- …` fell through PATH to the PC's real `systemctl
   --user stop/start lanternd`, `adb … KEYCODE_SLEEP`, `busctl` and `loginctl` (lanternd restarted

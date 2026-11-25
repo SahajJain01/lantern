@@ -458,7 +458,8 @@ lanternd must be running.
 **What an agent can do** (tools): list your phones (`list_phones`), connect or disconnect one
 (`connect_phone`, `disconnect_phone`), list a phone's apps (`list_apps`), open an app in its
 normal Lantern window (`open_app`; an app already open is reused; a window opened for an agent
-starts at your remembered size for that app but never changes it) and close a window
+starts at your remembered size for that app but never changes it, even if you then click that
+app and work in the agent's window: a resize you make there is not remembered) and close a window
 (`close_window`), list the windows (`list_windows`), read a window's element tree (`read_tree`:
 each element's class, text, description, resource id, bounds and flags, from Android's
 accessibility API) and take its screenshot (`screenshot`, a PNG of what the window shows), and
@@ -522,7 +523,8 @@ then works from the screenshot.
   on your desktop when you unlock. The worst case is that `open_app` answers `timeout` after
   20 s. The acceptance run (R7) checks it.
 - **Locked phone:** a PIN-locked phone answers `open_app` with `locked` and Lantern's usual
-  "Unlock your …" notice (or its saved PIN, Plan 7) appears; the agent can't unlock it.
+  "Unlock your …" notice (or its saved PIN, Plan 7) appears; the agent can't unlock it. After the
+  unlock Lantern reopens the app, still as the agent's window (behind yours, not saving its size).
 - **Limits** an agent meets: a tree read waits up to 10 s, a screenshot 5 s (a maximised window
   with a busy picture on a 4K screen can take longer: the agent then gets `timeout`, never a
   hang), an open 20 s; at

@@ -526,9 +526,10 @@ pub struct Hub {
     prompt_gone: std::sync::atomic::AtomicBool,
     /// Windows that got `opened` (an `error` before it is a failed open).
     opened: HashSet<u32>,
-    /// Opens the lock blocked, oldest first, one per app and phone (serial, pkg, user, when):
-    /// reopened after an unlock of that phone.
-    reopens: Vec<(String, String, u32, Instant)>,
+    /// Opens the lock blocked, oldest first, one per app and phone (serial, pkg, user, for an
+    /// agent, when): reopened after an unlock of that phone, his by the unlock prompt, an
+    /// agent's by the run loop as an agent's (fix 4, N0).
+    reopens: Vec<(String, String, u32, bool, Instant)>,
     /// The connect prompt runs: an open for a phone that isn't connected is offered to it.
     connect_prompt: bool,
     /// The prompt's notifications get through (`None`: assume they do). Offers are made only
@@ -941,7 +942,8 @@ impl Hub {
     }
 
     /// Phone `serial`'s stretch ended in an unlock: the opens it blocked on that phone within
-    /// [`REOPEN_WITHIN`] go to the prompt to be reopened.
+    /// [`REOPEN_WITHIN`] are reopened: his go to the prompt ([`LockEvent::Reopen`]), an
+    /// agent's to the run loop, which spawns it as an agent's ([`Self::take_agent_opens`]).
     fn unlocked(&mut self, serial: &str) {
         if let Some(link) = self.link_mut(serial) {
             link.locked = false;
@@ -951,10 +953,20 @@ impl Hub {
             .filter(|(.., at)| at.elapsed() < REOPEN_WITHIN)
             .partition(|(s, ..)| s == serial);
         self.reopens = others;
-        let reopens: Vec<(String, u32)> = mine
-            .into_iter()
-            .map(|(_, pkg, user, _)| (pkg, user))
-            .collect();
+        let mut reopens: Vec<(String, u32)> = Vec::new();
+        for (serial, pkg, user, for_agent, _) in mine {
+            if for_agent {
+                tracing::info!(
+                    serial,
+                    pkg,
+                    user,
+                    "reopening an agent's app after the unlock"
+                );
+                self.agents.reopens.push((serial, pkg, user));
+            } else {
+                reopens.push((pkg, user));
+            }
+        }
         if !reopens.is_empty() {
             self.lock_event(LockEvent::Reopen {
                 serial: serial.to_owned(),
@@ -964,13 +976,19 @@ impl Hub {
     }
 
     /// Remembers `pkg`/`user` on phone `serial` for a reopen after its unlock (once per app;
-    /// stale ones go).
-    fn blocked_open(&mut self, serial: &str, pkg: String, user: u32) {
-        self.reopens.retain(|(s, p, u, at)| {
-            at.elapsed() < REOPEN_WITHIN && !(s == serial && *p == pkg && *u == user)
+    /// stale ones go). `for_agent`: the blocked window was an agent's open; when he and an
+    /// agent both opened the app while locked, his open wins (it reopens as his window).
+    fn blocked_open(&mut self, serial: &str, pkg: String, user: u32, for_agent: bool) {
+        let mut for_agent = for_agent;
+        self.reopens.retain(|(s, p, u, agent, at)| {
+            let same = s == serial && *p == pkg && *u == user;
+            if same && at.elapsed() < REOPEN_WITHIN {
+                for_agent &= *agent;
+            }
+            at.elapsed() < REOPEN_WITHIN && !same
         });
         self.reopens
-            .push((serial.to_owned(), pkg, user, Instant::now()));
+            .push((serial.to_owned(), pkg, user, for_agent, Instant::now()));
     }
 
     /// Sends `pin` to phone `serial`'s helper as one `unlock` frame on stream 0, only while
@@ -2394,6 +2412,9 @@ impl Hub {
                     && self.lock_events.is_some()
                     && !self.opened.contains(&win) =>
             {
+                // An agent waits for this window: it is an agent's open (asked before the
+                // agents are answered below).
+                let for_agent = self.agents_window(win);
                 if let Some(info) = self.info.get(&win) {
                     tracing::info!(
                         cid,
@@ -2401,9 +2422,11 @@ impl Hub {
                         serial,
                         pkg = info.pkg,
                         user = info.user,
+                        for_agent,
                         "open blocked by the phone's lock"
                     );
-                    self.blocked_open(serial, info.pkg.clone(), info.user);
+                    let (pkg, user) = (info.pkg.clone(), info.user);
+                    self.blocked_open(serial, pkg, user, for_agent);
                 }
                 frame = control(win, Control::error(PHONE_LOCKED));
                 failed_open = Some(None);
@@ -2482,7 +2505,7 @@ mod tests {
             })
         );
         lock(&mut hub, "a");
-        hub.blocked_open("a", "com.a".into(), 0);
+        hub.blocked_open("a", "com.a".into(), 0, false);
         hub.session_down("a");
         // Unlocked on the end of a's session.
         assert_eq!(
@@ -2498,7 +2521,7 @@ mod tests {
             })
         );
         lock(&mut hub, "b");
-        hub.blocked_open("b", "com.b".into(), 10);
+        hub.blocked_open("b", "com.b".into(), 10, false);
         hub.unlocked("b");
         assert_eq!(
             rx.try_recv(),
@@ -2529,6 +2552,43 @@ mod tests {
         );
         hub.unlocked("a");
         assert!(rx.try_recv().is_err(), "nothing left to reopen");
+    }
+
+    /// Fix 4 (N0): an agent's blocked open is reopened by the run loop as an agent's, not by
+    /// the prompt; when he and an agent both opened the app while locked, his open wins
+    /// whichever came last.
+    #[tokio::test]
+    async fn agents_blocked_opens_reopen_as_agents_and_his_wins() {
+        let mut hub = Hub::new(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.set_lock_events(tx);
+        let _a = link(&mut hub, "a");
+        rx.try_recv().unwrap();
+        hub.link_mut("a").unwrap().locked = true;
+        hub.blocked_open("a", "com.agent".into(), 0, true);
+        hub.blocked_open("a", "com.his".into(), 0, false);
+        hub.blocked_open("a", "com.both".into(), 0, true);
+        hub.blocked_open("a", "com.both".into(), 0, false);
+        hub.blocked_open("a", "com.both2".into(), 0, false);
+        hub.blocked_open("a", "com.both2".into(), 0, true);
+        assert!(hub.take_agent_opens().is_empty(), "before the unlock");
+        hub.unlocked("a");
+        assert_eq!(
+            rx.try_recv(),
+            Ok(LockEvent::Reopen {
+                serial: "a".into(),
+                apps: vec![
+                    ("com.his".into(), 0),
+                    ("com.both".into(), 0),
+                    ("com.both2".into(), 0)
+                ]
+            })
+        );
+        assert_eq!(
+            hub.take_agent_opens(),
+            [("a".to_owned(), "com.agent".to_owned(), 0)]
+        );
+        assert!(hub.take_agent_opens().is_empty(), "reopened once");
     }
 
     #[tokio::test]

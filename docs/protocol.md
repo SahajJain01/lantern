@@ -1116,7 +1116,11 @@ never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
   window. A second `open_app` for a spawn still on its way joins it. `user` defaults to 0; a
   package the synced catalogue lists only for other users fails `not_on_phone` naming the users;
   a package it doesn't list at all is opened anyway and the helper's own error answers. A phone
-  whose lock stretch is open answers `locked` (Plan 7's prompt path runs as for any open).
+  whose lock stretch is open answers `locked` (Plan 7's prompt path runs as for any open); after
+  that phone's unlock lanternd's run loop spawns the app again as an agent's (same environment,
+  same KWin listing), not the unlock prompt (which reopens only his blocked opens, with any
+  inherited `LANTERN_AGENT_WINDOW`/`XDG_ACTIVATION_TOKEN` removed). An agent's window stays one
+  when he reuses it (clicks the app while it is open): a resize he makes there is not saved.
 - `list_apps` comes from the session's catalogue in memory (`synced` = a matching full sync
   arrived).
 - `disconnect` sets the phone's per-phone `off` choice exactly like `lantern disconnect`;

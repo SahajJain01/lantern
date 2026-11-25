@@ -34,6 +34,10 @@ pub(super) struct AgentState {
     pub(super) pending: BTreeMap<u64, Pending>,
     /// `(serial, pkg, user)` windows for the run loop to spawn (`lantern open`, no token).
     pub(super) opens: Vec<(String, String, u32)>,
+    /// `(serial, pkg, user)` agents' opens the phone's lock blocked, due after its unlock: the
+    /// run loop spawns them as agents' opens whether or not an agent still waits (it was told
+    /// `locked`, "reopens the app after it").
+    pub(super) reopens: Vec<(String, String, u32)>,
     /// Each live phone's launcher apps, from its session's catalogue messages.
     pub(super) apps: HashMap<String, Apps>,
     /// Each window's display size, from its `opened` and `resized`.
@@ -439,13 +443,21 @@ impl Hub {
     }
 
     /// The windows to spawn for agents' `open_app` since the last call, `(serial, pkg, user)`:
-    /// the run loop opens each with no activation token. Only those still waited for.
+    /// the run loop opens each with no activation token. Only those still waited for, and the
+    /// agents' opens the lock blocked whose phone has been unlocked since (each app once).
     pub fn take_agent_opens(&mut self) -> Vec<(String, String, u32)> {
         let opens = std::mem::take(&mut self.agents.opens);
-        opens
+        let mut opens: Vec<(String, String, u32)> = opens
             .into_iter()
             .filter(|(serial, pkg, user)| self.spawn_pending(serial, pkg, *user))
-            .collect()
+            .collect();
+        // Fix 4 (N0): an agent's open the lock blocked comes back as an agent's, once.
+        for reopen in std::mem::take(&mut self.agents.reopens) {
+            if !opens.contains(&reopen) {
+                opens.push(reopen);
+            }
+        }
+        opens
     }
 
     /// The run loop has no opener: the agents waiting for these spawns get `open_failed`.
@@ -1611,6 +1623,7 @@ impl Hub {
         }
         self.agents.apps.remove(serial);
         self.agents.opens.retain(|(s, ..)| s != serial);
+        self.agents.reopens.retain(|(s, ..)| s != serial);
         // The helper is gone, and the display with what was pressed on it.
         self.agents.owed.remove(serial);
     }
@@ -1680,6 +1693,11 @@ impl Hub {
         for rid in self.open_waits(win) {
             self.answer(rid, Err(reply.clone()));
         }
+    }
+
+    /// Whether window `win` is an agent's open: an agent's `open_app` waits for it to open.
+    pub(super) fn agents_window(&self, win: u32) -> bool {
+        !self.open_waits(win).is_empty()
     }
 
     /// The requests waiting for window `win` to open.

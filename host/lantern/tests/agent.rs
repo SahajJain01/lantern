@@ -362,6 +362,65 @@ async fn open_error_and_lock_are_reported() {
     daemon.shutdown().await;
 }
 
+/// Fix 4 group A (N0): an agent's open that the phone's lock blocked is reopened after the
+/// unlock as an agent's (the opener's `OpenFor::Agent`: no token, `LANTERN_AGENT_WINDOW`, its
+/// pid listed for Lantern's KWin script), not by the unlock prompt as one of his windows. His
+/// own blocked open still goes to the prompt's `Reopen`.
+#[tokio::test]
+async fn agent_open_reopened_after_the_unlock_stays_an_agents() {
+    use lantern::unlock::LockEvent;
+    let (events, mut events_rx) = mpsc::unbounded_channel();
+    let (daemon, mut helper, opens) =
+        rig_with(AgentLimits::default(), |p| p.lock_events = Some(events)).await;
+    helper.send(control(
+        0,
+        Control::Locked {
+            reason: LockReason::Open,
+        },
+    ));
+    // The agent's open, blocked.
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app("com.example.y", None)).await;
+    opens_until(&opens, 1).await;
+    let (_agents, win) = start_window(&daemon.sock, &mut helper, "com.example.y", 0).await;
+    helper.send(control(win, Control::error("Lantern test: keyguard")));
+    assert_eq!(err_code(agent.reply(id).await).0, code::LOCKED);
+    // His open, blocked.
+    let (mut his, win) = start_window(&daemon.sock, &mut helper, "com.example.his", 0).await;
+    helper.send(control(win, Control::error("Lantern test: keyguard")));
+    assert_eq!(
+        recv(&mut his).await.as_ref().map(decode),
+        Some(Control::error(ipc::PHONE_LOCKED))
+    );
+    helper.send(control(0, Control::Unlocked));
+    // The agent's app: through the opener, as an agent's.
+    let seen = opens_until(&opens, 2).await;
+    assert_eq!(
+        seen[1],
+        ("dev".into(), "com.example.y".into(), 0, None, true),
+        "the agent's open came back as his"
+    );
+    // His app: to the unlock prompt, as before; the agent's is not in it.
+    let deadline = Instant::now() + STEP;
+    let mut got = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(event) = events_rx.try_recv() {
+            if let LockEvent::Reopen { serial, apps } = &event {
+                assert_eq!(serial, "dev");
+                assert_eq!(apps, &[("com.example.his".to_owned(), 0)]);
+                got.push(event);
+                break;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert_eq!(got.len(), 1, "no Reopen for his app");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(opens.lock().unwrap().len(), 2, "a second agent spawn");
+    daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn two_opens_of_one_app_spawn_once() {
     let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;

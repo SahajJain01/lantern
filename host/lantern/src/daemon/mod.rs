@@ -1104,6 +1104,8 @@ where
                     if let Err(wedged) = hub.on_helper(&serial, frame).await {
                         wedged_ends(&runs, wedged, &mut ended);
                     }
+                    // An unlock reopens the agents' opens its lock blocked (fix 4, N0).
+                    open_for_agents(&mut hub, opener.as_ref());
                 }
                 RunEvent::Inbound(serial, Inbound::Ended(why)) => ended.push((serial, why)),
             },
@@ -1193,19 +1195,7 @@ where
                 if let Err(wedged) = hub.on_client(event).await {
                     wedged_ends(&runs, wedged, &mut ended);
                 }
-                // Agents' `open_app`: spawned with no activation token (Decision 16), marked as
-                // the agent's so its window doesn't take keyboard focus (item 48). Only here.
-                let opens = hub.take_agent_opens();
-                match &opener {
-                    Some(opener) => {
-                        for (serial, pkg, user) in opens {
-                            tracing::info!(serial, pkg, user, "opening an app for an agent");
-                            opener(&serial, &pkg, user, OpenFor::Agent);
-                        }
-                    }
-                    None if !opens.is_empty() => hub.fail_agent_opens(opens),
-                    None => {}
-                }
+                open_for_agents(&mut hub, opener.as_ref());
                 queued.extend(hub.take_commands());
                 for (serial, pkg, user) in hub.take_refused() {
                     let name = names.get(&serial).unwrap_or_else(|| serial.clone());
@@ -1536,13 +1526,31 @@ fn undo_runner() -> UndoRunner {
     })
 }
 
+/// Agents' `open_app`, and agents' opens the lock blocked once their phone is unlocked:
+/// spawned with no activation token (Decision 16), marked as the agent's so its window doesn't
+/// take keyboard focus (item 48) or write his saved size (amendment 18). Only here.
+fn open_for_agents(hub: &mut Hub, opener: Option<&Opener>) {
+    let opens = hub.take_agent_opens();
+    match opener {
+        Some(opener) => {
+            for (serial, pkg, user) in opens {
+                tracing::info!(serial, pkg, user, "opening an app for an agent");
+                opener(&serial, &pkg, user, OpenFor::Agent);
+            }
+        }
+        None if !opens.is_empty() => hub.fail_agent_opens(opens),
+        None => {}
+    }
+}
+
 /// The opener's child, `lantern open --phone S [--user N] -- pkg`, built by `base` (the desktop
 /// session's environment in production). A click's activation token goes into its environment
 /// only (the window passes it on to KWin); it is never an argument or logged. Without one, an
 /// inherited `XDG_ACTIVATION_TOKEN` is removed. An agent's open (`for_agent`) sets
 /// [`AGENT_WINDOW_ENV`](crate::window::AGENT_WINDOW_ENV), so its window never writes his saved
-/// size; his opens remove it.
-fn open_command(
+/// size; his opens remove it. The unlock prompt's reopen of his blocked opens uses it too
+/// ([`crate::unlock::reopen_command`]).
+pub(crate) fn open_command(
     base: impl FnOnce(&Path, &[String]) -> std::process::Command,
     exe: &Path,
     serial: &str,

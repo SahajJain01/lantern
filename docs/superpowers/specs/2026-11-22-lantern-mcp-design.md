@@ -362,7 +362,7 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     exits; a long poll `dev.lantern.AgentFocus.AgentPids` on lanternd's own bus name): in the
     same KWin call that activated such a window it activates the window that had focus before,
     so no key reaches the agent's window. His opens (menu, tray, a notification click, the
-    unlock reopen, connect-and-open) are never listed and keep KWin's behaviour. Costs: the
+    unlock reopen of his own blocked opens, connect-and-open) are never listed and keep KWin's behaviour. Costs: the
     agent's window gets a keyboard enter and leave at map, and comes up behind his window (it is
     raised again when he clicks it); if the script can't be loaded (no KWin, D-Bus refused)
     lanternd logs one warning for the run and the window opens and may take focus as before; the
@@ -386,4 +386,13 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     agent's `lantern open` (`OpenFor::Agent` only) with `LANTERN_AGENT_WINDOW=1` in its
     environment (not in its arguments, title or app_id; the window removes it so its children
     don't inherit it). Such a window still starts at his saved size, but never writes it at
-    close; his windows read and write exactly as before.
+    close; his windows read and write exactly as before. An agent's window stays an agent's
+    window for its life: when he reuses it (he clicks the app while it is open, so lanternd
+    focuses that window instead of opening a second one), a resize he makes in it is not saved
+    either (fails safe: his remembered size only changes from windows he opened). An agent's
+    `open_app` that the phone's lock blocked is reopened after the unlock as an agent's (the run
+    loop's opener with `OpenFor::Agent`: the marker, the KWin script's pid listing, no token),
+    never by the unlock prompt (fix round 4, N0); the prompt reopens only his blocked opens, with
+    an inherited marker or activation token removed (N1, the same `open_command` as his other
+    opens). An open is the agent's when an agent's `open_app` waits for that window; if he and
+    an agent both opened the app while the phone was locked, his open wins (one window, his).
