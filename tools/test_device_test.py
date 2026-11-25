@@ -3441,7 +3441,7 @@ class SavedPinFinalTests(unittest.TestCase):
                 raise AssertionError(f"unexpected command: {args[:3]}")
             argv.append(args)
             if "ReadAlias" in args:
-                return _json.dumps({"type": "o", "data": world.collection})
+                return _json.dumps({"type": "o", "data": [world.collection]})
             if "Locked" in args:
                 return _json.dumps({"type": "b", "data": world.wallet_is_locked})
             if "SearchItems" in args:

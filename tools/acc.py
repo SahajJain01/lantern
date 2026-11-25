@@ -1271,6 +1271,9 @@ def wallet_locked():
     does): True/False; WalletUnknown when there is none or it can't be read."""
     path = wallet_call("call", WALLET, WALLET_SERVICE_PATH, WALLET_SERVICE, "ReadAlias", "s",
                        "default", want="o")
+    # busctl's JSON for a method call carries its out-arguments as a list (a one-element list of the path).
+    if isinstance(path, list) and len(path) == 1:
+        path = path[0]
     if path == "/":
         raise WalletUnknown("no default wallet")
     if not isinstance(path, str) or not OBJECT_PATH.fullmatch(path):
