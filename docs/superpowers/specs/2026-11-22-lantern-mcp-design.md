@@ -129,8 +129,9 @@ app control; Sahaj can ask to add them). The PIN is never readable.
   refused with "user is using this window" until 3 s after his last input (my call). Reads
   (tree, screenshot) still work.
 - An agent-opened window does not take keyboard focus: the window is shown without an
-  activation token (KWin's focus-stealing prevention then keeps focus where it is). Whether
-  KWin actually keeps focus is checked in acceptance.
+  activation token, and Lantern's KWin script hands focus back to the window that had it
+  (amendment 16; the assumption that KWin's focus-stealing prevention alone keeps focus where
+  it is failed in acceptance).
 
 ### Locked phone
 
@@ -347,3 +348,24 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     until one shows or 2 s have passed since the connect, and only then answers `no_content`
     ("no window on this display yet"); a read on a still-attached connection answers at once. The
     session's end stops the poll at once (the read answers `session_ended`, the detach follows).
+16. **An agent's window gives KWin's focus back (acceptance run 2, 2026-11-25; Sahaj approved).**
+    The text's assumption failed: KWin 6.6 at Plasma's default focus stealing prevention (Low)
+    activates every new window, token or not (`Workspace::addWaylandWindow` activates it before
+    any script hears of it), so an agent's Settings window took the keyboard focus about 0.7 s
+    after `open_app` (item 48 failed twice). A window rule cannot express "no focus at map only"
+    (`acceptfocus` would refuse his clicks too, and the rule file is his), and the global level
+    is his. So lanternd owns a KWin script (`host/lantern/assets/kwin-agent-focus.js`), loaded
+    over `org.kde.KWin /Scripting` (`loadScript`, `run`) at the first agent open of a run and
+    unloaded at lanternd's stop (and by `tools/build.py uninstall`); it writes no KWin
+    configuration, only the script file in lanternd's runtime dir. The script touches only
+    windows whose process id lanternd lists as an agent's `lantern open` (from its spawn until it
+    exits; a long poll `dev.lantern.AgentFocus.AgentPids` on lanternd's own bus name): in the
+    same KWin call that activated such a window it activates the window that had focus before,
+    so no key reaches the agent's window. His opens (menu, tray, a notification click, the
+    unlock reopen, connect-and-open) are never listed and keep KWin's behaviour. Costs: the
+    agent's window gets a keyboard enter and leave at map, and comes up behind his window (it is
+    raised again when he clicks it); if the script can't be loaded (no KWin, D-Bus refused)
+    lanternd logs one warning for the run and the window opens and may take focus as before; the
+    pid is listed right after the spawn and the poll answers within milliseconds, while the window
+    maps later (about 0.7 s after `open_app` in acceptance); a window that mapped before the
+    script heard of its pid would keep the focus.

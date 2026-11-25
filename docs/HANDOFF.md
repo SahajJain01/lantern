@@ -257,7 +257,19 @@ today's acceptance records its results on its own branches, not here.
   `docs/superpowers/specs/2026-11-22-lantern-mcp-design.md`, whose "Amendments from planning" win
   over its text; spike S9 in `docs/spikes/RESULTS.md`; the outline of Plans 8b and 8c in
   `docs/superpowers/plans/2026-11-23-lantern-mcp-outline.md`): `lantern mcp`, a local stdio MCP
-  server for AI agents. **Implemented, device acceptance pending**, on branch `plan8-mcp`
+  server for AI agents. **Implemented, device acceptance pending** (acceptance 25 Nov: run 1
+  failed 44, 45, 47 (a fresh UiAutomation's first read, fixed `cca4d3a`); run 2 on that fix
+  passed 44–47 and 49 and failed 48 twice: an agent's window took KWin's keyboard focus,
+  because KWin's default focus stealing prevention activates every new window, token or not.
+  Fix round 2: lanternd loads Lantern's own KWin script over `org.kde.KWin /Scripting` at the
+  first agent open and unloads it at its stop; the script gives focus back to the window that
+  had it, for agents' `lantern open` pids only (design amendment 16, `docs/protocol.md` "An
+  agent's window and KWin's focus"). Known costs: the agent's window comes up behind his window
+  and gets a keyboard enter/leave at map; without KWin's script API it may take focus as
+  before (one warning per lanternd run). Script self-tests (node, fake KWin):
+  `python3 -m unittest tools/test_kwin_script.py`. Item 48 is to be re-run, then R1b–R9 with
+  Sahaj), on
+  branch `plan8-mcp`
   (worktree `.worktrees/plan8`), built on top of the unmerged `plan7-saved-pin` (`b48bc8d`).
   **Merge order: Plan 5, 6, 7, then 8a** (each fast-forwards over the one before). Device steps
   were deferred to one acceptance run (see "Plan 8a device acceptance (pending)"). Tasks 1–4
@@ -552,7 +564,11 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      ends `SAVED: windows-r1.json: N windows (…)`: the windows he has open now.
    - Item notes to copy into the results (counts only): 44's element count and
      `accessibility_enabled` readings, 45's PNG size, 49's `ui_in_use`. Item 48 needs the real,
-     unlocked desktop.
+     unlocked desktop. If it fails after fix round 2 (Lantern's KWin script), run
+     `qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded lantern-agent-focus`
+     (expect `true` while lanternd runs after an agent open) and `journalctl --user -u lanternd |
+     grep "KWin script"` (expect `loaded`, no `not loaded`) and record both. After the sheet's
+     last lanternd stop the same `isScriptLoaded` must print `false`.
    - **Sahaj:** keeps the desktop unlocked; leaves the Xiaomi alone. **PIN:** none (the Xiaomi).
    - **If it fails:** an install `EXIT` not 0: stop (the old build keeps running). An item
      `FAIL`: record its line, then re-run it alone once (the Plan 5 + 6 sheet's "Re-running one
@@ -2636,6 +2652,10 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
    acceptance*.
 
 ### Still unverified
+- **Lantern's KWin script on his desktop** (fix round 2 for item 48): host-tested against a fake
+  KWin on a private bus and under node with a fake `workspace`; a throwaway copy of the same
+  mechanism kept a test window from taking focus in the live KWin, but that run was on a locked
+  screen, so item 48's re-run on the unlocked desktop is the proof.
 - **All of Plan 8a on a device** (pending acceptance above): agents are host-tested only against
   a fake helper and a fake MCP client. The open facts the run sheet records: whether the
   helper's stop of a refused UiAutomation's own thread works on these phones, so no thread is

@@ -465,7 +465,10 @@ maps, some web views) have little or no tree: the agent then works from the scre
 **What it can't do, whatever the agent's settings:**
 - Act anywhere but the window it names: input goes only to that window's display on that
   window's phone, never to the phone's own screen (display 0), never to another phone.
-- Take your keyboard focus: a window an agent opens comes up without taking focus, and when an
+- Take your keyboard focus: a window an agent opens comes up behind the window you are using,
+  without taking its focus (Lantern loads a small KWin script of its own while lanternd runs, and
+  unloads it when lanternd stops; it changes no KWin setting and touches only agents' windows;
+  if KWin refuses it, lanternd's log says so once and the window may take focus), and when an
   agent acts in one window of a phone while you are typing in another window of that phone,
   Lantern gives your window the phone's focus back when the action ends, so your next typing
   lands there. If the action was stopped early (by your input), your next key, typed text or

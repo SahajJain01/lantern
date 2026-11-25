@@ -1101,8 +1101,9 @@ never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
   when the window's current size differs. Plain points get no stale check.
 - A point outside the captured video (`align16` down of the display size) fails `outside`.
   lanternd converts a point to the input path's normalized form by the captured video size.
-- `open_app` spawns `lantern open --phone S [--user N] -- pkg` with no activation token (the new
-  window takes no keyboard focus) and answers when its `opened` arrives. An app already open on
+- `open_app` spawns `lantern open --phone S [--user N] -- pkg` with no activation token and
+  answers when its `opened` arrives. The new window takes no keyboard focus: lanternd lists the
+  spawned pid for Lantern's KWin script (below) until the process exits. An app already open on
   that phone (single instance by phone, package and user) is reused and nothing is sent to its
   window. A second `open_app` for a spawn still on its way joins it. `user` defaults to 0; a
   package the synced catalogue lists only for other users fails `not_on_phone` naming the users;
@@ -1132,6 +1133,31 @@ never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
   moves the phone's focus itself. The keyboard needs about 300 ms to follow, so his first
   character or two right after such a switch may be lost.
 - One action at a time per phone: a second one gets `busy`.
+
+### An agent's window and KWin's focus (`dev.lantern.AgentFocus`)
+
+KWin (6.6, focus stealing prevention "Low", Plasma's default) activates every new window, with
+or without an activation token. At the first agent `open_app` of a run, lanternd writes
+`$XDG_RUNTIME_DIR/lantern/kwin-agent-focus.js` (from `host/lantern/assets/`, with lanternd's
+unique bus name filled in) and has KWin run it: `org.kde.KWin /Scripting
+org.kde.kwin.Scripting.unloadScript("lantern-agent-focus")` (one a lanternd that died left),
+`loadScript(<file>, "lantern-agent-focus")` → id, then `/Scripting/Script<id>
+org.kde.kwin.Script.run`. At each later agent open it asks `isScriptLoaded` and loads it again
+if KWin lost it. At its stop it calls `unloadScript` and removes the file; `tools/build.py
+uninstall` does the same best effort. No KWin configuration is written.
+
+lanternd serves, on the same connection, `/dev/lantern/AgentFocus`
+`dev.lantern.AgentFocus.AgentPids(s seen) -> (s generation, s pids)`: the process ids of the
+agents' `lantern open` processes, comma-separated, ascending, listed from the spawn until the
+process exits. A call whose `seen` is the current generation is held until the list changes or
+20 s pass (the script's watchdog is 30 s; then it forgets the list and asks again). Strings both
+ways, because a KWin script's numbers have no fixed D-Bus type.
+
+The script remembers the window that had focus (a window still being added never counts). When
+KWin adds a window that it made active and whose pid is listed, the script activates that
+previous window in the same call, so no key reaches the agent's window; any other window is
+left alone. A load that fails (no KWin, refused) logs one warning for lanternd's run, and agents'
+windows open as before (and may take focus).
 
 ### Sahaj's input pauses agent actions (`user_active`)
 
