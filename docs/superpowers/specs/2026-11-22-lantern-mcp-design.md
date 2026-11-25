@@ -369,3 +369,13 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     pid is listed right after the spawn and the poll answers within milliseconds, while the window
     maps later (about 0.7 s after `open_app` in acceptance); a window that mapped before the
     script heard of its pid would keep the focus.
+17. **The tree marks what the window doesn't show (acceptance run 3, 2026-11-26).** Android's
+    tree lists views the window doesn't show (Settings' top page read 138 elements in a 900x900
+    and in a 900x702 window alike), so an agent could pick an element `tap` then refuses
+    `outside` (item 45 failed three times on Battery, below the fold of a 702-high window). Each
+    element whose bounds, clipped to the captured video, are empty gets `"offscreen": true` in
+    `read_tree`, decided by the same function as `tap`'s `outside` check (so an unmarked element
+    can always be tapped, a marked one never); the `outside` message and `read_tree`'s description
+    say to scroll it into view and read the tree again. Elements are still all listed (ids and
+    parents stay intact). Item 45 taps only an unmarked target and scrolls the page up (at most
+    6 times, 3 notches) while both targets are marked.

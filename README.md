@@ -463,8 +463,10 @@ each element's class, text, description, resource id, bounds and flags, from And
 accessibility API) and take its screenshot (`screenshot`, a PNG of what the window shows), and
 tap, long-press, swipe, scroll, press keys and type text in that window (`tap`, `long_press`,
 `swipe`, `scroll`, `press_key`, `type_text`). Coordinates are the window's pixels; an element
-from the last tree read can be named instead of a point. Apps that draw their own content (games,
-maps, some web views) have little or no tree: the agent then works from the screenshot.
+from the last tree read can be named instead of a point (elements the window doesn't show, such
+as list rows scrolled out of view, are marked `offscreen` and must be scrolled into view first).
+Apps that draw their own content (games, maps, some web views) have little or no tree: the agent
+then works from the screenshot.
 
 **What it can't do, whatever the agent's settings:**
 - Act anywhere but the window it names: input goes only to that window's display on that

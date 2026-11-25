@@ -271,9 +271,15 @@ today's acceptance records its results on its own branches, not here.
   (node is not on the system PATH here: the gate sets `LANTERN_NODE`, e.g.
   `~/.hermes/tools/node-26.12.1-linux-x64/bin/node`; without node the tests skip with one
   `KWIN SCRIPT TESTS SKIPPED: node not found` line, with `LANTERN_REQUIRE_NODE=1` they fail).
-  Item 48 is to be re-run (plus 44–49 as a regression), then R1b–R9 with
-  Sahaj). Self-test leak, found 26 Nov while gating fix round 2: under `env -i` the self-tests'
-  fake tools had an empty `#!` (no `sys.executable`), so `acc run -- …` fell through PATH to the
+  Run 3 on that fix (`ef1ef29`, 26 Nov) passed 44 and 46–49 (48: KWin's active window
+  unchanged) and failed 45 three times, `tap: outside`: the agent's Settings window opened at a
+  remembered 900x702 (KWin had shrunk a 900x900 window to that at map on 25 Nov 19:37, before
+  the script existed, and the window saved it at close), and Battery, listed by Android's tree
+  but below that window's fold, was tapped. Fix round 3: `read_tree` marks every element `tap`
+  would refuse with `"offscreen": true` (same test; design amendment 17), and item 45 taps only
+  an unmarked target, scrolling the page up while both are marked. Item 45 is to be re-run
+  (plus 44–49 as a regression), then R1b–R9 with Sahaj). Self-test leak, found 26 Nov while
+  gating fix round 2: under `env -i` the self-tests' fake tools had an empty `#!` (no `sys.executable`), so `acc run -- …` fell through PATH to the
   PC's real `systemctl --user stop/start lanternd`, `adb … KEYCODE_SLEEP`, `busctl` and
   `loginctl` (lanternd restarted twice at 01:56). Fixed on this branch (`b7e9c2b`, `45b5ed4`: the
   fakes run under `/proc/self/exe`, a tripwire directory sits before `/usr/bin` on every test
@@ -575,13 +581,18 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
    - `windows-save r1` (after the last restart of this sheet, so its ids stay valid until R10)
      ends `SAVED: windows-r1.json: N windows (…)`: the windows he has open now.
    - Item notes to copy into the results (counts only): 44's element count and
-     `accessibility_enabled` readings, 45's PNG size, 49's `ui_in_use`. Item 48 needs the real,
-     unlocked desktop. If it fails after fix round 2 (Lantern's KWin script), record what
+     `accessibility_enabled` readings, 45's PNG size and its `scrolled N time(s)` note if
+     printed (a Settings window shorter than the page: the target row starts offscreen), 49's
+     `ui_in_use`. Item 48 needs the real, unlocked desktop. If it fails after fix round 2 (Lantern's KWin script), record what
      `python3 tools/acc.py --dir ~/lantern-acceptance-8a run -- qdbus6 org.kde.KWin /Scripting
-     org.kde.kwin.Scripting.isScriptLoaded lantern-agent-focus` prints: `true` while lanternd
-     runs after an agent open; `false` means lanternd could not load it (its log then has one
-     warning "Lantern's KWin script is not loaded"). After R10's Quit the same command must
-     print `false` (lanternd unloads it when it stops).
+     org.kde.kwin.Scripting.isScriptLoaded lantern-agent-focus` prints, run while item 48's
+     agent window is open or right after an `acc.py mcp open_app` (no lanternd restart in
+     between): `true` then; `false` there means lanternd could not load it (its log then has one
+     warning "Lantern's KWin script is not loaded"). Run after a `device_test.py` run it prints
+     `false`, and that is expected: lanternd loads the script at its first agent open and unloads
+     it at every stop, and the suite restarts lanternd at its start and end (LANTERN_SERIAL is
+     pinned, then put back), so the lanternd running afterwards has had no agent open. After
+     R10's Quit the same command must print `false`.
    - Item 48's window opened unfocused (the KWin script gave focus back; the window still had a
      keyboard enter/leave at its map): item 46-style typing by the agent into that window
      (`type_text`/`press_key` on its window id) must still reach that window's display on the

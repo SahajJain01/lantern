@@ -1099,6 +1099,10 @@ never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
   fails `stale_tree` in `lantern mcp`; one of the latest is sent as the centre of its bounds
   clipped to the captured video, with the snapshot's `size`, and lanternd fails `stale_tree`
   when the window's current size differs. Plain points get no stale check.
+- `read_tree` marks an element whose bounds, clipped to the captured video, are empty (a list row
+  scrolled out of a short window, which Android's tree still lists) with `"offscreen": true`; the
+  key is absent otherwise. It is the same test as the element's `outside` refusal, whose message
+  says "(read_tree marks it offscreen); scroll it into view and read the tree again".
 - A point outside the captured video (`align16` down of the display size) fails `outside`.
   lanternd converts a point to the input path's normalized form by the captured video size.
 - `open_app` spawns `lantern open --phone S [--user N] -- pkg` with no activation token and
