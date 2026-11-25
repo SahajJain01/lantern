@@ -1231,6 +1231,123 @@ public final class RouterTest {
         }
     }
 
+    /** Extras that record each ui_tree as "id win display wxh". */
+    static Router.Extras uiTreeRecording(List<String> got) {
+        return new Router.Extras() {
+            @Override
+            public void ime(int display, String op, String text) {
+            }
+
+            @Override
+            public void clip(String text) {
+            }
+
+            @Override
+            public void uiTree(long id, int win, int display, int w, int h) {
+                got.add(id + " " + win + " " + display + " " + w + "x" + h);
+            }
+        };
+    }
+
+    static void ui_tree_for_a_live_window_calls_extras() throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(uiTreeRecording(got)))) {
+            r.hello();
+            r.open(32);
+            r.send(0, "{\"t\":\"ui_tree\",\"id\":41,\"win\":32}");
+            Rig.await("ui_tree reaches extras", 2000, () -> got.size() == 1);
+            eq("41 32 42 1280x800", got.get(0), "id, win, the window's display and size");
+            r.open(33); // the session goes on, and the router itself answered nothing
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
+    static void ui_tree_for_unknown_window_answers_no_window() throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(uiTreeRecording(got)))) {
+            r.hello();
+            r.send(0, "{\"t\":\"ui_tree\",\"id\":7,\"win\":9}"); // never opened
+            Msg m = r.control(0);
+            eq("ui_tree_result", m.t, "t");
+            eq(7L, m.num("id"), "id");
+            eq(9L, m.num("win"), "win");
+            eq(0L, m.num("w"), "w");
+            eq(0L, m.num("h"), "h");
+            eq("no_window", m.str("code"), "code");
+            eq("window not open", m.str("error"), "error");
+            check(!m.fields().containsKey("nodes"), "no nodes");
+            r.open(1);
+            r.send(1, "{\"t\":\"close\"}");
+            eq("closed", r.control(1).t, "closed");
+            r.send(0, "{\"t\":\"ui_tree\",\"id\":8,\"win\":1}"); // closed
+            Msg c = r.control(0);
+            eq(8L, c.num("id"), "id");
+            eq("no_window", c.str("code"), "closed window");
+            check(got.isEmpty(), "extras never called");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
+    static void ui_tree_on_a_window_stream_is_a_protocol_error() throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(uiTreeRecording(got)))) {
+            r.hello();
+            r.open(1);
+            r.send(1, "{\"t\":\"ui_tree\",\"id\":41,\"win\":1}");
+            Msg e = r.control(0);
+            eq("error", e.t, "error");
+            eq("bad ui_tree", e.str("msg"), "msg");
+            r.awaitExit(2000);
+            check(got.isEmpty(), "extras never called");
+        }
+    }
+
+    static void ui_tree_bad_id_is_a_protocol_error_without_the_value() throws Exception {
+        String[] frames = {
+            "{\"t\":\"ui_tree\",\"id\":-5813,\"win\":1}",
+            "{\"t\":\"ui_tree\",\"id\":\"zq7-agent-secret-5813\",\"win\":1}",
+            "{\"t\":\"ui_tree\",\"win\":1}",
+            "{\"t\":\"ui_tree\",\"id\":1,\"win\":0}",
+            "{\"t\":\"ui_tree\",\"id\":1,\"win\":-5813}",
+            "{\"t\":\"ui_tree\",\"id\":1,\"win\":58130000000}",
+            "{\"t\":\"ui_tree\",\"id\":1,\"win\":\"zq7-agent-secret-5813\"}",
+            "{\"t\":\"ui_tree\",\"id\":1}",
+        };
+        for (String frame : frames) {
+            List<String> got = Collections.synchronizedList(new ArrayList<>());
+            try (Rig r = new Rig(rt -> rt.setExtras(uiTreeRecording(got)))) {
+                r.hello();
+                r.open(1);
+                r.send(0, frame);
+                Msg e = r.control(0);
+                eq("error", e.t, "error for " + frame);
+                eq("bad ui_tree", e.str("msg"), "msg for " + frame);
+                r.awaitExit(2000);
+                check(got.isEmpty(), "nothing reached extras");
+                synchronized (r.logs) {
+                    for (String l : r.logs) {
+                        check(!l.contains("5813"), "log carries the value: " + l);
+                    }
+                }
+            }
+        }
+    }
+
+    static void ui_tree_result_from_the_host_is_a_protocol_error() throws Exception {
+        for (int stream : new int[] {0, 1}) {
+            try (Rig r = new Rig()) {
+                r.hello();
+                r.open(1);
+                r.send(stream, "{\"t\":\"ui_tree_result\",\"id\":1,\"win\":1,\"w\":1,\"h\":1}");
+                Msg e = r.control(0);
+                eq("error", e.t, "ui_tree_result on stream " + stream);
+                r.awaitExit(2000);
+            }
+        }
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -1296,6 +1413,11 @@ public final class RouterTest {
             {"notifOpenBadKeyIsProtocolErrorWithoutValue", (Case) RouterTest::notifOpenBadKeyIsProtocolErrorWithoutValue},
             {"notifOpenOnWindowStreamIsProtocolError", (Case) RouterTest::notifOpenOnWindowStreamIsProtocolError},
             {"notifOpenDefaultExtrasIgnore", (Case) RouterTest::notifOpenDefaultExtrasIgnore},
+            {"ui_tree_for_a_live_window_calls_extras", (Case) RouterTest::ui_tree_for_a_live_window_calls_extras},
+            {"ui_tree_for_unknown_window_answers_no_window", (Case) RouterTest::ui_tree_for_unknown_window_answers_no_window},
+            {"ui_tree_on_a_window_stream_is_a_protocol_error", (Case) RouterTest::ui_tree_on_a_window_stream_is_a_protocol_error},
+            {"ui_tree_bad_id_is_a_protocol_error_without_the_value", (Case) RouterTest::ui_tree_bad_id_is_a_protocol_error_without_the_value},
+            {"ui_tree_result_from_the_host_is_a_protocol_error", (Case) RouterTest::ui_tree_result_from_the_host_is_a_protocol_error},
         };
         int failed = 0;
         for (Object[] c : cases) {
