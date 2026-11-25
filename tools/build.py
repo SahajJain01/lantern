@@ -315,11 +315,35 @@ def undo_setup():
               file=sys.stderr)
 
 
+KWIN_SCRIPT = "lantern-agent-focus"
+
+
+def unload_kwin_script():
+    """Best effort: drops Lantern's KWin script (item 48: agents' windows keep focus off) and its
+    file. A stopped lanternd has unloaded its own; this is for one a lanternd that died left.
+    Never fatal (no qdbus6, no KWin, no runtime dir)."""
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    if qdbus:
+        try:
+            subprocess.run([qdbus, "org.kde.KWin", "/Scripting",
+                            "org.kde.kwin.Scripting.unloadScript", KWIN_SCRIPT],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        script = Path(runtime) / "lantern" / "kwin-agent-focus.js"
+        if script.exists():
+            script.unlink()
+            print(f"removed {script}")
+
+
 def uninstall():
     unit = UNIT_DIR / UNIT
     if unit.exists() or systemctl("cat", UNIT, check=False, quiet=True).returncode == 0:
         # Stopping lanternd restores the phone (setting, panel, displays, forward, helper).
         systemctl("disable", "--now", UNIT, check=False)
+    unload_kwin_script()
     # undo-setup refuses while lanternd serves the phone, so only after the stop.
     undo_setup()
     for path in (unit, BIN_DIR / "lantern", LAUNCHER):
