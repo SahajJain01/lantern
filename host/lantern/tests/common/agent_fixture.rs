@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use lantern::adb::{Adb, DeviceEvent};
-use lantern::daemon::control::Opener;
+use lantern::daemon::control::{OpenFor, Opener};
 use lantern::daemon::ipc::{self, AgentLimits};
 use lantern::daemon::session::{handshake, HelloOpts, SessionConn};
 use lantern::daemon::{serve_with, Parts, RetryPolicy};
@@ -303,19 +303,23 @@ impl Daemon {
     }
 }
 
-/// Every `(serial, pkg, user, token)` the opener was asked to open.
-pub type Opens = Arc<Mutex<Vec<(String, String, u32, Option<String>)>>>;
+/// One open the opener was asked for: `(serial, pkg, user, token, for an agent)`.
+pub type Open = (String, String, u32, Option<String>, bool);
+
+/// Every open the opener was asked for.
+pub type Opens = Arc<Mutex<Vec<Open>>>;
 
 pub fn recording_opener() -> (Opener, Opens) {
     let opens: Opens = Arc::default();
     let seen = opens.clone();
     let opener: Opener = Arc::new(
-        move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
+        move |serial: &str, pkg: &str, user: u32, open_for: OpenFor<'_>| {
             seen.lock().unwrap().push((
                 serial.to_owned(),
                 pkg.to_owned(),
                 user,
-                token.map(str::to_owned),
+                open_for.token().map(str::to_owned),
+                open_for.is_agent(),
             ));
         },
     );
@@ -323,7 +327,7 @@ pub fn recording_opener() -> (Opener, Opens) {
 }
 
 /// Waits until the opener has been asked `n` times; returns what it saw.
-pub async fn opens_until(opens: &Opens, n: usize) -> Vec<(String, String, u32, Option<String>)> {
+pub async fn opens_until(opens: &Opens, n: usize) -> Vec<Open> {
     let deadline = Instant::now() + STEP;
     loop {
         let got = opens.lock().unwrap().clone();

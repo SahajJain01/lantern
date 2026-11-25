@@ -115,9 +115,35 @@ pub enum ConnectEvent {
     Gone { serial: String },
 }
 
-/// Opens an app on a phone: `(serial, pkg, user, activation token)`. The token (a phone
-/// notification click's) goes to the new window as `XDG_ACTIVATION_TOKEN`; never logged.
-pub type Opener = Arc<dyn Fn(&str, &str, u32, Option<&str>) + Send + Sync>;
+/// Who an open is for, which decides the new window's keyboard focus. No `Debug`: a token is
+/// never formatted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OpenFor<'a> {
+    /// Sahaj: a phone notification click (with its activation token), connect-and-open or a
+    /// Connect with an app (no token). The window takes focus as KWin gives it.
+    User { token: Option<&'a str> },
+    /// An agent's `open_app`: no token, and the window must not take keyboard focus
+    /// ([`crate::agent_focus`]). Only the agents' open path passes it.
+    Agent,
+}
+
+impl<'a> OpenFor<'a> {
+    /// The activation token for the window, if any (an agent's open never has one).
+    pub fn token(self) -> Option<&'a str> {
+        match self {
+            OpenFor::User { token } => token,
+            OpenFor::Agent => None,
+        }
+    }
+
+    pub fn is_agent(self) -> bool {
+        matches!(self, OpenFor::Agent)
+    }
+}
+
+/// Opens an app on a phone: `(serial, pkg, user, for whom)`. A click's activation token goes
+/// to the new window as `XDG_ACTIVATION_TOKEN`; never logged.
+pub type Opener = Arc<dyn Fn(&str, &str, u32, OpenFor<'_>) + Send + Sync>;
 
 /// Removes Lantern from the phone with this serial: `(all steps ok, output lines joined with
 /// newlines)`.

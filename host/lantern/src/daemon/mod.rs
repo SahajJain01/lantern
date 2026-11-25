@@ -30,7 +30,7 @@ use crate::adb::{track_devices, Adb, DeviceEvent};
 use crate::clipboard::{PcClipboard, PcOffer};
 use crate::daemon::companion::Names;
 use crate::daemon::control::{
-    Command, ConnectEvent, Notifier, Opener, PhoneView, UndoRunner, View,
+    Command, ConnectEvent, Notifier, OpenFor, Opener, PhoneView, UndoRunner, View,
 };
 use crate::daemon::phones::{on_plug, OnPlug, Timing};
 use crate::daemon::runs::{PhoneRun, RunEvent, Runs};
@@ -1069,7 +1069,7 @@ where
                         if until > Instant::now() {
                             tracing::info!(serial, pkg, user, "opening the requested app");
                             if let Some(opener) = &opener {
-                                opener(&serial, &pkg, user, None);
+                                opener(&serial, &pkg, user, OpenFor::User { token: None });
                             }
                         } else {
                             tracing::info!(serial, pkg, "connect-and-open request expired");
@@ -1153,7 +1153,7 @@ where
                             Ok(ClickOutcome::Open) => {
                                 tracing::info!(serial, pkg, user, "phone notification click: opening its app");
                                 if let Some(opener) = &opener {
-                                    opener(&serial, &pkg, user, token.as_deref());
+                                    opener(&serial, &pkg, user, OpenFor::User { token: token.as_deref() });
                                 }
                             }
                             Ok(ClickOutcome::Dropped(why)) => {
@@ -1184,13 +1184,14 @@ where
                 if let Err(wedged) = hub.on_client(event).await {
                     wedged_ends(&runs, wedged, &mut ended);
                 }
-                // Agents' `open_app`: spawned with no activation token (Decision 16).
+                // Agents' `open_app`: spawned with no activation token (Decision 16), marked as
+                // the agent's so its window doesn't take keyboard focus (item 48). Only here.
                 let opens = hub.take_agent_opens();
                 match &opener {
                     Some(opener) => {
                         for (serial, pkg, user) in opens {
                             tracing::info!(serial, pkg, user, "opening an app for an agent");
-                            opener(&serial, &pkg, user, None);
+                            opener(&serial, &pkg, user, OpenFor::Agent);
                         }
                     }
                     None if !opens.is_empty() => hub.fail_agent_opens(opens),
@@ -1303,7 +1304,7 @@ where
                     let plugged = table.plugged(&serial);
                     let open = match (open, &opener, ready) {
                         (Some((pkg, user)), Some(opener), true) => {
-                            opener(&serial, &pkg, user, None);
+                            opener(&serial, &pkg, user, OpenFor::User { token: None });
                             None
                         }
                         (open, _, _) => open,
@@ -1557,10 +1558,10 @@ fn opener() -> Option<Opener> {
         }
     };
     Some(Arc::new(
-        move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
+        move |serial: &str, pkg: &str, user: u32, open_for: OpenFor<'_>| {
             let exe = exe.clone();
             let (serial, pkg) = (serial.to_owned(), pkg.to_owned());
-            let token = token.map(str::to_owned);
+            let token = open_for.token().map(str::to_owned);
             tokio::spawn(async move {
                 // desktop::command's systemctl lookup blocks: keep it off the async workers.
                 let log_pkg = pkg.clone();

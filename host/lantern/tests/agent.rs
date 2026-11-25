@@ -269,7 +269,8 @@ async fn open_spawns_without_a_token() {
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     let id = agent.call(open_app(SETTINGS, None)).await;
     let seen = opens_until(&opens, 1).await;
-    assert_eq!(seen, [("dev".into(), SETTINGS.into(), 0, None)]);
+    // No token, and marked as the agent's (its window must not take keyboard focus).
+    assert_eq!(seen, [("dev".into(), SETTINGS.into(), 0, None, true)]);
     let (_client, win) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (1280, 800)).await;
     assert_eq!(
         agent.reply(id).await,
@@ -391,7 +392,7 @@ async fn open_of_an_app_not_in_the_catalogue_is_tried() {
     let id = agent.call(open_app("com.example.none", None)).await;
     assert_eq!(
         opens_until(&opens, 1).await,
-        [("dev".into(), "com.example.none".into(), 0, None)]
+        [("dev".into(), "com.example.none".into(), 0, None, true)]
     );
     let (_client, win) = start_window(&daemon.sock, &mut helper, "com.example.none", 0).await;
     helper.send(control(win, Control::error("Lantern test: not installed")));
