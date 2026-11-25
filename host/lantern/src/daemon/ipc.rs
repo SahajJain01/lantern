@@ -96,6 +96,8 @@ pub const IME_SETTLE: Duration = Duration::from_millis(300);
 pub const MAX_AGENTS: usize = 16;
 /// Requests one agent connection may have waiting at once.
 pub const MAX_INFLIGHT: usize = 8;
+/// While an agent release is owed to a helper, the run loop retries sending it this often.
+pub const OWED_RETRY: Duration = Duration::from_millis(100);
 /// An agent action may take its gesture's length plus this (an action without one: this).
 pub const ACT_MARGIN: Duration = Duration::from_secs(2);
 
@@ -994,6 +996,13 @@ impl Hub {
             self.not_sent(serial, session, handoff);
             return Ok(false);
         };
+        // A stopped agent action's releases go before the unlock (I-B). A helper that does
+        // not take them is wedged: the PIN is not sent.
+        if let Err(wedged) = self.flush_owed(serial).await {
+            drop(pin);
+            self.not_sent(serial, session, handoff);
+            return Err(wedged);
+        }
         let frame = control(0, Control::Unlock { pin: pin.secret() });
         drop(pin);
         // As `to_helper`, except that a closed queue counts as not sent (the session is
@@ -1370,6 +1379,8 @@ impl Hub {
                     win,
                     "phone notification click: notif_open"
                 );
+                // A stopped agent action's releases go first (I-B).
+                self.flush_owed(&serial).await?;
                 to_helper(
                     &serial,
                     &helper,
@@ -1462,6 +1473,7 @@ impl Hub {
                 win,
                 "phone notification click: notif_open"
             );
+            self.flush_owed(serial).await?;
             to_helper(
                 serial,
                 &helper,
@@ -1608,6 +1620,7 @@ impl Hub {
         self.agents_release(win);
         if self.focused == Some(win) {
             self.focused = None;
+            self.agents_focus_changed();
         }
         self.opened.remove(&win);
         self.windows.remove(&win);
@@ -1739,6 +1752,7 @@ impl Hub {
             self.release(win);
             tracing::info!(cid, win, "window client gone; closing window");
             if let Some((serial, helper)) = helper {
+                self.flush_owed(&serial).await?;
                 return to_helper(&serial, &helper, control(win, Control::Close)).await;
             }
         }
@@ -1800,12 +1814,14 @@ impl Hub {
                 Ok(Control::Blur) if stream == win => {
                     if self.focused == Some(win) {
                         self.focused = None;
+                        self.agents_focus_changed();
                     }
                     tracing::debug!(cid, win, "window lost the focus");
                     return Ok(());
                 }
                 Ok(Control::Focus { .. }) if stream == win => {
                     self.focused = Some(win);
+                    self.agents_focus_changed();
                     moves_focus = true;
                 }
                 _ => {}
@@ -1818,9 +1834,7 @@ impl Hub {
                 // pointer cancelled) before his frame is forwarded, in this same call.
                 if counts_as_his_input(&frame) {
                     self.user.mark(&serial, Instant::now());
-                    for (helper, cancel) in self.agents_his_input(&serial) {
-                        to_helper(&serial, &helper, cancel).await?;
-                    }
+                    self.agents_his_input(&serial);
                 }
                 let down = kind == Kind::Input
                     && matches!(
@@ -1840,7 +1854,11 @@ impl Hub {
             .flatten()
         {
             Some(frame) => match self.window_helper(win) {
-                Some((serial, helper)) => to_helper(&serial, &helper, frame).await,
+                Some((serial, helper)) => {
+                    // A stopped action's releases go before his frame (I-B).
+                    self.flush_owed(&serial).await?;
+                    to_helper(&serial, &helper, frame).await
+                }
                 None => Ok(()),
             },
             None => {
@@ -1987,7 +2005,10 @@ impl Hub {
                     phone: None,
                 };
                 match self.link(&serial).map(|link| link.helper.clone()) {
-                    Some(helper) => to_helper(&serial, &helper, control(win, open)).await,
+                    Some(helper) => {
+                        self.flush_owed(&serial).await?;
+                        to_helper(&serial, &helper, control(win, open)).await
+                    }
                     None => Ok(()),
                 }
             }

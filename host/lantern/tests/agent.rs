@@ -1292,12 +1292,34 @@ async fn agent_paths_log_no_text() {
         agent.reply(id).await,
         Ok(AgentResult::Shot { .. })
     ));
-    // An error with a code from the helper, and a tree for another id, are logged by id only.
-    helper.send(golden_tree(rid + 1000, win));
+    // A helper error carrying the secret, and a stray tree reply holding it, are logged by id
+    // and size only.
+    let id = agent.call(AgentCall::ReadTree { win }).await;
+    let rid = ui_tree_id(&mut helper, win).await;
+    helper.send(tree_error(
+        rid,
+        win,
+        code::UI_UNAVAILABLE,
+        &format!("Lantern test {SECRET}"),
+    ));
+    let (code, msg) = err_code(agent.reply(id).await);
+    assert_eq!(code, code::UI_UNAVAILABLE);
+    assert!(msg.contains(SECRET), "the helper's msg reaches the agent");
+    helper.send(tree_reply(rid + 1000, win, 1280, &node));
+    // Sync: the helper's frames are handled in order, so this read's answer comes after the
+    // stray reply's drop line.
+    let id = agent.call(AgentCall::ReadTree { win }).await;
+    let rid = ui_tree_id(&mut helper, win).await;
+    helper.send(golden_tree(rid, win));
+    assert!(agent.reply(id).await.is_ok());
     daemon.shutdown().await;
     let log = capture.log.without_timestamps();
     assert!(log.contains("agent call"), "no agent call line");
     assert!(log.contains("com.example.zq7secret"), "packages are logged");
+    assert!(
+        log.contains("tree result for no waiting read; dropped"),
+        "the stray reply's drop line did not run"
+    );
     let leaks = log
         .lines()
         .filter(|line| line.contains("5813") && !line.contains(": helper app pkg="))
@@ -1608,11 +1630,14 @@ async fn ui_tree_names_a_window_never_a_display() {
 async fn tree_reply_for_another_id_or_phone_is_dropped() {
     let (daemon, mut dev, b) = two_phones(Parts::default()).await;
     let (_client, w) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+    let (_other, w_other) = open_window_on(&daemon.sock, &mut dev, TWO, "dev").await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     let id = agent.call(AgentCall::ReadTree { win: w }).await;
     let rid = ui_tree_id(&mut dev, w).await;
     dev.send(golden_tree(rid + 1, w));
     b.send(golden_tree(rid, w));
+    // The right id from the right phone, naming another of its windows.
+    dev.send(golden_tree(rid, w_other));
     assert_quiet_client(&mut agent.stream).await;
     dev.send(golden_tree(rid, w));
     assert!(matches!(
@@ -1750,7 +1775,8 @@ async fn three_agents_get_their_own_trees() {
 
 #[tokio::test]
 async fn screenshot_relays_by_id_and_stream() {
-    let (daemon, mut helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let (daemon, mut helper, (mut c1, w1), (mut c2, w2)) =
+        two_windows(AgentLimits::default()).await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     let id = agent.call(AgentCall::Screenshot { win: w1 }).await;
     let rid = shot_id(&mut c1, w1).await;
@@ -1758,7 +1784,16 @@ async fn screenshot_relays_by_id_and_stream() {
     send(&mut c1, &shot_result(0, rid, PNG_1X1)).await;
     send(&mut c1, &shot_result(w1 + 1, rid, PNG_1X1)).await;
     send(&mut c1, &shot_result(w1, rid + 1, PNG_1X1)).await;
+    // The pending id from another window's client, on that client's own stream.
+    send(&mut c2, &shot_result(w2, rid, PNG_1X1)).await;
     assert_quiet_client(&mut agent.stream).await;
+    let video2 = Frame {
+        kind: Kind::Video,
+        stream: w2,
+        payload: vec![2; 8],
+    };
+    helper.send(video2.clone());
+    assert_eq!(recv(&mut c2).await, Some(video2), "w2's client was dropped");
     send(&mut c1, &shot_result(w1, rid, PNG_1X1)).await;
     assert_eq!(
         agent.reply(id).await,
@@ -2491,5 +2526,170 @@ async fn his_input_pauses_open_close_and_disconnect() {
         Ok(AgentResult::Queued)
     );
     assert!(agent.ask(list_windows()).await.is_ok());
+    daemon.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fix round 1.
+
+/// I-A: the restore goes to the window that has the PC focus when the action ends.
+#[tokio::test]
+async fn restore_follows_his_focus_change_mid_action() {
+    let focus = || Control::Focus {
+        activation_token: None,
+    };
+    let press = |win| AgentCall::LongPress {
+        win,
+        x: 1,
+        y: 1,
+        ms: 500,
+        size: None,
+    };
+    // He focuses w2 itself mid-press: nothing goes to w1 after the up.
+    let (daemon, mut helper, (mut c1, w1), (mut c2, w2)) =
+        two_windows(AgentLimits::default()).await;
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(press(w2)).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    his_frame(&mut c2, &mut helper, control(w2, focus())).await;
+    let up = helper.next().await;
+    assert_eq!(
+        (up.stream, ptr(&up).map(|p| p.0)),
+        (w2, Some(PointerAction::Up))
+    );
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+
+    // Focus moves from w1 to w3 mid-press: the restore goes to w3.
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let (mut c3, w3) = open_window(
+        &daemon.sock,
+        &mut helper,
+        "com.example.three",
+        0,
+        (720, 1440),
+    )
+    .await;
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(press(w2)).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    his_frame(&mut c3, &mut helper, control(w3, focus())).await;
+    let up = helper.next().await;
+    assert_eq!(
+        (up.stream, ptr(&up).map(|p| p.0)),
+        (w2, Some(PointerAction::Up))
+    );
+    let restore = helper.next().await;
+    assert!(is_focus(&restore), "no restore after the up");
+    assert_eq!(restore.stream, w3, "the restore went to the window he left");
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    // He blurs to a non-Lantern window mid-press: no restore at all.
+    let id = agent.call(press(w2)).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    send(&mut c3, &control(w3, Control::Blur)).await;
+    // The blur is host-only: a tree read that the hub handles after it is the sync point.
+    let read = agent.call(AgentCall::ReadTree { win: w1 }).await;
+    let rid = ui_tree_id(&mut helper, w1).await;
+    helper.send(golden_tree(rid, w1));
+    assert!(agent.reply(read).await.is_ok());
+    let up = helper.next().await;
+    assert_eq!(ptr(&up).map(|p| p.0), Some(PointerAction::Up));
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// A5: `Done` carries the window's size when the action ends.
+#[tokio::test]
+async fn done_carries_the_current_size() {
+    let (daemon, mut helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let press = AgentCall::LongPress {
+        win: w1,
+        x: 1,
+        y: 1,
+        ms: 300,
+        size: None,
+    };
+    let id = agent.call(press).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    let resized = control(w1, Control::Resized { w: 1000, h: 1000 });
+    helper.send(resized.clone());
+    assert_eq!(recv(&mut c1).await, Some(resized));
+    assert_eq!(agent.reply(id).await, done(w1, 1000, 1000));
+    daemon.shutdown().await;
+}
+
+/// B4: a picture over the cap is answered `too_large`; the agent stays connected.
+#[tokio::test]
+async fn oversize_screenshot_is_too_large() {
+    let (daemon, _helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::Screenshot { win: w1 }).await;
+    let rid = shot_id(&mut c1, w1).await;
+    let over = "A".repeat(lantern_proto::MAX_SHOT_PNG.div_ceil(3) * 4 + 1);
+    send(&mut c1, &shot_result(w1, rid, &over)).await;
+    let (code, msg) = err_code(agent.reply(id).await);
+    assert_eq!(code, code::TOO_LARGE);
+    assert_eq!(msg, "the window sent a picture over the limit");
+    assert!(
+        agent.ask(list_windows()).await.is_ok(),
+        "the agent was dropped"
+    );
+    daemon.shutdown().await;
+}
+
+/// Fix round 3, A-N1 (I-C): a type is finished at its commit; his input during the settle before
+/// the restore only drops the restore, and the agent gets `Done`.
+#[tokio::test]
+async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_active() {
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    helper.send(companion_ready(None));
+    sync(&mut agent, &mut helper, w2).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let id = agent.call(type_text(w2, "Lantern test")).await;
+    let first = helper.next().await;
+    assert!(is_focus(&first) && first.stream == w2, "focus on w2 first");
+    let commit = helper.next().await;
+    assert!(is_commit(&commit, "Lantern test") && commit.stream == w2);
+    // His key on w1 within the settle after the commit (before the restore is due).
+    let key = input(
+        w1,
+        InputEvent::Key {
+            action: KeyAction::Down,
+            keycode: 29,
+            meta: 0,
+            repeat: 0,
+        },
+    );
+    his_frame(&mut c1, &mut helper, key).await;
+    // A PC-focus change after his input does not bring the dropped restore back.
+    let again = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, again)).await;
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    // No restore focus for that action afterwards.
+    helper.assert_quiet(Duration::from_millis(600)).await;
     daemon.shutdown().await;
 }
