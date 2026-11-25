@@ -1401,6 +1401,8 @@ async fn pause_ends() {
     let limits = limits_with(|l| l.user_pause = Duration::from_millis(1));
     let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
     his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    // A held pointer keeps the phone in use (F1): the pause runs from his up.
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Up)).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
@@ -2014,7 +2016,9 @@ async fn oversize_screenshot_is_too_large() {
 }
 
 /// Fix round 3, A-N1 (I-C): a type is finished at its commit; his input during the settle before
-/// the restore only drops the restore, and the agent gets `Done`.
+/// the restore only drops the restore, and the agent gets `Done`. Final wave S1/D1: the phone's
+/// focus is still on w2 then, so lanternd sends `focus` for w1 before his key (his window keeps
+/// the PC focus and sends no new one).
 #[tokio::test]
 async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_active() {
     let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
@@ -2040,7 +2044,7 @@ async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_activ
             repeat: 0,
         },
     );
-    his_frame(&mut c1, &mut helper, key).await;
+    refocused_then(&mut c1, &mut helper, key).await;
     // A PC-focus change after his input does not bring the dropped restore back.
     let again = Control::Focus {
         activation_token: None,
@@ -2049,5 +2053,276 @@ async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_activ
     assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
     // No restore focus for that action afterwards.
     helper.assert_quiet(Duration::from_millis(600)).await;
+    daemon.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Final fix wave: F1 (his held input keeps the phone busy), S1/D1 (his typing goes to his
+// window after any agent action).
+
+/// His key event (keycode 29) on window `win`.
+fn his_key(win: u32, action: KeyAction) -> Frame {
+    input(
+        win,
+        InputEvent::Key {
+            action,
+            keycode: 29,
+            meta: 0,
+            repeat: 0,
+        },
+    )
+}
+
+/// F1: a pointer (or key) he holds still keeps the phone paused past the pause, with the whole
+/// pause as `retry_ms`; the pause runs again from his up.
+#[tokio::test]
+async fn his_held_pointer_keeps_the_phone_paused() {
+    let pause = Duration::from_millis(500);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    // The key first: after the first round's tap on w2, his key on w1 would get a `focus`
+    // for w1 first (S1); a pointer down needs none.
+    let held = [
+        (
+            his_key(w1, KeyAction::Down),
+            his_key(w1, KeyAction::Up),
+            "key",
+        ),
+        (
+            his(w1, PointerAction::Down),
+            his(w1, PointerAction::Up),
+            "pointer",
+        ),
+    ];
+    for (down, up, what) in held {
+        his_frame(&mut c1, &mut helper, down).await;
+        tokio::time::sleep(pause * 2).await;
+        match agent.ask(tap(w2, 1, 1)).await {
+            Err(AgentError { code, retry_ms, .. }) => {
+                assert_eq!(code, code::USER_ACTIVE, "{what}");
+                assert_eq!(retry_ms, Some(500), "{what}: retry_ms is the pause");
+            }
+            Ok(_) => panic!("{what}: a tap went through while he held it"),
+        }
+        helper.assert_quiet(Duration::from_millis(100)).await;
+        his_frame(&mut c1, &mut helper, up).await;
+        let up_at = Instant::now();
+        assert_eq!(
+            err_code(agent.ask(tap(w2, 1, 1)).await).0,
+            code::USER_ACTIVE,
+            "{what}: the pause runs from the up"
+        );
+        tokio::time::sleep_until(up_at + pause + Duration::from_millis(50)).await;
+        assert_eq!(
+            agent.ask(tap(w2, 1, 1)).await,
+            done(w2, 720, 1440),
+            "{what}"
+        );
+        assert_eq!(
+            ptr(&helper.next().await).map(|p| p.0),
+            Some(PointerAction::Down)
+        );
+        assert_eq!(
+            ptr(&helper.next().await).map(|p| p.0),
+            Some(PointerAction::Up)
+        );
+    }
+    daemon.shutdown().await;
+}
+
+/// F1: what he held in a window that is released no longer pauses the phone.
+#[tokio::test]
+async fn his_held_pointer_ends_with_its_window() {
+    let pause = Duration::from_millis(300);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    drop(c1);
+    let close = helper.next().await;
+    assert_eq!(
+        (close.stream, decode(&close)),
+        (w1, Control::Close),
+        "the window was not released"
+    );
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    daemon.shutdown().await;
+}
+
+/// F1: what he held on a phone whose session ended no longer pauses it in the next session.
+#[tokio::test]
+async fn his_held_pointer_ends_with_the_session() {
+    let pause = Duration::from_millis(300);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, _) = rig(limits).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    helper.die();
+    helper.next_session().await;
+    assert_eof(&mut c1).await;
+    let (_c2, w2) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    daemon.shutdown().await;
+}
+
+/// F1: a pointer he holds on one phone does not pause another.
+#[tokio::test]
+async fn his_held_pointer_pauses_only_its_phone() {
+    let pause = Duration::from_millis(300);
+    let parts = Parts {
+        agent_limits: limits_with(|l| l.user_pause = pause),
+        ..Default::default()
+    };
+    let (daemon, mut dev, mut b) = two_phones(parts).await;
+    let (mut on_dev, w_dev) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+    let (_on_b, w_b) = open_window_on(&daemon.sock, &mut b, SETTINGS, "b").await;
+    his_frame(&mut on_dev, &mut dev, his(w_dev, PointerAction::Down)).await;
+    tokio::time::sleep(pause * 2).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w_b, 1, 1)).await, done(w_b, 1280, 800));
+    assert_eq!(
+        err_code(agent.ask(tap(w_dev, 1, 1)).await).0,
+        code::USER_ACTIVE
+    );
+    daemon.shutdown().await;
+}
+
+/// He has the PC focus on w1; an agent's 2000 ms long press on w2 has pressed (the phone's
+/// focus is on w2 now).
+async fn pressing_w2_while_w1_has_focus(
+    limits: AgentLimits,
+) -> (
+    Daemon,
+    FakeHelper,
+    FakeAgent,
+    u64,
+    (UnixStream, u32),
+    (UnixStream, u32),
+) {
+    let (daemon, mut helper, (mut c1, w1), (c2, w2)) = two_windows(limits).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let press = AgentCall::LongPress {
+        win: w2,
+        x: 360,
+        y: 720,
+        ms: 2000,
+        size: None,
+    };
+    let id = agent.call(press).await;
+    let down = helper.next().await;
+    assert_eq!(
+        (down.stream, ptr(&down).map(|p| p.0)),
+        (w2, Some(PointerAction::Down))
+    );
+    (daemon, helper, agent, id, (c1, w1), (c2, w2))
+}
+
+/// His `frame` on `win`: the helper gets `focus` for `win` and then the frame, nothing else.
+async fn refocused_then(client: &mut UnixStream, helper: &mut FakeHelper, frame: Frame) {
+    let win = frame.stream;
+    send(client, &frame).await;
+    let first = helper.next().await;
+    assert!(
+        is_focus(&first) && first.stream == win,
+        "his frame went to the phone without its window's focus first"
+    );
+    assert_eq!(helper.next().await, frame);
+}
+
+fn is_cancel_on(f: &Frame, win: u32) -> bool {
+    f.stream == win && matches!(ptr(f), Some((PointerAction::Cancel, 1, ..)))
+}
+
+/// S1/D1: his key in his window w1 stops an agent's press on w2: the cancel, then `focus` for
+/// w1, then his key; his next key needs no second focus.
+#[tokio::test]
+async fn his_key_after_a_stopped_action_refocuses_his_window() {
+    let limits = limits_with(|l| l.user_pause = Duration::from_millis(1));
+    let (daemon, mut helper, mut agent, id, (mut c1, w1), (_c2, w2)) =
+        pressing_w2_while_w1_has_focus(limits).await;
+    send(&mut c1, &his_key(w1, KeyAction::Down)).await;
+    assert!(is_cancel_on(&helper.next().await, w2), "no cancel first");
+    let focus = helper.next().await;
+    assert!(
+        is_focus(&focus) && focus.stream == w1,
+        "his key before his window's focus"
+    );
+    assert_eq!(helper.next().await, his_key(w1, KeyAction::Down));
+    assert_eq!(err_code(agent.reply(id).await).0, code::USER_ACTIVE);
+    // The phone's focus is on w1 now: no second focus.
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Up)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// S1/D1: after an action stopped because its agent went (scroll) or by its deadline (ime),
+/// his input in w1 gets `focus` for w1 first.
+#[tokio::test]
+async fn his_input_after_an_agent_gone_or_deadline_refocuses_his_window() {
+    // The agent goes: the cancel, then on his scroll `focus` for w1 first.
+    let (daemon, mut helper, agent, _id, (mut c1, w1), (_c2, w2)) =
+        pressing_w2_while_w1_has_focus(AgentLimits::default()).await;
+    drop(agent);
+    assert!(is_cancel_on(&helper.next().await, w2), "no cancel");
+    let scroll = InputEvent::Scroll {
+        x: 0.5,
+        y: 0.5,
+        h: 0.0,
+        v: 1.0,
+    };
+    refocused_then(&mut c1, &mut helper, input(w1, scroll)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+    // The deadline: the cancel, then on his ime `focus` for w1 first.
+    let limits = limits_with(|l| l.act_deadline = Some(Duration::from_millis(300)));
+    let (daemon, mut helper, mut agent, id, (mut c1, w1), (_c2, w2)) =
+        pressing_w2_while_w1_has_focus(limits).await;
+    assert_eq!(err_code(agent.reply(id).await).0, code::TIMEOUT);
+    assert!(is_cancel_on(&helper.next().await, w2), "no cancel");
+    let ime = Control::Ime {
+        op: ImeOp::Commit,
+        text: "a".into(),
+    };
+    refocused_then(&mut c1, &mut helper, control(w1, ime)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// S1: no extra `focus` when the phone's focus is already on his window (the agent's restore
+/// put it there, or he never left it).
+#[tokio::test]
+async fn his_key_sends_no_focus_when_the_phone_focus_is_his() {
+    let pause = Duration::from_millis(100);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Down)).await;
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Up)).await;
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Up)
+    );
+    let restore = helper.next().await;
+    assert!(is_focus(&restore) && restore.stream == w1, "no restore");
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Down)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
     daemon.shutdown().await;
 }

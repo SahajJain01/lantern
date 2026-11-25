@@ -4,7 +4,7 @@
 //!
 //! Nothing here sends, logs or awaits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -162,12 +162,38 @@ pub fn key_refused(keycode: u32) -> bool {
         || (280..=283).contains(&keycode)
 }
 
-/// When Sahaj last used each phone (any of its windows), by serial.
+/// What his window holds pressed on a phone: a pointer (by window and pointer id) or a key (by
+/// window and keycode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Held {
+    Pointer { win: u32, id: u64 },
+    Key { win: u32, keycode: u32 },
+}
+
+impl Held {
+    fn win(&self) -> u32 {
+        match *self {
+            Held::Pointer { win, .. } | Held::Key { win, .. } => win,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Activity {
+    /// His last input per phone.
+    last: HashMap<String, Instant>,
+    /// Per phone, what his windows hold pressed now (F1): a still mouse button sends no
+    /// frames, so "in use" cannot be only "a frame came lately".
+    held: HashMap<String, HashSet<Held>>,
+}
+
+/// When Sahaj last used each phone (any of its windows), and what he holds pressed on it, by
+/// serial.
 #[derive(Clone, Default)]
-pub struct UserActivity(Arc<Mutex<HashMap<String, Instant>>>);
+pub struct UserActivity(Arc<Mutex<Activity>>);
 
 impl UserActivity {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+    fn state(&self) -> std::sync::MutexGuard<'_, Activity> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -175,14 +201,68 @@ impl UserActivity {
 
     /// His input on phone `serial` at `at` (an older time never moves it back).
     pub fn mark(&self, serial: &str, at: Instant) {
-        let mut map = self.map();
-        let last = map.entry(serial.to_owned()).or_insert(at);
+        let mut state = self.state();
+        let last = state.last.entry(serial.to_owned()).or_insert(at);
         *last = (*last).max(at);
     }
 
-    /// `Some(time left)` while `now` is within `pause` of his last input on `serial`.
+    /// His input `event` from window `win` of phone `serial`: a pointer down (per pointer id)
+    /// or key down is held until its up; a pointer cancel releases every pointer of `win`.
+    pub fn track(&self, serial: &str, win: u32, event: &InputEvent) {
+        let mut state = self.state();
+        let held = state.held.entry(serial.to_owned()).or_default();
+        match *event {
+            InputEvent::Pointer { action, id, .. } => match action {
+                PointerAction::Down => {
+                    held.insert(Held::Pointer { win, id });
+                }
+                PointerAction::Up => {
+                    held.remove(&Held::Pointer { win, id });
+                }
+                PointerAction::Cancel => {
+                    held.retain(|h| !matches!(h, Held::Pointer { win: w, .. } if *w == win));
+                }
+                PointerAction::Move | PointerAction::HoverMove => {}
+            },
+            InputEvent::Key {
+                action, keycode, ..
+            } => {
+                let key = Held::Key { win, keycode };
+                if action == KeyAction::Down {
+                    held.insert(key);
+                } else {
+                    held.remove(&key);
+                }
+            }
+            InputEvent::Scroll { .. } => {}
+        }
+        if held.is_empty() {
+            state.held.remove(serial);
+        }
+    }
+
+    /// Window `win` was released: nothing of it stays held.
+    pub fn forget_window(&self, win: u32) {
+        let mut state = self.state();
+        for held in state.held.values_mut() {
+            held.retain(|h| h.win() != win);
+        }
+        state.held.retain(|_, held| !held.is_empty());
+    }
+
+    /// Phone `serial`'s session ended: nothing on it stays held.
+    pub fn forget_phone(&self, serial: &str) {
+        self.state().held.remove(serial);
+    }
+
+    /// `Some(time left)` while he holds anything pressed on `serial` (the whole `pause`), or
+    /// while `now` is within `pause` of his last input on it.
     pub fn busy(&self, serial: &str, now: Instant, pause: Duration) -> Option<Duration> {
-        let until = *self.map().get(serial)? + pause;
+        let state = self.state();
+        if state.held.get(serial).is_some_and(|h| !h.is_empty()) {
+            return Some(pause);
+        }
+        let until = *state.last.get(serial)? + pause;
         (now < until).then(|| until - now)
     }
 }
@@ -380,6 +460,70 @@ mod tests {
         // An older mark never moves it back; a clone shares the memory.
         user.clone().mark("a", t - ms(1000));
         assert_eq!(user.busy("a", t + ms(2900), pause), Some(ms(100)));
+    }
+
+    /// F1: a pointer or key he holds keeps the phone busy past the pause, until its up, its
+    /// cancel, its window's release or the session's end; other phones are not affected.
+    #[test]
+    fn held_input_keeps_the_phone_busy() {
+        let user = UserActivity::default();
+        let t = Instant::now();
+        let pause = Duration::from_secs(3);
+        let later = t + Duration::from_secs(60);
+        let his_ptr = |action| InputEvent::Pointer {
+            action,
+            id: 0,
+            x: 0.1,
+            y: 0.1,
+            buttons: 1,
+            pressure: 1.0,
+        };
+        let his_key = |action| InputEvent::Key {
+            action,
+            keycode: 29,
+            meta: 0,
+            repeat: 0,
+        };
+        // Pointer down .. up.
+        user.mark("a", t);
+        user.track("a", 1, &his_ptr(PointerAction::Down));
+        assert_eq!(user.busy("a", later, pause), Some(pause), "held: busy");
+        assert_eq!(user.busy("b", later, pause), None, "another phone");
+        user.track("a", 1, &his_ptr(PointerAction::Move));
+        assert_eq!(user.busy("a", later, pause), Some(pause));
+        user.track("a", 2, &his_ptr(PointerAction::Up));
+        assert_eq!(
+            user.busy("a", later, pause),
+            Some(pause),
+            "another window's up"
+        );
+        user.track("a", 1, &his_ptr(PointerAction::Up));
+        assert_eq!(user.busy("a", later, pause), None, "released");
+        // Cancel releases every pointer of that window.
+        user.track("a", 1, &his_ptr(PointerAction::Down));
+        user.track("a", 1, &his_ptr(PointerAction::Cancel));
+        assert_eq!(user.busy("a", later, pause), None, "cancelled");
+        // A key down .. up.
+        user.track("a", 1, &his_key(KeyAction::Down));
+        assert_eq!(user.busy("a", later, pause), Some(pause), "key held");
+        user.track("a", 1, &his_key(KeyAction::Up));
+        assert_eq!(user.busy("a", later, pause), None, "key released");
+        // Window release and session end clear what is held.
+        user.track("a", 1, &his_ptr(PointerAction::Down));
+        user.track("a", 3, &his_key(KeyAction::Down));
+        user.forget_window(1);
+        assert_eq!(user.busy("a", later, pause), Some(pause), "w3 still holds");
+        user.forget_window(3);
+        assert_eq!(user.busy("a", later, pause), None, "window release");
+        user.track("a", 1, &his_ptr(PointerAction::Down));
+        user.track("b", 4, &his_ptr(PointerAction::Down));
+        user.forget_phone("a");
+        assert_eq!(user.busy("a", later, pause), None, "session end");
+        assert_eq!(
+            user.busy("b", later, pause),
+            Some(pause),
+            "other phone kept"
+        );
     }
 
     #[test]

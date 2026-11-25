@@ -105,11 +105,13 @@ pub(super) struct ActGate {
     /// the commit): the action happened, whatever follows (only the restore can), and its
     /// `AgentDone` answers it `done` (I-C).
     pub(super) finished: bool,
-    /// His input came after `finished`: the restore is dropped (his own input decides the
-    /// phone's focus now), and later PC-focus changes do not bring it back.
+    /// His input came after `finished`: the restore is dropped, and later PC-focus changes do
+    /// not bring it back. His key, `ime` or scroll moves the phone's focus to his window itself
+    /// (the hub sends `focus` for it first, S1), and his pointer down moves it on the phone.
     pub(super) restore_dropped: bool,
     pub(super) restore: Option<u32>,
-    pub(super) restored: Option<u32>,
+    /// The window the task sent the restore to, and when.
+    pub(super) restored: Option<(u32, Instant)>,
 }
 
 /// One frame of an action, `after` its start; `down` is how it moves the pointer
@@ -249,7 +251,7 @@ async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
                         activation_token: None,
                     };
                     permit.send(control(back, focus));
-                    gate.restored = Some(back);
+                    gate.restored = Some((back, Instant::now()));
                 }
                 None => drop(permit),
             },
@@ -1255,6 +1257,26 @@ impl Hub {
         }
     }
 
+    /// The window that has phone `serial`'s focus as far as lanternd moved it: the newer of
+    /// `focused_on_phone` and a restore an action's task has sent whose `AgentDone` the hub has
+    /// not handled yet; `None` when lanternd has moved nothing on that phone.
+    pub(super) fn phone_focus(&self, serial: &str) -> Option<u32> {
+        let mut latest = self.focused_on_phone.get(serial).copied();
+        for p in self.agents.pending.values() {
+            if let Wait::Act {
+                serial: s, gate, ..
+            } = &p.wait
+            {
+                if let Some((back, at)) = lock_gate(gate).restored.filter(|_| s == serial) {
+                    if latest.is_none_or(|(_, on_at)| at >= on_at) {
+                        latest = Some((back, at));
+                    }
+                }
+            }
+        }
+        latest.map(|(on, _)| on)
+    }
+
     /// His PC-focused window, when it is another window than `win` on phone `serial`.
     fn restore_target(&self, serial: &str, win: u32) -> Option<u32> {
         self.focused
@@ -1267,12 +1289,19 @@ impl Hub {
     pub(super) fn agents_done(&mut self, rid: u64, outcome: Result<AgentResult, AgentError>) {
         let restored = match self.agents.pending.get(&rid).map(|p| &p.wait) {
             Some(Wait::Act { serial, gate, .. }) => {
-                lock_gate(gate).restored.map(|back| (serial.clone(), back))
+                lock_gate(gate).restored.map(|r| (serial.clone(), r))
             }
             _ => None,
         };
-        if let Some((serial, back)) = restored {
-            self.focused_on_phone.insert(serial, (back, Instant::now()));
+        // Unless something of his moved the phone's focus after the restore went out.
+        if let Some((serial, (back, at))) = restored {
+            let newer = self
+                .focused_on_phone
+                .get(&serial)
+                .is_some_and(|(_, on_at)| *on_at > at);
+            if !newer {
+                self.focused_on_phone.insert(serial, (back, at));
+            }
         }
         // Every action's result carries the window's current size (Decision 4).
         let outcome = match outcome {
@@ -2221,6 +2250,33 @@ mod tests {
             Ok(Control::Unlock { .. })
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// S2: an owed release goes before a PC clipboard frame to that phone.
+    #[tokio::test]
+    async fn owed_release_goes_before_a_pc_clip() {
+        let (mut hub, tx, mut rx, _window, win, mut ours) = pressed(4).await;
+        let filled = owe_a_cancel(&mut hub, &tx, &mut ours).await;
+        for _ in 0..filled {
+            rx.try_recv().unwrap();
+        }
+        let offer = crate::clipboard::PcOffer {
+            mimes: vec!["text/plain;charset=utf-8".into()],
+            text: Some("pc".into()),
+            secret: false,
+        };
+        assert!(hub.on_pc_clip(offer).await.is_empty());
+        assert!(
+            is_cancel(&rx.try_recv().unwrap(), win),
+            "the clip went first"
+        );
+        let clip = rx.try_recv().unwrap();
+        assert!(matches!(
+            Control::decode(&clip.payload),
+            Ok(Control::Clip { .. })
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(!hub.agents.owed.contains_key("A"));
     }
 
     /// B-N1: the end-of-turn flush skips phones already found wedged this turn (no second 1 s
