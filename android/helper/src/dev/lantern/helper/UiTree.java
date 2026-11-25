@@ -280,11 +280,17 @@ final class UiTree {
             try {
                 source.connect(CONNECT_FLAGS);
             } catch (InUseException e) {
+                // Android refused the registration ("already registered"): nothing of ours is
+                // registered, so there is nothing to disconnect.
                 log.accept("ui: in use by another tool");
                 fail(r, "ui_in_use", "UI automation is in use by another tool");
                 return;
             } catch (Throwable e) {
+                // Any other failure may come after the system registered us (the platform's connect
+                // registers first, then waits for the bind and throws on its timeout): disconnect
+                // once, best effort, so the phone's one UiAutomation is never left taken. No retry.
                 log.accept("ui: connect failed (" + e.getClass().getName() + ")");
+                disconnect();
                 fail(r, "ui_unavailable", "UI automation unavailable (" + e.getClass().getName() + ")");
                 return;
             }
