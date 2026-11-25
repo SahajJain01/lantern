@@ -1292,12 +1292,34 @@ async fn agent_paths_log_no_text() {
         agent.reply(id).await,
         Ok(AgentResult::Shot { .. })
     ));
-    // An error with a code from the helper, and a tree for another id, are logged by id only.
-    helper.send(golden_tree(rid + 1000, win));
+    // A helper error carrying the secret, and a stray tree reply holding it, are logged by id
+    // and size only.
+    let id = agent.call(AgentCall::ReadTree { win }).await;
+    let rid = ui_tree_id(&mut helper, win).await;
+    helper.send(tree_error(
+        rid,
+        win,
+        code::UI_UNAVAILABLE,
+        &format!("Lantern test {SECRET}"),
+    ));
+    let (code, msg) = err_code(agent.reply(id).await);
+    assert_eq!(code, code::UI_UNAVAILABLE);
+    assert!(msg.contains(SECRET), "the helper's msg reaches the agent");
+    helper.send(tree_reply(rid + 1000, win, 1280, &node));
+    // Sync: the helper's frames are handled in order, so this read's answer comes after the
+    // stray reply's drop line.
+    let id = agent.call(AgentCall::ReadTree { win }).await;
+    let rid = ui_tree_id(&mut helper, win).await;
+    helper.send(golden_tree(rid, win));
+    assert!(agent.reply(id).await.is_ok());
     daemon.shutdown().await;
     let log = capture.log.without_timestamps();
     assert!(log.contains("agent call"), "no agent call line");
     assert!(log.contains("com.example.zq7secret"), "packages are logged");
+    assert!(
+        log.contains("tree result for no waiting read; dropped"),
+        "the stray reply's drop line did not run"
+    );
     let leaks = log
         .lines()
         .filter(|line| line.contains("5813") && !line.contains(": helper app pkg="))
@@ -1608,11 +1630,14 @@ async fn ui_tree_names_a_window_never_a_display() {
 async fn tree_reply_for_another_id_or_phone_is_dropped() {
     let (daemon, mut dev, b) = two_phones(Parts::default()).await;
     let (_client, w) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+    let (_other, w_other) = open_window_on(&daemon.sock, &mut dev, TWO, "dev").await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     let id = agent.call(AgentCall::ReadTree { win: w }).await;
     let rid = ui_tree_id(&mut dev, w).await;
     dev.send(golden_tree(rid + 1, w));
     b.send(golden_tree(rid, w));
+    // The right id from the right phone, naming another of its windows.
+    dev.send(golden_tree(rid, w_other));
     assert_quiet_client(&mut agent.stream).await;
     dev.send(golden_tree(rid, w));
     assert!(matches!(
@@ -1750,7 +1775,8 @@ async fn three_agents_get_their_own_trees() {
 
 #[tokio::test]
 async fn screenshot_relays_by_id_and_stream() {
-    let (daemon, mut helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let (daemon, mut helper, (mut c1, w1), (mut c2, w2)) =
+        two_windows(AgentLimits::default()).await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     let id = agent.call(AgentCall::Screenshot { win: w1 }).await;
     let rid = shot_id(&mut c1, w1).await;
@@ -1758,7 +1784,16 @@ async fn screenshot_relays_by_id_and_stream() {
     send(&mut c1, &shot_result(0, rid, PNG_1X1)).await;
     send(&mut c1, &shot_result(w1 + 1, rid, PNG_1X1)).await;
     send(&mut c1, &shot_result(w1, rid + 1, PNG_1X1)).await;
+    // The pending id from another window's client, on that client's own stream.
+    send(&mut c2, &shot_result(w2, rid, PNG_1X1)).await;
     assert_quiet_client(&mut agent.stream).await;
+    let video2 = Frame {
+        kind: Kind::Video,
+        stream: w2,
+        payload: vec![2; 8],
+    };
+    helper.send(video2.clone());
+    assert_eq!(recv(&mut c2).await, Some(video2), "w2's client was dropped");
     send(&mut c1, &shot_result(w1, rid, PNG_1X1)).await;
     assert_eq!(
         agent.reply(id).await,
