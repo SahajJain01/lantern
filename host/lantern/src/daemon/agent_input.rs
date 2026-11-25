@@ -212,10 +212,18 @@ impl UserActivity {
         let mut state = self.state();
         let held = state.held.entry(serial.to_owned()).or_default();
         match *event {
-            InputEvent::Pointer { action, id, .. } => match action {
+            InputEvent::Pointer {
+                action,
+                id,
+                buttons,
+                ..
+            } => match action {
                 PointerAction::Down => {
                     held.insert(Held::Pointer { win, id });
                 }
+                // The window sends id 0 for every mouse button, and an `Up` with the buttons
+                // still down when one of a chord is released: held until the last.
+                PointerAction::Up if buttons != 0 => {}
                 PointerAction::Up => {
                     held.remove(&Held::Pointer { win, id });
                 }
@@ -475,7 +483,7 @@ mod tests {
             id: 0,
             x: 0.1,
             y: 0.1,
-            buttons: 1,
+            buttons: u32::from(matches!(action, PointerAction::Down | PointerAction::Move)),
             pressure: 1.0,
         };
         let his_key = |action| InputEvent::Key {

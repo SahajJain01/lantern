@@ -1838,9 +1838,9 @@ impl Hub {
                 _ => {}
             }
         }
-        // S1/D1: his key, `ime` or scroll on this window while the phone's focus is on another
-        // window (an agent action moved it and was stopped, or its restore dropped): `focus` for
-        // this window goes first.
+        // S1/D1: his key, `ime` or scroll on this window, when it has the PC focus, while the
+        // phone's focus is on another window (an agent action moved it and was stopped, or its
+        // restore dropped): `focus` for this window goes first.
         let mut refocus = false;
         if stream == win {
             let serial = self.windows.get(&win).map(|(_, s)| s.clone());
@@ -1861,7 +1861,11 @@ impl Hub {
                         Some(InputEvent::Pointer { .. }) => false,
                         None => kind == Kind::Control,
                     };
-                    refocus = typing && self.phone_focus(&serial).is_some_and(|on| on != win);
+                    // Only the window with the PC focus can type: a hover scroll over another
+                    // window (the wheel goes to the window under the cursor) moves no focus.
+                    refocus = typing
+                        && self.focused == Some(win)
+                        && self.phone_focus(&serial).is_some_and(|on| on != win);
                 }
                 let down = matches!(
                     event,

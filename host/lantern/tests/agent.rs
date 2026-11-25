@@ -2326,3 +2326,88 @@ async fn his_key_sends_no_focus_when_the_phone_focus_is_his() {
     helper.assert_quiet(Duration::from_millis(300)).await;
     daemon.shutdown().await;
 }
+
+// Residual rulings R-A (FC-N1) and R-B (FC-N2).
+
+/// R-A: a hover scroll over w2 while w1 has the PC focus (the wheel goes to the window under the
+/// cursor) sends no `focus` for w2, and his next key on w1 sends no `focus` either.
+#[tokio::test]
+async fn a_hover_scroll_on_an_unfocused_window_sends_no_focus() {
+    let (daemon, mut helper, (mut c1, w1), (mut c2, w2)) =
+        two_windows(AgentLimits::default()).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let scroll = InputEvent::Scroll {
+        x: 0.5,
+        y: 0.5,
+        h: 0.0,
+        v: 1.0,
+    };
+    send(&mut c2, &input(w2, scroll)).await;
+    let first = helper.next().await;
+    assert!(
+        !is_focus(&first),
+        "a hover scroll on w2 moved the phone's focus"
+    );
+    assert_eq!(first, input(w2, scroll));
+    send(&mut c1, &his_key(w1, KeyAction::Down)).await;
+    let first = helper.next().await;
+    assert!(
+        !is_focus(&first),
+        "his key on w1 after a hover scroll sent a focus"
+    );
+    assert_eq!(first, his_key(w1, KeyAction::Down));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// His mouse event on `win` with the button mask `buttons` (id 0 for every button, as the
+/// window sends it).
+fn his_buttons(win: u32, action: PointerAction, buttons: u32) -> Frame {
+    input(
+        win,
+        InputEvent::Pointer {
+            action,
+            id: 0,
+            x: 0.25,
+            y: 0.25,
+            buttons,
+            pressure: 1.0,
+        },
+    )
+}
+
+/// R-B: with two buttons held, releasing one (an `Up` that still reports a button down) keeps
+/// the phone paused; the last up ends it.
+#[tokio::test]
+async fn his_second_button_still_held_after_the_first_up() {
+    let pause = Duration::from_millis(300);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    his_frame(
+        &mut c1,
+        &mut helper,
+        his_buttons(w1, PointerAction::Down, 1),
+    )
+    .await;
+    his_frame(
+        &mut c1,
+        &mut helper,
+        his_buttons(w1, PointerAction::Down, 5),
+    )
+    .await;
+    his_frame(&mut c1, &mut helper, his_buttons(w1, PointerAction::Up, 4)).await;
+    tokio::time::sleep(pause * 2).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    match agent.ask(tap(w2, 1, 1)).await {
+        Err(AgentError { code, .. }) => assert_eq!(code, code::USER_ACTIVE),
+        Ok(_) => panic!("a tap went through while he held a button"),
+    }
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    his_frame(&mut c1, &mut helper, his_buttons(w1, PointerAction::Up, 0)).await;
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    daemon.shutdown().await;
+}

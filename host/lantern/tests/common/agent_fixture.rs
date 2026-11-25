@@ -650,7 +650,8 @@ pub fn his(win: u32, action: PointerAction) -> Frame {
             id: 0,
             x: 0.25,
             y: 0.25,
-            buttons: 1,
+            // As the window sends it: an up or cancel carries the buttons still down (none).
+            buttons: u32::from(matches!(action, PointerAction::Down | PointerAction::Move)),
             pressure: 1.0,
         },
     )
