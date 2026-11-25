@@ -20,6 +20,8 @@ import java.util.function.Consumer;
 public final class Journal {
     static final String IME_NS = "secure";
     static final String IME_KEY = "default_input_method";
+    /** {@code secure/enabled_input_methods}: the Lantern keyboard is stripped from whatever is restored. */
+    static final String ENABLED_KEY = "enabled_input_methods";
     /** What a Plan 1 (flat) journal's session wrote: stay-awake on every power source. */
     static final String LEGACY_SET = "7";
 
@@ -39,6 +41,10 @@ public final class Journal {
 
         boolean isIme() {
             return IME_NS.equals(ns) && IME_KEY.equals(key);
+        }
+
+        boolean isEnabledImes() {
+            return IME_NS.equals(ns) && ENABLED_KEY.equals(key);
         }
 
         @Override
@@ -86,26 +92,55 @@ public final class Journal {
      * (the IME through {@link SettingsBackend#selectIme}; an absent original is deleted, never
      * written as "null"); any other value was changed since the session started and is left. Every
      * entry is attempted; the first failure is rethrown after the last one.
+     *
+     * <p>The Lantern keyboard is never a restore target, even in a journal an older helper wrote:
+     * {@code enabled_input_methods} is restored without it (deleted when nothing else is left), a
+     * changed list that still holds it loses only that entry, and an IME original that is the
+     * Lantern keyboard becomes the first other enabled keyboard, or is deleted when there is none
+     * ({@link ImeSetup#cleanImeOrig}). When {@code default_input_method} was deleted, a keyboard is
+     * selected after the last entry (the first other enabled one, else {@code ime reset}), never
+     * the Lantern one ({@link #resetIme}).
      */
     public void restore(SettingsBackend s, Consumer<String> log) {
         RuntimeException first = null;
+        boolean imeDeleted = false;
         for (int i = entries.size() - 1; i >= 0; i--) {
             Entry e = entries.get(i);
             try {
                 String now = s.get(e.ns, e.key);
                 if (!Objects.equals(now, e.set)) {
+                    String stripped = e.isEnabledImes() ? ImeSetup.withoutEnabled(now, ImeSetup.ID) : now;
+                    if (!Objects.equals(stripped, now)) {
+                        if (stripped == null) {
+                            s.delete(e.ns, e.key);
+                        } else {
+                            s.put(e.ns, e.key, stripped);
+                        }
+                        log.accept("journal: removed the Lantern keyboard from " + e.ns + "/" + e.key
+                            + " (changed since the session started)");
+                        continue;
+                    }
                     log.accept("journal: " + e.ns + "/" + e.key + " changed since the session started (now " + now
                         + "); left as is");
                     continue;
                 }
-                if (e.orig == null) {
-                    s.delete(e.ns, e.key);
-                } else if (e.isIme()) {
-                    s.selectIme(e.orig);
-                } else {
-                    s.put(e.ns, e.key, e.orig);
+                String target = e.orig;
+                if (e.isEnabledImes()) {
+                    target = ImeSetup.withoutEnabled(e.orig, ImeSetup.ID);
+                } else if (e.isIme() && ImeSetup.ID.equals(e.orig)) {
+                    Entry enabled = find(IME_NS, ENABLED_KEY);
+                    String list = enabled != null && enabled.orig != null ? enabled.orig : s.get(IME_NS, ENABLED_KEY);
+                    target = ImeSetup.cleanImeOrig(e.orig, list);
                 }
-                log.accept("journal: restored " + e.ns + "/" + e.key + " to " + (e.orig == null ? "<absent>" : e.orig));
+                if (target == null) {
+                    s.delete(e.ns, e.key);
+                    imeDeleted |= e.isIme();
+                } else if (e.isIme()) {
+                    s.selectIme(target);
+                } else {
+                    s.put(e.ns, e.key, target);
+                }
+                log.accept("journal: restored " + e.ns + "/" + e.key + " to " + (target == null ? "<absent>" : target));
             } catch (RuntimeException ex) {
                 log.accept("journal: restoring " + e.ns + "/" + e.key + " failed: " + ex);
                 if (first == null) {
@@ -113,8 +148,42 @@ public final class Journal {
                 }
             }
         }
+        if (imeDeleted) {
+            resetIme(s, log);
+        }
         if (first != null) {
             throw first;
+        }
+    }
+
+    /**
+     * After the restore deleted {@code default_input_method} (Lantern was the only keyboard, or
+     * none was selected before), once every entry is back, so Android has a keyboard now instead
+     * of at the next boot. If another keyboard is enabled (e.g. one the user enabled mid-session),
+     * it is selected: {@code ime reset} would also reset the enabled list to the system defaults
+     * and drop it. Only when the enabled list holds nothing but the Lantern keyboard (or is absent)
+     * does {@code ime reset} run; should it pick the Lantern keyboard, that pick is deleted again.
+     * Best effort: a failure is logged, the restore itself stands.
+     */
+    private static void resetIme(SettingsBackend s, Consumer<String> log) {
+        try {
+            String list = s.get(IME_NS, ENABLED_KEY);
+            if (ImeSetup.withoutEnabled(list, ImeSetup.ID) != null) {
+                String pick = ImeSetup.cleanImeOrig(null, list);
+                s.selectIme(pick);
+                log.accept("journal: no keyboard to restore; selected " + pick + " (enabled)");
+                return;
+            }
+            s.resetIme();
+            String now = s.get(IME_NS, IME_KEY);
+            if (ImeSetup.ID.equals(now)) {
+                s.delete(IME_NS, IME_KEY);
+                log.accept("journal: ime reset selected the Lantern keyboard; removed");
+            } else {
+                log.accept("journal: ime reset; keyboard now " + (now == null ? "<none>" : now));
+            }
+        } catch (RuntimeException ex) {
+            log.accept("journal: selecting a keyboard after the restore failed: " + ex);
         }
     }
 

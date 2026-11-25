@@ -108,12 +108,7 @@ fn undo_setup(explicit: Option<&str>) -> Result<u8> {
     use lantern::daemon::{companion, ipc};
     let env = std::env::var("LANTERN_SERIAL").ok();
     let serial = lantern::undo::resolve_serial(explicit, env.as_deref(), || {
-        let output = std::process::Command::new("adb")
-            .arg("devices")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .context("run adb devices")?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        lantern::adb::devices_text(lantern::adb::ADB_CALL_TIMEOUT)
     })?;
     let sock = ipc::socket_path_in(&ipc::runtime_dir()?);
     let state_dir = companion::state_dir().context("no home directory for the state dir")?;

@@ -102,6 +102,18 @@ printf '000bdev\tdevice\n'
 exit 0
 "#;
 
+/// An adb that hangs: records its pid, then becomes `sleep` (so killing it leaves nothing).
+const HANG_SCRIPT: &str = r#"#!/bin/sh
+echo $$ > "$(dirname "$0")/hang.pid"
+exec sleep 30
+"#;
+
+/// `adb devices` answering one phone.
+const DEVICES_SCRIPT: &str = r#"#!/bin/sh
+[ "$1" = devices ] || exit 1
+printf 'List of devices attached\nS1\tdevice\n'
+"#;
+
 /// The shared script directory, created (scripts written, closed and renamed into place) on
 /// first use. Every test calls this before spawning anything, and `get_or_init` blocks the
 /// others until it is done, so no fork in this process can inherit a script's write fd.
@@ -112,11 +124,16 @@ fn scripts() -> &'static Path {
         use std::os::unix::fs::PermissionsExt;
         // Keyed by content, so runs share one directory and nothing accumulates in $TMPDIR.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (ADB_SCRIPT, FLAP_SCRIPT).hash(&mut hasher);
+        (ADB_SCRIPT, FLAP_SCRIPT, HANG_SCRIPT, DEVICES_SCRIPT).hash(&mut hasher);
         let dir =
             std::env::temp_dir().join(format!("lantern-fake-adb-bin-{:016x}", hasher.finish()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, body) in [("adb", ADB_SCRIPT), ("adb-flap", FLAP_SCRIPT)] {
+        for (name, body) in [
+            ("adb", ADB_SCRIPT),
+            ("adb-flap", FLAP_SCRIPT),
+            ("adb-hang", HANG_SCRIPT),
+            ("adb-devices", DEVICES_SCRIPT),
+        ] {
             let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
             std::fs::write(&tmp, body).unwrap();
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -434,6 +451,167 @@ async fn track_devices_marks_each_list() {
         first,
         [DeviceEvent::Online("dev".into()), DeviceEvent::Listed]
     );
+}
+
+/// lanternd started before adb was reachable: the first spawn fails, and the next one asks for
+/// the program again (here: the fake), so the phone still comes online.
+#[tokio::test]
+async fn track_devices_reresolves_after_a_failed_spawn() {
+    use futures_util::StreamExt;
+    use lantern::adb::{track_devices_from, DeviceEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let fake = FakeAdb::with_script("reresolve", "adb-flap", "0");
+    let missing = fake.dir.join("no-adb");
+    let program = fake.program.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    let events = track_devices_from(move || {
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            missing.clone().into_os_string()
+        } else {
+            program.clone().into_os_string()
+        }
+    });
+    tokio::pin!(events);
+    let online = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(DeviceEvent::Online(serial)) = events.next().await {
+                break serial;
+            }
+        }
+    })
+    .await
+    .expect("the fake's Online within 3 s");
+    assert_eq!(online, "dev");
+    assert!(asked.load(Ordering::SeqCst) >= 2);
+}
+
+/// Log capture for this test binary: one global subscriber, installed once, whose writer appends
+/// to the calling thread's capture buffer (output on other threads is dropped). A scoped
+/// `set_default` subscriber flaked: a callsite first hit on another test thread with no
+/// subscriber caches `Interest::never`. With a global default every callsite stays enabled.
+mod log_capture {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex, Once};
+
+    thread_local! {
+        static BUF: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
+    }
+
+    struct Writer;
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            BUF.with(|b| {
+                if let Some(buf) = &*b.borrow() {
+                    buf.lock().unwrap().extend_from_slice(bytes);
+                }
+            });
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Captures this thread's log output until the returned guard drops.
+    pub fn start() -> Capture {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| Writer)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in this test binary");
+        });
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        BUF.with(|b| *b.borrow_mut() = Some(buf.clone()));
+        Capture(buf)
+    }
+
+    pub struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Capture {
+        pub fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            BUF.with(|b| *b.borrow_mut() = None);
+        }
+    }
+}
+
+/// adb missing for a while: `failed to start adb track-devices` is logged once per missing
+/// stretch (not on every ~5 s retry), and again after a successful spawn when adb goes missing
+/// once more. Device item 35 looks for that line, so a stretch must still log it once.
+#[tokio::test]
+async fn track_devices_spawn_error_logged_once_per_missing_stretch() {
+    use futures_util::StreamExt;
+    use lantern::adb::{track_devices_from, DeviceEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let log = log_capture::start();
+
+    let fake = FakeAdb::with_script("stretch", "adb-flap", "0");
+    let missing = fake.dir.join("no-adb");
+    let program = fake.program.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    // Spawns 0-1 and 3 fail (two missing stretches); 2 and 4+ run the fake. With the backoff
+    // that is ~0, 0.25, 0.75 (fake), 1.75, 3.75 s (fake).
+    let events = track_devices_from(move || match counter.fetch_add(1, Ordering::SeqCst) {
+        0..=1 | 3 => missing.clone().into_os_string(),
+        _ => program.clone().into_os_string(),
+    });
+    tokio::pin!(events);
+    let mut onlines = 0;
+    while onlines < 2 {
+        if let Some(DeviceEvent::Online(_)) = events.next().await {
+            onlines += 1;
+        }
+    }
+    assert!(asked.load(Ordering::SeqCst) >= 5);
+    let text = log.text();
+    let errors = text
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("failed to start adb track-devices"))
+        .count();
+    assert_eq!(errors, 2, "{text}");
+}
+
+/// undo-setup's `adb devices` is bounded: a hung adb is killed and reaped.
+#[test]
+fn devices_text_times_out() {
+    let fake = FakeAdb::with_script("hang", "adb-hang", "0");
+    let started = std::time::Instant::now();
+    let result = lantern::adb::devices_text_with(&fake.program, Duration::from_secs(1));
+    let elapsed = started.elapsed();
+    assert!(result.is_err(), "{result:?}");
+    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    let pid: u32 = std::fs::read_to_string(fake.dir.join("hang.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Gone entirely: killed and reaped (a zombie still has a /proc entry).
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "adb devices child {pid} left behind"
+    );
+}
+
+#[test]
+fn devices_text_returns_adbs_output() {
+    let fake = FakeAdb::with_script("devices", "adb-devices", "0");
+    let text = lantern::adb::devices_text_with(&fake.program, Duration::from_secs(5)).unwrap();
+    assert_eq!(text, "List of devices attached\nS1\tdevice\n");
 }
 
 fn position(calls: &[String], pred: impl Fn(&str) -> bool) -> Option<usize> {

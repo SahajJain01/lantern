@@ -35,20 +35,68 @@ final class ImeSetup {
             return id;
         }
         for (String entry : list.split(":")) {
-            int semi = entry.indexOf(';');
-            String component = semi < 0 ? entry : entry.substring(0, semi);
-            if (component.equals(id)) {
+            if (component(entry).equals(id)) {
                 return list;
             }
         }
         return list + ":" + id;
     }
 
-    /** Enable, then select, the Lantern IME. They go after {@link Session#STAY_ON}. */
+    /** The component of one {@code enabled_input_methods} entry: the part before any {@code ;}. */
+    private static String component(String entry) {
+        int semi = entry.indexOf(';');
+        return semi < 0 ? entry : entry.substring(0, semi);
+    }
+
+    /**
+     * {@code list} minus every entry whose component is {@code id}, other entries in order. Null
+     * when {@code list} is null or nothing is left.
+     */
+    static String withoutEnabled(String list, String id) {
+        if (list == null) {
+            return null;
+        }
+        StringBuilder b = new StringBuilder();
+        for (String entry : list.split(":")) {
+            if (entry.isEmpty() || component(entry).equals(id)) {
+                continue;
+            }
+            if (b.length() > 0) {
+                b.append(':');
+            }
+            b.append(entry);
+        }
+        return b.length() == 0 ? null : b.toString();
+    }
+
+    /**
+     * The keyboard to restore: {@code orig}, unless it is null or the Lantern IME (an unrestored
+     * older session's leftover). Then the component of the first other keyboard in
+     * {@code enabledList}, or null (absent: the restore deletes the key and Android picks a default)
+     * when there is none, so Lantern is never selected again by a restore.
+     */
+    static String cleanImeOrig(String orig, String enabledList) {
+        if (orig != null && !orig.equals(ID)) {
+            return orig;
+        }
+        String others = withoutEnabled(enabledList, ID);
+        if (others == null) {
+            return null;
+        }
+        return component(others.split(":")[0]);
+    }
+
+    /**
+     * Enable, then select, the Lantern IME. They go after {@link Session#STAY_ON}. Neither journals
+     * the Lantern keyboard as an original (an earlier session that died unrestored may have left
+     * it enabled or selected), so no restore ever puts it back.
+     */
     static List<Change> changes() {
         return Arrays.asList(
-            Change.setting("secure", "enabled_input_methods", l -> withEnabled(l, ID)),
-            Change.ime(ID));
+            Change.setting("secure", Journal.ENABLED_KEY, l -> withEnabled(l, ID))
+                .withOrig((orig, s) -> withoutEnabled(orig, ID)),
+            Change.ime(ID)
+                .withOrig((orig, s) -> cleanImeOrig(orig, s.get("secure", Journal.ENABLED_KEY))));
     }
 
     /**
@@ -146,6 +194,7 @@ final class ImeSetup {
     static final class Relay implements Router.Extras {
         private final Predicate<Msg> send;
         private final BooleanSupplier keyboardSelected;
+        private final Runnable onIme;
         private final Consumer<String> log;
         private final Executor exec;
         /** Guarded by this: a drop was already logged since the last delivered message. */
@@ -170,8 +219,18 @@ final class ImeSetup {
 
         /** @param keyboardSelected whether the Lantern keyboard is selected now; false drops */
         Relay(Predicate<Msg> send, BooleanSupplier keyboardSelected, Consumer<String> log, Executor exec) {
+            this(send, keyboardSelected, () -> { }, log, exec);
+        }
+
+        /**
+         * @param onIme runs for each frame that passes the {@code keyboardSelected} check, on the
+         *     caller's thread; must not block (on the device {@link KeyboardCheck#onIme})
+         */
+        Relay(Predicate<Msg> send, BooleanSupplier keyboardSelected, Runnable onIme, Consumer<String> log,
+                Executor exec) {
             this.send = send;
             this.keyboardSelected = keyboardSelected;
+            this.onIme = onIme;
             this.log = log;
             this.exec = exec;
         }
@@ -186,6 +245,7 @@ final class ImeSetup {
                 dropped(false, "ime dropped: the Lantern keyboard is not selected");
                 return;
             }
+            onIme.run();
             Msg m = Msg.of("ime").put("op", op).put("text", text).put("display", display);
             try {
                 exec.execute(() -> {

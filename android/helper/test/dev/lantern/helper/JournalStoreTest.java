@@ -190,6 +190,11 @@ public final class JournalStoreTest {
             public void selectIme(String id) {
                 throw new IllegalStateException("ime set failed");
             }
+
+            @Override
+            public void resetIme() {
+                throw new IllegalStateException("ime reset failed");
+            }
         };
         try {
             Cleanup.apply(st.load(), broken, new SessionTest.FakePower(), st, msg -> { });

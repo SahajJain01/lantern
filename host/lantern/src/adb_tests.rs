@@ -185,9 +185,24 @@ fn parse_forward_port_reads_adbs_chosen_port() {
     assert_eq!(parse_forward_port("41234\n"), Some(41234));
     assert_eq!(parse_forward_port(" 41234 \r\nignored\n"), Some(41234));
     assert_eq!(parse_forward_port("65535"), Some(65535));
-    for bad in ["", "0", "x", "65536", "\n41234", "-1"] {
+    for bad in ["", "0", "x", "65536", "-1", "\n\n"] {
         assert_eq!(parse_forward_port(bad), None, "{bad:?}");
     }
+}
+
+/// adb may print its server start-up lines before the port (field: a forward failed on
+/// `* daemon started successfully`).
+#[test]
+fn parse_forward_port_takes_the_last_number() {
+    assert_eq!(
+        parse_forward_port(
+            "* daemon not running; starting now at tcp:5037\n* daemon started successfully\n41234\n"
+        ),
+        Some(41234)
+    );
+    assert_eq!(parse_forward_port("\n41234"), Some(41234));
+    assert_eq!(parse_forward_port("41234\n41235\n"), Some(41235));
+    assert_eq!(parse_forward_port("* daemon started successfully\n"), None);
 }
 
 /// Two phones' daemons share one adb server: one start's cleanup must not take the other

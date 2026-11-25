@@ -28,21 +28,33 @@ pub struct ShellOutput {
 
 #[derive(Debug, Clone)]
 pub struct Adb {
-    program: OsString,
+    /// `None`: the adb [`crate::adb_locate::program`] finds at each spawn.
+    program: Option<OsString>,
     serial: String,
 }
 
 impl Adb {
+    /// Runs the adb `adb_locate` finds (`LANTERN_ADB`, PATH, then fixed fallbacks), looked up
+    /// again at every spawn.
     pub fn new(serial: impl Into<String>) -> Self {
-        Self::with_program("adb", serial)
-    }
-
-    /// Uses `program` instead of `adb` from PATH (tests substitute a recording fake).
-    pub fn with_program(program: impl Into<OsString>, serial: impl Into<String>) -> Self {
         Self {
-            program: program.into(),
+            program: None,
             serial: serial.into(),
         }
+    }
+
+    /// Uses `program` instead of the located adb (tests substitute a recording fake).
+    pub fn with_program(program: impl Into<OsString>, serial: impl Into<String>) -> Self {
+        Self {
+            program: Some(program.into()),
+            serial: serial.into(),
+        }
+    }
+
+    fn program(&self) -> OsString {
+        self.program
+            .clone()
+            .unwrap_or_else(crate::adb_locate::program)
     }
 
     pub fn serial(&self) -> &str {
@@ -50,7 +62,7 @@ impl Adb {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(&self.program);
+        let mut command = Command::new(self.program());
         command
             .arg("-s")
             .arg(&self.serial)
@@ -168,7 +180,7 @@ impl Adb {
     /// Forward removal for `Drop` paths, which cannot await. Bounded by `ADB_DROP_TIMEOUT`; the
     /// adb client is killed if it has not finished by then.
     pub fn remove_forward_blocking(&self, local_tcp: u16) {
-        let child = std::process::Command::new(&self.program)
+        let child = std::process::Command::new(self.program())
             .arg("-s")
             .arg(&self.serial)
             .arg("forward")
@@ -244,14 +256,66 @@ impl Drop for TempFile {
     }
 }
 
-/// The port `adb forward tcp:0 …` printed: its first line, trimmed, a number in `1..=65535`.
+/// The port `adb forward tcp:0 …` printed: its last line that is, trimmed, a number in
+/// `1..=65535`. adb prints its server start-up lines (`* daemon started successfully`) first
+/// when it had to start the server.
 pub fn parse_forward_port(out: &str) -> Option<u16> {
     out.lines()
-        .next()?
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
+        .rev()
+        .find_map(|line| line.trim().parse::<u16>().ok().filter(|port| *port != 0))
+}
+
+/// `adb devices` output (undo-setup picks the phone from it). Serial-less, like
+/// `track-devices`; bounded by `limit`.
+pub fn devices_text(limit: Duration) -> Result<String> {
+    devices_text_with(crate::adb_locate::program(), limit)
+}
+
+/// [`devices_text`] with an explicit adb. Past `limit` the client is killed and reaped and an
+/// error is returned. The exit status is not checked: the caller parses whatever was listed.
+pub fn devices_text_with(program: impl AsRef<std::ffi::OsStr>, limit: Duration) -> Result<String> {
+    use std::io::Read;
+    let program = program.as_ref();
+    let mut child = std::process::Command::new(program)
+        .arg("devices")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("run {} devices", program.to_string_lossy()))?;
+    // Read on a thread so a full pipe can't stall the child, and a grandchild that keeps the
+    // pipe open (a freshly started adb server) can't stall us past the deadline.
+    let mut stdout = child.stdout.take().context("adb devices stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("adb devices timed out after {limit:?}");
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("wait for adb devices");
+            }
+        }
+    }
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let out = rx
+        .recv_timeout(left)
+        .map_err(|_| anyhow!("adb devices output not closed within {limit:?}"))?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// The local specs (`tcp:<port>`) of `serial`'s forwards to a `localabstract:lantern-*` socket in
@@ -376,21 +440,34 @@ impl DeviceTracker {
 /// A `track-devices` client that stayed up this long resets the restart backoff.
 const TRACK_STABLE_AFTER: Duration = Duration::from_secs(5);
 
-/// Streams device edges from `adb track-devices`. If the adb client exits (e.g. the adb server
-/// was killed) every known device is reported offline and the client is restarted with backoff;
-/// the next full list then re-reports whatever is present.
+/// Streams device edges from `adb track-devices`, running the adb `adb_locate` finds. If the
+/// adb client exits (e.g. the adb server was killed) or can't be started, every known device is
+/// reported offline and the client is restarted with backoff; the next full list then re-reports
+/// whatever is present.
 pub fn track_devices() -> impl Stream<Item = DeviceEvent> {
-    track_devices_with("adb")
+    track_devices_from(crate::adb_locate::program)
 }
 
+/// [`track_devices`] with a fixed adb (tests).
 pub fn track_devices_with(program: impl Into<OsString>) -> impl Stream<Item = DeviceEvent> {
     let program = program.into();
+    track_devices_from(move || program.clone())
+}
+
+/// [`track_devices`] asking `program` for the adb before every spawn, so a failed spawn (adb
+/// not installed or not found yet) re-resolves on the next try.
+pub fn track_devices_from(
+    program: impl Fn() -> OsString + Send + 'static,
+) -> impl Stream<Item = DeviceEvent> {
     async_stream::stream! {
         let mut tracker = DeviceTracker::default();
         let mut backoff = Duration::from_millis(250);
+        // A failed spawn is an error once per stretch of failures (re-armed by a spawn that
+        // worked), not on every retry while adb is missing.
+        let mut spawn_failing = false;
         loop {
             let spawned = tokio::time::Instant::now();
-            let child = Command::new(&program)
+            let child = Command::new(program())
                 .arg("track-devices")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -399,6 +476,7 @@ pub fn track_devices_with(program: impl Into<OsString>) -> impl Stream<Item = De
                 .spawn();
             match child {
                 Ok(mut child) => {
+                    spawn_failing = false;
                     if let Some(mut stdout) = child.stdout.take() {
                         let mut decoder = TrackDevicesDecoder::default();
                         let mut buf = [0u8; 4096];
@@ -430,7 +508,11 @@ pub fn track_devices_with(program: impl Into<OsString>) -> impl Stream<Item = De
                     let _ = child.wait().await;
                     tracing::warn!("adb track-devices ended; restarting");
                 }
-                Err(error) => tracing::error!(%error, "failed to start adb track-devices"),
+                Err(error) if !spawn_failing => {
+                    spawn_failing = true;
+                    tracing::error!(%error, "failed to start adb track-devices");
+                }
+                Err(error) => tracing::debug!(%error, "failed to start adb track-devices (again)"),
             }
             for event in tracker.update(&[]) {
                 yield event;

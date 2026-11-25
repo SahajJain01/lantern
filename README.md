@@ -44,7 +44,7 @@ protocol is in [`docs/protocol.md`](docs/protocol.md).
 - **Helper toolchain:** `tools/build.py` expects the JDK, Android `build-tools` (`d8`) and
   `platform/android.jar` (API 35+) under `~/.local/opt/pd-toolchain`. Override that path with
   `PD_TC`.
-- `adb` on `PATH`, with the phone authorized for USB debugging. The phone must run Android 15 or
+- `adb` (see [How lanternd finds adb](#how-lanternd-finds-adb)), with the phone authorized for USB debugging. The phone must run Android 15 or
   newer (API 35).
 - lanternd can serve several phones at once (two are tested); you choose which ones from the
   tray (see [Phones: connect, autoconnect](#phones-connect-autoconnect)). To make lanternd
@@ -52,15 +52,37 @@ protocol is in [`docs/protocol.md`](docs/protocol.md).
   lanternd` and add `[Service]` / `Environment=LANTERN_SERIAL=<serial>`. That phone then
   connects whenever it is plugged in. `adb devices` lists the serials.
 
-lanternd runs `adb` from the systemd user manager's `PATH`, not your shell's. If `adb` lives
-somewhere else (for example `~/Android/Sdk/platform-tools`), add it to that `PATH` in one of two
-ways:
-- in `~/.config/environment.d/*.conf`: `PATH=$HOME/Android/Sdk/platform-tools:$PATH`. This applies
-  from the next login.
-- with `systemctl --user edit lanternd`:
-  `Environment=PATH=<dir with adb>:/usr/local/bin:/usr/bin:/bin`.
+### How lanternd finds adb
 
-Check the result with `systemctl --user show-environment | grep ^PATH`.
+At boot the systemd user manager can start lanternd before the login session has put
+`~/.local/bin` on its `PATH`, so lanternd doesn't rely on `PATH` alone. Before each adb call it
+uses the first regular executable file among:
+
+1. `LANTERN_ADB`, if set. It is authoritative: when it is set but not an executable file,
+   lanternd logs `LANTERN_ADB=… is not an executable file` and tries nothing else. Use an
+   absolute path; a bare name such as `adb` means `./adb` in lanternd's working directory, never
+   a `PATH` search.
+2. Each absolute entry of lanternd's `PATH` (empty and relative entries are skipped).
+3. `$ANDROID_HOME/platform-tools/adb`, `$ANDROID_SDK_ROOT/platform-tools/adb`,
+   `~/.local/bin/adb`, `~/Android/Sdk/platform-tools/adb`,
+   `/usr/lib/android-sdk/platform-tools/adb`, `/opt/android-sdk/platform-tools/adb`.
+
+The journal (`journalctl --user -u lanternd`) shows `adb found path=… source=…` whenever the path
+is found or changes. With no adb it logs one `adb not found; Lantern can't see phones …` line
+naming every place searched, and one `failed to start adb track-devices` line per stretch, and
+keeps retrying, so an adb installed later is picked up without a restart.
+
+If your adb is elsewhere, point lanternd at it with a drop-in,
+`~/.config/systemd/user/lanternd.service.d/adb.conf`:
+
+```ini
+[Service]
+Environment=LANTERN_ADB=/path/to/adb
+```
+
+systemd doesn't expand `~` or `$HOME` there; for an adb under your home directory use `%h`, e.g.
+`Environment=LANTERN_ADB=%h/Android/Sdk/platform-tools/adb`. Then `systemctl --user daemon-reload
+&& systemctl --user restart lanternd`.
 
 ### Prebuilt binary
 

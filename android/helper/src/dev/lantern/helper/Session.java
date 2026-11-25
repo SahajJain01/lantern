@@ -78,6 +78,9 @@ public final class Session implements AutoCloseable {
      * wrote; if anyone changed it since, the current value is the original. Recovered entries for
      * settings this session does not change, still holding their written value, are carried over
      * (first, so they are restored last) and restored at the end too.
+     *
+     * <p>Each original passes through its change's {@link Change#cleanOrig} while every setting
+     * still holds its pre-session value, so a rule can read the others.
      */
     public static Session start(SettingsBackend s, Power p, Guard g, JournalStore store, List<Change> changes) {
         return start(s, p, g, store, changes, true);
@@ -102,7 +105,7 @@ public final class Session implements AutoCloseable {
         for (Change c : changes) {
             String current = s.get(c.ns, c.key);
             Journal.Entry old = recovered == null ? null : recovered.find(c.ns, c.key);
-            String orig = old != null && Objects.equals(current, old.set) ? old.orig : current;
+            String orig = c.cleanOrig(old != null && Objects.equals(current, old.set) ? old.orig : current, s);
             entries.add(new Journal.Entry(c.ns, c.key, orig, c.next(current)));
         }
         Journal journal = new Journal(entries);

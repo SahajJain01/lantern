@@ -10,7 +10,9 @@ import com.genymobile.scrcpy.wrappers.InputManager;
 import com.genymobile.scrcpy.wrappers.ServiceManager;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Injects host input into a window's display and focuses its task. Pointer {@code x}/{@code y} are
@@ -115,6 +117,122 @@ final class Input implements Injector {
                     throw new IllegalArgumentException("key action " + a);
             }
         }
+
+        /**
+         * The Linux evdev code ({@code KEY_*} in linux/input-event-codes.h) of Android keycode
+         * {@code keycode}, for every keycode host/lantern/src/window/keymap.rs sends; 0 for any
+         * other. Matches Android's Generic.kl ({@code KEYCODE_X} to {@code KEY_X}).
+         */
+        static int scanCode(int keycode) {
+            if (keycode >= 29 && keycode <= 54) { // KEYCODE_A..KEYCODE_Z
+                return LETTER_SCAN[keycode - 29];
+            }
+            if (keycode == 7) { // KEYCODE_0
+                return 11; // KEY_0
+            }
+            if (keycode >= 8 && keycode <= 16) { // KEYCODE_1..KEYCODE_9
+                return keycode - 6; // KEY_1 2 .. KEY_9 10
+            }
+            if (keycode >= 131 && keycode <= 140) { // KEYCODE_F1..KEYCODE_F10
+                return keycode - 72; // KEY_F1 59 .. KEY_F10 68
+            }
+            if (keycode >= 144 && keycode <= 153) { // KEYCODE_NUMPAD_0..KEYCODE_NUMPAD_9
+                return NUMPAD_SCAN[keycode - 144];
+            }
+            switch (keycode) {
+                case 4: return 158; // BACK -> KEY_BACK
+                case 19: return 103; // DPAD_UP -> KEY_UP
+                case 20: return 108; // DPAD_DOWN -> KEY_DOWN
+                case 21: return 105; // DPAD_LEFT -> KEY_LEFT
+                case 22: return 106; // DPAD_RIGHT -> KEY_RIGHT
+                case 24: return 115; // VOLUME_UP -> KEY_VOLUMEUP
+                case 25: return 114; // VOLUME_DOWN -> KEY_VOLUMEDOWN
+                case 55: return 51; // COMMA
+                case 56: return 52; // PERIOD -> KEY_DOT
+                case 57: return 56; // ALT_LEFT -> KEY_LEFTALT
+                case 58: return 100; // ALT_RIGHT -> KEY_RIGHTALT
+                case 59: return 42; // SHIFT_LEFT -> KEY_LEFTSHIFT
+                case 60: return 54; // SHIFT_RIGHT -> KEY_RIGHTSHIFT
+                case 61: return 15; // TAB
+                case 62: return 57; // SPACE
+                case 66: return 28; // ENTER
+                case 67: return 14; // DEL -> KEY_BACKSPACE
+                case 68: return 41; // GRAVE
+                case 69: return 12; // MINUS
+                case 70: return 13; // EQUALS -> KEY_EQUAL
+                case 71: return 26; // LEFT_BRACKET -> KEY_LEFTBRACE
+                case 72: return 27; // RIGHT_BRACKET -> KEY_RIGHTBRACE
+                case 73: return 43; // BACKSLASH
+                case 74: return 39; // SEMICOLON
+                case 75: return 40; // APOSTROPHE
+                case 76: return 53; // SLASH
+                case 82: return 139; // MENU -> KEY_MENU
+                case 85: return 164; // MEDIA_PLAY_PAUSE -> KEY_PLAYPAUSE
+                case 86: return 166; // MEDIA_STOP -> KEY_STOPCD
+                case 87: return 163; // MEDIA_NEXT -> KEY_NEXTSONG
+                case 88: return 165; // MEDIA_PREVIOUS -> KEY_PREVIOUSSONG
+                case 92: return 104; // PAGE_UP -> KEY_PAGEUP
+                case 93: return 109; // PAGE_DOWN -> KEY_PAGEDOWN
+                case 111: return 1; // ESCAPE -> KEY_ESC
+                case 112: return 111; // FORWARD_DEL -> KEY_DELETE
+                case 113: return 29; // CTRL_LEFT -> KEY_LEFTCTRL
+                case 114: return 97; // CTRL_RIGHT -> KEY_RIGHTCTRL
+                case 115: return 58; // CAPS_LOCK -> KEY_CAPSLOCK
+                case 116: return 70; // SCROLL_LOCK -> KEY_SCROLLLOCK
+                case 117: return 125; // META_LEFT -> KEY_LEFTMETA
+                case 118: return 126; // META_RIGHT -> KEY_RIGHTMETA
+                case 120: return 99; // SYSRQ (PrintScreen) -> KEY_SYSRQ
+                case 121: return 119; // BREAK (Pause) -> KEY_PAUSE
+                case 122: return 102; // MOVE_HOME -> KEY_HOME
+                case 123: return 107; // MOVE_END -> KEY_END
+                case 124: return 110; // INSERT
+                case 141: return 87; // F11
+                case 142: return 88; // F12
+                case 143: return 69; // NUM_LOCK -> KEY_NUMLOCK
+                case 154: return 98; // NUMPAD_DIVIDE -> KEY_KPSLASH
+                case 155: return 55; // NUMPAD_MULTIPLY -> KEY_KPASTERISK
+                case 156: return 74; // NUMPAD_SUBTRACT -> KEY_KPMINUS
+                case 157: return 78; // NUMPAD_ADD -> KEY_KPPLUS
+                case 158: return 83; // NUMPAD_DOT -> KEY_KPDOT
+                case 159: return 121; // NUMPAD_COMMA -> KEY_KPCOMMA
+                case 160: return 96; // NUMPAD_ENTER -> KEY_KPENTER
+                case 161: return 117; // NUMPAD_EQUALS -> KEY_KPEQUAL
+                case 164: return 113; // VOLUME_MUTE -> KEY_MUTE
+                default: return 0;
+            }
+        }
+
+        /** android.view.KeyCharacterMap.VIRTUAL_KEYBOARD: the device id of injected keys. */
+        static final int VIRTUAL_KEYBOARD = -1;
+
+        /**
+         * The {@code KeyEvent} constructor arguments for a host key, {action, keycode, repeat, meta,
+         * deviceId, scanCode, flags, source}: the virtual keyboard's device id and the keycode's Linux
+         * scan code ({@link #scanCode}), so apps that read the scan code (e.g. Ctrl shortcuts) see a
+         * real key. Keycode, meta and repeat pass through unchanged.
+         */
+        static int[] keyEventArgs(Proto.Key k) {
+            return new int[] {keyAction(k.action), k.keycode, k.repeat, k.meta, VIRTUAL_KEYBOARD,
+                scanCode(k.keycode), 0, SOURCE_KEYBOARD};
+        }
+
+        /**
+         * Whether an ordinary input event may be injected: only if {@code setDisplayId} succeeded
+         * ({@code set}). An unbound event goes to the top-focused display (another window), so it
+         * is dropped instead.
+         */
+        static boolean boundOrDrop(boolean set) {
+            return set;
+        }
+
+        /** KEY_A..KEY_Z for KEYCODE_A..KEYCODE_Z (evdev follows the QWERTY layout). */
+        private static final int[] LETTER_SCAN = {
+            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45,
+            21, 44,
+        };
+
+        /** KEY_KP0..KEY_KP9 for KEYCODE_NUMPAD_0..KEYCODE_NUMPAD_9. */
+        private static final int[] NUMPAD_SCAN = {82, 79, 80, 81, 75, 76, 77, 71, 72, 73};
     }
 
     private static final class State {
@@ -124,6 +242,8 @@ final class Input implements Injector {
 
     private final InputManager im = ServiceManager.getInputManager();
     private final Map<Integer, State> states = new HashMap<>();
+    /** Displays whose last event could not be bound (logged once per stretch). */
+    private final Set<Integer> unbound = new HashSet<>();
 
     /** A single-pointer MotionEvent for {@code p} at the display's pixel size (no display id set). */
     static MotionEvent toMotion(Proto.Pointer p, int w, int h, long downTime) {
@@ -163,8 +283,8 @@ final class Input implements Injector {
         } else if (e instanceof Proto.Key) {
             Proto.Key k = (Proto.Key) e;
             long now = SystemClock.uptimeMillis();
-            send(displayId, new KeyEvent(now, now, Policy.keyAction(k.action), k.keycode, k.repeat, k.meta,
-                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, Policy.SOURCE_KEYBOARD));
+            int[] a = Policy.keyEventArgs(k);
+            send(displayId, new KeyEvent(now, now, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]));
         }
     }
 
@@ -228,10 +348,20 @@ final class Input implements Injector {
         s.buttons = p.buttons;
     }
 
+    /**
+     * Injects {@code ev} on {@code displayId}, or drops it if it can't be bound to that display
+     * (it would otherwise reach whichever display has focus). Never logs a keycode.
+     */
     private void send(int displayId, InputEvent ev) {
-        InputManager.setDisplayId(ev, displayId);
+        if (!Policy.boundOrDrop(InputManager.setDisplayId(ev, displayId))) {
+            if (unbound.add(displayId)) {
+                Droid.log("input: event not bound to display " + displayId + "; dropped");
+            }
+            return;
+        }
+        unbound.remove(displayId);
         if (!im.injectInputEvent(ev, InputManager.INJECT_INPUT_EVENT_MODE_ASYNC)) {
-            Droid.log("input: inject failed display=" + displayId + " " + ev);
+            Droid.log("input: inject failed display=" + displayId + " " + (ev instanceof KeyEvent ? "key" : ev));
         }
     }
 

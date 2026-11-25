@@ -78,6 +78,105 @@ public final class InputTest {
         expectUnbound(() -> Input.Policy.requireBound(true, null, 0, "swipe"), "read back failed");
     }
 
+    /** Android keycodes to Linux evdev codes ({@code KEY_*} in linux/input-event-codes.h). */
+    static void scanCodesMatchLinux() {
+        int[][] pairs = {
+            {29, 30}, // A
+            {31, 46}, // C
+            {50, 47}, // V
+            {54, 44}, // Z
+            {67, 14}, // DEL -> KEY_BACKSPACE
+            {66, 28}, // ENTER
+            {61, 15}, // TAB
+            {62, 57}, // SPACE
+            {111, 1}, // ESCAPE
+            {112, 111}, // FORWARD_DEL -> KEY_DELETE
+            {113, 29}, // CTRL_LEFT -> KEY_LEFTCTRL
+            {114, 97}, // CTRL_RIGHT -> KEY_RIGHTCTRL
+            {59, 42}, // SHIFT_LEFT
+            {57, 56}, // ALT_LEFT
+            {117, 125}, // META_LEFT -> KEY_LEFTMETA
+            {19, 103}, // DPAD_UP -> KEY_UP
+            {7, 11}, // 0
+            {8, 2}, // 1
+            {131, 59}, // F1
+            {4, 158}, // BACK
+        };
+        for (int[] p : pairs) {
+            eq(p[1], Input.Policy.scanCode(p[0]), "scanCode(" + p[0] + ")");
+        }
+        eq(0, Input.Policy.scanCode(999), "unknown keycode");
+    }
+
+    /**
+     * Every Android keycode the window sends, copied from host/lantern/src/window/keymap.rs
+     * ({@code android_keycode} plus {@code KEYCODE_BACK}/{@code KEYCODE_ESCAPE}); keep in sync.
+     */
+    static final int[] WINDOW_KEYCODES = {
+        29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+        53, 54, // A..Z
+        7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // 0..9
+        131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, // F1..F12
+        19, 20, 21, 22, // arrows
+        66, 111, 67, 61, 62, 112, 124, 122, 123, 92, 93, // Enter Escape Backspace Tab Space Delete Insert Home End PgUp PgDn
+        59, 60, 113, 114, 57, 58, 117, 118, // Shift Ctrl Alt Super, left/right
+        115, 143, 116, 120, 121, 82, // CapsLock NumLock ScrollLock PrintScreen Pause ContextMenu
+        69, 70, 71, 72, 73, 74, 75, 76, 55, 56, 68, // punctuation
+        144, 145, 146, 147, 148, 149, 150, 151, 152, 153, // Numpad0..9
+        154, 155, 156, 157, 158, 159, 160, 161, // Numpad / * - + . , Enter =
+        24, 25, 164, 85, 86, 87, 88, // volume and media
+        4, // KEYCODE_BACK
+    };
+
+    static void everyWindowKeycodeHasAScanCode() {
+        for (int k : WINDOW_KEYCODES) {
+            if (Input.Policy.scanCode(k) == 0) {
+                throw new AssertionError("no scan code for window keycode " + k);
+            }
+        }
+    }
+
+    /**
+     * Injected keys carry the Linux evdev scan code (field finding 3: apps that read the scan code
+     * saw Ctrl as nothing). Args: {action, keycode, repeat, meta, deviceId, scanCode, flags, source}.
+     */
+    static void keyEventArgsCarryTheScanCode() {
+        int[] ctrl = Input.Policy.keyEventArgs(new Proto.Key(Proto.KEY_DOWN, 113, 0x3000, 0));
+        eq(0, ctrl[0], "ctrl action");
+        eq(113, ctrl[1], "ctrl keycode");
+        eq(0, ctrl[2], "ctrl repeat");
+        eq(0x3000, ctrl[3], "ctrl meta");
+        eq(-1, ctrl[4], "ctrl deviceId (VIRTUAL_KEYBOARD)");
+        eq(29, ctrl[5], "ctrl scan code (KEY_LEFTCTRL)");
+        eq(0, ctrl[6], "ctrl flags");
+        eq(0x101, ctrl[7], "ctrl source (SOURCE_KEYBOARD)");
+        int[] a = Input.Policy.keyEventArgs(new Proto.Key(Proto.KEY_UP, 29, 0, 0));
+        eq(1, a[0], "A action");
+        eq(30, a[5], "A scan code (KEY_A)");
+        eq(8, a.length, "arg count");
+    }
+
+    /** Adding the scan code changes nothing else: keycode, meta and repeat pass through. */
+    static void scanCodeDoesNotChangeKeycodeOrMeta() {
+        int[] metas = {0, 0x1000 | 0x2000, 0x41, 0x100000};
+        for (int k : WINDOW_KEYCODES) {
+            for (int i = 0; i < metas.length; i++) {
+                int repeat = i;
+                int[] args = Input.Policy.keyEventArgs(new Proto.Key(Proto.KEY_DOWN, k, metas[i], repeat));
+                eq(k, args[1], "keycode " + k);
+                eq(repeat, args[2], "repeat for " + k);
+                eq(metas[i], args[3], "meta for " + k);
+                eq(Input.Policy.scanCode(k), args[5], "scan for " + k);
+            }
+        }
+    }
+
+    /** Ordinary input whose setDisplayId failed is dropped, never sent to the focused display. */
+    static void unboundOrdinaryEventIsDropped() {
+        eq(false, Input.Policy.boundOrDrop(false), "setDisplayId failed");
+        eq(true, Input.Policy.boundOrDrop(true), "bound");
+    }
+
     private static void expectUnbound(Runnable r, String what) {
         try {
             r.run();
@@ -109,6 +208,11 @@ public final class InputTest {
             {"keyActionMapping", (Case) InputTest::keyActionMapping},
             {"swipeUpGeometry", (Case) InputTest::swipeUpGeometry},
             {"unlockEventMustBeBound", (Case) InputTest::unlockEventMustBeBound},
+            {"scanCodesMatchLinux", (Case) InputTest::scanCodesMatchLinux},
+            {"everyWindowKeycodeHasAScanCode", (Case) InputTest::everyWindowKeycodeHasAScanCode},
+            {"keyEventArgsCarryTheScanCode", (Case) InputTest::keyEventArgsCarryTheScanCode},
+            {"scanCodeDoesNotChangeKeycodeOrMeta", (Case) InputTest::scanCodeDoesNotChangeKeycodeOrMeta},
+            {"unboundOrdinaryEventIsDropped", (Case) InputTest::unboundOrdinaryEventIsDropped},
         };
         int failed = 0;
         for (Object[] c : cases) {

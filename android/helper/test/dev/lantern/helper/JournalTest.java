@@ -114,6 +114,147 @@ public final class JournalTest {
         eq("3", s.get("global", "c"), "c restored");
     }
 
+    static final String ID = "dev.lantern.companion/.LanternIme";
+
+    /** A journal written by an older helper with Lantern's IME as the original is cleaned at restore. */
+    static void restoreCleansAnOldPoisonedJournal() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", "l/.L:" + ID);
+        s.values.put("secure/default_input_method", ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", "l/.L:" + ID, "l/.L:" + ID),
+            e("secure", "default_input_method", ID, ID))).restore(s, log::add);
+        eq("l/.L", s.get("secure", "enabled_input_methods"), "enabled without Lantern");
+        check(s.writes.contains("selectIme l/.L"), "selectIme the first other keyboard: " + s.writes);
+        eq("l/.L", s.get("secure", "default_input_method"), "ime");
+        check(!s.writes.contains("selectIme " + ID), "never selects Lantern's own: " + s.writes);
+    }
+
+    static void restoreStripsOnlyLanternFromAChangedList() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", "l/.L:g/.G:" + ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", "l/.L", "l/.L:" + ID))).restore(s, log::add);
+        eq("l/.L:g/.G", s.get("secure", "enabled_input_methods"), "the user's addition kept, Lantern removed");
+        eq("[journal: removed the Lantern keyboard from secure/enabled_input_methods (changed since the session"
+            + " started)]", log.toString(), "log");
+    }
+
+    static void restoreLeavesAChangedListWithoutLanternAlone() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", "l/.L:g/.G");
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", "l/.L", "l/.L:" + ID))).restore(s, log::add);
+        eq("l/.L:g/.G", s.get("secure", "enabled_input_methods"), "unchanged");
+        eq(0, s.writes.size(), "no writes: " + s.writes);
+        eq("[journal: secure/enabled_input_methods changed since the session started (now l/.L:g/.G); left as is]",
+            log.toString(), "log");
+    }
+
+    static void restoreDeletesWhenOnlyLanternWasEnabled() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", ID);
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", ID, ID))).restore(s, msg -> { });
+        check(!s.values.containsKey("secure/enabled_input_methods"), "deleted: " + s.values);
+        eq(Arrays.asList("delete secure/enabled_input_methods"), s.writes, "delete, never put");
+    }
+
+    /** An old journal from a phone where Lantern was the only keyboard: never select Lantern. */
+    static void restoreDeletesImeWhenLanternWasTheOnlyKeyboard() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", ID);
+        s.values.put("secure/default_input_method", ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", ID, ID),
+            e("secure", "default_input_method", ID, ID))).restore(s, log::add);
+        check(!s.writes.contains("selectIme " + ID), "never selects Lantern's own: " + s.writes);
+        eq(Arrays.asList("delete secure/default_input_method", "delete secure/enabled_input_methods", "resetIme"),
+            s.writes, "both deleted, newest first, then `ime reset` once the enabled list is back");
+        eq("l/.Default", s.values.get("secure/default_input_method"), "Android picked a keyboard");
+        eq("[journal: restored secure/default_input_method to <absent>,"
+            + " journal: restored secure/enabled_input_methods to <absent>,"
+            + " journal: ime reset; keyboard now l/.Default]", log.toString(), "log");
+    }
+
+    /** Same, with no enabled entry journaled: the current list holds only Lantern. */
+    static void restoreDeletesImeWhenOnlyLanternIsEnabledNow() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", ID);
+        s.values.put("secure/default_input_method", ID);
+        new Journal(Arrays.asList(e("secure", "default_input_method", ID, ID))).restore(s, msg -> { });
+        eq(Arrays.asList("delete secure/default_input_method", "resetIme"), s.writes, "deleted, reset, never selected");
+    }
+
+    /** `ime reset` picking the Lantern keyboard (it is still enabled): that pick is deleted again. */
+    static void imeResetNeverLeavesLanternSelected() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.resetPicks = ID;
+        s.values.put("secure/default_input_method", ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "default_input_method", null, ID))).restore(s, log::add);
+        eq(Arrays.asList("delete secure/default_input_method", "resetIme", "delete secure/default_input_method"),
+            s.writes, "Lantern's pick removed");
+        check(!s.values.containsKey("secure/default_input_method"), "ime absent: " + s.values);
+        check(log.toString().contains("ime reset selected the Lantern keyboard; removed"), "log: " + log);
+    }
+
+    /** A failed `ime reset` is logged; the restore itself still counts as done (Android picks at boot). */
+    static void imeResetFailureIsLoggedOnly() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings() {
+            @Override
+            public void resetIme() {
+                writes.add("resetIme");
+                throw new IllegalStateException("ime reset exited 255");
+            }
+        };
+        s.values.put("secure/default_input_method", ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "default_input_method", null, ID))).restore(s, log::add);
+        eq(Arrays.asList("delete secure/default_input_method", "resetIme"), s.writes, "writes");
+        check(log.toString().contains("journal: selecting a keyboard after the restore failed: java.lang.IllegalStateException: ime reset exited 255"),
+            "log: " + log);
+    }
+
+    /** No reset when an original keyboard was selected back, or the IME entry wasn't deleted. */
+    static void noImeResetWhenAKeyboardIsRestored() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/default_input_method", ID);
+        s.values.put("global/k", "7");
+        new Journal(Arrays.asList(e("global", "k", null, "7"),
+            e("secure", "default_input_method", "l/.Latin", ID))).restore(s, msg -> { });
+        eq(Arrays.asList("selectIme l/.Latin", "delete global/k"), s.writes, "no resetIme");
+    }
+
+    /**
+     * The user enabled another keyboard mid-session without selecting it: the IME entry is deleted
+     * (absent original) and that keyboard is selected; no `ime reset`, which would reset the
+     * enabled list to the system defaults and drop his keyboard.
+     */
+    static void keyboardEnabledMidSessionSurvives() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", ID + ":g/.G");
+        s.values.put("secure/default_input_method", ID);
+        List<String> log = new ArrayList<>();
+        new Journal(Arrays.asList(e("secure", "enabled_input_methods", null, ID),
+            e("secure", "default_input_method", null, ID))).restore(s, log::add);
+        check(!s.writes.contains("resetIme"), "no ime reset: " + s.writes);
+        eq(Arrays.asList("delete secure/default_input_method", "put secure/enabled_input_methods=g/.G",
+            "selectIme g/.G"), s.writes, "his keyboard kept and selected");
+        eq("g/.G", s.values.get("secure/enabled_input_methods"), "enabled list survives");
+        eq("g/.G", s.values.get("secure/default_input_method"), "selected");
+        check(log.toString().contains("journal: no keyboard to restore; selected g/.G (enabled)"), "log: " + log);
+    }
+
+    /** An old journal with an absent IME original while other keyboards are enabled: select the first. */
+    static void oldAbsentImeOrigSelectsAnEnabledKeyboard() throws Exception {
+        SessionTest.FakeSettings s = new SessionTest.FakeSettings();
+        s.values.put("secure/enabled_input_methods", "l/.Latin;123:" + ID + ":g/.G");
+        s.values.put("secure/default_input_method", ID);
+        new Journal(Arrays.asList(e("secure", "default_input_method", null, ID))).restore(s, msg -> { });
+        eq(Arrays.asList("delete secure/default_input_method", "selectIme l/.Latin"), s.writes, "no ime reset");
+        eq("l/.Latin;123:" + ID + ":g/.G", s.values.get("secure/enabled_input_methods"), "list untouched");
+    }
+
     private static void check(boolean ok, String what) {
         if (!ok) {
             throw new AssertionError(what);
@@ -140,6 +281,17 @@ public final class JournalTest {
             {"deletesAbsentOriginal", (Case) JournalTest::deletesAbsentOriginal},
             {"restoresImeWithSelectIme", (Case) JournalTest::restoresImeWithSelectIme},
             {"restoreAttemptsEveryEntryWhenOneThrows", (Case) JournalTest::restoreAttemptsEveryEntryWhenOneThrows},
+            {"restoreCleansAnOldPoisonedJournal", (Case) JournalTest::restoreCleansAnOldPoisonedJournal},
+            {"restoreStripsOnlyLanternFromAChangedList", (Case) JournalTest::restoreStripsOnlyLanternFromAChangedList},
+            {"restoreLeavesAChangedListWithoutLanternAlone", (Case) JournalTest::restoreLeavesAChangedListWithoutLanternAlone},
+            {"restoreDeletesWhenOnlyLanternWasEnabled", (Case) JournalTest::restoreDeletesWhenOnlyLanternWasEnabled},
+            {"restoreDeletesImeWhenLanternWasTheOnlyKeyboard", (Case) JournalTest::restoreDeletesImeWhenLanternWasTheOnlyKeyboard},
+            {"restoreDeletesImeWhenOnlyLanternIsEnabledNow", (Case) JournalTest::restoreDeletesImeWhenOnlyLanternIsEnabledNow},
+            {"imeResetNeverLeavesLanternSelected", (Case) JournalTest::imeResetNeverLeavesLanternSelected},
+            {"imeResetFailureIsLoggedOnly", (Case) JournalTest::imeResetFailureIsLoggedOnly},
+            {"noImeResetWhenAKeyboardIsRestored", (Case) JournalTest::noImeResetWhenAKeyboardIsRestored},
+            {"keyboardEnabledMidSessionSurvives", (Case) JournalTest::keyboardEnabledMidSessionSurvives},
+            {"oldAbsentImeOrigSelectsAnEnabledKeyboard", (Case) JournalTest::oldAbsentImeOrigSelectsAnEnabledKeyboard},
         };
         int failed = 0;
         for (Object[] c : cases) {

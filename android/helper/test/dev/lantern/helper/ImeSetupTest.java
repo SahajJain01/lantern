@@ -68,6 +68,11 @@ public final class ImeSetupTest {
             public void selectIme(String id) {
                 calls.add("ime " + id);
             }
+
+            @Override
+            public void resetIme() {
+                calls.add("ime reset");
+            }
         }, ID);
         eq(Collections.singletonList("ime " + ID), calls, "selectIme");
     }
@@ -84,6 +89,39 @@ public final class ImeSetupTest {
             new Journal.Entry("secure", "default_input_method", null, ID)))), "absent original");
         eq("", ImeSetup.prevIme(new Journal(Collections.singletonList(
             new Journal.Entry("secure", "default_input_method", ID, ID)))), "Lantern's own is never restored to");
+    }
+
+    static void withoutEnabledRemovesOnlyLantern() {
+        eq("a/.A:b/.B;1", ImeSetup.withoutEnabled("a/.A:" + ID + ":b/.B;1", ID), "only Lantern removed, order kept");
+        eq("a/.A", ImeSetup.withoutEnabled("a/.A:" + ID + ";42", ID), "an entry with a subtype counts");
+        eq(null, ImeSetup.withoutEnabled(ID, ID), "Lantern alone gives null");
+        eq(null, ImeSetup.withoutEnabled(null, ID), "null gives null");
+        eq("a/.A:b/.B", ImeSetup.withoutEnabled("a/.A:b/.B", ID), "a list without it is unchanged");
+        eq("a/.A:" + ID + "Fake", ImeSetup.withoutEnabled("a/.A:" + ID + "Fake", ID), "a prefix is not a match");
+    }
+
+    static void cleanImeOrigFallsBackToFirstOtherKeyboard() {
+        eq("x/.X", ImeSetup.cleanImeOrig(ID, "x/.X:" + ID), "Lantern's own: the first other keyboard");
+        eq("g/.G", ImeSetup.cleanImeOrig("g/.G", "x/.X:" + ID), "a real keyboard is kept");
+        eq("y/.Y", ImeSetup.cleanImeOrig(null, "y/.Y;3"), "absent: the first other keyboard, without subtype");
+        eq(null, ImeSetup.cleanImeOrig(ID, ID), "no other keyboard: absent (Android picks a default)");
+        eq(null, ImeSetup.cleanImeOrig(ID, null), "Lantern's own, no list: absent");
+        eq(null, ImeSetup.cleanImeOrig(null, null), "nothing known: unchanged");
+    }
+
+    /** onIme runs only for frames that pass the keyboard check, never with the text. */
+    static void relayRunsOnImeWhenSelected() {
+        List<String> logs = new ArrayList<>();
+        int[] onIme = {0};
+        boolean[] selected = {false};
+        ImeSetup.Relay relay = new ImeSetup.Relay(m -> true, () -> selected[0], () -> onIme[0]++, logs::add,
+            Runnable::run);
+        relay.ime(11, "commit", "x");
+        eq(0, onIme[0], "not while another keyboard is selected in the session");
+        selected[0] = true;
+        relay.ime(11, "commit", "y");
+        relay.ime(11, "finish", "");
+        eq(2, onIme[0], "once per relayed frame");
     }
 
     /** Settings whose {@code ime set} is refused (Ruling 15). */
@@ -337,6 +375,9 @@ public final class ImeSetupTest {
             {"companionStateMessages", (Case) ImeSetupTest::companionStateMessages},
             {"companionStateKeyboardOff", (Case) ImeSetupTest::companionStateKeyboardOff},
             {"relayDropsWhileKeyboardNotSelected", (Case) ImeSetupTest::relayDropsWhileKeyboardNotSelected},
+            {"withoutEnabledRemovesOnlyLantern", (Case) ImeSetupTest::withoutEnabledRemovesOnlyLantern},
+            {"cleanImeOrigFallsBackToFirstOtherKeyboard", (Case) ImeSetupTest::cleanImeOrigFallsBackToFirstOtherKeyboard},
+            {"relayRunsOnImeWhenSelected", (Case) ImeSetupTest::relayRunsOnImeWhenSelected},
         };
         int failed = 0;
         for (Object[] c : cases) {
