@@ -304,7 +304,8 @@ today's acceptance records its results on its own branches, not here.
   - Acceptance run 1 (25 Nov, `.superpowers/acceptance-8a-2026-11-25.md`) FAILED: a fresh
     UiAutomation attach often saw no window yet (items 44, 45, 47 `no_content`), and item 49 began
     inside the pause item 47's input caused; fix round 1: the helper polls `windows()` every 50 ms
-    for up to 1 s after a fresh attach, and items 48/49 wait `HIS_QUIET` s after item 47's last step.
+    for up to 2 s after a fresh attach (stopping at session end), and items 48/49 wait `HIS_QUIET`
+    s after item 47's last step.
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-23-lantern-mcp-a/` (copy it to the main checkout before removing
     the worktree).
@@ -521,6 +522,8 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
    python3 tools/acc.py --dir ~/lantern-acceptance-8a windows-save r1
    ```
 
+   - A separate `--only 48` or `--only 49` run must start at least 4 s after an earlier run's
+     item 47 ended (his input pauses agents for 3 s; the in-run wait doesn't cross runs).
    - Expect `EXIT 0` for the install, `5/5 PASS` in `passA8a.log` and `1/1 PASS` in
      `item48.log`. The suite serves only the Xiaomi (its preflight pins `LANTERN_SERIAL`) and
      puts lanternd back as before; the Motorola then reads `waiting` if it was connected. After a

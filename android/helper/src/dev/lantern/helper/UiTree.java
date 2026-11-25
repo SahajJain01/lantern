@@ -20,8 +20,8 @@ import java.util.function.Consumer;
  * when that fails, and detached {@link #IDLE_DETACH_MS} after the last read, at {@link #close}, or
  * after any throw while reading (the next read connects afresh). A read that connected itself and
  * sees no window on its display asks again every {@link #WINDOWS_POLL_MS} for up to
- * {@link #WINDOWS_WAIT_MS} (a new connection's window list fills in a moment after the connect);
- * a read on an attached connection answers at once. After an in-use refusal the
+ * {@link #WINDOWS_WAIT_MS} (a new connection's window list fills in a moment after the connect),
+ * stopping at once at {@link #close}; a read on an attached connection answers at once. After an in-use refusal the
  * refused connection's own thread is stopped ({@link Source#stopRefused}) and, for
  * {@link #IN_USE_COOL_DOWN_MS}, reads are answered {@code ui_in_use} without connecting. Only the
  * requested display's windows are asked for.
@@ -52,7 +52,7 @@ final class UiTree {
     /** After a fresh attach that sees no window: ask windows() again this often... */
     static final long WINDOWS_POLL_MS = 50;
     /** ...until this long has passed since the connect returned (then {@code no_content}). */
-    static final long WINDOWS_WAIT_MS = 1000;
+    static final long WINDOWS_WAIT_MS = 2000;
 
     /** Milliseconds on a monotonic clock, and the sleeper of the fresh-attach window poll. */
     interface Clock {
@@ -371,6 +371,10 @@ final class UiTree {
                 ws = pollWindows(r.display, connectedAt);
             }
             if (ws == null || ws.isEmpty()) {
+                if (isClosed()) {
+                    fail(r, "session_ended", "session ended"); // close() cut the poll short
+                    return;
+                }
                 fail(r, "no_content", "no window on this display yet");
                 return;
             }
@@ -405,13 +409,14 @@ final class UiTree {
     /**
      * On exec, after a fresh attach whose first windows() saw none: asks again every
      * {@link #WINDOWS_POLL_MS} until a window shows or {@link #WINDOWS_WAIT_MS} have passed since
-     * {@code connectedAt}. A throw goes to the caller (handled as the first call's). Interrupted:
-     * stops polling (the flag kept) and returns the empty list.
+     * {@code connectedAt}, or {@link #close} has been called (checked before each sleep and each
+     * ask). A throw goes to the caller (handled as the first call's). Interrupted: stops polling
+     * (the flag kept) and returns the empty list.
      */
     private List<Win> pollWindows(int display, long connectedAt) throws Exception {
         List<Win> ws = null;
         boolean found = false;
-        while (!found) {
+        while (!found && !isClosed()) {
             long left = WINDOWS_WAIT_MS - (clock.now() - connectedAt);
             if (left <= 0) {
                 break;
@@ -422,11 +427,21 @@ final class UiTree {
                 Thread.currentThread().interrupt();
                 break;
             }
+            if (isClosed()) {
+                break;
+            }
             ws = source.windows(display);
             found = ws != null && !ws.isEmpty();
         }
-        log.accept("ui: " + (found ? "windows" : "no window") + " after " + (clock.now() - connectedAt) + " ms");
+        log.accept("ui: " + (found ? "windows" : isClosed() ? "window poll stopped (session ended)" : "no window")
+            + " after " + (clock.now() - connectedAt) + " ms");
         return ws;
+    }
+
+    private boolean isClosed() {
+        synchronized (lock) {
+            return closed;
+        }
     }
 
     private void fail(Req r, String code, String error) {

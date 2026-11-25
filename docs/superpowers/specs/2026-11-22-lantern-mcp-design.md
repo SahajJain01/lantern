@@ -341,8 +341,9 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     key, `ime` or scroll from window B while the phone's last focused window is another one, it
     sends `focus` for B first (after any owed releases). His pointer down moves the focus itself.
     Cost: the keyboard follows in about 300 ms, so his first character or two may be lost.
-15. **A first read may take up to 1 s longer (acceptance run 1, 2026-11-25).** Right after a
+15. **A first read may take up to 2 s longer (acceptance run 1, 2026-11-25).** Right after a
     fresh UiAutomation connect the platform's window list for the display is often still empty.
     A read that made the connection itself asks for the display's windows again every 50 ms
-    until one shows or 1 s has passed since the connect, and only then answers `no_content`
-    ("no window on this display yet"); a read on a still-attached connection answers at once.
+    until one shows or 2 s have passed since the connect, and only then answers `no_content`
+    ("no window on this display yet"); a read on a still-attached connection answers at once. The
+    session's end stops the poll at once (the read answers `session_ended`, the detach follows).

@@ -444,6 +444,8 @@ public final class UiTreeTest {
         final List<String> logs = Collections.synchronizedList(new ArrayList<>());
         /** Every sleep UiTree asked its clock for, in ms; each one moves the manual clock on. */
         final List<Long> sleeps = Collections.synchronizedList(new ArrayList<>());
+        /** Run (on the read's thread) after each sleep, with the sleep's 1-based number. */
+        volatile java.util.function.IntConsumer onSleep = i -> { };
         final UiTree tree;
 
         Rig() {
@@ -462,6 +464,7 @@ public final class UiTreeTest {
                 public void sleep(long ms) {
                     sleeps.add(ms);
                     clock.addAndGet(ms);
+                    onSleep.accept(sleeps.size());
                 }
             };
             tree = new UiTree(src, sent::add, c, exec, logs::add);
@@ -1088,20 +1091,20 @@ public final class UiTreeTest {
         Msg m = r.read(1, 5); // display 5 never gets a window
         eq("no_content", m.str("code"), "code");
         eq("no window on this display yet", m.str("error"), "error");
-        eq(1000L, r.clock.get(), "gave up after 1000 ms of fake time, never later");
+        eq(2000L, r.clock.get(), "gave up after 2000 ms of fake time, never later");
         long total = 0;
         for (long s : new ArrayList<>(r.sleeps)) {
             check(s > 0 && s <= 50, "each sleep at most the poll interval: " + r.sleeps);
             total += s;
         }
-        eq(1000L, total, "slept the bound in all");
-        eq(20, r.sleeps.size(), "20 polls");
-        eq(21, r.src.windowCalls.size(), "the first ask and 20 polls");
+        eq(2000L, total, "slept the bound in all");
+        eq(40, r.sleeps.size(), "40 polls");
+        eq(41, r.src.windowCalls.size(), "the first ask and 40 polls");
         eq(1, r.src.connects.size(), "one connect");
-        check(r.logs.contains("ui: no window after 1000 ms"), "give-up logged by count: " + r.logs);
-        r.exec.advanceTo(2999);
+        check(r.logs.contains("ui: no window after 2000 ms"), "give-up logged by count: " + r.logs);
+        r.exec.advanceTo(3999);
         eq(0, r.src.disconnects.get(), "the idle detach counts from the read's end");
-        r.exec.advanceTo(3000);
+        r.exec.advanceTo(4000);
         eq(1, r.src.disconnects.get(), "detached 2 s after the read ended");
     }
 
@@ -1134,6 +1137,26 @@ public final class UiTreeTest {
         check(r.logs.contains("ui: detached"), "detached logged: " + r.logs);
         r.read(2, 5);
         eq(2, r.src.connects.size(), "the next read connects afresh");
+    }
+
+    /** Review M1: session end cuts a running window poll short and detaches at once. */
+    static void close_stops_the_window_poll() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.emptyWindowCalls = 1000; // the window never shows on this connection
+        r.onSleep = i -> {
+            if (i == 2) {
+                r.tree.close(); // the session ends during the second sleep
+            }
+        };
+        Msg m = r.read(1, 5);
+        eq("session_ended", m.str("code"), "code");
+        eq("session ended", m.str("error"), "error");
+        eq(2, r.sleeps.size(), "no sleep after close");
+        eq(2, r.src.windowCalls.size(), "no windows() after close");
+        eq(100L, r.clock.get(), "stopped 100 ms after the connect");
+        eq(1, r.src.disconnects.get(), "detached at once, no clock advance");
+        check(r.logs.contains("ui: detached"), "detached logged: " + r.logs);
     }
 
     static void json_writer_escapes() {
@@ -1234,6 +1257,7 @@ public final class UiTreeTest {
             {"fresh_attach_gives_up_after_the_bound", (Case) UiTreeTest::fresh_attach_gives_up_after_the_bound},
             {"attached_read_does_not_poll", (Case) UiTreeTest::attached_read_does_not_poll},
             {"fresh_attach_poll_throw_detaches", (Case) UiTreeTest::fresh_attach_poll_throw_detaches},
+            {"close_stops_the_window_poll", (Case) UiTreeTest::close_stops_the_window_poll},
             {"json_writer_escapes", (Case) UiTreeTest::json_writer_escapes},
             {"tree_logs_counts_only", (Case) UiTreeTest::tree_logs_counts_only},
             {"source_never_touches_settings", (Case) UiTreeTest::source_never_touches_settings},
