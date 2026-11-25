@@ -18,7 +18,10 @@ import java.util.function.Consumer;
  * never blocks: at most {@link #QUEUE} reads wait, more are answered {@code busy} at once. The
  * source is connected on the first read with {@link #CONNECT_FLAGS} only, never retried by itself
  * when that fails, and detached {@link #IDLE_DETACH_MS} after the last read, at {@link #close}, or
- * after any throw while reading (the next read connects afresh). After an in-use refusal the
+ * after any throw while reading (the next read connects afresh). A read that connected itself and
+ * sees no window on its display asks again every {@link #WINDOWS_POLL_MS} for up to
+ * {@link #WINDOWS_WAIT_MS} (a new connection's window list fills in a moment after the connect);
+ * a read on an attached connection answers at once. After an in-use refusal the
  * refused connection's own thread is stopped ({@link Source#stopRefused}) and, for
  * {@link #IN_USE_COOL_DOWN_MS}, reads are answered {@code ui_in_use} without connecting. Only the
  * requested display's windows are asked for.
@@ -46,10 +49,19 @@ final class UiTree {
     static final int MAX_UI_TEXT = 1 << 10;
     /** Most UTF-8 bytes of the node list's JSON (lantern_proto::MAX_UI_TREE). */
     static final int MAX_UI_TREE = 3 << 20;
+    /** After a fresh attach that sees no window: ask windows() again this often... */
+    static final long WINDOWS_POLL_MS = 50;
+    /** ...until this long has passed since the connect returned (then {@code no_content}). */
+    static final long WINDOWS_WAIT_MS = 1000;
 
-    /** Milliseconds on a monotonic clock. */
+    /** Milliseconds on a monotonic clock, and the sleeper of the fresh-attach window poll. */
     interface Clock {
         long now();
+
+        /** Sleeps {@code ms} on the calling thread (host tests move a fake clock instead). */
+        default void sleep(long ms) throws InterruptedException {
+            Thread.sleep(ms);
+        }
     }
 
     /** The phone's UiAutomation, or a test fake. Called on the {@code exec} thread (and from close). */
@@ -310,6 +322,7 @@ final class UiTree {
         synchronized (lock) {
             wasConnected = connected;
         }
+        long connectedAt = 0;
         if (!wasConnected) {
             if (refusedOnce && clock.now() - refusedAt < IN_USE_COOL_DOWN_MS) {
                 // Refused moments ago: answer the same without connecting, so a polling agent
@@ -347,12 +360,16 @@ final class UiTree {
             synchronized (lock) {
                 connected = true;
             }
+            connectedAt = clock.now();
             log.accept("ui: attached");
         }
         long t0 = clock.now();
         Walk walk = new Walk();
         try {
             List<Win> ws = source.windows(r.display);
+            if (!wasConnected && (ws == null || ws.isEmpty())) {
+                ws = pollWindows(r.display, connectedAt);
+            }
             if (ws == null || ws.isEmpty()) {
                 fail(r, "no_content", "no window on this display yet");
                 return;
@@ -383,6 +400,33 @@ final class UiTree {
         log.accept("ui: tree win=" + r.win + " nodes=" + walk.nodes + " bytes=" + (walk.bytes + 1)
             + " truncated=" + walk.truncated + " ms=" + (clock.now() - t0));
         send.accept(m);
+    }
+
+    /**
+     * On exec, after a fresh attach whose first windows() saw none: asks again every
+     * {@link #WINDOWS_POLL_MS} until a window shows or {@link #WINDOWS_WAIT_MS} have passed since
+     * {@code connectedAt}. A throw goes to the caller (handled as the first call's). Interrupted:
+     * stops polling (the flag kept) and returns the empty list.
+     */
+    private List<Win> pollWindows(int display, long connectedAt) throws Exception {
+        List<Win> ws = null;
+        boolean found = false;
+        while (!found) {
+            long left = WINDOWS_WAIT_MS - (clock.now() - connectedAt);
+            if (left <= 0) {
+                break;
+            }
+            try {
+                clock.sleep(Math.min(WINDOWS_POLL_MS, left));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            ws = source.windows(display);
+            found = ws != null && !ws.isEmpty();
+        }
+        log.accept("ui: " + (found ? "windows" : "no window") + " after " + (clock.now() - connectedAt) + " ms");
+        return ws;
     }
 
     private void fail(Req r, String code, String error) {

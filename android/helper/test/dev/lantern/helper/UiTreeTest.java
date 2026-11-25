@@ -138,6 +138,10 @@ public final class UiTreeTest {
         /** The first windows() call waits on this (null: no wait). */
         volatile CountDownLatch blockWindows;
         final CountDownLatch inWindows = new CountDownLatch(1);
+        /** The first this-many windows() calls (counted over the source's life) answer empty. */
+        volatile int emptyWindowCalls;
+        /** The windows() call with this 1-based number throws (0: none). */
+        volatile int windowsThrowAtCall;
         /** Called before every child(i) fetch. */
         volatile java.util.function.IntConsumer onChild = i -> { };
         volatile boolean connected;
@@ -189,6 +193,13 @@ public final class UiTreeTest {
             }
             if (!connected) {
                 throw new IllegalStateException("not connected");
+            }
+            int n = windowCalls.size();
+            if (n == windowsThrowAtCall) {
+                throw new IllegalStateException("windows() failed");
+            }
+            if (n <= emptyWindowCalls) {
+                return Collections.emptyList(); // the new connection's window list not populated yet
             }
             List<UiTree.Win> ws = displays.get(display);
             return ws == null ? Collections.emptyList() : ws;
@@ -431,6 +442,8 @@ public final class UiTreeTest {
         final FakeExec exec;
         final List<Msg> sent = Collections.synchronizedList(new ArrayList<>());
         final List<String> logs = Collections.synchronizedList(new ArrayList<>());
+        /** Every sleep UiTree asked its clock for, in ms; each one moves the manual clock on. */
+        final List<Long> sleeps = Collections.synchronizedList(new ArrayList<>());
         final UiTree tree;
 
         Rig() {
@@ -439,7 +452,19 @@ public final class UiTreeTest {
 
         Rig(long stack) {
             exec = new FakeExec(clock, stack);
-            tree = new UiTree(src, sent::add, clock::get, exec, logs::add);
+            UiTree.Clock c = new UiTree.Clock() {
+                @Override
+                public long now() {
+                    return clock.get();
+                }
+
+                // No @Override: the seam's sleep is what this fix adds.
+                public void sleep(long ms) {
+                    sleeps.add(ms);
+                    clock.addAndGet(ms);
+                }
+            };
+            tree = new UiTree(src, sent::add, c, exec, logs::add);
         }
 
         /** Requests a read of {@code display} as win 3 (720x1440) and waits for the worker to finish. */
@@ -1038,6 +1063,79 @@ public final class UiTreeTest {
         eq(2L, secure.num("id"), "id echoed");
     }
 
+    /** Acceptance fix 1: a fresh connection's window list fills in a moment after the connect. */
+    static void fresh_attach_polls_windows_until_one_appears() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.emptyWindowCalls = 3;
+        Msg m = r.read(1, 5);
+        eq(TWO_NODES_JSON, m.str("nodes"), "the tree, once the window appeared");
+        check(!m.fields().containsKey("code"), "no error: " + m.fields());
+        eq(4, r.src.windowCalls.size(), "windows() asked 4 times");
+        eq(java.util.Arrays.asList(50L, 50L, 50L), new ArrayList<>(r.sleeps), "slept 50 ms between asks");
+        eq(1, r.src.connects.size(), "one connect");
+        eq(0, r.src.disconnects.get(), "still attached");
+        check(r.logs.contains("ui: windows after 150 ms"), "poll logged by count: " + r.logs);
+        // The idle detach counts from the read's end (150 ms), not from its start.
+        r.exec.advanceTo(2149);
+        eq(0, r.src.disconnects.get(), "no detach 2 s after the read began");
+        r.exec.advanceTo(2150);
+        eq(1, r.src.disconnects.get(), "detached 2 s after the read ended");
+    }
+
+    static void fresh_attach_gives_up_after_the_bound() throws Exception {
+        Rig r = new Rig();
+        Msg m = r.read(1, 5); // display 5 never gets a window
+        eq("no_content", m.str("code"), "code");
+        eq("no window on this display yet", m.str("error"), "error");
+        eq(1000L, r.clock.get(), "gave up after 1000 ms of fake time, never later");
+        long total = 0;
+        for (long s : new ArrayList<>(r.sleeps)) {
+            check(s > 0 && s <= 50, "each sleep at most the poll interval: " + r.sleeps);
+            total += s;
+        }
+        eq(1000L, total, "slept the bound in all");
+        eq(20, r.sleeps.size(), "20 polls");
+        eq(21, r.src.windowCalls.size(), "the first ask and 20 polls");
+        eq(1, r.src.connects.size(), "one connect");
+        check(r.logs.contains("ui: no window after 1000 ms"), "give-up logged by count: " + r.logs);
+        r.exec.advanceTo(2999);
+        eq(0, r.src.disconnects.get(), "the idle detach counts from the read's end");
+        r.exec.advanceTo(3000);
+        eq(1, r.src.disconnects.get(), "detached 2 s after the read ended");
+    }
+
+    static void attached_read_does_not_poll() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.emptyWindowCalls = 2; // the fresh attach polls twice
+        eq(TWO_NODES_JSON, r.read(1, 5).str("nodes"), "first read (fresh attach)");
+        eq(2, r.sleeps.size(), "the fresh attach polled");
+        r.src.displays.clear(); // the window went away; the connection is still attached
+        int calls = r.src.windowCalls.size();
+        long at = r.clock.get();
+        Msg m = r.read(2, 5);
+        eq("no_content", m.str("code"), "answered at once");
+        eq(calls + 1, r.src.windowCalls.size(), "one windows() call");
+        eq(at, r.clock.get(), "no time passed");
+        eq(2, r.sleeps.size(), "no sleep on the attached read");
+        eq(1, r.src.connects.size(), "the same connection");
+    }
+
+    static void fresh_attach_poll_throw_detaches() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.emptyWindowCalls = 2;
+        r.src.windowsThrowAtCall = 3;
+        Msg m = r.read(1, 5);
+        eq("ui_unavailable", m.str("code"), "code");
+        eq("UI automation unavailable (java.lang.IllegalStateException)", m.str("error"), "error");
+        eq(1, r.src.disconnects.get(), "disconnected");
+        check(r.logs.contains("ui: detached"), "detached logged: " + r.logs);
+        r.read(2, 5);
+        eq(2, r.src.connects.size(), "the next read connects afresh");
+    }
+
     static void json_writer_escapes() {
         StringBuilder b = new StringBuilder();
         UiTree.Writer.quote(b, "a\"b\\c\nd\u0001e\uD800f\u2713g\uDC00");
@@ -1132,6 +1230,10 @@ public final class UiTreeTest {
             {"stale_waiting_read_is_not_read", (Case) UiTreeTest::stale_waiting_read_is_not_read},
             {"password_text_is_never_read", (Case) UiTreeTest::password_text_is_never_read},
             {"empty_and_secure_windows_say_why", (Case) UiTreeTest::empty_and_secure_windows_say_why},
+            {"fresh_attach_polls_windows_until_one_appears", (Case) UiTreeTest::fresh_attach_polls_windows_until_one_appears},
+            {"fresh_attach_gives_up_after_the_bound", (Case) UiTreeTest::fresh_attach_gives_up_after_the_bound},
+            {"attached_read_does_not_poll", (Case) UiTreeTest::attached_read_does_not_poll},
+            {"fresh_attach_poll_throw_detaches", (Case) UiTreeTest::fresh_attach_poll_throw_detaches},
             {"json_writer_escapes", (Case) UiTreeTest::json_writer_escapes},
             {"tree_logs_counts_only", (Case) UiTreeTest::tree_logs_counts_only},
             {"source_never_touches_settings", (Case) UiTreeTest::source_never_touches_settings},
