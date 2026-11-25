@@ -321,6 +321,9 @@ pub struct Parts {
     pub notif_clicks: Option<mpsc::Receiver<NotifClick>>,
     /// Agent connections' limits (`lantern mcp`); tests pass smaller ones.
     pub agent_limits: ipc::AgentLimits,
+    /// Lantern's KWin script for agents' windows (item 48), the one [`Parts::opener`] loads:
+    /// unloaded when the run loop ends (Quit, SIGINT, SIGTERM).
+    pub agent_focus: Option<AgentFocus>,
 }
 
 /// The parts of [`Parts`] the run loop itself uses.
@@ -376,6 +379,7 @@ where
         notif_events,
         notif_clicks,
         agent_limits,
+        agent_focus,
     } = parts;
     let mut hub = Hub::new(Some(listener));
     hub.set_agent_limits(agent_limits);
@@ -419,6 +423,10 @@ where
         hub, offers, controls, configured, events, starter, stop, policy,
     )
     .await;
+    // Item 48: Lantern's KWin script goes with lanternd (Quit, SIGINT, SIGTERM).
+    if let Some(focus) = agent_focus {
+        focus.stop().await;
+    }
     if let Some(path) = path {
         let _ = std::fs::remove_file(path);
     }
@@ -1665,7 +1673,8 @@ pub async fn run() -> Result<()> {
         .filter(|s| !s.is_empty());
     let runtime_dir = ipc::runtime_dir()?;
     let listener = ipc::bind(&runtime_dir)?;
-    // Item 48: Lantern's KWin script, loaded at the first agent open, unloaded at the stop.
+    // Item 48: Lantern's KWin script, loaded at the first agent open, unloaded when
+    // `serve_with` ends.
     let focus = AgentFocus::session(runtime_dir.join("lantern"));
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -1785,6 +1794,7 @@ pub async fn run() -> Result<()> {
         notif_events,
         notif_clicks,
         agent_limits: ipc::AgentLimits::default(),
+        agent_focus: Some(focus.clone()),
     };
     // Read at each session start: a changed `lantern_keyboard`, `screen_off` or
     // `notifications` applies from the next one.
@@ -1804,9 +1814,9 @@ pub async fn run() -> Result<()> {
         RetryPolicy::default(),
     )
     .await;
-    focus.stop().await;
-    // Quit or a signal: the run loop dropped every event sender with the hub and the controls,
-    // so the prompts close their notices and end (decision 15).
+    // Quit or a signal (`serve_with` has unloaded Lantern's KWin script): the run loop dropped
+    // every event sender with the hub and the controls, so the prompts close their notices and
+    // end (decision 15).
     close_prompts(prompts, SHUTDOWN_NOTICES).await;
     result
 }

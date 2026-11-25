@@ -2,7 +2,8 @@
 //! fake `org.kde.KWin` `/Scripting` on a private `dbus-daemon` (never the real session bus or
 //! KWin): loaded once at the first agent open, served from lanternd's own bus name, loaded again
 //! if KWin lost it, unloaded at stop; a refused load logs one warning and the window still
-//! opens; only an agent's `lantern open` pid is listed, and only while it runs.
+//! opens; only an agent's `lantern open` pid is listed, and only while it runs; never loaded
+//! again after the stop; and the daemon's own shutdown ([`serve_with`]) unloads it.
 
 mod common;
 
@@ -11,7 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{capture, scratch, Bus};
+use futures_util::stream;
+use lantern::adb::DeviceEvent;
 use lantern::agent_focus::{self, AgentFocus, Connector};
+use lantern::daemon::{ipc, serve_with, Parts, RetryPolicy};
+use tokio::sync::oneshot;
 use tokio::time::{timeout, Instant};
 use zbus::object_server::ObjectServer;
 use zbus::Connection;
@@ -245,6 +250,83 @@ async fn loaded_once_from_lanternds_name_and_unloaded_at_stop() {
     );
     assert!(!file.exists(), "the script file is removed at stop");
     assert!(!kwin.lock().unwrap().loaded);
+}
+
+/// An agent open whose opener task was already spawned when lanternd stopped (Quit, SIGTERM)
+/// reaches `ensure` after `stop`: it must not load the script again, which nothing would then
+/// unload. The window still opens.
+#[tokio::test]
+async fn no_load_after_the_stop() {
+    let bus = Bus::start();
+    let (_kwin_conn, kwin) = serve_kwin(&bus, Load::Accept).await;
+    // Loaded, then stopped.
+    let dir = scratch("focus");
+    let focus = AgentFocus::new(dir.clone(), connector(&bus));
+    assert!(focus.ensure().await);
+    focus.stop().await;
+    let at_stop = calls(&kwin).len();
+    assert!(!focus.ensure().await, "no script after the stop");
+    let work = scratch("focus-win");
+    std::fs::write(work.join("stop"), "").unwrap();
+    timeout(
+        STEP,
+        agent_focus::open_window(window_command(&work), Some(&focus)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(work.join("pid").exists(), "the window opened anyway");
+    assert_eq!(calls(&kwin)[at_stop..], [] as [String; 0]);
+    assert!(!kwin.lock().unwrap().loaded);
+    assert!(!script_path(&dir).exists());
+    // Stopped before any agent open.
+    let idle = AgentFocus::new(scratch("focus"), connector(&bus));
+    idle.stop().await;
+    assert!(!idle.ensure().await);
+    assert_eq!(calls(&kwin)[at_stop..], [] as [String; 0]);
+    // A second stop has nothing to unload.
+    focus.stop().await;
+    assert_eq!(calls(&kwin)[at_stop..], [] as [String; 0]);
+}
+
+/// lanternd's shutdown: when [`serve_with`] ends (Quit, SIGINT, SIGTERM), the script an agent
+/// open loaded is unloaded and its file removed.
+#[tokio::test]
+async fn the_daemons_shutdown_unloads_the_script() {
+    let bus = Bus::start();
+    let (_kwin_conn, kwin) = serve_kwin(&bus, Load::Accept).await;
+    let rt = scratch("focus-rt");
+    let listener = ipc::bind(&rt).unwrap();
+    let focus = AgentFocus::new(rt.join("lantern"), connector(&bus));
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let daemon = tokio::spawn(serve_with(
+        listener,
+        Parts {
+            agent_focus: Some(focus.clone()),
+            ..Default::default()
+        },
+        None,
+        stream::pending::<DeviceEvent>(),
+        |_serial: String| async move { anyhow::bail!("no phone in this test") },
+        async move {
+            let _ = stop_rx.await;
+            "test-stop"
+        },
+        RetryPolicy::default(),
+    ));
+    // An agent's open loads the script.
+    assert!(focus.ensure().await);
+    let file = script_path(&rt.join("lantern"));
+    assert!(file.exists());
+    let _ = stop.send(());
+    timeout(STEP, daemon).await.unwrap().unwrap().unwrap();
+    let name = agent_focus::SCRIPT_NAME;
+    assert_eq!(
+        calls(&kwin).last().unwrap(),
+        &format!("unloadScript {name}")
+    );
+    assert!(!kwin.lock().unwrap().loaded, "KWin no longer runs it");
+    assert!(!file.exists(), "the script file is removed at the shutdown");
 }
 
 #[tokio::test]

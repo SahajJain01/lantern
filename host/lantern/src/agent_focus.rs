@@ -89,7 +89,7 @@ impl Service {
 }
 
 enum State {
-    /// No agent open yet (or stopped).
+    /// No agent open yet.
     Idle,
     Loaded {
         conn: Connection,
@@ -98,6 +98,9 @@ enum State {
     /// The load failed (warned once): agents' windows open without the script for this run.
     /// A connection that had loaded it is kept, so the stop still unloads what KWin may run.
     Failed(Option<Connection>),
+    /// lanternd stopped: an agent's open still in flight (spawned before Quit or a signal)
+    /// opens its window without the script, which nothing would unload any more. No warning.
+    Stopped,
 }
 
 struct Inner {
@@ -164,7 +167,7 @@ impl AgentFocus {
     pub async fn ensure(&self) -> bool {
         let mut state = self.0.state.lock().await;
         let result: Result<()> = match &*state {
-            State::Failed(_) => return false,
+            State::Failed(_) | State::Stopped => return false,
             State::Loaded { conn, file } => {
                 match tokio::time::timeout(TIMEOUT, is_loaded(conn)).await {
                     Ok(Ok(true)) => return true,
@@ -251,13 +254,13 @@ impl AgentFocus {
     }
 
     /// lanternd stops: KWin unloads the script and its file is removed. Nothing to do if no
-    /// agent opened a window in this run.
+    /// agent opened a window in this run. Later [`AgentFocus::ensure`] calls never load it.
     pub async fn stop(&self) {
         let mut state = self.0.state.lock().await;
-        let (conn, file) = match std::mem::replace(&mut *state, State::Idle) {
+        let (conn, file) = match std::mem::replace(&mut *state, State::Stopped) {
             State::Loaded { conn, file } => (conn, Some(file)),
             State::Failed(Some(conn)) => (conn, None),
-            State::Idle | State::Failed(None) => return,
+            State::Idle | State::Failed(None) | State::Stopped => return,
         };
         match tokio::time::timeout(TIMEOUT, unload(&conn)).await {
             Ok(Ok(_)) => tracing::info!("Lantern's KWin script unloaded"),
