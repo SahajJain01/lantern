@@ -696,7 +696,8 @@ def busctl(argv):
         if wl.get("alias_garbage"):
             print("o \"" + alias + "\"")  # the text format, not JSON
             return 0
-        print(json.dumps({"type": "o", "data": alias}))
+        # Real busctl wraps a call's out-arguments in a list.
+        print(json.dumps({"type": "o", "data": [alias]}))
         return 0
     if "get-property" in argv:
         if "org.freedesktop.secrets" in argv and argv[argv.index("get-property") + 2] != alias:

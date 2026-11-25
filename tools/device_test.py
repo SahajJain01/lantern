@@ -1482,9 +1482,13 @@ def wallet_collection():
         doc = json.loads(out)
     except (TypeError, ValueError):
         return None
-    if isinstance(doc, dict) and doc.get("type") == "o" and isinstance(doc.get("data"), str):
-        return doc["data"]
-    return None
+    if not (isinstance(doc, dict) and doc.get("type") == "o"):
+        return None
+    data = doc.get("data")
+    # busctl's JSON for a method call carries its out-arguments as a list (a one-element list of the path).
+    if isinstance(data, list) and len(data) == 1:
+        data = data[0]
+    return data if isinstance(data, str) else None
 
 
 def wallet_locked(collection):
