@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::adb::{track_devices, Adb, DeviceEvent};
+use crate::agent_focus::AgentFocus;
 use crate::clipboard::{PcClipboard, PcOffer};
 use crate::daemon::companion::Names;
 use crate::daemon::control::{
@@ -1547,9 +1548,20 @@ fn open_command(
     command
 }
 
+/// The KWin focus handle an open goes through: an agent's only (item 48). His opens (a click,
+/// connect-and-open, Connect with an app) keep KWin's focus as before.
+fn focus_for(open_for: OpenFor<'_>, focus: Option<&AgentFocus>) -> Option<AgentFocus> {
+    if open_for.is_agent() {
+        focus.cloned()
+    } else {
+        None
+    }
+}
+
 /// Opens a connect-and-open request's app: `lantern open --phone S [--user N] -- pkg`, not
-/// waiting for the window (as the unlock prompt's reopen does).
-fn opener() -> Option<Opener> {
+/// waiting for the window (as the unlock prompt's reopen does). An agent's open goes through
+/// `focus` (item 48: its window must not take keyboard focus); his opens never do.
+fn opener(focus: Option<AgentFocus>) -> Option<Opener> {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
@@ -1562,29 +1574,28 @@ fn opener() -> Option<Opener> {
             let exe = exe.clone();
             let (serial, pkg) = (serial.to_owned(), pkg.to_owned());
             let token = open_for.token().map(str::to_owned);
+            let focus = focus_for(open_for, focus.as_ref());
             tokio::spawn(async move {
                 // desktop::command's systemctl lookup blocks: keep it off the async workers.
                 let log_pkg = pkg.clone();
-                let spawned = tokio::task::spawn_blocking(move || {
-                    let command = open_command(
+                let built = tokio::task::spawn_blocking(move || {
+                    open_command(
                         |exe, args| crate::desktop::command(exe, args),
                         &exe,
                         &serial,
                         &pkg,
                         user,
                         token.as_deref(),
-                    );
-                    tokio::process::Command::from(command)
-                        .kill_on_drop(false)
-                        .spawn()
+                    )
                 })
                 .await;
-                match spawned {
-                    Ok(Ok(mut child)) => {
-                        let _ = child.wait().await;
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, pkg = log_pkg, "could not open the requested app")
+                match built {
+                    Ok(command) => {
+                        if let Err(error) =
+                            crate::agent_focus::open_window(command, focus.as_ref()).await
+                        {
+                            tracing::warn!(%error, pkg = log_pkg, "could not open the requested app")
+                        }
                     }
                     Err(error) => tracing::warn!(%error, pkg = log_pkg, "open task failed"),
                 }
@@ -1652,7 +1663,10 @@ pub async fn run() -> Result<()> {
     let configured = std::env::var("LANTERN_SERIAL")
         .ok()
         .filter(|s| !s.is_empty());
-    let listener = ipc::bind(&ipc::runtime_dir()?)?;
+    let runtime_dir = ipc::runtime_dir()?;
+    let listener = ipc::bind(&runtime_dir)?;
+    // Item 48: Lantern's KWin script, loaded at the first agent open, unloaded at the stop.
+    let focus = AgentFocus::session(runtime_dir.join("lantern"));
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
     let shutdown = async move {
@@ -1767,7 +1781,7 @@ pub async fn run() -> Result<()> {
         // (`CONNECT_OFFERED`), while the prompt's notifications get through.
         connect_events,
         connect_health,
-        opener: opener(),
+        opener: opener(Some(focus.clone())),
         notif_events,
         notif_clicks,
         agent_limits: ipc::AgentLimits::default(),
@@ -1790,6 +1804,7 @@ pub async fn run() -> Result<()> {
         RetryPolicy::default(),
     )
     .await;
+    focus.stop().await;
     // Quit or a signal: the run loop dropped every event sender with the hub and the controls,
     // so the prompts close their notices and end (decision 15).
     close_prompts(prompts, SHUTDOWN_NOTICES).await;
@@ -1816,6 +1831,17 @@ mod tests {
         let mut command = std::process::Command::new(exe);
         command.args(args);
         command
+    }
+
+    #[test]
+    fn only_an_agents_open_goes_through_the_kwin_script() {
+        let never: crate::agent_focus::Connector =
+            Arc::new(|| Box::pin(async { Err(zbus::Error::Unsupported) }));
+        let focus = AgentFocus::new(PathBuf::from("/nonexistent"), never);
+        assert!(focus_for(OpenFor::Agent, Some(&focus)).is_some());
+        assert!(focus_for(OpenFor::User { token: None }, Some(&focus)).is_none());
+        assert!(focus_for(OpenFor::User { token: Some("tok") }, Some(&focus)).is_none());
+        assert!(focus_for(OpenFor::Agent, None).is_none());
     }
 
     fn token_env(command: &std::process::Command) -> Vec<Option<String>> {
