@@ -17,6 +17,25 @@ never `GetSecret`, never a monitor of the Secret Service); `journal pin` prints 
 saved-PIN lines (serial, the fixed phrase and its ok/reason/why/count/on fields) and whether an
 automatic attempt is in flight; `flags` also shows `remember_pin` and `pin_rejected`.
 
+Plan 8a (docs/HANDOFF.md, "Plan 8a device acceptance"): `a11y <serial>` prints
+`accessibility_enabled` (0, 1 or UNKNOWN) and the number of user 0's bound accessibility
+services from `dumpsys accessibility` (never a name); `procs <serial>` the session helper's
+thread count and the phone's `uiautomator` pids (numbers only); `mcp <tool> [<json-args>]` runs
+one `lantern mcp` session (argument vector `lantern mcp`): initialize, `list_windows` first when
+the tool names a window (lantern mcp takes only window ids listed on its own connection, and the
+window's phone gives the ABSENT check), `read_tree` first for `--element-text <exact text>`
+(the element is picked in memory and only its id is printed), then the one tool call, then EOF.
+It prints the result's code (`ok` or the error code) and fixed counts only (windows, nodes,
+nodes with text, `truncated`, the PNG's IHDR size), never a text, a label, an app's package
+(Settings' and the companion's excepted) or the PNG. It refuses (`ABSENT`, nothing sent) when
+the phone named or owning the window is not `ready` in `lantern status`; `open_app
+--package-file <file>` reads the package from a file in the backup directory, which goes only
+into lantern mcp's stdin, never into an argument vector or the output. Its own limit (`--secs`,
+default 60) stops a hung `lantern mcp` (`TIMEOUT`). `test-screen <serial> on|off` switches the
+companion's test screen through its shell-only TEST_ACTIVITY broadcast and reads it back (`on`
+only while the phone is ready); `test-text <serial> <want>` says whether the test screen's last
+`LanternTest` text line is exactly WANT, printing no other text.
+
 The backup directory comes from --dir or LANTERN_ACC_DIR; without one the tool refuses. It must
 be outside the repository: the records name his keyboards and his notification listeners.
 
@@ -1624,6 +1643,471 @@ def cmd_run(a):
     return rc
 
 
+# ---- Plan 8a: accessibility, the helper's threads, and one agent call --------------------------
+
+A11Y_SERVICE = re.compile(r"(?:\{|,\s*)Service\[")
+# Each session helper's pid and its thread count, then END (the phone's sh runs it).
+HELPER_THREADS = ("for p in $(pgrep -f '^app_process / dev[.]lantern[.]helper[.]Main serve '); "
+                  "do echo \"pid $p $(ls /proc/$p/task | wc -l)\"; done; " f"echo {END}")
+PHONE_STATES = ("unplugged", "waiting", "off", "starting", "ready", "retrying", "reconnecting",
+                "undoing")
+
+
+def bound_services(dump):
+    """The number of bound accessibility services of user 0 in `dumpsys accessibility` (its
+    `User state[` block whose `attributes:{id=0`), counted from the entries of its `Bound
+    services:{…}` list, which run up to the block's next `Enabled services:` line. Never a name.
+    Unknown when the block or the list can't be found."""
+    blocks = re.split(r"(?m)^\s*User state\[", dump)[1:]
+    mine = [b for b in blocks if re.match(r"\s*attributes:\{id=0\b", b)]
+    if len(mine) != 1:
+        raise Unknown(f"dumpsys accessibility: {len(mine)} user 0 blocks (wanted 1)")
+    m = re.search(r"(?ms)^\s*Bound services:(\{.*?)^\s*Enabled services:", mine[0])
+    if not m:
+        raise Unknown("dumpsys accessibility: no bound-services list in user 0's block")
+    body = m.group(1).rstrip()
+    if body == "{}":
+        return 0
+    if not body.endswith("}"):
+        raise Unknown("dumpsys accessibility: user 0's bound-services list is cut")
+    n = len(A11Y_SERVICE.findall(body))
+    if n == 0:
+        raise Unknown("dumpsys accessibility: user 0's bound-services list can't be read")
+    return n
+
+
+def cmd_a11y(a):
+    """`accessibility_enabled` and user 0's bound accessibility services (a count only)."""
+    rc = 0
+    try:
+        v = read_setting(a.serial, "secure", "accessibility_enabled")
+        if v not in ("0", "1"):
+            raise Unknown("absent" if v == "null" else "not 0 or 1")
+        print(f"{a.serial} accessibility_enabled: {v}")
+    except Unknown as e:
+        print(f"{a.serial} accessibility_enabled: UNKNOWN ({str(e).split(': ')[-1]})")
+        rc = 2
+    try:
+        n = bound_services(shell_read(a.serial, "dumpsys accessibility",
+                                      "dumpsys accessibility"))
+        print(f"{a.serial} bound services: {n}")
+    except Unknown as e:
+        print(f"{a.serial} bound services: UNKNOWN ({str(e).split(': ', 1)[-1]})")
+        rc = 2
+    return rc
+
+
+def cmd_procs(a):
+    """The helper's thread count (`/proc/<pid>/task` entries of the one session helper,
+    `app_process / dev.lantern.helper.Main serve …`; Cleanup and --forget are not counted) and
+    the phone's `uiautomator` pids. Numbers only."""
+    rc = 0
+    code, out, err = shell(a.serial, HELPER_THREADS)
+    lines = [l.split() for l in out.splitlines() if l.strip()]
+    ok = code == 0 and lines and lines[-1] == [END]
+    rows = [l for l in lines[:-1]] if ok else []
+    if not ok or any(len(r) != 3 or r[0] != "pid" or not r[1].isdigit() or not r[2].isdigit()
+                     for r in rows):
+        print(f"{a.serial} helper threads: UNKNOWN ({first(err, f'adb exit {code}')})")
+        rc = 2
+    elif not rows:
+        print(f"{a.serial} helper threads: NO HELPER")
+        rc = 1
+    elif len(rows) > 1:
+        print(f"{a.serial} helper threads: UNKNOWN ({len(rows)} helper processes)")
+        rc = 2
+    else:
+        print(f"{a.serial} helper threads: {rows[0][2]} (pid {rows[0][1]})")
+    code, out, err = shell(a.serial, f"pidof uiautomator; echo {END}")
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if code != 0 or not lines or lines[-1] != END or \
+            any(not p.isdigit() for l in lines[:-1] for p in l.split()):
+        print(f"{a.serial} uiautomator: UNKNOWN ({first(err, f'adb exit {code}')})")
+        return 2
+    pids = [p for l in lines[:-1] for p in l.split()]
+    print(f"{a.serial} uiautomator: " + (f"pids {' '.join(pids)}" if pids else "NONE"))
+    return rc
+
+
+TEST_TAG = "LanternTest"
+
+
+def test_screen_listed(serial):
+    """Whether the companion's test screen is in the launcher (its TestActivity enabled)."""
+    out = shell_read(serial, "pm query-activities --user 0 -a android.intent.action.MAIN -c "
+                             f"android.intent.category.LAUNCHER {COMPANION}", "pm query-activities")
+    return "TestActivity" in out
+
+
+def cmd_test_screen(a):
+    """The companion's test screen on or off, through its shell-only TEST_ACTIVITY broadcast (as
+    the suite does), then read back from the launcher's activity list. `on` only while lanternd
+    lists the phone ready (every new companion link turns it off again)."""
+    on = a.state == "on"
+    if on:
+        try:
+            ready_or_absent(a.serial)
+        except McpWord as w:
+            print(f"{w.word}: {w.detail}")
+            return w.rc
+    code, out, err = shell(a.serial, f"am broadcast --user 0 -n {COMPANION}/.LinkReceiver -a "
+                                     f"{COMPANION}.TEST_ACTIVITY --es enabled "
+                                     f"{'true' if on else 'false'}")
+    if code != 0 or "result=1" not in out:
+        print(f"UNKNOWN: {a.serial}: the companion did not take TEST_ACTIVITY "
+              f"({first(err, f'adb exit {code}')})")
+        return 2
+    def check():
+        listed = test_screen_listed(a.serial)
+        return listed == on, listed
+    done, listed, _ = wait_until(5, check)
+    if done:
+        print(f"{a.serial} TEST SCREEN {'ON' if on else 'OFF'}")
+        return 0
+    print(f"{a.serial} MISMATCH: the test screen reads {'on' if listed else 'off'}, wanted "
+          f"{a.state}")
+    return 1
+
+
+def cmd_test_text(a):
+    """Whether the test screen's last `LanternTest` text line is exactly WANT (his typing in
+    the test screen only; no other line is read, and no text but WANT is printed)."""
+    body = shell_read(a.serial, f"logcat -d -s {TEST_TAG}", "logcat -s LanternTest")
+    texts = [m.group(1) for m in re.finditer(rf"(?m){TEST_TAG}\s*: text=(.*)$", body)]
+    if not texts:
+        print(f"{a.serial} NO TEXT LINE: the test screen logged no text")
+        return 1
+    if texts[-1] == a.want:
+        print(f"{a.serial} SEEN: the test screen's last text is {a.want!r}")
+        return 0
+    print(f"{a.serial} NOT SEEN: the test screen's last text differs ({len(texts)} text lines)")
+    return 1
+
+
+MCP_ARGV = ("lantern", "mcp")
+MCP_PROTOCOL = "2025-06-18"
+MCP_TOOLS = ("list_phones", "list_apps", "open_app", "close_window", "list_windows", "read_tree",
+             "screenshot", "tap", "long_press", "swipe", "scroll", "press_key", "type_text")
+# Read-only tools (the rest act in a window or open/close one).
+MCP_READ_ONLY = ("list_phones", "list_apps", "list_windows", "read_tree", "screenshot")
+# Tools that name a window: the session lists the windows first (lantern mcp takes only ids
+# listed on its own connection) and the window's phone must be ready.
+MCP_WINDOW = ("close_window", "read_tree", "screenshot", "tap", "long_press", "swipe", "scroll",
+              "press_key", "type_text")
+MCP_ELEMENT = ("tap", "long_press", "scroll")
+# Packages whose name may be printed (Settings and Lantern's own companion; every other
+# package is one of his apps).
+PUBLIC_PKGS = ("com.android.settings", COMPANION)
+PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+")
+CODE_WORD = re.compile(r"[a-z][a-z_]{0,40}")
+MCP_SECS = 60.0  # the whole session's own limit (open_app's is 20 s + 5 s in lantern mcp)
+
+
+class McpWord(Exception):
+    """A result word of `acc.py mcp` other than the tool's own answer: (word, detail, rc)."""
+
+    def __init__(self, word, detail, rc=2):
+        super().__init__(word)
+        self.word, self.detail, self.rc = word, detail, rc
+
+
+class McpSession:
+    """`lantern mcp` on pipes, run with the clean environment: requests by id, one line each;
+    nothing it answers is printed. Its stderr (logs) is dropped."""
+
+    def __init__(self, secs):
+        import queue
+        import threading
+        self.deadline = time.monotonic() + secs
+        self.secs = secs
+        self.next_id = 1
+        try:
+            self.p = subprocess.Popen(list(MCP_ARGV), stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      env=clean_env(), text=True, encoding="utf-8")
+        except OSError as e:
+            raise McpWord("UNKNOWN", f"`lantern mcp` could not start ({type(e).__name__})")
+        self.lines = queue.Queue()
+        out, lines = self.p.stdout, self.lines
+
+        def pump():
+            try:
+                for line in out:
+                    lines.put(line)
+            except (OSError, ValueError):
+                pass
+            lines.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+
+    def send(self, msg):
+        try:
+            self.p.stdin.write(json.dumps(msg) + "\n")
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            raise McpWord("UNKNOWN", "`lantern mcp` exited (its stdin is closed)")
+
+    def request(self, method, params):
+        import queue
+        rid = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        while True:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise McpWord("TIMEOUT", f"`lantern mcp` did not answer {method} within "
+                                         f"{self.secs:.0f} s; it was stopped")
+            try:
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                continue
+            if line is None:
+                raise McpWord("UNKNOWN", f"`lantern mcp` exited before answering {method}")
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                raise McpWord("UNKNOWN", "`lantern mcp` wrote a line that is not JSON")
+            if isinstance(msg, dict) and msg.get("id") == rid:
+                return msg
+
+    def initialize(self):
+        r = self.request("initialize", {"protocolVersion": MCP_PROTOCOL, "capabilities": {},
+                                        "clientInfo": {"name": "acc.py", "version": "1"}})
+        if not isinstance(r.get("result"), dict):
+            raise McpWord("UNKNOWN", "`lantern mcp` refused initialize")
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def call(self, name, args):
+        """(ok, body, image) of tool `name`: body is the first text item's JSON object."""
+        r = self.request("tools/call", {"name": name, "arguments": args})
+        if "error" in r:
+            code = (r.get("error") or {}).get("code")
+            raise McpWord("UNKNOWN", f"{name}: a protocol error "
+                                     f"{code if isinstance(code, int) else '?'}")
+        try:
+            res = r["result"]
+            texts = [i for i in res["content"] if i.get("type") == "text"]
+            images = [i for i in res["content"] if i.get("type") == "image"]
+            body = json.loads(texts[0]["text"]) if texts else {}
+            if not isinstance(body, dict):
+                raise ValueError
+            return not res.get("isError"), body, (images[0] if images else None)
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+            raise McpWord("UNKNOWN", f"{name}: an answer acc.py can't read")
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(3)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait(3)
+        try:
+            self.p.stdout.close()
+        except OSError:
+            pass
+
+
+def mcp_png_size(image):
+    """(w, h) from the PNG's IHDR (only its header is decoded), or None."""
+    import base64
+    import binascii
+    try:
+        b64 = str(image.get("data", ""))[:44]
+        head = base64.b64decode(b64 + "=" * (-len(b64) % 4))
+    except (binascii.Error, ValueError, AttributeError):
+        return None
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def num(v):
+    return str(v) if isinstance(v, int) and not isinstance(v, bool) else "?"
+
+
+def flag(v):
+    return str(v).lower() if isinstance(v, bool) else "?"
+
+
+def ready_or_absent(serial):
+    phones, why = status()
+    if phones is None:
+        raise McpWord("ABSENT", f"{serial}: lanternd's state can't be read ({why}); nothing sent")
+    st = (phones.get(serial) or {}).get("state", "not listed")
+    if st != "ready":
+        raise McpWord("ABSENT", f"{serial} is {st if st in PHONE_STATES else 'not listed'} "
+                                "in lanternd, not ready; nothing sent")
+
+
+def mcp_serial(s, known):
+    return s if isinstance(s, str) and SERIAL_WORD.fullmatch(s) and s in known else "?"
+
+
+def mcp_report(name, body, image, known):
+    """The fixed lines of a successful tool: numbers, result words and known serials only."""
+    out = []
+    if name == "list_phones":
+        phones = body.get("phones") if isinstance(body.get("phones"), list) else []
+        out.append(f"phones: {len(phones)}")
+        for p in phones:
+            p = p if isinstance(p, dict) else {}
+            st = p.get("state") if p.get("state") in PHONE_STATES else "?"
+            wins = p.get("windows") if isinstance(p.get("windows"), list) else []
+            out.append(f"  {mcp_serial(p.get('serial'), known)} {st} locked={flag(p.get('locked'))}"
+                       f" windows={','.join(num(w) for w in wins) or 'none'}")
+    elif name == "list_apps":
+        apps = body.get("apps") if isinstance(body.get("apps"), list) else []
+        users = {}
+        for app in apps:
+            u = num(app.get("user")) if isinstance(app, dict) else "?"
+            users[u] = users.get(u, 0) + 1
+        out.append(f"apps: {len(apps)} (" + (", ".join(f"user {u}: {n}" for u, n in
+                                                     sorted(users.items())) or "none")
+                   + f"), synced={flag(body.get('synced'))}")
+    elif name == "list_windows":
+        wins = body.get("windows") if isinstance(body.get("windows"), list) else []
+        out.append(f"windows: {len(wins)}")
+        for w in wins:
+            w = w if isinstance(w, dict) else {}
+            pkg = w.get("pkg") if w.get("pkg") in PUBLIC_PKGS else "another app"
+            out.append(f"  window {num(w.get('win'))} {mcp_serial(w.get('serial'), known)} "
+                       f"user {num(w.get('user'))} {pkg} {num(w.get('w'))}x{num(w.get('h'))} "
+                       f"opened={flag(w.get('opened'))}")
+    elif name == "open_app":
+        out.append(f"window {num(body.get('win'))} reused={flag(body.get('reused'))}")
+    elif name == "close_window":
+        out.append(f"window {num(body.get('win'))} closed")
+    elif name == "read_tree":
+        els = body.get("elements") if isinstance(body.get("elements"), list) else []
+        texts = sum(1 for e in els if isinstance(e, dict) and (e.get("text") or e.get("desc")))
+        out.append(f"window {num(body.get('window'))}: nodes {len(els)}, with text {texts}, "
+                   f"truncated {flag(body.get('truncated'))}, size "
+                   f"{num(body.get('width'))}x{num(body.get('height'))}")
+    elif name == "screenshot":
+        size = mcp_png_size(image) if image else None
+        out.append(f"window {num(body.get('window'))}: png "
+                   f"{'%dx%d' % size if size else 'NOT A PNG'}, scale {num(body.get('scale'))}, "
+                   f"size {num(body.get('width'))}x{num(body.get('height'))}")
+        if not size:
+            raise McpWord("UNKNOWN", "screenshot: the image is not a PNG")
+    else:
+        out.append(f"window {num(body.get('win'))} done, size {num(body.get('w'))}x"
+                   f"{num(body.get('h'))}")
+    return out
+
+
+def mcp_args(a):
+    """The tool's arguments from the command line (a JSON object), then --package-file and
+    --element-text checks. Refused before any process starts."""
+    if a.tool not in MCP_TOOLS:
+        raise McpWord("REFUSED", f"unknown or not offered tool {a.tool!r} (offered: "
+                                 f"{', '.join(MCP_TOOLS)}; connect and disconnect go through "
+                                 "`connect` and `disconnect`)")
+    try:
+        args = json.loads(a.json) if a.json else {}
+    except ValueError:
+        raise McpWord("REFUSED", "the arguments are not JSON")
+    if not isinstance(args, dict):
+        raise McpWord("REFUSED", "the arguments must be one JSON object")
+    if a.package_file is not None:
+        if a.tool != "open_app" or "package" in args:
+            raise McpWord("REFUSED", "--package-file is for open_app without a package argument")
+        f = Path(a.package_file).expanduser()
+        f = (f if f.is_absolute() else DIR / f).resolve()
+        if DIR not in f.parents:
+            raise McpWord("REFUSED", "--package-file must name a file in the backup directory")
+        try:
+            pkg = f.read_text().strip()
+        except OSError as e:
+            raise McpWord("REFUSED", f"the package file can't be read ({type(e).__name__})")
+        if not PACKAGE.fullmatch(pkg):
+            raise McpWord("REFUSED", "the package file does not hold one package name")
+        args["package"] = pkg
+    if a.element_text is not None:
+        if a.tool not in MCP_ELEMENT:
+            raise McpWord("REFUSED", f"--element-text is for {', '.join(MCP_ELEMENT)}")
+        if any(k in args for k in ("element", "x", "y")):
+            raise McpWord("REFUSED", "--element-text replaces element, x and y")
+        if not a.element_text:
+            raise McpWord("REFUSED", "--element-text is empty")
+    return args
+
+
+def cmd_mcp(a):
+    """One `lantern mcp` session: initialize, `list_windows` first when the tool names a window
+    (lantern mcp takes only ids listed on its own connection; the window's phone must be ready),
+    `read_tree` first for --element-text, then the tool; then EOF. Prints the result's code and
+    fixed counts, never a text, a label, an app's package (except Settings' and the companion's)
+    or the PNG."""
+    try:
+        args = mcp_args(a)
+        serial = args.get("serial")
+        if serial is not None:
+            if not isinstance(serial, str) or not SERIAL_WORD.fullmatch(serial):
+                raise McpWord("REFUSED", "serial must be a phone's serial")
+            ready_or_absent(serial)
+        known = known_serials()
+        s = McpSession(a.secs)
+        try:
+            s.initialize()
+            if a.tool in MCP_WINDOW:
+                win = args.get("window")
+                if not isinstance(win, int) or isinstance(win, bool):
+                    raise McpWord("REFUSED", "window must be a window id (a number)")
+                ok, body, _ = s.call("list_windows", {})
+                if not ok:
+                    raise McpWord("UNKNOWN", "list_windows: "
+                                  + (body.get("error") if CODE_WORD.fullmatch(
+                                      str(body.get("error"))) else "?"))
+                mine = [w for w in body.get("windows") or [] if isinstance(w, dict)
+                        and w.get("win") == win]
+                if not mine:
+                    raise McpWord("NO WINDOW", f"lanternd lists no window {win}; nothing sent",
+                                  rc=1)
+                ws = mine[0].get("serial")
+                if not isinstance(ws, str) or not SERIAL_WORD.fullmatch(ws):
+                    raise McpWord("UNKNOWN", f"window {win}'s phone can't be read")
+                ready_or_absent(ws)
+            if a.element_text is not None:
+                ok, tree, _ = s.call("read_tree", {"window": args["window"]})
+                if not ok:
+                    code = tree.get("error") if CODE_WORD.fullmatch(str(tree.get("error"))) \
+                        else "?"
+                    raise McpWord("NO ELEMENT", f"read_tree: {code}; nothing sent", rc=1)
+                hits = [e for e in tree.get("elements") or [] if isinstance(e, dict)
+                        and e.get("text") == a.element_text
+                        and "password" not in (e.get("flags") or [])]
+                eid = hits[0].get("id") if hits else None
+                if not isinstance(eid, str) or not re.fullmatch(r"\d+:\d+", eid):
+                    raise McpWord("NO ELEMENT", f"window {args['window']}'s tree has no "
+                                  "element with that text; nothing sent", rc=1)
+                print(f"element {eid} (by text, from a tree read in this session)")
+                args["element"] = eid
+            ok, body, image = s.call(a.tool, args)
+        finally:
+            s.close()
+    except McpWord as w:
+        print(f"{w.word}: {w.detail}")
+        return w.rc
+    if not ok:
+        code = body.get("error") if CODE_WORD.fullmatch(str(body.get("error"))) else "?"
+        retry = body.get("retry_ms")
+        print(f"{a.tool}: {code}" + (f" (retry_ms {retry})" if isinstance(retry, int) else ""))
+        return 1
+    try:
+        lines = mcp_report(a.tool, body, image, known)
+    except McpWord as w:
+        print(f"{w.word}: {w.detail}")
+        return w.rc
+    print(f"{a.tool}: ok")
+    for line in lines:
+        print(line)
+    return 0
+
+
 # ---- main -------------------------------------------------------------------------------------
 
 def parser():
@@ -1701,12 +2185,30 @@ def parser():
     p = add("run", cmd_run, "run a command with the clean environment", (("--log",), {
         "help": "also append its output to this file in the backup directory"}))
     p.add_argument("argv", nargs=argparse.REMAINDER)
+    add("a11y", cmd_a11y, "Plan 8a: accessibility_enabled and user 0's bound accessibility "
+        "services, a count (read only)", "serial")
+    add("procs", cmd_procs, "Plan 8a: the helper's thread count and the phone's uiautomator "
+        "pids (read only)", "serial")
+    p = add("mcp", cmd_mcp, "Plan 8a: one agent tool call through `lantern mcp`, result word and "
+            "counts only; read-only for list_phones, list_apps, list_windows, read_tree and "
+            "screenshot", "tool", ((
+                "json",), {"nargs": "?", "help": "the tool's arguments, one JSON object"}),
+            ((("--element-text",), {"help": "tap/long_press/scroll the element with exactly this "
+                                            "text (from a tree read in the same session)"})),
+            ((("--package-file",), {"help": "open_app: the package from this file in the backup "
+                                            "directory (never printed)"})),
+            secs(MCP_SECS))
+    add("test-screen", cmd_test_screen, "Plan 8a: the companion's test screen on (phone ready) "
+        "or off, read back", "serial", (("state",), {"choices": ["on", "off"]}))
+    add("test-text", cmd_test_text, "Plan 8a: whether the test screen's last typed text is "
+        "exactly WANT (read only)", "serial", "want")
     return ap
 
 
 READ_ONLY = {"show", "phones", "flags", "env", "attached", "released", "wait-released", "down",
              "wait-down", "settle", "zen", "same3", "heal-check", "listeners", "post", "pid",
-             "unit", "pins", "journal", "choices", "wait-boot", "saved-pins"}
+             "unit", "pins", "journal", "choices", "wait-boot", "saved-pins", "a11y", "procs",
+             "test-text"}
 
 
 def main(argv=None):

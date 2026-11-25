@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41, 44-49
     python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33, 42-43 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
@@ -12,7 +12,7 @@
     python3 tools/device_test.py --only 39                           # explicit: undo + set up again
     python3 tools/device_test.py --restore-permissions               # end of acceptance: undo grants
 
-Items (43; 27 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-32 only with --pair,
+Items (49; 33 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-32 only with --pair,
 31 and 32 also with --manual; 39 only when named in --only):
      1 session_starts_on_plug              11 title_is_label
      2 open_settings_creates_one_display   12 ime_unicode_text
@@ -47,7 +47,34 @@ Items (43; 27 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-
                                            41 notification_click_opens_its_app (real bus, test seam)
                                            42 notification_real_click (manual, Sahaj clicks)
                                            43 saved_pin_unlocks (manual, Motorola, Sahaj types once)
-A full automatic run prints `27/27 PASS` when everything passes.
+                                           44 agent_reads_settings_tree (lantern mcp)
+                                           45 agent_taps_and_goes_back (lantern mcp)
+                                           46 agent_types_into_test_screen (lantern mcp)
+                                           47 his_input_pauses_the_agent (lantern mcp)
+                                           48 agent_open_takes_no_focus (real desktop, unlocked)
+                                           49 ui_automation_in_use_by_another_tool (lantern mcp)
+A full automatic run prints `33/33 PASS` when everything passes.
+
+Plan 8a items 44-49 (automatic, SERIAL) act as an AI agent: each runs `lantern mcp` on pipes
+(`McpClient`, argument vector `lantern mcp`, JSON-RPC 2.0 by line), opens its windows only through
+`open_app` and closes them in its cleanup (the final cleanup stops any `lantern open` an agent
+item caused that still runs). Tree texts and pictures stay in memory: nothing an agent reads is
+printed or logged. 44 reads Settings' tree (at least 50 elements, some with text, not
+truncated); within 1 s after the read `accessibility_enabled` reads 1, 3 s after it the value it
+had before (the suite never writes it), then `uiautomator dump` works (its file deleted unread);
+the helper logged `ui: attached` and `ui: detached` and no element text. 45 taps the Battery
+entry (else Storage; neither: it fails touching nothing), waits for another page, presses back,
+takes a screenshot (PNG header only) and checks display 0's focused app is unchanged. 46 types
+into the companion's test screen (enabled once the companion is ready on the current link,
+disabled in cleanup) and reads it back from the test screen's log line. 47 has "his" Settings
+window scroll (LANTERN_DEBUG_INPUT steps) while an agent's tap on the test screen is refused
+`user_active` and its read_tree works; 4 s after his last step the tap goes through (refuses a
+locked desktop without --nested). 48 (real desktop, unlocked; refuses --nested, a locked desktop
+and a Settings window already open) checks KWin's active window is unchanged by an agent's
+`open_app`. 49 waits until Lantern's UiAutomation is released, starts another holder (`adb
+shell uiautomator events`, found by `pidof uiautomator`, its output never read), checks
+read_tree is refused `ui_in_use` while the holder keeps running, kills the holder by its pid and
+reads again within 5 s; cleanup kills any uiautomator it started.
 
 Plan 7 item 43 (manual, the Motorola only, real session bus; refused before any change with
 --nested, without --manual, on a locked desktop, with Do Not Disturb on, for another phone, with
@@ -158,7 +185,8 @@ own steps, and so do items 25 and 26 and `two_phones` (--pair).
 Needs: lanternd installed as the systemd user unit (tools/build.py install), the phone
 (LANTERN_SERIAL, default 20e9318) authorized over USB, KWin's scripting D-Bus (qdbus6) and
 Klipper's D-Bus (items 13, 17, 21, 22). Opens only com.android.settings, org.lineageos.jelly and the
-companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29, 37, 40-42 and 43), each
+companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29, 37, 40-42, 43, 46
+and 47), each
 for a few seconds, and touches no other window. Items 13, 17, 21, 22 and 43 save the PC clipboard's text and put it back
 afterwards; items 17 and 18 also save ~/.config/lantern/settings.toml and restore it (or remove it
 if it was absent); item 18 restarts lanternd with the keyboard off and back on; item 19
