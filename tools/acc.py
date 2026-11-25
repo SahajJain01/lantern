@@ -7,6 +7,15 @@ them during it, and puts them back at the end.
     python3 tools/acc.py --dir <backup dir> record 20e9318   # step 1: one phone, once
     python3 tools/acc.py --dir <backup dir> phones           # what lanternd lists now
     python3 tools/acc.py --dir <backup dir> run --log x.log -- python3 -u tools/device_test.py
+    python3 tools/acc.py --dir <backup dir> saved-pins ZD222LMDFV  # Plan 7: wallet item counts
+
+Plan 7 (docs/HANDOFF.md, "Plan 7 device acceptance"): `saved-pins` resolves KDE Wallet's
+default collection (`ReadAlias`), reads its `Locked` property first and searches only an open
+wallet, never starting the service
+(`SearchItems`, counting the item paths it answers: never a path, a label or a secret printed,
+never `GetSecret`, never a monitor of the Secret Service); `journal pin` prints lanternd's
+saved-PIN lines (serial, the fixed phrase and its ok/reason/why/count/on fields) and whether an
+automatic attempt is in flight; `flags` also shows `remember_pin` and `pin_rejected`.
 
 The backup directory comes from --dir or LANTERN_ACC_DIR; without one the tool refuses. It must
 be outside the repository: the records name his keyboards and his notification listeners.
@@ -683,7 +692,16 @@ def cmd_flags(a):
     if not files:
         print("NO RECORDS")
     for f in files:
-        print(f.stem, " ".join(f"{k}={v}" for k, v in flags(f.stem).items()))
+        # Plan 7's two keys too (the record says only whether the option is on and whether a
+        # delete is owed, never whether an item exists or what it holds). One read per record.
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, ValueError) as e:
+            raise Unknown(f"{f.stem}'s device record: {type(e).__name__}")
+        if not isinstance(rec, dict):
+            raise Unknown(f"{f.stem}'s device record: not an object")
+        keys = ("off", "live", "notif_access", "remember_pin", "pin_rejected")
+        print(f.stem, " ".join(f"{k}={bool(rec.get(k, False))}" for k in keys))
     return 0
 
 
@@ -944,7 +962,19 @@ def cmd_journal(a):
         except FileNotFoundError:
             raise Refused(f"no mark {a.since_mark!r}: run `mark {a.since_mark}` first")
     hits = []
-    for line in journal_lines(since):
+    if a.kind == "pin":  # JSON, the daemon's own entries only (see pin_report)
+        command = daemon_command()
+        known = known_serials()
+        hits, flight = pin_report(journal_json(since), known, command)
+        if not hits and not flight:
+            print(f"NO PIN LINE since {since}")
+            return 1
+        print(f"FOUND {len(hits)} pin line(s) since {since}:")
+        for h in hits + flight:
+            print(f"  {h}")
+        return 0
+    lines = journal_lines(since)
+    for line in lines:
         when = line.split(" ", 1)[0]
         if a.kind == "access":
             phrase = next((p for p in ACCESS if p in line), None)
@@ -968,6 +998,329 @@ def cmd_journal(a):
     for h in hits:
         print(f"  {h}")
     return 0
+
+
+# Plan 7: lanternd's saved-PIN journal lines, as the code at the Plan 7 head logs them. `journal
+# pin` is a strict allow-list: a line is printed only when its message starts with one of these
+# phrases (longest first), with only the fields below, each value checked against what the code
+# can log, and a serial only when a device record names it. It never prints anything else of a
+# line (no package, title, text or other field).
+PIN_LINES = ("lanternd is stopping during a saved-PIN attempt; it is forgotten next time",
+             "saved PIN forgotten; pin_rejected not cleared",
+             "remember PIN refused: undo-setup is running on it",
+             "saved PIN: rejected by the phone; forgetting it",
+             "saved PIN: unlock not confirmed; forgetting it",
+             "saved PIN: a new session before its result",
+             "remember PIN refused: unknown phone",
+             "saved PIN: no unlock result in time", "saved PIN: handed to the session",
+             "saved PIN: unlocked the phone", "saved PIN: not typed, kept",
+             "saved PIN: pin_rejected not written", "saved PIN: pin_rejected not cleared",
+             "saved PIN: not stored (option off)", "saved PIN: the lookup task failed",
+             "saved PIN: forget failed", "saved PIN: not stored", "saved PIN: not used",
+             "saved PIN: forgotten", "saved PIN: stored", "unlock result for no attempt",
+             "remember PIN switched in Lantern", "remember PIN refused", "unlock result",
+             "PIN handed to the session")
+# How each way an automatic attempt can end is logged (with the attempt's serial).
+PIN_ENDINGS = ("unlock result", "saved PIN: no unlock result in time", "saved PIN: not used",
+               "saved PIN: a new session before its result",
+               "lanternd is stopping during a saved-PIN attempt; it is forgotten next time",
+               "saved PIN: unlocked the phone", "saved PIN: not typed, kept",
+               "saved PIN: rejected by the phone; forgetting it",
+               "saved PIN: unlock not confirmed; forgetting it")
+PIN_REASONS = {"already unlocked", "wrong PIN", "unlock not confirmed", "lock screen not reached",
+               "lock state unknown", "busy", "unlock failed"}
+PIN_WHYS = {"stretch ended", "option off", "rejected", "no saved PIN", "record not written",
+            "busy", "not sent", "no secret service", "wallet locked",
+            "a wallet prompt is needed", "timed out", "wireless connection", "generic serial"}
+PIN_VALUES = {
+    "ok": lambda v: v in ("true", "false"),
+    "on": lambda v: v in ("true", "false"),
+    "count": lambda v: re.fullmatch(r"\d{1,3}", v) is not None,
+    "reason": lambda v: v in PIN_REASONS,
+    "why": lambda v: v in PIN_WHYS or re.fullmatch(
+        r"\d{1,3} items|bus error (io|no default collection|[A-Za-z_]\w*(\.[A-Za-z_]\w*)+)",
+        v) is not None,
+}
+PIN_FIELDS = tuple(PIN_VALUES)
+# `<time> <host> lantern[<pid>]: [<tracing time>] <LEVEL> [lantern::<target>:] <message>`
+# Only lanternd's own journal entries count. `journal pin` reads the unit's journal as JSON and
+# takes an entry only when its process is the daemon: its recorded command line is the one the
+# unit file in this repository starts (`ExecStart=…/lantern daemon`), compared, never printed.
+# The windows lanternd opens (`lantern open …`) log into the same unit under their own pid, on
+# some paths from `lantern::daemon::…`: they are never read. Its message must also come from a
+# module that runs in lanternd.
+LANTERND_TARGETS = ("daemon", "unlock", "secrets", "undo", "tray", "notices", "notifs",
+                    "connect")
+PIN_MESSAGE = re.compile(
+    r"^\s*(?:\S*\d\S*\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+lantern::(?:"
+    + "|".join(LANTERND_TARGETS) + r")(?:::\w+)*:\s+(?P<msg>.*)$")
+# systemd's own lines for the unit: a lanternd start or stop ends every attempt of the old one
+UNIT_MESSAGE = re.compile(r"^(?:(?P<what>Started|Stopped) lanternd\b|lanternd\.service: "
+                          r"(?P<exit>Main process exited))")
+UNIT_FILE = REPO / "host/lantern/packaging/lanternd.service"
+HANDED = ("saved PIN: handed to the session",)
+# A field's value: quoted, or (a `%` Display value such as `why=a wallet prompt is needed`) up
+# to the next ` key=` or the end of the line.
+PIN_FIELD = re.compile(r'\b(\w+)=("(?:[^"\\]|\\.)*"|.*?)(?=\s+\w+=|\s*$)')
+
+
+def daemon_command():
+    """(program name, arguments) of the daemon as the unit file in the repository starts it."""
+    try:
+        text = UNIT_FILE.read_text()
+    except OSError as e:
+        raise Refused(f"the unit file {UNIT_FILE.name} can't be read ({type(e).__name__}); "
+                      "no verdict")
+    m = re.search(r"(?m)^ExecStart=(\S+)(.*)$", text)
+    if not m:
+        raise Refused(f"no ExecStart in {UNIT_FILE.name}; no verdict")
+    return os.path.basename(m[1]), m[2].split()
+
+
+def journal_json(since):
+    """The unit's journal since `since` as JSON entries; a refusal when it can't be read so."""
+    code, out, err = run("journalctl", "--user", "-u", "lanternd", "--since", since,
+                         "--no-pager", "-o", "json", timeout=60)
+    if code != 0:
+        raise Unknown(f"journalctl: {first(err, f'exit {code}')}")
+    entries = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            e = None
+        if not isinstance(e, dict):
+            raise Refused("lanternd's journal can't be read as JSON entries; no verdict")
+        entries.append(e)
+    return entries
+
+
+def entry_text(e, key):
+    v = e.get(key)
+    if isinstance(v, list):  # journald's form for a value that isn't valid UTF-8
+        try:
+            return bytes(v).decode("utf-8", "replace")
+        except (TypeError, ValueError):
+            return None
+    return v if isinstance(v, str) else None
+
+
+def entry_when(e):
+    try:
+        us = int(e.get("__REALTIME_TIMESTAMP"))
+    except (TypeError, ValueError):
+        return "?"
+    return datetime.fromtimestamp(us / 1e6).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def is_daemon(e, command):
+    """True: the daemon's entry; False: another process's; None: no command line recorded."""
+    cmdline = entry_text(e, "_CMDLINE")
+    if cmdline is None:
+        return None
+    parts = cmdline.split()
+    return bool(parts) and os.path.basename(parts[0]) == command[0] and parts[1:] == command[1]
+
+
+def pin_line(msg, when, known):
+    """(time, serial as logged or None, serial to print, phrase, fields) of one of lanternd's
+    saved-PIN messages, else None. `known`: the serials the device records name."""
+    m = PIN_MESSAGE.match(ANSI.sub("", msg))
+    if not m:
+        return None
+    msg = m["msg"]
+    phrase = next((p for p in PIN_LINES
+                   if msg == p or msg.startswith(p + " ")), None)
+    if phrase is None:
+        return None
+    found = {k: v[1:-1] if v.startswith('"') else v
+             for k, v in PIN_FIELD.findall(msg[len(phrase):])}
+    serial = found.get("serial") or None
+    fields = [f"{k}={found[k] if PIN_VALUES[k](found[k]) else '?'}"
+              for k in PIN_FIELDS if k in found and found[k] != ""]
+    return when, serial, serial if serial in known else "?", phrase, fields
+
+
+def pin_report(entries, known, command):
+    """`journal pin`'s lines, then for every phone they name whether an automatic attempt is in
+    flight: its last `saved PIN: handed to the session` has no ending after it (its `unlock
+    result`, the expiry, `not used`, a new session, lanternd stopping or starting: systemd's
+    line for the unit, or a new invocation id between two of lanternd's own entries).
+    Only the daemon's entries are read. An attempt it can't place (a line of it that names no
+    phone, or a hand-off line whose process wasn't recorded) is UNKNOWN; when neither a start
+    nor an ending is seen, an attempt stays in flight."""
+    hits, flight, before, shown = [], {}, {}, {}
+    invocation = None
+    for e in entries:
+        msg = entry_text(e, "MESSAGE") or ""
+        when = entry_when(e)
+        if entry_text(e, "_COMM") == "systemd":
+            u = UNIT_MESSAGE.match(msg)
+            if u:
+                hits.append(f"{when} lanternd "
+                            f"{'stopped' if u['exit'] else u['what'].lower()}")
+                for s in flight:
+                    flight[s] = False
+            continue
+        own = is_daemon(e, command)
+        if own is None:  # the unit's, but its process is unknown: never read, except that a
+            got = pin_line(msg, when, known)  # hand-off it may carry makes the verdict UNKNOWN
+            if got is not None and got[3] in HANDED:
+                hits.append(" ".join([when, got[2], got[3], "(process not recorded)"]))
+                if got[1] is not None:
+                    shown[got[1]] = got[2]
+                flight[got[1]] = "unknown"
+            continue
+        if not own:
+            continue
+        inv = entry_text(e, "_SYSTEMD_INVOCATION_ID") or None  # empty: as missing
+        if invocation is not None and inv is not None and inv != invocation:
+            hits.append(f"{when} lanternd started (new invocation)")
+            for s in flight:
+                flight[s] = False
+        if inv is not None:
+            invocation = inv
+        got = pin_line(msg, when, known)
+        if got is None:
+            continue
+        when, serial, show, phrase, fields = got
+        hits.append(" ".join([when, show, phrase, *fields]))
+        if serial is None:
+            if phrase in HANDED:
+                flight[None] = "unknown"
+            elif phrase in PIN_ENDINGS or phrase == "unlock result for no attempt":
+                for s, f in flight.items():
+                    if f is True:
+                        flight[s] = "unknown"
+            continue
+        shown[serial] = show
+        if phrase in HANDED:
+            flight[serial] = True
+        elif phrase == "unlock result":
+            before[serial] = flight.get(serial, False)
+            flight[serial] = False
+        elif phrase == "unlock result for no attempt":
+            # that result answered no attempt: one in flight before it still is
+            # (and one handed on after that result stays in flight)
+            flight[serial] = before.pop(serial, False) or flight.get(serial) is True
+        elif phrase in PIN_ENDINGS:
+            flight[serial] = False
+        else:
+            flight.setdefault(serial, False)
+    words = {True: "ATTEMPT IN FLIGHT", False: "NO ATTEMPT IN FLIGHT",
+             "unknown": "UNKNOWN (an attempt the journal can't place: wait 60 s and read again)"}
+    out = [f"{shown.get(s, '?')}: {words[f]}" for s, f in flight.items() if s is not None]
+    if flight.get(None) == "unknown":
+        out.append(f"?: {words['unknown']}")
+    # every phone the records name gets a verdict: one with no PIN line since the mark had no
+    # hand-off since it (the sheet writes each mark when none can be in flight)
+    # (unless an attempt the journal can't place may be theirs)
+    none = words["unknown"] if flight.get(None) == "unknown" else "NO HAND-OFF SINCE THE MARK"
+    out += [f"{s}: {none}" for s in sorted(known) if s not in flight]
+    return hits, sorted(out)
+
+
+def known_serials():
+    """The serials the device records name (what `flags` lists)."""
+    d = records_dir()
+    return {f.stem for f in d.glob("*.json")} if d.is_dir() else set()
+
+
+# Plan 7: the desktop's Secret Service (KDE Wallet). Only three read-only calls ever reach it,
+# each with `--auto-start=no` (never activating the service): `ReadAlias("default")` (the
+# collection lanternd uses), that collection's `Locked` property, and `SearchItems`, which
+# answers item paths. Never a secret (`GetSecret`), never `Unlock`, never a monitor.
+WALLET = "org.freedesktop.secrets"
+WALLET_SERVICE_PATH = "/org/freedesktop/secrets"
+WALLET_SERVICE = "org.freedesktop.Secret.Service"
+BUSCTL = ("busctl", "--user", "--auto-start=no", "--json=short")
+NO_SERVICE = ("not provided by any", "NameHasNoOwner", "ServiceUnknown", "has no owner",
+              "not activatable", "does not exist")
+SERIAL_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+OBJECT_PATH = re.compile(r"/[A-Za-z0-9_]+(/[A-Za-z0-9_]+)*")
+
+
+class WalletUnknown(Exception):
+    """The wallet can't be read; the text is a fixed phrase."""
+
+
+def json_doc(out):
+    try:
+        return json.loads(out)
+    except (TypeError, ValueError):
+        return None
+
+
+def wallet_call(*argv, want):
+    """One busctl call; its JSON `data` when its type is `want`, else WalletUnknown with a
+    fixed reason (no service text is ever printed)."""
+    code, out, err = run(*BUSCTL, *argv, timeout=10)
+    if code != 0:
+        raise WalletUnknown("no secret service" if any(n in err for n in NO_SERVICE)
+                            else "the Secret Service answered with an error")
+    doc = json_doc(out)
+    if not isinstance(doc, dict) or doc.get("type") != want:
+        raise WalletUnknown("an answer this tool can't read")
+    return doc.get("data")
+
+
+def wallet_locked():
+    """The default collection's `Locked` (resolved through `ReadAlias("default")`, as lanternd
+    does): True/False; WalletUnknown when there is none or it can't be read."""
+    path = wallet_call("call", WALLET, WALLET_SERVICE_PATH, WALLET_SERVICE, "ReadAlias", "s",
+                       "default", want="o")
+    # busctl's JSON for a method call carries its out-arguments as a list (a one-element list of the path).
+    if isinstance(path, list) and len(path) == 1:
+        path = path[0]
+    if path == "/":
+        raise WalletUnknown("no default wallet")
+    if not isinstance(path, str) or not OBJECT_PATH.fullmatch(path):
+        raise WalletUnknown("an answer this tool can't read")
+    locked = wallet_call("get-property", WALLET, path, "org.freedesktop.Secret.Collection",
+                         "Locked", want="b")
+    if not isinstance(locked, bool):
+        raise WalletUnknown("an answer this tool can't read")
+    return locked
+
+
+def saved_count(serial):
+    """How many items carry Lantern's attributes for `serial` (unlocked plus locked paths);
+    WalletUnknown when busctl fails or answers something else. Only the count leaves here."""
+    data = wallet_call("call", WALLET, WALLET_SERVICE_PATH, WALLET_SERVICE, "SearchItems",
+                       "a{ss}", "--", "2", "application", "lantern", "serial", serial,
+                       want="aoao")
+    if not (isinstance(data, list) and len(data) == 2
+            and all(isinstance(d, list) and all(isinstance(p, str) for p in d) for d in data)):
+        raise WalletUnknown("an answer this tool can't read")
+    return len(data[0]) + len(data[1])
+
+
+def cmd_saved_pins(a):
+    """Plan 7: whether KDE Wallet is open, then each serial's saved-PIN item count (counts
+    only: never a path, a label or a secret). A locked wallet is never searched."""
+    bad = [s for s in a.serials if not SERIAL_WORD.fullmatch(s)]
+    if bad:
+        raise Refused(f"not a serial: {len(bad)} argument(s); nothing read")
+    try:
+        locked = wallet_locked()
+    except WalletUnknown as e:
+        print(f"wallet: UNKNOWN ({e}); nothing searched")
+        return 2
+    if locked:
+        print("wallet: LOCKED (nothing searched; Lantern can neither use nor save a PIN "
+              "while it is locked)")
+        return 1
+    print("wallet: open")
+    rc = 0
+    for s in a.serials:
+        try:
+            print(f"{s}: {saved_count(s)} saved")
+        except WalletUnknown as e:
+            print(f"{s}: UNKNOWN ({e})")
+            rc = 2
+    return rc
 
 
 def cmd_mark(a):
@@ -1297,7 +1650,8 @@ def parser():
     add("record", cmd_record, "step 1: one phone's choice, settings, listeners (once)", "serial")
     add("show", cmd_show, "what step 1 recorded for a phone", "serial")
     add("phones", cmd_phones, "what lanternd lists now (read only)")
-    add("flags", cmd_flags, "each device record's off/live/notif_access (read only)")
+    add("flags", cmd_flags,
+        "each device record's off/live/notif_access/remember_pin/pin_rejected (read only)")
     add("env", cmd_env, "LANTERN_ variables in the systemd user environment (read only)")
     add("attached", cmd_attached, "whether adb lists the phone (read only)", "serial")
     p = add("released", cmd_released, "no helper and no session journal on the phone (read only)")
@@ -1327,10 +1681,13 @@ def parser():
     add("pins", cmd_pins, "entries of a phone pinned in Plasma, counts only (read only)",
         "serial")
     add("journal", cmd_journal, "lanternd's journal since step 1, reduced (read only)",
-        (("kind",), {"choices": ["access", "click", "user10", "errors"]}),
+        (("kind",), {"choices": ["access", "click", "user10", "errors", "pin"]}),
         (("--since-mark",), {"help": "since a time written by `mark`"}))
     add("mark", cmd_mark, "write the current time under a name (for journal --since-mark)",
         "name")
+    p = add("saved-pins", cmd_saved_pins, "Plan 7: KDE Wallet open or locked, then each "
+            "phone's saved-PIN item count, counts only (read only)")
+    p.add_argument("serials", nargs="+")
     add("choices", cmd_choices, "each phone's on/off choice against step 1 (read only)")
     add("put-back", cmd_put_back, "9d: put his settings back on a released phone", "serial")
     add("connect", cmd_connect, "lantern connect, then wait for ready", "serial", secs(120))
@@ -1352,7 +1709,7 @@ def parser():
 
 READ_ONLY = {"show", "phones", "flags", "env", "attached", "released", "wait-released", "down",
              "wait-down", "settle", "zen", "same3", "heal-check", "listeners", "post", "pid",
-             "unit", "pins", "journal", "choices", "wait-boot"}
+             "unit", "pins", "journal", "choices", "wait-boot", "saved-pins"}
 
 
 def main(argv=None):

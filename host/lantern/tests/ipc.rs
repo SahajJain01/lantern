@@ -2156,6 +2156,7 @@ async fn online_while_paused_starts_nothing() {
             off: true,
             locked: false,
             companion: None,
+            remember_pin: false,
         })
     );
     assert_eq!(status(&ctl.sock).await.state, SessionState::Paused);
@@ -3441,7 +3442,19 @@ async fn status_lists_every_phone() {
 
 // --- the PIN lock: locked/unlocked, unlock{pin}, opens the lock blocked ---------------------
 
-use lantern::unlock::{LockEvent, Pin};
+use lantern::unlock::{LockEvent, Pin, PinFor};
+
+/// A dialog's PIN for phone `serial`, asked in a stretch of its session `session`, as the
+/// prompt hands it on.
+fn typed(serial: &str, session: u64, pin: Pin) -> PinFor {
+    PinFor {
+        serial: serial.into(),
+        pin,
+        saved: false,
+        session,
+        handoff: 1,
+    }
+}
 use lantern_proto::LockReason;
 
 /// The view's ready phone, if any.
@@ -3454,14 +3467,14 @@ struct Locky {
     daemon: Daemon,
     view: watch::Receiver<View>,
     /// PINs, each with the serial of the phone it was asked for (the fake helper's is `dev`).
-    pins: mpsc::Sender<(String, Pin)>,
-    events: mpsc::Receiver<LockEvent>,
+    pins: mpsc::Sender<PinFor>,
+    events: mpsc::UnboundedReceiver<LockEvent>,
 }
 
 async fn start_locky(port: u16) -> Locky {
     let (view_tx, mut view) = watch::channel(View::default());
     let (pins, pins_rx) = mpsc::channel(1);
-    let (events_tx, events) = mpsc::channel(16);
+    let (events_tx, events) = mpsc::unbounded_channel();
     let daemon = start_daemon_parts(
         Some(port),
         Parts {
@@ -3495,11 +3508,30 @@ impl Locky {
         .unwrap();
     }
 
+    /// The number of the next session that comes up (other events before it are skipped).
+    async fn connected(&mut self) -> u64 {
+        loop {
+            let event = timeout(STEP, self.events.recv())
+                .await
+                .expect("no Connected")
+                .unwrap();
+            if let LockEvent::Connected { session, .. } = event {
+                return session;
+            }
+        }
+    }
+
+    /// The next lock event that isn't a session's `Connected`.
     async fn event(&mut self) -> LockEvent {
-        timeout(STEP, self.events.recv())
-            .await
-            .expect("no lock event")
-            .unwrap()
+        loop {
+            let event = timeout(STEP, self.events.recv())
+                .await
+                .expect("no lock event")
+                .unwrap();
+            if !matches!(event, LockEvent::Connected { .. }) {
+                return event;
+            }
+        }
     }
 }
 
@@ -3517,7 +3549,7 @@ async fn unlock_frame_reaches_helper_once() {
     locky.locked_until(true).await;
     locky
         .pins
-        .send(("dev".into(), Pin::parse("24680\n".into()).unwrap()))
+        .send(typed("dev", 1, Pin::parse("24680\n".into()).unwrap()))
         .await
         .unwrap();
     let frame = helper.next().await;
@@ -3560,7 +3592,7 @@ async fn unlock_without_session_is_dropped_with_a_notice() {
         },
         fast_policy(),
     ));
-    pins.send(("dev".into(), Pin::parse("1357".into()).unwrap()))
+    pins.send(typed("dev", 1, Pin::parse("1357".into()).unwrap()))
         .await
         .unwrap();
     let deadline = Instant::now() + STEP;
@@ -3572,6 +3604,70 @@ async fn unlock_without_session_is_dropped_with_a_notice() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].0, "dev isn't connected");
     assert!(!notes[0].0.contains("1357") && !notes[0].1.contains("1357"));
+    let _ = stop.send(());
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// Task 3: a saved PIN the hub doesn't send is the prompt's business (it gets `NotSent` and
+/// shows its own notice): the run loop shows no "isn't connected" notice for it. A dialog's PIN
+/// still gets that notice.
+#[tokio::test]
+async fn saved_pin_not_sent_shows_no_notice() {
+    let rt = runtime_dir();
+    let listener = ipc::bind(&rt).unwrap();
+    let notes = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let noted = notes.clone();
+    let (pins, pins_rx) = mpsc::channel(1);
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(serve_with(
+        listener,
+        Parts {
+            unlock: Some(pins_rx),
+            notify: Some(Arc::new(move |summary: &str, body: &str| {
+                noted
+                    .lock()
+                    .unwrap()
+                    .push((summary.to_owned(), body.to_owned()));
+            })),
+            ..Default::default()
+        },
+        None,
+        stream::pending::<DeviceEvent>(),
+        |_serial: String| async move { anyhow::bail!("no phone in this test") },
+        async move {
+            let _ = stop_rx.await;
+            "test-stop"
+        },
+        fast_policy(),
+    ));
+    pins.send(PinFor {
+        serial: "dev".into(),
+        pin: Pin::parse("1357".into()).unwrap(),
+        saved: true,
+        session: 1,
+        handoff: 1,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        notes.lock().unwrap().is_empty(),
+        "a notice for a saved PIN: {:?}",
+        notes.lock().unwrap()
+    );
+    pins.send(typed("dev", 1, Pin::parse("1357".into()).unwrap()))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + STEP;
+    while notes.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no notice for the dialog's PIN");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(notes.lock().unwrap()[0].0, "dev isn't connected");
     let _ = stop.send(());
     timeout(Duration::from_secs(5), task)
         .await
@@ -3618,7 +3714,7 @@ async fn unlock_frame_not_logged() {
     locky.locked_until(true).await;
     locky
         .pins
-        .send(("dev".into(), Pin::parse(format!("{DIGITS}\n")).unwrap()))
+        .send(typed("dev", 1, Pin::parse(format!("{DIGITS}\n")).unwrap()))
         .await
         .unwrap();
     let frame = helper.next().await;
@@ -3861,7 +3957,8 @@ async fn open_failed_while_locked_gets_phone_locked() {
 async fn pin_for_an_unlocked_phone_is_dropped() {
     let (mut dev, dev_port) = FakeHelper::spawn().await;
     let (mut b, b_port) = FakeHelper::spawn().await;
-    let (pins, pins_rx) = mpsc::channel::<(String, Pin)>(1);
+    let (pins, pins_rx) = mpsc::channel::<PinFor>(1);
+    let (events_tx, mut events) = mpsc::unbounded_channel();
     let mut ctl = start_ctl_ports(
         {
             let ports = [("dev", dev_port), ("b", b_port)];
@@ -3869,12 +3966,26 @@ async fn pin_for_an_unlocked_phone_is_dropped() {
         },
         &["dev", "b"],
         Opts::default(),
-        |parts| parts.unlock = Some(pins_rx),
+        |parts| {
+            parts.unlock = Some(pins_rx);
+            parts.lock_events = Some(events_tx);
+        },
     );
     dev.next_session().await;
     b.next_session().await;
     ctl.ready("dev").await;
     ctl.ready("b").await;
+    // Each phone's session number, as the prompt learns it.
+    let mut sessions = std::collections::HashMap::new();
+    while sessions.len() < 2 {
+        if let LockEvent::Connected { serial, session } = timeout(STEP, events.recv())
+            .await
+            .expect("no Connected")
+            .unwrap()
+        {
+            sessions.insert(serial, session);
+        }
+    }
     b.send(control(
         0,
         Control::Locked {
@@ -3883,24 +3994,78 @@ async fn pin_for_an_unlocked_phone_is_dropped() {
     ));
     ctl.view_until(|v| v.phone("b").is_some_and(|p| p.locked))
         .await;
-    pins.send(("dev".into(), Pin::parse("1357".into()).unwrap()))
-        .await
-        .unwrap();
+    pins.send(typed(
+        "dev",
+        sessions["dev"],
+        Pin::parse("1357".into()).unwrap(),
+    ))
+    .await
+    .unwrap();
     dev.assert_quiet().await;
     b.assert_quiet().await;
     assert!(
         ctl.notes.lock().unwrap().is_empty(),
         "dev is live: no notice"
     );
-    pins.send(("b".into(), Pin::parse("2468".into()).unwrap()))
-        .await
-        .unwrap();
+    pins.send(typed(
+        "b",
+        sessions["b"],
+        Pin::parse("2468".into()).unwrap(),
+    ))
+    .await
+    .unwrap();
     match decode(&b.next().await) {
         Control::Unlock { pin } => assert_eq!(pin.expose(), "2468"),
         other => panic!("expected unlock, got {other:?}"),
     }
     dev.assert_quiet().await;
     ctl.shutdown().await;
+}
+
+/// Fix round 2, item 1 (design A16), through the run loop: a dialog's PIN (`saved: false`)
+/// asked in session N reaches no helper once the phone's live session is N+1, even though that
+/// one is locked; the prompt hears `NotSent`. The same PIN stamped N+1 is sent.
+#[tokio::test]
+async fn a_typed_pin_for_an_ended_session_is_not_sent() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let mut locky = start_locky(port).await;
+    let old = locky.connected().await;
+    helper.die();
+    helper.next_session().await;
+    let now = locky.connected().await;
+    assert_eq!(now, old + 1);
+    helper.send(control(
+        0,
+        Control::Locked {
+            reason: LockReason::Clipboard,
+        },
+    ));
+    locky.locked_until(true).await;
+    assert!(matches!(locky.event().await, LockEvent::Locked { .. }));
+    locky
+        .pins
+        .send(typed("dev", old, Pin::parse("1357".into()).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        locky.event().await,
+        LockEvent::NotSent {
+            serial: "dev".into(),
+            session: old,
+            handoff: 1
+        }
+    );
+    helper.assert_quiet().await;
+    locky
+        .pins
+        .send(typed("dev", now, Pin::parse("2468".into()).unwrap()))
+        .await
+        .unwrap();
+    match decode(&helper.next().await) {
+        Control::Unlock { pin } => assert_eq!(pin.expose(), "2468"),
+        other => panic!("expected unlock, got {other:?}"),
+    }
+    locky.daemon.shutdown().await;
 }
 
 /// R7: only the start of a locked stretch is forwarded, so a burst of `locked` cannot fill the
@@ -5047,4 +5212,328 @@ async fn session_end_reaches_a_full_notifications_channel_once_drained() {
         other => panic!("expected SessionEnded, got {other:?}"),
     }
     ctl.shutdown().await;
+}
+
+// --- Plan 7: the saved phone PIN's record keys, the tray command and the undo -----------------
+
+fn remember_pin(serial: &str, on: bool) -> Command {
+    Command::RememberPin {
+        serial: serial.into(),
+        on,
+    }
+}
+
+/// `serial`'s raw device record (`{}` when there is none).
+fn raw_record(state: &Path, serial: &str) -> serde_json::Value {
+    std::fs::read_to_string(companion::record_path(state, serial))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Polls `serial`'s raw record until `ok` holds.
+async fn raw_record_until(state: &Path, serial: &str, ok: impl Fn(&serde_json::Value) -> bool) {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let json = raw_record(state, serial);
+        if ok(&json) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "record never matched: {json}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The next `Forget` among the lock events within `within` (other events are skipped).
+async fn next_forget(
+    events: &mut mpsc::UnboundedReceiver<LockEvent>,
+    within: Duration,
+) -> Option<String> {
+    timeout(within, async {
+        while let Some(event) = events.recv().await {
+            if let LockEvent::Forget { serial } = event {
+                return Some(serial);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A [`Ctl`] on `state` (autoconnect off, so nothing starts) whose lock events the test reads.
+fn pin_ctl(port: u16, online: &[&str], state: &Path) -> (Ctl, mpsc::UnboundedReceiver<LockEvent>) {
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let ctl = start_ctl_opts(port, online, rules(state, false), |parts| {
+        parts.lock_events = Some(events_tx);
+    });
+    (ctl, events)
+}
+
+#[tokio::test]
+async fn remember_pin_on_writes_record_and_view() {
+    let (_helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    let (mut ctl, mut events) = pin_ctl(port, &["dev"], &state);
+    ctl.state_until("dev", PhoneState::Waiting).await;
+    assert!(!ctl.phone("dev").unwrap().remember_pin);
+    ctl.command(remember_pin("dev", true)).await;
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| p.remember_pin))
+        .await;
+    let json = raw_record(&state, "dev");
+    assert_eq!(json["remember_pin"], serde_json::json!(true), "{json}");
+    assert!(json.get("pin_rejected").is_none(), "{json}");
+    assert_eq!(
+        next_forget(&mut events, Duration::from_millis(300)).await,
+        None
+    );
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Multi-threaded, so the check runs while the run loop is still in its turn: the record must
+/// be written before the event is handed over, not merely within the same turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn remember_pin_off_writes_rejected_then_forgets() {
+    let (_helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    let (mut ctl, mut events) = pin_ctl(port, &["dev"], &state);
+    ctl.state_until("dev", PhoneState::Waiting).await;
+    ctl.command(remember_pin("dev", true)).await;
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| p.remember_pin))
+        .await;
+    ctl.command(remember_pin("dev", false)).await;
+    let serial = next_forget(&mut events, STEP).await.expect("no Forget");
+    assert_eq!(serial, "dev");
+    // When the prompt gets it, the owed delete is already on record.
+    let json = raw_record(&state, "dev");
+    assert_eq!(json["pin_rejected"], serde_json::json!(true), "{json}");
+    assert!(json.get("remember_pin").is_none(), "{json}");
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| !p.remember_pin))
+        .await;
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn remember_pin_refused_for_unknown_or_wireless_serial() {
+    let (_helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    let wireless = "192.168.1.5:5555";
+    let (mut ctl, mut events) = pin_ctl(port, &["dev", wireless], &state);
+    ctl.state_until(wireless, PhoneState::Waiting).await;
+    for cmd in [
+        remember_pin("ghost", true),
+        remember_pin("ghost", false),
+        remember_pin(wireless, true),
+        remember_pin(wireless, false),
+    ] {
+        ctl.command(cmd).await;
+    }
+    // Commands run in order: once dev's record is written, the refused ones were handled.
+    ctl.command(remember_pin("dev", true)).await;
+    raw_record_until(&state, "dev", |j| {
+        j["remember_pin"] == serde_json::json!(true)
+    })
+    .await;
+    assert!(
+        !companion::record_path(&state, "ghost").exists(),
+        "a record was created for an unknown serial"
+    );
+    assert!(
+        !companion::record_path(&state, wireless).exists(),
+        "a record was written for a wireless serial"
+    );
+    assert!(ctl.phone("ghost").is_none(), "{:?}", ctl.phone("ghost"));
+    assert!(!ctl.phone(wireless).unwrap().remember_pin);
+    assert_eq!(
+        next_forget(&mut events, Duration::from_millis(500)).await,
+        None
+    );
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// `lantern status` never says whether a phone has the option on or a PIN owed a delete.
+#[tokio::test]
+async fn status_reveals_no_pin_state() {
+    let (_helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    companion::update_record(&state, "dev", |map| {
+        map.insert("remember_pin".to_owned(), true.into());
+        map.insert("pin_rejected".to_owned(), true.into());
+    })
+    .unwrap();
+    let (mut ctl, _events) = pin_ctl(port, &["dev"], &state);
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| p.remember_pin))
+        .await;
+    let mut client = UnixStream::connect(&ctl.sock).await.unwrap();
+    send(&mut client, &control(0, Control::Status)).await;
+    let reply = recv(&mut client).await.expect("a status report");
+    assert!(matches!(decode(&reply), Control::StatusReport(_)));
+    let text = String::from_utf8(reply.payload.clone()).unwrap();
+    assert!(text.contains("\"dev\""), "{text}");
+    assert!(!text.to_lowercase().contains("remember"), "{text}");
+    assert!(!text.to_lowercase().contains("pin"), "{text}");
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// An undo runner that answers `output` at once.
+fn undo_saying(output: &'static str) -> UndoRunner {
+    Arc::new(move |_serial: String| Box::pin(async move { (true, output.to_owned()) }))
+}
+
+/// Decision 14: after an undo, the prompt is asked to forget the phone's PIN once more,
+/// unless the undo found no saved-PIN keys.
+#[tokio::test]
+async fn undo_asks_the_prompt_to_forget_unless_none() {
+    for (output, forgets) in [
+        ("saved PIN: forgotten\n", true),
+        ("saved PIN: none\n", false),
+    ] {
+        let (mut helper, port) = FakeHelper::spawn().await;
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let mut ctl = start_ctl_with(port, &["dev"], Some(undo_saying(output)), |parts| {
+            parts.lock_events = Some(events_tx);
+        });
+        helper.next_session().await;
+        ctl.ready("dev").await;
+        ctl.command(undo_setup("dev")).await;
+        if forgets {
+            let serial = next_forget(&mut events, STEP).await.expect("no Forget");
+            assert_eq!(serial, "dev", "{output}");
+        } else {
+            ctl.state_until("dev", PhoneState::Off).await;
+            assert_eq!(
+                next_forget(&mut events, Duration::from_millis(500)).await,
+                None,
+                "{output}"
+            );
+        }
+        ctl.state_until("dev", PhoneState::Off).await;
+        ctl.shutdown().await;
+    }
+}
+
+/// An undo runner that marks `started`, waits `hold`, then answers `output`; when `forget`,
+/// it first does what the real undo step does to the record (`forget_pin_record`).
+fn undo_holding(
+    output: &'static str,
+    hold: Duration,
+    started: Arc<std::sync::atomic::AtomicBool>,
+    forget: Option<PathBuf>,
+) -> UndoRunner {
+    Arc::new(move |serial: String| {
+        let (started, forget) = (started.clone(), forget.clone());
+        Box::pin(async move {
+            started.store(true, Ordering::SeqCst);
+            tokio::time::sleep(hold).await;
+            if let Some(state) = forget {
+                companion::forget_pin_record(&state, &serial).unwrap();
+            }
+            (true, output.to_owned())
+        })
+    })
+}
+
+async fn until_started(started: &std::sync::atomic::AtomicBool) {
+    let deadline = Instant::now() + STEP;
+    while !started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the undo never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Task 2 review M2: an undo still running when lanternd quits, or when adb's device stream
+/// ends, is waited for, and the prompt is still asked to forget (unless `saved PIN: none`).
+#[tokio::test]
+async fn undo_at_shutdown_still_asks_the_prompt_to_forget() {
+    for (output, forgets) in [
+        ("saved PIN: forgotten\n", true),
+        ("saved PIN: none\n", false),
+    ] {
+        for stream_ends in [false, true] {
+            let (mut helper, port) = FakeHelper::spawn().await;
+            let (events_tx, mut events) = mpsc::unbounded_channel();
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let undo = undo_holding(output, Duration::from_millis(400), started.clone(), None);
+            let mut ctl = start_ctl_with(port, &["dev"], Some(undo), |parts| {
+                parts.lock_events = Some(events_tx);
+            });
+            helper.next_session().await;
+            ctl.ready("dev").await;
+            ctl.command(undo_setup("dev")).await;
+            until_started(&started).await;
+            if stream_ends {
+                // adb's track-devices ends: the loop waits for the undo, then bails.
+                drop(std::mem::replace(
+                    &mut ctl.events,
+                    mpsc::unbounded_channel().0,
+                ));
+                let task = std::mem::replace(&mut ctl.task, tokio::spawn(async { Ok(()) }));
+                let ended = timeout(Duration::from_secs(5), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(ended.is_err(), "{output}: the stream end is an error");
+            } else {
+                ctl.shutdown().await;
+            }
+            let got = next_forget(&mut events, Duration::from_millis(500)).await;
+            assert_eq!(
+                got.as_deref(),
+                forgets.then_some("dev"),
+                "{output} stream_ends={stream_ends}"
+            );
+        }
+    }
+}
+
+/// Task 2 review M2: "Remember …'s PIN" can't be switched on while that phone is being
+/// undone, and after the undo the view shows it off (the undo turned it off on record).
+#[tokio::test]
+async fn remember_pin_refused_during_undo_and_off_after() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let state = scratch_state();
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let undo = undo_holding(
+        "saved PIN: forgotten\n",
+        Duration::from_millis(800),
+        started.clone(),
+        Some(state.clone()),
+    );
+    let mut ctl = start_ctl_opts(
+        port,
+        &["dev"],
+        Opts {
+            undo: Some(undo),
+            state_dir: Some(state.clone()),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    helper.next_session().await;
+    ctl.ready("dev").await;
+    ctl.command(remember_pin("dev", true)).await;
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| p.remember_pin))
+        .await;
+    ctl.command(undo_setup("dev")).await;
+    until_started(&started).await;
+    // The undo is running: switching it on again is refused (the record keeps what the undo
+    // writes, the row stays as it was).
+    companion::forget_pin_record(&state, "dev").unwrap();
+    ctl.command(remember_pin("dev", true)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let json = raw_record(&state, "dev");
+    assert!(json.get("remember_pin").is_none(), "{json}");
+    // Once the undo is done, the row is unticked.
+    ctl.state_until("dev", PhoneState::Off).await;
+    ctl.view_until(|v| v.phone("dev").is_some_and(|p| !p.remember_pin))
+        .await;
+    let json = raw_record(&state, "dev");
+    assert!(json.get("remember_pin").is_none(), "{json}");
+    ctl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state);
 }

@@ -1,0 +1,265 @@
+# Lantern — MCP server for AI agents (design)
+
+Date: 2026-11-22 · Status: approved by Sahaj 2026-11-22; spike S9 done · Builds on Plan 7 (saved PIN, branch
+`plan7-saved-pin`), which builds on Plan 6 (notifications). Plans 5–6 still await device
+acceptance; this plan branches from Plan 7's head.
+
+## Intent
+
+Sahaj wants AI agents on his PC (Hermes, Claude Code, any MCP client) to operate the phone apps
+Lantern runs. Agents should read an app's screen as structured data (the element tree: text,
+role, bounds, state) and act on elements. A screenshot is the fallback for screens the tree
+can't describe (games, maps, canvas-drawn apps). Lantern provides the tools; the agent harness
+decides what an agent may do (his decision: "we just provide all tooling and let the harness
+decide security").
+
+## Goals
+
+1. **`lantern mcp`**: a local MCP server over stdio. Each agent starts its own process; it talks
+   to lanternd over the existing daemon socket. Local only (his decision): no network listener,
+   no login.
+2. **Always visible** (his decision): an agent works only through visible Lantern windows. Its
+   "open app" opens (or reuses) the normal KDE window for that app on that phone.
+3. **Element tree first**: read the tree of the app in a Lantern window, read by the helper
+   through Android's UI-automation connection (approach 1, chosen).
+4. **Screenshot fallback**: the window's last decoded frame, the same pixels Sahaj sees.
+5. **Everything Lantern can do**, as tools (below), except what is excluded by design.
+6. **Sahaj wins**: his own input in any window of a phone pauses the agent's actions on that
+   phone (see "Settled after the builder check").
+
+## Non-goals
+
+- Agents on other machines (VDS, Mac Mini), a network transport, authentication.
+- Hidden or headless apps: no agent-only display that never gets a window. The one exception
+  is the locked PC (below): there the window comes when he unlocks.
+- Policy in Lantern: no allow/deny lists, confirmations or per-app rules. That is the
+  harness's job.
+- Driving the phone's own screen (display 0), its settings app outside a Lantern window, or
+  system UI (shade, lock screen).
+- Recording or replaying agent sessions.
+
+## Anti-goals (failure even if it works)
+
+- The phone PIN reaches an agent in any form (Plan 7 rule: tools may cause an unlock, never
+  read the PIN).
+- An agent's action lands in a window of a different app or phone than the one it named, or
+  on display 0.
+- An agent-opened window takes Sahaj's keyboard focus while he is typing elsewhere.
+- An agent action is injected while Sahaj is using that same window.
+- The UI-automation connection stays attached after the agent stopped reading (it blocks other
+  tools' UI tests on that phone and can slow the phone), or Lantern breaks another project's
+  running UI test by grabbing the connection.
+- A phone setting changed and not restored. Approach 1 changes none; anything a later step
+  adds must be journaled like stay-awake.
+- Text from the tree, screenshots or typed input in lanternd's or the helper's logs (same rule
+  as clipboard and notification text: sizes and counts only).
+
+## Approaches considered (Sahaj chose 1)
+
+1. **Helper reads the tree via UiAutomation** (chosen). The helper runs as the shell uid, the
+   same position as Android's `uiautomator`. It connects a UiAutomation
+   (`UiAutomationConnection` + `IAccessibilityManager.registerUiTestAutomationService`, as
+   `uiautomator` does), reads `getWindowsOnAllDisplays()` for the Lantern display of the
+   window, and disconnects after an idle period. No setting change, no install, and it reaches
+   work-profile apps. Cost: Android allows one UiAutomation per device at a time, so it clashes
+   with another project's UI test on the same phone while an agent reads. It must be proven on
+   Lantern's virtual displays by a spike before the plan.
+2. Companion as an AccessibilityService: live change events, but a protected secure setting to
+   journal and restore, a visible "service on" indicator, and the Motorola's Intune work
+   profile may allow only approved services. Kept as the fallback if the spike fails approach 1.
+3. `uiautomator dump` per read: 1–3 s per read, same clash. Used only inside the spike as a
+   baseline.
+
+**MCP transport:** one sensible way: stdio JSON-RPC 2.0 (MCP 2025-06-18 tools subset),
+implemented in the `lantern` binary with `serde_json`. The Rust MCP SDK (`rmcp`) is not in the
+offline registry. Screenshots are returned as MCP image content (PNG).
+
+## How (decided)
+
+### Pieces
+
+- **`lantern mcp`** (new subcommand): stdio MCP server. It translates tool calls into frames on
+  the daemon socket and holds no phone state of its own. Several can run at once (one per
+  agent).
+- **lanternd**: a new host-only client kind. Its first frame `{"t":"agent"}` on stream 0 (like
+  `status`/`daemon`) opens a long-lived agent connection. lanternd routes its requests to the
+  right phone's helper or window client, and replies on the same connection. Host-only frames
+  never reach a helper except the new helper messages below.
+- **Helper**: new stream-0 request/reply messages for the tree (and, if needed, element
+  actions). Protocol stays v1: new message types only. The helper attaches UiAutomation on
+  the first tree request and detaches after 30 s without one (a builder may tune this), at
+  session end, and in Cleanup.
+- **Window (`lantern open`)**: answers a host-only frame request (lanternd → window on its
+  stream) with its last decoded frame as PNG, and reports Sahaj's input (`user_input` on its
+  stream, rate-limited) so lanternd can pause agents on that window.
+
+### Tools (names are the builder's; the set is decided)
+
+| Area | Tools |
+|---|---|
+| Phones | list phones (serial, name, state, locked, windows); connect / disconnect a phone; unlock (Plan 7's saved PIN; if none is saved, Plan 4a's notice for Sahaj; returns the outcome only) |
+| Apps | list a phone's apps (pkg, user, label, work); open an app (returns its window id; reuses an open one); close a window; list open windows |
+| Screen | read the element tree of a window; take a screenshot of a window |
+| Input | tap / long-press an element (by id from the latest tree) or a point; type text (through the Lantern keyboard into the focused field); swipe / scroll; press a key (Back, Home, Enter, any keycode) |
+| Clipboard | read the phone's clipboard; write it |
+| Notifications | list a phone's current notifications; open one into a window (Plan 6) |
+
+Excluded: "Remove Lantern from a phone" / undo-setup and lanternd's own settings (setup, not
+app control; Sahaj can ask to add them). The PIN is never readable.
+
+### Element tree
+
+- One snapshot per request: nodes with a per-snapshot id, class/role, text, content
+  description, resource id, bounds in **window pixels** (the same space screenshots and taps
+  use), and flags (clickable, focusable, focused, editable, checked, enabled, scrollable,
+  selected). The builder picks the JSON shape and a size cap.
+- Element ids are valid only for the snapshot they came from. A tap by id resolves to the
+  centre of its bounds from that snapshot. If the window was resized since, the tool fails with
+  "stale tree" instead of guessing.
+- When the tree is empty or unavailable (secure or canvas app, UiAutomation held by another
+  tool), the reply says why, so the agent can switch to the screenshot. If another tool holds
+  UiAutomation, Lantern does not take it over.
+
+### Actions and Sahaj's input
+
+- Taps, swipes and keys go through the existing input path of that window's stream (as if
+  the window sent them), so they are bound to the window's display; the helper's display
+  binding rules apply unchanged. Text goes through the Lantern keyboard (`ime` commit).
+- When Sahaj clicks, scrolls or types in a window, every agent action on that window is
+  refused with "user is using this window" until 3 s after his last input (my call). Reads
+  (tree, screenshot) still work.
+- An agent-opened window does not take keyboard focus: the window is shown without an
+  activation token (KWin's focus-stealing prevention then keeps focus where it is). Whether
+  KWin actually keeps focus is checked in acceptance.
+
+### Locked phone
+
+- An agent action on a locked phone runs Plan 7's path (`locked` → saved-PIN unlock). The tool
+  reply says "phone locked; unlock attempted: <outcome>", so the agent can retry.
+
+## Spike (after approval, before the plan; no lanternd, `spikes/` harness)
+
+On the Xiaomi (and passively on the Motorola if another project is using it):
+1. Can a shell-uid `app_process` connect UiAutomation and read windows of a Lantern-style
+   virtual display (`Session` in `spikes/session.py`)? How long do connect, read and
+   disconnect take?
+2. Does a work-profile app's tree come through? (Motorola, unlocked, with Sahaj.)
+3. What happens when `uiautomator dump` (standing in for another tool) is already connected:
+   which error, and does ours fail cleanly without breaking the other?
+4. Does attaching UiAutomation change anything visible (TalkBack suppressed, animations, an
+   indicator)? Which flags avoid it?
+5. Do window bounds from the tree match the virtual display's pixels?
+"Unverified, because …" is an allowed answer. Findings go into this doc and
+`references/phone-platform.md`, then the plan is written from them.
+
+## Spike S9 result (2026-11-22, Xiaomi 11T Pro, live Lantern session untouched; `spikes/s9_uitree.py`, commit `1564d15`, numbers in `docs/spikes/RESULTS.md` "S9")
+
+**Approach 1 is viable, with limits.** These findings are binding for the plan and win over
+the text above where they differ.
+
+- **It works.** A shell-uid UiAutomation reads the tree of a Lantern-style virtual display.
+  Connect takes 10–29 ms, the first read about 250 ms, a repeat 14–20 ms, disconnect about
+  10 ms. Settings' top page is 138 nodes and 16 KB of JSON. Lantern's own helper on the same
+  phone is unaffected. A read also works with the phone's panel off.
+- **Bounds** (`getBoundsInScreen`) are in the Lantern display's pixels, the space the
+  window's input path uses: a tap at a node's centre hit that node. `ACTION_CLICK` through
+  the connection works too, and the focused editable field is identifiable.
+- **Connect with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` only.** Flag 0 would unbind the
+  user's own accessibility services (a password manager's, say) and `FLAG_NOT_ACCESSIBILITY_TOOL`
+  hides windows. The UiAutomation runs on its own `HandlerThread`.
+- **`secure accessibility_enabled` reads 1 while connected** (0 → 1, whatever the flags), and
+  the system puts it back on disconnect and within about 155 ms of the helper dying. This
+  corrects "approach 1 changes none". Lantern never writes, journals or restores this
+  setting: a restore would fight the system or another tool's live connection. While an agent
+  reads, apps on the phone can see accessibility as switched on. Nothing shows in the status
+  bar.
+- **One connection per phone, and the loser crashes.** If another tool holds it, Lantern's
+  connect fails cleanly ("already registered"): the tool replies "UI automation is in use by
+  another tool" and does not retry by itself. The reverse is worse: while Lantern is
+  connected, another project's `uiautomator dump` or UI test crashes at start. So the helper
+  **detaches 2 s after the last tree request** (replaces the 30 s above; my call: a
+  reconnect costs about 0.3 s), at session end and in Cleanup. The anti-goal "Lantern breaks
+  another project's UI test" is met only as far as that window is short. An agent polling
+  constantly holds the connection constantly.
+- **Late-joining decoder** (agent-held windows, attach on PC unlock): a sync frame on demand
+  arrives in under 100 ms on a static screen, but carries no codec config. lanternd keeps
+  each stream's latest config packet (VPS/SPS/PPS) and replays it before the sync frame.
+- **Still unverified, for acceptance with Sahaj on the Motorola:** a work-profile app's tree,
+  the Intune profile's reaction, whether his enabled accessibility services stay bound, a
+  dozing phone, a resized window and a dialog not at 0,0, and whether an existing window
+  keeps decoding while the PC is locked.
+
+## Settled after the builder check (2026-11-22; my calls unless marked)
+
+- **Order.** This doc is approved first. Then the spike runs, then the plan is written: after
+  Plan 7's plan is approved, against its Interfaces blocks. It is built after Plan 7. The plan
+  targets approach 1. Approach 2 is planned only if the spike rules out approach 1, and then
+  this doc gets an amendment first.
+- **Sahaj's input pauses the whole phone, not one window.** A phone has one focused display
+  and one Lantern keyboard, so agent typing or tapping in window B would pull focus and the
+  keyboard away from Sahaj typing in window A. His input in any window of a phone refuses
+  agent actions on every window of that phone until 3 s after his last input. Reads (tree,
+  screenshot) still work. Another phone is unaffected.
+- **Locked phone.** Actions don't pre-check the lock (Lantern displays render behind the
+  keyguard, so taps and tree reads may work; a check costs up to 3 s). Open and clipboard
+  trigger Plan 7's path as today. The **unlock** tool asks the helper for a fresh lock read
+  (a new stream-0 request). If the phone is locked and no stretch is open, the tool opens one
+  with a new `locked.reason` `"agent"`, which runs Plan 7's one automatic attempt. If this
+  stretch's automatic attempt was already used, it returns "saved PIN already tried; waiting
+  for Sahaj" and shows Plan 4a's notice. It never makes a second attempt. Results: unlocked
+  / already unlocked / waiting for Sahaj / the helper's failure reason.
+- **Notifications.** "Current" means the phone's notifications forwarded during this session
+  and not yet removed. lanternd keeps them in memory only, never on disk or in logs, and drops
+  them at session end. The tools work whether or not a popup was shown. With the
+  `notifications` setting off they return "notifications are off in Lantern settings". The
+  phone's shade from before the session is not listed: that needs a companion change, so it is
+  left for later.
+- **Clipboard.** Read is a fresh helper read of the phone clipboard (a new stream-0 request).
+  While the phone is locked it returns "phone locked" plus Plan 7's unlock outcome. A clip
+  marked sensitive is returned with `sensitive: true`: no policy in Lantern, and the harness
+  decides. Write sets the phone clipboard only. It does not change the PC clipboard or other
+  phones, so an agent never overwrites what Sahaj copied. Its echo is suppressed like a PC
+  `clip`. Both tools work with `clipboard_sync = false`.
+- **Opening and reuse.** lanternd spawns `lantern open --phone S [--user N] -- pkg` itself
+  without an activation token (like a notification click) and replies once `opened` arrives
+  (or with the open's error). An app already open on that phone is reused, and nothing is
+  sent to its window: no `focus`, no raise. The window id is returned. `user` defaults to 0.
+  An app that exists only in a work profile needs `user` given, and the error names the users
+  that have it.
+
+## Locked PC (Sahaj's decision, 2026-11-22: "agents keep working on a locked pc")
+
+A locked Plasma session gives windows no frames, and a new window never finishes coming up
+(HANDOFF, "A locked Plasma session gives windows no frames"). Agents must keep working anyway.
+"Always visible" therefore becomes: **every app an agent uses has, or gets, a normal KDE
+window; while the PC is locked the window may not exist yet, and it appears when Sahaj
+unlocks.**
+
+- **Knowing the PC is locked:** lanternd reads `org.freedesktop.ScreenSaver` `GetActive` and
+  follows `ActiveChanged` on the session bus. An unknown state counts as unlocked (today's
+  behaviour).
+- **Windows already open** keep running while the PC is locked: their sessions, input and
+  tree reads are unaffected. Their screenshot is the window's last *decoded* frame. Whether
+  the window keeps decoding while the compositor draws nothing is checked in acceptance. If
+  it doesn't, they use the path below.
+- **Opening an app while the PC is locked:** lanternd itself opens the app on the phone
+  (an `open` on a new stream N with the size remembered in `windows.json` for that app, else
+  a default). It holds stream N as an **agent-held window**: it owns the video stream, and
+  input, tree and clipboard work as for any window. Single-instance rules treat it like any
+  window, so a second open reuses it.
+- **Screenshots of an agent-held window:** lanternd decodes that stream on demand with the
+  same decoder `lantern open` uses, asking the helper for a sync frame first if needed.
+- **When Sahaj unlocks the PC:** for each agent-held window, lanternd spawns
+  `lantern open --phone S` in a new attach mode. The window takes over the running stream N
+  (same display, same app task, no relaunch), then resizes as usual. lanternd stops decoding
+  it. So everything the agent touched is on his screen when he comes back.
+- **Closing:** an agent can close an agent-held window like any other (close = quit). If
+  lanternd stops, agent-held windows close the same way.
+- New spike question 6: can lanternd's decoder start mid-stream from a requested sync frame
+  (cost and delay), and does an existing window keep decoding while the PC is locked?
+
+## Left to the builder
+
+- Tool names, argument and result JSON shapes, the tree size cap, the idle-detach time.
+- The exact host-only frame names and fields (following protocol.md's conventions).
+- How `lantern mcp` is registered with Hermes/Claude Code (a README snippet).

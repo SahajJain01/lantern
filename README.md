@@ -221,6 +221,11 @@ switchboard:
   note shows "Connecting…", "Reconnecting…", "Locked", "Removing Lantern…" or the companion's
   state, and **Unlock {phone}…** while it is locked (see below). "No phone plugged in" when there
   is none.
+- **Remember {phone}'s PIN**, a checkmark row in each phone's slot, listed only while that phone
+  is plugged in (off by default): Lantern keeps that phone's PIN in KDE Wallet and unlocks the
+  phone by itself (see [Locked phones](#locked-phones)). For a phone connected over wireless
+  adb, or one with a serial many devices share, the row is a greyed-out "Remember {phone}'s PIN:
+  not for a wireless connection" (or "… not for a generic serial").
 - **Sync clipboard**, **Type with the Lantern keyboard (from the next connection)**,
   **Connect phones when plugged in** (autoconnect) and **Show phone notifications**: check items
   over the settings file below.
@@ -276,29 +281,99 @@ A phone with a PIN lock screen (a "secure keyguard") blocks the clipboard while 
 Android hands the phone's clipboard to no one, so pastes on the phone come up empty, and some
 apps won't open. Lantern notices this only when the lock gets in the way (a copy, a paste or an
 open), and as soon as a phone's session is ready if that phone is locked then (so a PIN phone
-asks for its PIN once per connection and then stays unlocked while connected: the session keeps
-it awake). It acts only when it is sure the phone is locked (`dumpsys trust`, `deviceLocked=1`),
-and shows one notification per locked spell and phone: **"Unlock your {phone}"**, with an
-**Enter PIN…** button. The tray's **Unlock {phone}…** row does the same. Each phone has its own;
-one phone's lock never affects another's.
+asks for its PIN once per connection, unless you had Lantern remember it (below), and then stays
+unlocked while connected: the session keeps it awake). It acts only when it is sure the phone is
+locked (`dumpsys trust`, `deviceLocked=1`), and shows one notification per locked spell and
+phone: **"Unlock your {phone}"**, with an **Enter PIN…** button. The tray's **Unlock {phone}…**
+row does the same. Each phone has its own; one phone's lock never affects another's.
 
 - Click it and type the phone's PIN (4–16 digits) into Lantern's password dialog. lanternd sends
   it to the phone once, and only to the phone that was shown when you clicked: the helper wakes
   the phone's own screen, swipes up, checks that the lock screen's PIN pad has focus, types the
   digits there and ENTER, and turns the screen back off. One attempt, no retry. Only one dialog
   is open at a time across phones: a click for another phone waits and its dialog opens after
-  the first is answered (if that phone is still locked). A PIN typed after its phone unlocked by
-  itself goes nowhere.
+  the first is answered (if that phone is still locked). A click for a phone whose last PIN is
+  still waiting for its result waits too, until that attempt ends: its result comes, 60 s
+  pass, the PIN turns out not to have been sent, the phone reconnects, or a late result drops
+  it (also when a saved-PIN lookup ends without handing a PIN on). A PIN typed after its phone
+  unlocked by itself goes nowhere, and a PIN is only ever sent into the connection it was
+  asked for: if the phone reconnected meanwhile, it is wiped unsent.
 - The latest PC copy made while the phone was locked is held and lands on the phone right
   after the unlock. Apps whose window failed to open because of the lock in the last 2 minutes open again.
 - A wrong PIN gives "That PIN didn't unlock {phone}" with **Try again**. If Lantern couldn't
   confirm the result, or couldn't reach the lock screen, the notification says "Couldn't
   unlock {phone}" with the reason instead, so a doubtful attempt is never counted as a wrong
   PIN (check the phone before trying again: too many wrong PINs lock it for a while).
-- The PIN never goes into a log, a command line or an error message, and Lantern never stores
-  it: each unlock asks again.
+- The PIN never goes into a log, a command line, an error message, a Lantern file or `lantern
+  status`. Lantern stores it only where you ask it to (**Remember {phone}'s PIN**, below), and
+  then only in KDE Wallet; otherwise each unlock asks again.
 - Unlocking the phone by hand works too: the notification goes away once the phone reads
   unlocked (checked every 2 s). A phone with a swipe lock or none never sees any of this.
+
+### Remember {phone}'s PIN
+
+Tick **Remember {phone}'s PIN** in that phone's slot of the tray menu (off by default, per
+phone). Nothing is stored yet: while the row is ticked, the PIN dialog says "Enter the PIN for
+{phone}. Lantern will remember it.", and the next PIN you type there that unlocks the phone is
+saved (only a PIN the phone accepted, never after "already unlocked", and not if the phone's
+connection drops before its result; a later one that unlocks it replaces it). From then on,
+whenever that phone is locked and the lock gets in the way (it connects locked, after a reboot,
+a PC copy or an app opening while it is locked), lanternd types the saved PIN itself, once per
+locked spell, and shows nothing when it works.
+
+- **Who can unlock it:** with the row ticked, the phone's PIN no longer guards that phone
+  against anyone or anything using your logged-in PC. A copy on the PC, opening one of the
+  phone's apps, plugging the phone in (with it set to connect by itself), or a program or agent
+  driving Lantern each makes lanternd unlock it. Lantern doesn't check whether the PC's screen
+  is locked: while KDE Wallet stays open, a phone plugged into your locked PC is unlocked too. A
+  phone you lock by hand doesn't stay locked while it is connected: the next thing on the PC
+  that needs it unlocks it again, a copy on the PC included (clipboard sync). To keep it locked,
+  Disconnect it, unplug it or untick the row. Two phones with saved PINs that lock at the same
+  moment are both tried: the second PIN waits up to 2 s for its turn, and past that the second
+  phone shows the usual notice instead.
+
+- **Where it is kept:** in KDE Wallet (the desktop's Secret Service, `org.freedesktop.secrets`),
+  one item per phone named **Lantern PIN for {phone}**, tied to the phone's USB serial. lanternd
+  sends it only to the phone with that serial. Lantern's own files say only whether the row is
+  ticked and whether an old PIN still has to be deleted, never the PIN. The PIN crosses your own
+  session bus to lanternd unencrypted (that bus is local to your login), and any program
+  running as you can ask KDE Wallet for it, as it can for your Wi-Fi passwords: the wallet
+  guards it against other users and a copied disk, not against your own session.
+- **Wallet closed or slow:** Lantern never opens (unlocks) the wallet, never runs a wallet
+  prompt and never starts KDE Wallet's service (if it isn't running, the saved PIN isn't used
+  and nothing is saved); it checks whether the default wallet is locked before every lookup and
+  searches only that wallet. If KDE Wallet shows its own dialog anyway, Lantern doesn't answer
+  it: the call times out and the usual notice follows. If the wallet is locked, missing or slow
+  (each wallet call is cut off after 5 s and each wallet operation after 10 s; a lookup can also
+  wait for that phone's previous save or delete, so the notice can take 20 s or more), you get
+  the usual "Unlock your {phone}" notice and type the PIN as before (a PIN typed while the
+  wallet is locked is not saved).
+- **If it doesn't work:** a saved PIN the phone rejects (you changed it on the phone) costs one
+  failed attempt on the phone; Lantern forgets it at once (with KDE Wallet closed then, the item
+  stays until the phone next connects or a lock stretch starts with the wallet open, and it is
+  never used meanwhile) and says "The saved PIN didn't unlock {phone}" / "Lantern forgot it."
+  with **Enter PIN…**. The PIN you type then is saved again. If Lantern can't tell whether the
+  PIN was typed (the result can't be read, doesn't come within 60 s, or the phone's connection
+  drops first), it forgets the PIN as well, never tries it again, and shows "Couldn't unlock
+  {phone}" (check the phone before you type). A connection that drops in the moment Lantern
+  looks the PIN up can make it forget a correct PIN that was never typed; you then type it once
+  more. If nothing was typed (the lock screen wasn't reached), the PIN is kept and you get the
+  usual notice for this time.
+- **lanternd stopped while unlocking:** if lanternd stops, crashes or is killed while it is
+  unlocking that phone with the saved PIN, it forgets the PIN (it can't know whether the PIN
+  was typed), and you type it once more next time.
+- **Forgetting it:** untick the row, use **Remove Lantern from a phone…** / `lantern undo-setup`
+  (both also untick it, and try the delete even when the phone's Lantern record can't be read),
+  or delete **Lantern PIN for {phone}** in KDE Wallet Manager (the row stays ticked, and the
+  next PIN you type is saved again). The row is in the tray only while that phone is plugged in:
+  to forget the PIN while the phone is away, delete the item in KDE Wallet Manager and untick
+  the row the next time you plug the phone in, before you type a PIN into Lantern's dialog. An
+  untick while Lantern is unlocking that phone deletes the PIN once that attempt has ended
+  (about a minute at most, at once if the phone reconnects meanwhile); a delete that fails (KDE
+  Wallet closed) is owed: it is retried when the phone connects or a lock stretch starts (a lock
+  that gets in the way), and the item goes at the first of those with the wallet open.
+- Only for phones on USB: a phone connected over wireless adb, or one with a generic serial,
+  can't use it.
 
 ## Phone notifications
 
@@ -416,6 +491,12 @@ even if no window is open:
 - **The clipboard is shared while a session runs** (unless `clipboard_sync = false`): a text
   copied on the PC becomes the phone's clipboard, and the other way round (never sensitive or
   password-manager clips).
+- **A saved PIN** (only with **Remember {phone}'s PIN** ticked): lanternd types it into the lock
+  screen exactly as it types a PIN you enter in its dialog, at most once per locked spell; a
+  wrong one counts as one failed attempt toward the phone's lockout (then Lantern forgets it).
+  Anyone or anything using your logged-in PC can then get that phone unlocked, also while the
+  PC's screen is locked if KDE Wallet stays open. The PIN itself stays on the PC, in KDE Wallet,
+  where any program running as you can read it.
 
 The phone is restored whenever the session ends: when you stop lanternd
 (`systemctl --user stop lanternd`), unplug the phone, the daemon dies, or you log out. Restored
@@ -453,7 +534,10 @@ adb on the phone; stop those first. It restores any
 setting a dead session left changed, the keyboard included (only where the setting still holds
 Lantern's value), deletes Lantern's files from `/data/local/tmp`, takes the companion's
 notification access back (`disallow_listener`, other apps' entries untouched), uninstalls the
-companion, removes that phone's KDE menu entries, icons and folder (other phones' entries stay), and keeps
+companion, removes that phone's KDE menu entries, icons and folder (other phones' entries stay),
+forgets the phone's saved PIN (its line reads `saved PIN: none`, `saved PIN: forgotten` or
+`saved PIN: FAILED: <why>`; a failed delete is retried the next time lanternd connects the
+phone), and keeps
 the phone's record switched off (so it doesn't reconnect by itself; setting it up again shows
 "Lantern set up your phone" again). It prints one
 line per step and exits 0 only if every step succeeded. Without `--serial` it uses `$LANTERN_SERIAL`
@@ -467,7 +551,7 @@ reinstall or remove the companion with `adb uninstall dev.lantern.companion`).
 
 ```sh
 python3 tools/build.py install && python3 tools/device_test.py   # items 1–7, 9–13, 15–20, 22–23, 34–38, 40–41, unattended
-python3 tools/device_test.py --manual                            # adds 8, 14, 21, 24–27, 33, 42: cable pulls, PIN, clicks
+python3 tools/device_test.py --manual                            # adds 8, 14, 21, 24–27, 33, 42–43: cable pulls, PIN, clicks
 python3 tools/device_test.py --pair --manual --only 28 29 30      # two phones at once (type the Motorola PIN if asked)
 python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
 python3 tools/device_test.py --only 12 13                        # some items, by number or name (run in item order)
@@ -501,7 +585,11 @@ mid-session is logged, 38 notification access is granted and taken back when the
 39 Remove takes the access back and connecting sets the phone up again (only when named in
 `--only`), 40 a test notification shows in KDE (replace, close, the focus rule, the setting off),
 41 a click opens its app's window and fires there (through a test-only click), 42 a real click on
-a popup and on one in the notification history (manual: you click). `--pair` runs 28–32 with
+a popup and on one in the notification history (manual: you click), 43 the saved PIN on the
+PIN-locked Motorola (manual: the suite ticks "Remember {phone}'s PIN", you type the PIN once,
+then Lantern unlocks the phone by itself after a lock and after a lanternd restart; the cleanup
+unticks the row and checks no item is left in KDE Wallet, which it reads only as item counts).
+Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
 exactly two phones attached (`LANTERN_OTHER_SERIAL`, else the only other one) and puts both phones, both records
 and the settings back afterwards. Manual items print every step up front, never read the
 keyboard, and wait on what the suite can see (adb, `lantern status`, the lanternd journal,
@@ -570,8 +658,8 @@ the "… is plugged in" and "Connect your …" notifications, per-phone "switche
 Plan 4c (many phones) is implemented, with its on-device acceptance still to do: several phones
 connected at once, each with its own session; the clipboard shared across the PC and every
 phone; unlock per phone with one PIN dialog at a time; a PIN-locked phone asks for its PIN as
-soon as it connects; and the Plan 4b rough edges (a replug keeps an offered app, notices close
-when lanternd stops).
+soon as it connects (unless its PIN is remembered, Plan 7); and the Plan 4b rough edges (a
+replug keeps an offered app, notices close when lanternd stops).
 
 Plan 5 (field fixes) is implemented, with its on-device acceptance still to do: lanternd finds
 adb without the login `PATH`, a Lantern keyboard left in a phone's journaled originals is
@@ -582,6 +670,10 @@ Plan 6 (phone notifications) is implemented on top of Plan 5, with its on-device
 still to do: a connected phone's notifications in KDE under the app's name and icon, a click
 that opens that app's window and fires the notification there, the **Show phone notifications**
 setting, and notification access granted and taken back over adb.
+
+Plan 7 (saved phone PIN) is implemented on top of Plan 6, with its on-device acceptance still to
+do: **Remember {phone}'s PIN** keeps a phone's PIN in KDE Wallet, and Lantern unlocks that
+phone by itself once per locked spell, forgetting a PIN the phone rejects.
 
 **Plan 4: integration (later)**
 - Drag and drop files from the PC to the phone, through Android share with a Downloads fallback.
@@ -607,6 +699,8 @@ Not yet verified:
 - a real password manager's secret hint (tested with a stand-in client, not KeePassXC);
 - phone notifications on a real phone and desktop (Plan 6's acceptance): a real click, a click
   from Plasma's notification history, a work-profile app's notification;
+- the saved PIN on a real phone and wallet (Plan 7's acceptance), including the first unlock
+  after a phone reboot;
 - app-initiated rotation on a real device;
 - long runs with 5–6 windows;
 - interactive play in games.

@@ -337,6 +337,7 @@ pub(crate) fn perform(shared: &Arc<Shared>, action: Action) {
         // A phone row names its phone; lanternd refuses a serial it doesn't know.
         Action::Connect { serial } => send(shared, Command::Connect { serial, open: None }),
         Action::Disconnect { serial } => send(shared, Command::Disconnect { serial }),
+        Action::RememberPin { serial, on } => send(shared, Command::RememberPin { serial, on }),
         Action::Quit => send(shared, Command::Quit),
         Action::ToggleClipboard => toggle(shared, Key::ClipboardSync),
         Action::ToggleKeyboard => toggle(shared, Key::LanternKeyboard),
@@ -556,6 +557,7 @@ mod tests {
             off: false,
             locked: false,
             companion: None,
+            remember_pin: false,
         }
     }
 

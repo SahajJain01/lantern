@@ -24,6 +24,11 @@ pub enum Command {
     /// Switch the phone off, close its session if it has one, then remove Lantern from it
     /// (`undo::run_steps`). Only for a plugged-in phone.
     UndoSetup { serial: String },
+    /// "Remember {name}'s PIN" (tray): `on` switches the option on for that phone (its record's
+    /// `remember_pin`); off drops it, records the owed delete (`pin_rejected`) and asks the
+    /// unlock prompt to forget its saved PIN. Refused for a phone that is neither plugged in
+    /// nor known, one being undone, and a wireless or generic serial.
+    RememberPin { serial: String, on: bool },
     /// End the daemon (after a running undo finishes); every live phone's `live` flag is
     /// cleared.
     Quit,
@@ -45,6 +50,8 @@ pub struct PhoneView {
     pub locked: bool,
     /// Its live session's last `companion` state and its `msg` (live phones only).
     pub companion: Option<(CompanionState, Option<String>)>,
+    /// "Remember {name}'s PIN" is on (the run loop's flags). Never in `lantern status`.
+    pub remember_pin: bool,
 }
 
 impl PhoneView {
@@ -143,6 +150,7 @@ mod tests {
             off: false,
             locked: false,
             companion: None,
+            remember_pin: false,
         }
     }
 

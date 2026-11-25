@@ -38,6 +38,7 @@ python3 spikes/s3_notif.py
 python3 spikes/s7_compat.py
 python3 spikes/s2_locked.py          # intentionally locks/sleeps phone; run last
 python3 spikes/s8_notif.py moto      # S8 phases, see the module docstring; check SERIAL at the end
+python3 spikes/s9_uitree.py baseline   # S9 phases: baseline main clash sync cleanup check (Xiaomi only)
 ```
 
 The shell probe loads scrcpy's **unmodified 5.0.1 server DEX** as a second classpath entry to

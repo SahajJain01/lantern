@@ -1136,6 +1136,7 @@ fn record_setup_is_true_only_the_first_time() {
 
 // --- lantern undo-setup -----------------------------------------------------------------------
 
+use futures_util::future::BoxFuture;
 use lantern::daemon::companion::{read_record, record_name};
 use lantern::undo;
 
@@ -1144,15 +1145,26 @@ fn no_daemon() -> PathBuf {
     state_dir("nosock").join("daemon.sock")
 }
 
+/// The saved-PIN hook of an undo that must never reach the wallet.
+fn never_wallet(serial: String) -> BoxFuture<'static, Result<usize, String>> {
+    panic!("the wallet was called for {serial}")
+}
+
 /// `undo::run` minus the real catalogue: the menu-entry step must never touch the desktop's
 /// `~/.local/share/applications` from a test, so it is a no-op here (`undo.rs` unit tests cover
 /// it in scratch dirs).
 async fn run_undo(fake: &FakeAdb, state: &Path) -> (bool, String) {
     undo::check_daemon(&no_daemon()).unwrap();
     let mut out = Vec::new();
-    let ok = undo::run_steps(&fake.adb(), state, &|_: &str| Ok(0), &mut out)
-        .await
-        .unwrap();
+    let ok = undo::run_steps(
+        &fake.adb(),
+        state,
+        &|_: &str| Ok(0),
+        &never_wallet,
+        &mut out,
+    )
+    .await
+    .unwrap();
     (ok, String::from_utf8(out).unwrap())
 }
 
@@ -1197,7 +1209,7 @@ async fn undo_setup_pushes_the_jar_then_forgets_and_uninstalls() {
         Some("device record: kept, switched off"),
         "{out}"
     );
-    assert_eq!(out.lines().count(), 5, "one line per step: {out}");
+    assert_eq!(out.lines().count(), 6, "one line per step: {out}");
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -1237,7 +1249,7 @@ async fn undo_setup_failure_exits_nonzero_and_keeps_going() {
         "later steps still run: {calls:#?}"
     );
     assert!(out.contains("forget failed: boom"), "{out}");
-    assert_eq!(out.lines().count(), 5, "one line per step: {out}");
+    assert_eq!(out.lines().count(), 6, "one line per step: {out}");
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -1254,19 +1266,26 @@ async fn undo_run_steps_keeps_record_when_forget_fails() {
         Ok(3)
     };
     let mut out = Vec::new();
-    let ok = undo::run_steps(&fake.adb(), &state, &remove_entries, &mut out)
-        .await
-        .unwrap();
+    let ok = undo::run_steps(
+        &fake.adb(),
+        &state,
+        &remove_entries,
+        &never_wallet,
+        &mut out,
+    )
+    .await
+    .unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(!ok, "{out}");
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 5, "{out}");
+    assert_eq!(lines.len(), 6, "{out}");
     assert!(lines[0].starts_with("helper --forget: FAILED"), "{out}");
     assert_eq!(lines[1], "notifications: not granted", "{out}");
     assert!(lines[2].starts_with("companion:"), "{out}");
     assert_eq!(lines[3], "catalogue: removed 3 entries", "{out}");
+    assert_eq!(lines[4], "saved PIN: none", "{out}");
     assert_eq!(
-        lines[4], "device record: kept, switched off (phone steps failed)",
+        lines[5], "device record: kept, switched off (phone steps failed)",
         "{out}"
     );
     assert_eq!(*removed.lock().unwrap(), ["fake-serial"]);
@@ -1285,9 +1304,15 @@ async fn undo_keeps_record_switched_off() {
     assert!(record_name(&state, "fake-serial", "Phone").unwrap());
     lantern::daemon::companion::set_live(&state, "fake-serial", true).unwrap();
     let mut out = Vec::new();
-    let ok = undo::run_steps(&fake.adb(), &state, &|_: &str| Ok(0), &mut out)
-        .await
-        .unwrap();
+    let ok = undo::run_steps(
+        &fake.adb(),
+        &state,
+        &|_: &str| Ok(0),
+        &never_wallet,
+        &mut out,
+    )
+    .await
+    .unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(ok, "{out}");
     assert_eq!(
@@ -1301,6 +1326,98 @@ async fn undo_keeps_record_switched_off() {
     assert_eq!(record.name.as_deref(), Some("Phone"), "other keys stay");
     // Set up again: it counts as new.
     assert!(record_setup(&state, "fake-serial", Install::Installed).unwrap());
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+// --- Plan 7: the undo forgets the saved PIN --------------------------------------------------
+
+use lantern::daemon::companion::set_remember_pin;
+
+/// `run_steps` with the menu-entry step a no-op and `forget_pin` as the wallet hook.
+async fn run_undo_with(
+    fake: &FakeAdb,
+    state: &Path,
+    forget_pin: &(dyn Fn(String) -> BoxFuture<'static, Result<usize, String>> + Sync),
+) -> (bool, String) {
+    let mut out = Vec::new();
+    let ok = undo::run_steps(&fake.adb(), state, &|_: &str| Ok(0), forget_pin, &mut out)
+        .await
+        .unwrap();
+    (ok, String::from_utf8(out).unwrap())
+}
+
+#[tokio::test]
+async fn undo_forgets_the_saved_pin_record_first() {
+    let fake = FakeAdb::new("undo-pin", "0");
+    fake.installed(&companion::companion_sha());
+    let state = state_dir("undo-pin");
+    assert!(record_setup(&state, "fake-serial", Install::Installed).unwrap());
+    assert!(set_remember_pin(&state, "fake-serial").unwrap());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, at) = (calls.clone(), state.clone());
+    let forget_pin = move |serial: String| -> BoxFuture<'static, Result<usize, String>> {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(serial, "fake-serial");
+        // The owed delete is on record before the wallet is asked.
+        let record = read_record(&at, &serial).expect("the record");
+        assert!(record.pin_rejected && !record.remember_pin, "{record:?}");
+        Box::pin(async { Ok(1) })
+    };
+    let (ok, out) = run_undo_with(&fake, &state, &forget_pin).await;
+    assert!(ok, "{out}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 6, "{out}");
+    assert_eq!(lines[4], "saved PIN: forgotten", "{out}");
+    assert_eq!(lines[5], "device record: kept, switched off", "{out}");
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(companion::record_path(&state, "fake-serial")).unwrap(),
+    )
+    .unwrap();
+    assert!(json.get("remember_pin").is_none(), "{json}");
+    assert!(json.get("pin_rejected").is_none(), "{json}");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn undo_without_pin_keys_never_calls_the_wallet() {
+    let fake = FakeAdb::new("undo-nopin", "0");
+    fake.installed(&companion::companion_sha());
+    let state = state_dir("undo-nopin");
+    assert!(record_setup(&state, "fake-serial", Install::Installed).unwrap());
+    let (ok, out) = run_undo_with(&fake, &state, &never_wallet).await;
+    assert!(ok, "{out}");
+    assert_eq!(out.lines().nth(4), Some("saved PIN: none"), "{out}");
+    let record = read_record(&state, "fake-serial").unwrap();
+    assert!(!record.remember_pin && !record.pin_rejected, "{record:?}");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn undo_forget_failure_keeps_rejected_and_fails() {
+    let fake = FakeAdb::new("undo-pinfail", "0");
+    fake.installed(&companion::companion_sha());
+    let state = state_dir("undo-pinfail");
+    assert!(record_setup(&state, "fake-serial", Install::Installed).unwrap());
+    assert!(set_remember_pin(&state, "fake-serial").unwrap());
+    let forget_pin = |_serial: String| -> BoxFuture<'static, Result<usize, String>> {
+        Box::pin(async { Err("timed out".to_owned()) })
+    };
+    let (ok, out) = run_undo_with(&fake, &state, &forget_pin).await;
+    assert!(!ok, "a failed wallet delete fails the run: {out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 6, "{out}");
+    assert!(lines[0].starts_with("helper --forget: "), "{out}");
+    assert!(!lines[0].contains("FAILED"), "{out}");
+    assert_eq!(lines[1], "notifications: not granted", "{out}");
+    assert_eq!(lines[2], "companion: uninstalled", "{out}");
+    assert_eq!(lines[3], "catalogue: removed 0 entries", "{out}");
+    assert_eq!(lines[4], "saved PIN: FAILED: timed out", "{out}");
+    // The phone steps went through: the record says so.
+    assert_eq!(lines[5], "device record: kept, switched off", "{out}");
+    let record = read_record(&state, "fake-serial").unwrap();
+    assert!(record.pin_rejected && !record.remember_pin, "{record:?}");
+    assert!(record.off && !record.companion, "{record:?}");
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -2060,7 +2177,7 @@ async fn undo_removes_access_when_recorded_or_listed() {
         let calls = fake.calls();
         assert!(ok, "{tag}: {out}\n{calls:#?}");
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 5, "{out}");
+        assert_eq!(lines.len(), 6, "{out}");
         assert!(lines[0].starts_with("helper --forget: "), "{out}");
         assert_eq!(lines[1], "notifications: access removed", "{tag}: {out}");
         assert!(lines[2].starts_with("companion: "), "{out}");
@@ -2268,5 +2385,47 @@ async fn setting_switched_off_during_the_install_grants_nothing_and_says_off() {
     );
     let hello: serde_json::Value = serde_json::from_slice(&hello).unwrap();
     assert_eq!(hello["notifications"], serde_json::json!(false), "{hello}");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Item 8 (DAY-4, rule (q)): the phone's record file exists but does not parse. Remove's step
+/// (and `lantern undo-setup`, the same `run_steps`) still tries the wallet delete and prints its
+/// outcome, not `saved PIN: none`; a missing record file still prints `none` and never reaches
+/// the wallet.
+#[tokio::test]
+async fn undo_with_an_unreadable_record_still_tries_the_delete() {
+    for (outcome, want) in [
+        (Ok(1), "saved PIN: forgotten"),
+        (
+            Err("wallet locked".to_owned()),
+            "saved PIN: FAILED: wallet locked",
+        ),
+    ] {
+        let fake = FakeAdb::new("undo-broken", "0");
+        fake.installed(&companion::companion_sha());
+        let state = state_dir("undo-broken");
+        assert!(record_setup(&state, "fake-serial", Install::Installed).unwrap());
+        let path = companion::record_path(&state, "fake-serial");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(read_record(&state, "fake-serial").is_none(), "unreadable");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let forget_pin = move |serial: String| -> BoxFuture<'static, Result<usize, String>> {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(serial, "fake-serial");
+            let outcome = outcome.clone();
+            Box::pin(async move { outcome })
+        };
+        let (_ok, out) = run_undo_with(&fake, &state, &forget_pin).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{out}");
+        assert_eq!(out.lines().nth(4), Some(want), "{out}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+    // No record file at all: `none`, and the wallet is never asked.
+    let fake = FakeAdb::new("undo-norecord", "0");
+    fake.installed(&companion::companion_sha());
+    let state = state_dir("undo-norecord");
+    let (_ok, out) = run_undo_with(&fake, &state, &never_wallet).await;
+    assert_eq!(out.lines().nth(4), Some("saved PIN: none"), "{out}");
     let _ = std::fs::remove_dir_all(&state);
 }

@@ -248,6 +248,13 @@ pub struct Record {
     /// Lantern granted the companion notification access (written before the grant, cleared
     /// once a revoke is confirmed or a read shows the access gone with the setting off).
     pub notif_access: bool,
+    /// The user ticked "Remember {name}'s PIN": a PIN he types that unlocks the phone is saved
+    /// in the desktop's Secret Service, and used to unlock it by itself (Plan 7).
+    pub remember_pin: bool,
+    /// A saved PIN must not be used, and any saved item is owed a delete: set before an
+    /// automatic attempt is handed on and after one failed (or may have been typed), and when
+    /// the option is switched off or the phone removed. Never says whether an item exists.
+    pub pin_rejected: bool,
 }
 
 /// `serial`'s device record; `None` when there is none or it is not a JSON object.
@@ -268,6 +275,8 @@ pub fn read_record(state_dir: &Path, serial: &str) -> Option<Record> {
         live: flag("live"),
         connected_at: map.get("connected_at").and_then(|v| v.as_u64()),
         notif_access: flag("notif_access"),
+        remember_pin: flag("remember_pin"),
+        pin_rejected: flag("pin_rejected"),
     })
 }
 
@@ -345,6 +354,53 @@ pub fn set_off(state_dir: &Path, serial: &str, off: bool) -> Result<bool> {
 pub fn set_notif_access(state_dir: &Path, serial: &str, on: bool) -> Result<bool> {
     update_record(state_dir, serial, |map| {
         map.insert("notif_access".to_owned(), on.into());
+    })
+}
+
+/// Sets `serial`'s `remember_pin` (creating its record if needed). Returns whether it changed.
+pub fn set_remember_pin(state_dir: &Path, serial: &str) -> Result<bool> {
+    update_record(state_dir, serial, |map| {
+        map.insert("remember_pin".to_owned(), true.into());
+    })
+}
+
+/// The option switched off (or the phone removed): in one locked write, removes
+/// `remember_pin` and sets `pin_rejected`, so a saved item is owed a delete before the wallet
+/// is asked. Returns whether the record changed.
+pub fn forget_pin_record(state_dir: &Path, serial: &str) -> Result<bool> {
+    update_record(state_dir, serial, |map| {
+        map.remove("remember_pin");
+        map.insert("pin_rejected".to_owned(), true.into());
+    })
+}
+
+/// Sets `serial`'s `pin_rejected`. Returns whether it changed.
+pub fn set_pin_rejected(state_dir: &Path, serial: &str) -> Result<bool> {
+    update_record(state_dir, serial, |map| {
+        map.insert("pin_rejected".to_owned(), true.into());
+    })
+}
+
+/// Removes `serial`'s `pin_rejected`; with `only_if_off`, only when the same locked
+/// read-modify-write finds no `remember_pin: true` (a delete confirmed while the option is
+/// off). Returns whether the record changed.
+pub fn clear_pin_rejected(state_dir: &Path, serial: &str, only_if_off: bool) -> Result<bool> {
+    update_record(state_dir, serial, |map| {
+        let on = map.get("remember_pin").and_then(|v| v.as_bool()) == Some(true);
+        if !(only_if_off && on) {
+            map.remove("pin_rejected");
+        }
+    })
+}
+
+/// Removes `serial`'s `pin_rejected` only when the same locked read-modify-write finds
+/// `remember_pin: true` (Decision 16: the clear after an automatic attempt that spent
+/// nothing). Returns whether the record changed.
+pub fn clear_pin_rejected_if_on(state_dir: &Path, serial: &str) -> Result<bool> {
+    update_record(state_dir, serial, |map| {
+        if map.get("remember_pin").and_then(|v| v.as_bool()) == Some(true) {
+            map.remove("pin_rejected");
+        }
     })
 }
 
@@ -1295,6 +1351,78 @@ mod tests {
         assert!(!after.live && !after.off);
         assert_eq!(after.connected_at, record.connected_at);
         assert_eq!(files_in(&state.join("devices")), ["20e9318.json"]);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Plan 7: `remember_pin` and `pin_rejected` are written `true` or removed, never `false`;
+    /// every other key stays.
+    #[test]
+    fn pin_keys_roundtrip_and_are_omitted_when_false() {
+        let state = scratch("pinkeys");
+        let path = record_path(&state, "20e9318");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"companion":true,"extra":[1]}"#).unwrap();
+        let record = read_record(&state, "20e9318").unwrap();
+        assert!(!record.remember_pin && !record.pin_rejected, "{record:?}");
+
+        assert!(set_remember_pin(&state, "20e9318").unwrap());
+        assert!(!set_remember_pin(&state, "20e9318").unwrap(), "no change");
+        let json = raw(&state, "20e9318");
+        assert_eq!(json["remember_pin"], serde_json::json!(true), "{json}");
+        assert!(json.get("pin_rejected").is_none(), "{json}");
+        let record = read_record(&state, "20e9318").unwrap();
+        assert!(record.remember_pin && !record.pin_rejected, "{record:?}");
+        // Option on: the clear "only if off" changes nothing.
+        assert!(!clear_pin_rejected(&state, "20e9318", true).unwrap());
+
+        assert!(forget_pin_record(&state, "20e9318").unwrap());
+        let json = raw(&state, "20e9318");
+        assert!(json.get("remember_pin").is_none(), "{json}");
+        assert_eq!(json["pin_rejected"], serde_json::json!(true), "{json}");
+        let record = read_record(&state, "20e9318").unwrap();
+        assert!(!record.remember_pin && record.pin_rejected, "{record:?}");
+
+        // Option off now: the clear removes the key (never writes `false`).
+        assert!(clear_pin_rejected(&state, "20e9318", true).unwrap());
+        let json = raw(&state, "20e9318");
+        assert!(json.get("pin_rejected").is_none(), "{json}");
+        assert!(json.get("remember_pin").is_none(), "{json}");
+        let record = read_record(&state, "20e9318").unwrap();
+        assert!(!record.remember_pin && !record.pin_rejected, "{record:?}");
+
+        assert!(set_pin_rejected(&state, "20e9318").unwrap());
+        assert!(read_record(&state, "20e9318").unwrap().pin_rejected);
+        assert!(clear_pin_rejected(&state, "20e9318", false).unwrap());
+        assert!(!read_record(&state, "20e9318").unwrap().pin_rejected);
+
+        let json = raw(&state, "20e9318");
+        assert_eq!(json["extra"], serde_json::json!([1]));
+        assert_eq!(json["companion"], serde_json::json!(true));
+        assert_eq!(json["serial"], serde_json::json!("20e9318"));
+        // Only a JSON `true` counts.
+        std::fs::write(&path, r#"{"remember_pin":"yes","pin_rejected":1}"#).unwrap();
+        let record = read_record(&state, "20e9318").unwrap();
+        assert!(!record.remember_pin && !record.pin_rejected, "{record:?}");
+        assert_eq!(files_in(&state.join("devices")), ["20e9318.json"]);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Decision 16's clear after an attempt needs the option still on.
+    #[test]
+    fn clear_pin_rejected_if_on_needs_remember_pin() {
+        let state = scratch("ifon");
+        assert!(set_remember_pin(&state, "s").unwrap());
+        assert!(set_pin_rejected(&state, "s").unwrap());
+        assert!(clear_pin_rejected_if_on(&state, "s").unwrap());
+        let json = raw(&state, "s");
+        assert!(json.get("pin_rejected").is_none(), "{json}");
+        assert_eq!(json["remember_pin"], serde_json::json!(true), "{json}");
+
+        assert!(forget_pin_record(&state, "s").unwrap());
+        assert!(!clear_pin_rejected_if_on(&state, "s").unwrap());
+        let json = raw(&state, "s");
+        assert_eq!(json["pin_rejected"], serde_json::json!(true), "{json}");
+        assert!(json.get("remember_pin").is_none(), "{json}");
         let _ = std::fs::remove_dir_all(&state);
     }
 

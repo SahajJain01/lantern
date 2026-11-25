@@ -10,7 +10,12 @@
 //!    Before the uninstall, so the access never outlives the companion unrecorded.
 //! 3. `pm uninstall --user 0 dev.lantern.companion` (not installed is fine).
 //! 4. The serial's menu entries, icons and folder (see [`remove_catalogue_entries`]).
-//! 5. The device record is kept and switched off (`off:true, live:false`), so lanternd does
+//! 5. The saved PIN, when the record has `remember_pin` or `pin_rejected`: the record first
+//!    drops `remember_pin` and gets `pin_rejected` (the owed delete), then the desktop's Secret
+//!    Service deletes the phone's item; `pin_rejected` is cleared only once that is confirmed.
+//!    A record with neither key never reaches the wallet (`saved PIN: none`); a record file
+//!    that exists but cannot be read still tries the delete and prints its outcome.
+//! 6. The device record is kept and switched off (`off:true, live:false`), so lanternd does
 //!    not reconnect the phone by itself; `companion:false` too when the phone steps succeeded,
 //!    so setting the phone up again says so, and `notif_access:false` after a confirmed
 //!    removal.
@@ -19,6 +24,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use futures_util::future::BoxFuture;
 
 use crate::adb::{parse_device_list, Adb, ADB_CALL_TIMEOUT};
 use crate::daemon::catalog::{self, Catalog, Dirs};
@@ -159,17 +165,70 @@ pub async fn run(
     out: &mut (dyn Write + Send),
 ) -> Result<bool> {
     check_daemon(sock)?;
-    run_steps(adb, state_dir, &remove_catalogue_entries, out).await
+    run_steps(
+        adb,
+        state_dir,
+        &remove_catalogue_entries,
+        &|serial| Box::pin(crate::secrets::forget_saved(serial)),
+        out,
+    )
+    .await
 }
 
-/// Steps 1–5 for `adb`'s serial, one line each to `out` (see the module doc); `remove_entries`
-/// removes the serial's menu entries. lanternd runs this itself (tray "Remove Lantern from a
-/// phone…") once its session on the phone is closed. `Err` only if writing to `out` fails; otherwise
-/// `Ok(all steps ok)`. (`Sync`/`Send` so lanternd can run it on its multi-threaded runtime.)
+/// Step 5: the saved PIN: its output line and whether the step succeeded.
+async fn forget_saved_pin(
+    state_dir: &Path,
+    serial: &str,
+    forget_pin: &(dyn Fn(String) -> BoxFuture<'static, Result<usize, String>> + Sync),
+) -> (String, bool) {
+    let record = companion::read_record(state_dir, serial);
+    // Rule (q): a record file that exists (or may) but cannot be read could hide a saved PIN,
+    // so the delete is still tried; nothing can go on record in such a file.
+    let unreadable = record.is_none()
+        && !matches!(
+            companion::record_path(state_dir, serial).try_exists(),
+            Ok(false)
+        );
+    let keys = record.is_some_and(|record| record.remember_pin || record.pin_rejected);
+    if !keys && !unreadable {
+        return ("saved PIN: none".to_owned(), true);
+    }
+    // The owed delete goes on record first, so a failed or cut-off delete is retried.
+    if !unreadable {
+        if let Err(error) = companion::forget_pin_record(state_dir, serial) {
+            return (format!("saved PIN: FAILED: {}", first_line(&error)), false);
+        }
+    }
+    match forget_pin(serial.to_owned()).await {
+        Ok(_) if unreadable => ("saved PIN: forgotten".to_owned(), true),
+        Ok(_) => {
+            if let Err(error) = companion::clear_pin_rejected(state_dir, serial, true) {
+                tracing::warn!(
+                    serial,
+                    error = format!("{error:#}"),
+                    "saved PIN forgotten; pin_rejected not cleared"
+                );
+            }
+            ("saved PIN: forgotten".to_owned(), true)
+        }
+        Err(why) => (
+            format!("saved PIN: FAILED: {}", why.replace('\n', " ")),
+            false,
+        ),
+    }
+}
+
+/// Steps 1–6 for `adb`'s serial, one line each to `out` (see the module doc); `remove_entries`
+/// removes the serial's menu entries and `forget_pin` deletes its saved PIN in the Secret
+/// Service (`Ok(items deleted)`, else the failure's text). lanternd runs this itself (tray
+/// "Remove Lantern from a phone…") once its session on the phone is closed. `Err` only if
+/// writing to `out` fails; otherwise `Ok(all steps ok)`. (`Sync`/`Send` so lanternd can run it
+/// on its multi-threaded runtime.)
 pub async fn run_steps(
     adb: &Adb,
     state_dir: &Path,
     remove_entries: &(dyn Fn(&str) -> Result<usize> + Sync),
+    forget_pin: &(dyn Fn(String) -> BoxFuture<'static, Result<usize, String>> + Sync),
     out: &mut (dyn Write + Send),
 ) -> Result<bool> {
     let serial = adb.serial().to_owned();
@@ -209,6 +268,10 @@ pub async fn run_steps(
             writeln!(out, "catalogue: FAILED: {}", first_line(&error))?;
         }
     }
+    // Not a phone step: a failed wallet delete fails the run but not `companion: false`.
+    let (line, pin_ok) = forget_saved_pin(state_dir, &serial, forget_pin).await;
+    ok &= pin_ok;
+    writeln!(out, "{line}")?;
     let record = companion::update_record(state_dir, &serial, |map| {
         map.insert("off".to_owned(), true.into());
         map.insert("live".to_owned(), false.into());

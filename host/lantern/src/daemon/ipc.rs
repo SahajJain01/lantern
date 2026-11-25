@@ -444,7 +444,10 @@ pub struct Hub {
     /// `$LANTERN_SERIAL`: the only phone lanternd serves; commands naming another are refused.
     configured: Option<String>,
     /// Where `locked`/`unlocked`/`unlock_result` go (the unlock prompt), if anywhere.
-    lock_events: Option<mpsc::Sender<LockEvent>>,
+    lock_events: Option<mpsc::UnboundedSender<LockEvent>>,
+    /// The unlock prompt has gone (its receiver closed): logged once, then events are dropped
+    /// silently.
+    prompt_gone: std::sync::atomic::AtomicBool,
     /// Windows that got `opened` (an `error` before it is a failed open).
     opened: HashSet<u32>,
     /// Opens the lock blocked, oldest first, one per app and phone (serial, pkg, user, when):
@@ -502,6 +505,7 @@ impl Hub {
             state_dir: None,
             configured: None,
             lock_events: None,
+            prompt_gone: std::sync::atomic::AtomicBool::new(false),
             opened: HashSet::new(),
             reopens: Vec::new(),
             connect_prompt: false,
@@ -692,7 +696,7 @@ impl Hub {
     }
 
     /// The helper's lock messages go to `events` as [`LockEvent`]s.
-    pub fn set_lock_events(&mut self, events: mpsc::Sender<LockEvent>) {
+    pub fn set_lock_events(&mut self, events: mpsc::UnboundedSender<LockEvent>) {
         self.lock_events = Some(events);
     }
 
@@ -764,6 +768,11 @@ impl Hub {
             live = self.links.len(),
             "hub: session up"
         );
+        // The prompt retries an owed delete here and drops its late-result marker.
+        self.lock_event(LockEvent::Connected {
+            serial: serial.to_owned(),
+            session: self.sessions,
+        });
         self.sessions
     }
 
@@ -804,13 +813,32 @@ impl Hub {
         tracing::debug!(serial, live = self.links.len(), "hub: session down");
     }
 
-    /// Hands `event` to the unlock prompt without waiting; a full queue drops it.
+    /// Hands `event` to the unlock prompt without waiting. The channel is unbounded (design
+    /// A15, (f)), so none is lost to a full queue, and none carries a PIN. Most events are edges
+    /// (a stretch's start, a session's start, a hand-off not sent, a forget), but `Unlocked` and
+    /// `Result` go out once per helper frame: while the prompt is stalled the queue grows only
+    /// as fast as the helper sends those frames. A prompt that has gone is logged once.
     fn lock_event(&self, event: LockEvent) {
         if let Some(events) = &self.lock_events {
-            if let Err(error) = events.try_send(event) {
-                tracing::warn!(%error, "unlock prompt not listening; lock event dropped");
+            if let Err(error) = events.send(event) {
+                use std::sync::atomic::Ordering;
+                if !self.prompt_gone.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        %error,
+                        "unlock prompt gone; lock events are dropped from now on"
+                    );
+                }
             }
         }
+    }
+
+    /// Asks the unlock prompt to forget phone `serial`'s saved PIN ([`LockEvent::Forget`]),
+    /// without waiting (the owed delete also stays on record and is retried at that phone's
+    /// next connection).
+    pub fn forget_pin(&self, serial: &str) {
+        self.lock_event(LockEvent::Forget {
+            serial: serial.to_owned(),
+        });
     }
 
     /// Phone `serial`'s stretch ended in an unlock: the opens it blocked on that phone within
@@ -847,21 +875,69 @@ impl Hub {
     }
 
     /// Sends `pin` to phone `serial`'s helper as one `unlock` frame on stream 0, only while
-    /// that phone's session is up and its lock stretch is open. `Ok(false)`: not sent (no link,
-    /// or no stretch); the PIN is wiped either way. Neither the frame nor the PIN is logged.
-    pub async fn send_unlock(&mut self, serial: &str, pin: Pin) -> Result<bool, HelperWedged> {
+    /// that phone's live session is `session` (the one the PIN was asked in, design A16) and its
+    /// lock stretch is open. `Ok(false)`: not sent (no link, another session, no stretch, or its
+    /// helper queue already closed); the PIN is wiped either way. Every path
+    /// that does not send (`Ok(false)` and `Err`) also tells the prompt
+    /// [`LockEvent::NotSent`], so a saved PIN that never left lanternd is kept. Neither the
+    /// frame nor the PIN is logged.
+    pub async fn send_unlock(
+        &mut self,
+        serial: &str,
+        session: u64,
+        handoff: u64,
+        pin: Pin,
+    ) -> Result<bool, HelperWedged> {
+        // Design A16: only the session the PIN was asked for. The check and the queueing below
+        // happen in this one `&mut self` call, and the helper sender is that session's own, so
+        // a new session can never receive it.
         let Some(helper) = self
             .link(serial)
-            .filter(|link| link.locked)
+            .filter(|link| link.locked && link.session == session)
             .map(|link| link.helper.clone())
         else {
             drop(pin);
+            self.not_sent(serial, session, handoff);
             return Ok(false);
         };
         let frame = control(0, Control::Unlock { pin: pin.secret() });
         drop(pin);
-        tracing::info!(serial, "unlock sent to the helper");
-        to_helper(serial, &helper, frame).await.map(|()| true)
+        // As `to_helper`, except that a closed queue counts as not sent (the session is
+        // ending; `to_helper` reports it as sent).
+        let sent = match helper.try_send(frame) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Closed(_)) => Ok(false),
+            Err(TrySendError::Full(frame)) => {
+                match timeout(HELPER_SEND_TIMEOUT, helper.send(frame)).await {
+                    Ok(Ok(())) => Ok(true),
+                    Ok(Err(_)) => Ok(false),
+                    Err(_) => Err(HelperWedged {
+                        serial: serial.to_owned(),
+                    }),
+                }
+            }
+        };
+        match sent {
+            Ok(true) => tracing::info!(serial, "unlock sent to the helper"),
+            _ => {
+                tracing::info!(
+                    serial,
+                    "unlock not sent: the helper queue is closed or full"
+                );
+                self.not_sent(serial, session, handoff);
+            }
+        }
+        sent
+    }
+
+    /// Tells the prompt that the PIN handed for phone `serial` (session `session`, the prompt's
+    /// hand-off number `handoff`, echoed unchanged: design A18) was not sent.
+    fn not_sent(&self, serial: &str, session: u64, handoff: u64) {
+        self.lock_event(LockEvent::NotSent {
+            serial: serial.to_owned(),
+            session,
+            handoff,
+        });
     }
 
     /// The `lantern connect|disconnect` commands received since the last call, oldest first,
@@ -2110,12 +2186,19 @@ mod tests {
     #[tokio::test]
     async fn reopens_wait_for_their_own_phone() {
         let mut hub = Hub::new(None);
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::unbounded_channel();
         hub.set_lock_events(tx);
         let lock = |hub: &mut Hub, serial: &str| {
             hub.link_mut(serial).unwrap().locked = true;
         };
         let _a = link(&mut hub, "a");
+        assert_eq!(
+            rx.try_recv(),
+            Ok(LockEvent::Connected {
+                serial: "a".into(),
+                session: 1
+            })
+        );
         lock(&mut hub, "a");
         hub.blocked_open("a", "com.a".into(), 0);
         hub.session_down("a");
@@ -2125,6 +2208,13 @@ mod tests {
             Ok(LockEvent::Unlocked { serial: "a".into() })
         );
         let _b = link(&mut hub, "b");
+        assert_eq!(
+            rx.try_recv(),
+            Ok(LockEvent::Connected {
+                serial: "b".into(),
+                session: 2
+            })
+        );
         lock(&mut hub, "b");
         hub.blocked_open("b", "com.b".into(), 10);
         hub.unlocked("b");
@@ -2140,6 +2230,13 @@ mod tests {
         hub.session_down("b");
         assert!(rx.try_recv().is_err(), "b wasn't locked");
         let _a = link(&mut hub, "a");
+        assert_eq!(
+            rx.try_recv(),
+            Ok(LockEvent::Connected {
+                serial: "a".into(),
+                session: 3
+            })
+        );
         hub.unlocked("a");
         assert_eq!(
             rx.try_recv(),
