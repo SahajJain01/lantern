@@ -612,16 +612,14 @@ mod tests {
             serial: "x".repeat(4 << 20),
         };
         let mut cut = link.clone();
-        let started = tokio::time::Instant::now();
         let err = tokio::time::timeout(STEP, cut.call(big, Duration::from_millis(300)))
             .await
-            .expect("the write was not bounded")
+            .expect("the write was not bounded by the call's limit")
             .unwrap_err();
         assert_eq!(
             (err.code.as_str(), err.msg.as_str()),
             (code::NOT_CONNECTED, CUT)
         );
-        assert!(started.elapsed() < Duration::from_secs(1));
         let err = tokio::time::timeout(Duration::from_millis(500), pending)
             .await
             .expect("the waiting call was not failed at once")

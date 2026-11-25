@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use agent_fixture::*;
 use lantern::daemon::Parts;
-use lantern_proto::{Control, PointerAction, UiTreeJson};
+use lantern_proto::{CompanionState, Control, PointerAction, UiTreeJson};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -542,4 +542,75 @@ async fn stdin_eof_exits_0() {
         .expect("lantern mcp did not exit")
         .unwrap();
     assert_eq!(status.code(), Some(0));
+}
+
+/// H-M2: a successful `read_tree` and `type_text` round trip at `LANTERN_LOG=debug` leaves
+/// neither the tree's text nor the typed text in `lantern mcp`'s stderr.
+#[tokio::test]
+async fn debug_log_has_no_tree_or_typed_text() {
+    let scratch = Scratch::new();
+    let (daemon, mut helper) = daemon_in(&scratch).await;
+    let (_client, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let ready = Control::Companion {
+        state: CompanionState::Ready,
+        msg: None,
+    };
+    helper.send(control(0, ready));
+    let mut mcp = Mcp::spawn(&scratch, "debug");
+    mcp.initialize().await;
+    list_until(&mut mcp, w).await;
+    // The tree (its text "Lantern test"); its answer also orders the companion state first.
+    let id = mcp.call("read_tree", json!({"window": w})).await;
+    let (rid, _) = ui_tree(&mut helper).await;
+    helper.send(two_nodes(rid, w));
+    let tree = text(&mcp.result(&id).await);
+    assert_eq!(tree["elements"][1]["text"], "Lantern test");
+    // The typed text reaches the helper: a focus, then the commit.
+    let r = mcp
+        .tool("type_text", json!({"window": w, "text": SECRET}))
+        .await;
+    assert_eq!(r["isError"], false, "{r}");
+    let focus = helper.next().await;
+    assert!(matches!(decode(&focus), Control::Focus { .. }));
+    let commit = helper.next().await;
+    assert!(
+        matches!(decode(&commit), Control::Ime { text, .. } if text == SECRET),
+        "the helper did not get the typed text"
+    );
+    drop(mcp);
+    let err = scratch.stderr();
+    assert!(
+        err.contains("mcp: call type_text id=") && err.contains("mcp: connected to lanternd"),
+        "stderr has no call log"
+    );
+    assert!(!err.contains("Lantern test"), "tree text reached stderr");
+    assert!(!err.contains(SECRET), "typed text reached stderr");
+    daemon.shutdown().await;
+}
+
+/// H-M4: stdin ends while a call still waits (a tree read the helper never answers, limit
+/// 15 s): `lantern mcp` exits 0 after the 2 s grace, not at the call's limit.
+#[tokio::test]
+async fn stdin_eof_with_a_call_running_exits_after_the_grace() {
+    let scratch = Scratch::new();
+    let (daemon, mut helper) = daemon_in(&scratch).await;
+    let (_client, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let mut mcp = Mcp::spawn(&scratch, "info");
+    mcp.initialize().await;
+    list_until(&mut mcp, w).await;
+    let _pending = mcp.call("read_tree", json!({"window": w})).await;
+    ui_tree(&mut helper).await;
+    let closed = Instant::now();
+    mcp.close_stdin().await;
+    let status = timeout(Duration::from_secs(10), mcp.child.wait())
+        .await
+        .expect("lantern mcp did not exit")
+        .unwrap();
+    let took = closed.elapsed();
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        took < lantern::mcp::EOF_GRACE + Duration::from_secs(1),
+        "exited {took:?} after stdin ended"
+    );
+    daemon.shutdown().await;
 }

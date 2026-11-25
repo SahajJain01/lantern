@@ -354,6 +354,83 @@ mod tests {
         assert_eq!(got[0]["id"], 8);
     }
 
+    /// H-M3: an answer that comes back from a connection older than one this process has
+    /// seen since (another call reconnected meanwhile) teaches no window: on the newer
+    /// connection the window stays `no_window`, though the answer itself is still rendered.
+    #[tokio::test]
+    async fn an_older_connections_answer_teaches_no_window() {
+        use lantern_proto::{
+            read_frame_async, write_frame_async, AgentCall, AgentResult, AgentWindow, Control,
+            Frame, Kind,
+        };
+        let dir = std::env::temp_dir().join(format!("lantern-mcp-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let link = Link::at(path);
+        let snaps = Arc::new(Mutex::new(Snapshots::default()));
+        let params = json!({"name": "list_windows", "arguments": {}});
+        let call = tokio::spawn(tool_call(json!(1), params, snaps.clone(), link.clone()));
+        let step = Duration::from_secs(2);
+        let (mut s, _) = tokio::time::timeout(step, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let first = read_frame_async(&mut s).await.unwrap().unwrap();
+        assert_eq!(Control::decode(&first.payload).unwrap(), Control::Agent);
+        let f = read_frame_async(&mut s).await.unwrap().unwrap();
+        let id = match Control::decode(&f.payload).unwrap() {
+            Control::AgentCall {
+                id,
+                call: AgentCall::ListWindows { .. },
+            } => id,
+            _ => panic!("not list_windows"),
+        };
+        // Meanwhile another call of this process has seen connection 2.
+        assert!(lock(&snaps).observe(2));
+        let window = AgentWindow {
+            win: 5,
+            serial: "dev".into(),
+            pkg: "com.android.settings".into(),
+            user: 0,
+            label: None,
+            w: 720,
+            h: 1440,
+            opened: true,
+        };
+        let reply = Control::AgentReply {
+            id,
+            ok: Some(AgentResult::Windows {
+                windows: vec![window],
+            }),
+            err: None,
+        };
+        let frame = Frame {
+            kind: Kind::Control,
+            stream: 0,
+            payload: reply.encode(),
+        };
+        write_frame_async(&mut s, &frame).await.unwrap();
+        let line: Value =
+            serde_json::from_str(&tokio::time::timeout(step, call).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(line["result"]["isError"], false, "{line}");
+        let mut s = lock(&snaps);
+        assert_eq!(s.generation, 2);
+        assert!(
+            !s.known.contains(&5),
+            "an older connection's window was learnt"
+        );
+        let tap = tools::call("tap", &json!({"window": 5, "x": 1, "y": 1}), &mut s);
+        match tap {
+            Err(ToolError::Refused(e)) => assert_eq!(e.code, lantern_proto::code::NO_WINDOW),
+            _ => panic!("window 5 is known on connection 2"),
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn id_fields_are_short() {
         assert_eq!(id_field(&json!(7)), "7");
