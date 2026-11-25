@@ -224,7 +224,9 @@ pub fn list() -> Value {
             "Read a window's element tree: each element's id, parent, \
               class, text, description, resource id, bounds [left, top, right, bottom] in \
               window pixels and flags. Use the ids with tap, long_press, swipe and scroll; they \
-              stay valid until the next read_tree of that window.",
+              stay valid until the next read_tree of that window. An element marked \
+              \"offscreen\": true is not visible in the window (e.g. a list row scrolled out of \
+              view) and can't be tapped: scroll it into view and read the tree again.",
             json!({"window": window}),
             &["window"]
         ),
@@ -466,17 +468,24 @@ pub fn element(snaps: &Snapshots, win: u32, id: &str) -> Result<(i32, i32, [u32;
             snap.n
         ))
     })?;
-    let (vw, vh) = video_size(snap.w, snap.h);
-    let [l, t, r, b] = node.b;
+    let (x, y) = visible_centre(node.b, snap.w, snap.h).ok_or_else(|| {
+        refused(
+            code::OUTSIDE,
+            "the element has no visible area in the window (read_tree marks it offscreen); \
+             scroll it into view and read the tree again",
+        )
+    })?;
+    Ok((x, y, [snap.w, snap.h]))
+}
+
+/// The centre of bounds `b` clipped to the captured video of a `w`×`h` window; `None` when
+/// nothing of it is captured. `tap` and `read_tree`'s `offscreen` mark both decide by this.
+fn visible_centre(b: [i32; 4], w: u32, h: u32) -> Option<(i32, i32)> {
+    let (vw, vh) = video_size(w, h);
+    let [l, t, r, b] = b;
     let (l, t) = (l.max(0), t.max(0));
     let (r, b) = (r.min(vw as i32), b.min(vh as i32));
-    if l >= r || t >= b {
-        return Err(refused(
-            code::OUTSIDE,
-            "the element has no visible area in the window",
-        ));
-    }
-    Ok(((l + r) / 2, (t + b) / 2, [snap.w, snap.h]))
+    (l < r && t < b).then_some(((l + r) / 2, (t + b) / 2))
 }
 
 /// The [`AgentCall`] for tool `name` with `args`.
@@ -688,8 +697,12 @@ pub fn render(name: &str, result: Result<AgentResult, AgentError>, snaps: &mut S
             {
                 body["note"] = json!(NO_TEXT_NOTE);
             }
-            body["elements"] =
-                Value::Array(nodes.iter().map(|node| element_json(n, node)).collect());
+            body["elements"] = Value::Array(
+                nodes
+                    .iter()
+                    .map(|node| element_json(n, node, w, h))
+                    .collect(),
+            );
             let item = text_item(&body);
             snaps.latest.insert(win, Snapshot { n, w, h, nodes });
             tool_result(vec![item], false)
@@ -712,7 +725,10 @@ pub fn render(name: &str, result: Result<AgentResult, AgentError>, snaps: &mut S
     }
 }
 
-fn element_json(n: u64, node: &UiNode) -> Value {
+/// One element of snapshot `n` of a `w`×`h` window. An element with no visible area in it
+/// (e.g. a list row scrolled out of view, which Android's tree still lists) gets
+/// `"offscreen": true`: `tap` and the other element actions refuse it `outside`.
+fn element_json(n: u64, node: &UiNode, w: u32, h: u32) -> Value {
     let mut e = json!({
         "id": format!("{n}:{}", node.i),
         "parent": if node.p >= 0 { json!(format!("{n}:{}", node.p)) } else { Value::Null },
@@ -734,6 +750,9 @@ fn element_json(n: u64, node: &UiNode) -> Value {
         .map(|(_, name)| *name)
         .collect();
     e["flags"] = json!(flags);
+    if visible_centre(node.b, w, h).is_none() {
+        e["offscreen"] = json!(true);
+    }
     e
 }
 
@@ -927,7 +946,8 @@ mod tests {
                 element(&snaps, 7, id).unwrap_err(),
                 refused(
                     code::OUTSIDE,
-                    "the element has no visible area in the window"
+                    "the element has no visible area in the window (read_tree marks it \
+                     offscreen); scroll it into view and read the tree again"
                 ),
                 "{id}"
             );
@@ -943,6 +963,67 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    /// Item 45 (acceptance 26 Nov): a tree lists elements the window doesn't show (list rows
+    /// scrolled out of a shorter display). Each one `tap` refuses `outside` is marked
+    /// `"offscreen": true` in `read_tree`, and only those: an agent never gets an unmarked
+    /// element it can't tap.
+    #[test]
+    fn offscreen_elements_are_marked_exactly_as_tap_refuses() {
+        let mut snaps = knowing(7);
+        let bounds = [
+            [0, 0, 720, 1440],      // the whole display
+            [24, 96, 696, 160],     // a row inside
+            [0, 1440, 720, 1600],   // below the display (a row scrolled out)
+            [0, 0, 0, 0],           // Android's empty rect for a clipped-out view
+            [100, 100, 100, 200],   // zero width
+            [-50, -80, -10, -1],    // above and left
+            [0, 1440, 720, 1447],   // only in the uncaptured bottom strip
+            [700, 1400, 721, 1447], // partly captured: on-screen
+            [-10, 1430, 30, 1500],  // a corner inside
+        ];
+        let nodes = (0..)
+            .zip(bounds)
+            .map(|(i, b)| node(i, -1, b, Some("Battery"), "cn"))
+            .collect();
+        let shown = render("read_tree", Ok(tree(7, nodes)), &mut snaps);
+        let body = text_of(&shown);
+        let marked: Vec<bool> = body["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| match e.get("offscreen") {
+                None => false,
+                Some(v) => {
+                    assert_eq!(v, &json!(true), "only ever true: {e}");
+                    true
+                }
+            })
+            .collect();
+        assert_eq!(
+            marked,
+            [false, false, true, true, true, true, true, false, false]
+        );
+        for (i, offscreen) in marked.iter().enumerate() {
+            let tapped = element(&snaps, 7, &format!("1:{i}"));
+            assert_eq!(tapped.is_err(), *offscreen, "element {i}: {tapped:?}");
+        }
+        // The tool's description tells an agent what the mark means.
+        let list = list();
+        let read_tree = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "read_tree")
+            .unwrap();
+        assert!(
+            read_tree["description"]
+                .as_str()
+                .unwrap()
+                .contains("offscreen"),
+            "{read_tree}"
+        );
     }
 
     #[test]
