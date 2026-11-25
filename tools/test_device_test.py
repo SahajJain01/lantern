@@ -3784,6 +3784,13 @@ class AgentItemsTests(unittest.TestCase):
         self.assertEqual(dt.element_with_text(tree, dt.TARGETS), "1:2")
         self.assertEqual(dt.element_with_text(tree, ("Storage",)), "1:1")
         self.assertIsNone(dt.element_with_text(tree, ("Wi-Fi",)))
+        tree["elements"][2]["offscreen"] = True
+        self.assertEqual(dt.element_with_text(tree, dt.TARGETS), "1:2")
+        self.assertEqual(dt.element_with_text(tree, dt.TARGETS, visible=True), "1:1")
+        tree["elements"][1]["offscreen"] = True
+        self.assertIsNone(dt.element_with_text(tree, dt.TARGETS, visible=True))
+        for e in tree["elements"]:
+            e.pop("offscreen", None)
         self.assertEqual(dt.editable_element(tree), "1:2")
         self.assertEqual(dt.tree_texts(tree), {"Storage", "Battery", "d"})
         procs = {10: ["/x/lantern", "open", "--phone", "20e9318", "--", dt.SETTINGS],
@@ -3847,6 +3854,13 @@ class FakeAgentWorld:
         self.his_killed = False  # set by a test whose his window records its kill
         self.refuse = {}  # tool -> body: answered as an error
         self.texts = list(self.SETTINGS_TEXTS)
+        # Item 45: texts whose rows are below the window (read_tree marks them offscreen, a tap
+        # on them is refused `outside`) until `scrolls_to_show` scrolls with dy < 0 happened.
+        self.offscreen = set()
+        self.scrolls_to_show = 0
+
+    def _offscreen_ids(self):
+        return {f"1:{i}" for i, t in enumerate(self.texts) if t in self.offscreen}
 
     # -- the fake lantern mcp
     def mcp_call(self, name, args):
@@ -3880,15 +3894,29 @@ class FakeAgentWorld:
                 els = [{"id": "1:0", "flags": []},
                        {"id": "1:1", "flags": ["editable", "clickable"], "text": ""}]
             elif self.page == "top":
-                els = [{"id": f"1:{i}", "text": t, "flags": ["clickable"]}
+                els = [{"id": f"1:{i}", "text": t, "flags": ["clickable"],
+                        "bounds": [0, 20 * i, 721, 20 * i + 20]}
                        for i, t in enumerate(self.texts)]
+                for e in els:
+                    if e["text"] in self.offscreen:
+                        e["bounds"] = [0, 0, 0, 0]
+                        e["offscreen"] = True
             else:
                 els = [{"id": "2:0", "text": "Lantern test sub", "flags": []}]
             return True, {"window": win, "snapshot": 1, "width": 721, "height": 1447,
                           "truncated": False, "elements": els}
+        if name == "scroll":
+            if args.get("dy", 0) < 0:
+                self.scrolls_to_show -= 1
+                if self.scrolls_to_show <= 0:
+                    self.offscreen = set()
+            return True, {"op": "done", "win": win, "w": 721, "h": 1447}
         if name in ("tap", "type_text", "press_key"):
             if time.monotonic() < self.paused_until:
                 return False, {"error": "user_active", "message": "his input", "retry_ms": 100}
+            if name == "tap" and args.get("element") in self._offscreen_ids():
+                return False, {"error": "outside",
+                               "message": "the element has no visible area in the window"}
             if name == "tap" and self.windows.get(win) == dt.SETTINGS and self.page == "top":
                 self.page = "sub"
             if name == "press_key":
@@ -4108,6 +4136,48 @@ class AgentFlowTests(unittest.TestCase):
             return real(*args, **kw)
         _, error, _ = self.run_item(45, world, adb=adb)
         self.assertIn("display 0's focused app changed", str(error))
+
+    def test_item_45_scrolls_an_offscreen_target_into_view(self):
+        """Acceptance 26 Nov: in a 702-high window Battery was in the tree but below the
+        window, and the item tapped it (`outside`). It never taps an offscreen element: it
+        scrolls the content up (dy < 0) at the window's centre until a target shows."""
+        world = FakeAgentWorld()
+        world.offscreen = set(dt.TARGETS)
+        world.scrolls_to_show = 2
+        world, error, _ = self.run_item(45, world)
+        self.assertIsNone(error)
+        scrolls = [c[2] for c in world.calls if c[:2] == ("mcp", "scroll")]
+        self.assertEqual(len(scrolls), 2)
+        for s in scrolls:
+            self.assertLess(s["dy"], 0)
+            self.assertEqual((s["x"], s["y"]), (721 // 2, 1447 // 2))
+        taps = [c[2] for c in world.calls if c[:2] == ("mcp", "tap")]
+        self.assertEqual([t["element"] for t in taps], ["1:48"])  # Battery, once visible
+        # The first tap comes after the last scroll.
+        kinds = [c[1] for c in world.calls if c[0] == "mcp" and c[1] in ("scroll", "tap")]
+        self.assertEqual(kinds, ["scroll", "scroll", "tap"])
+
+    def test_item_45_prefers_a_visible_target_and_fails_when_none_shows(self):
+        # Battery offscreen, Storage on-screen: Storage is tapped and nothing scrolls.
+        world = FakeAgentWorld()
+        world.offscreen = {"Battery"}
+        world.scrolls_to_show = 99
+        world, error, _ = self.run_item(45, world)
+        self.assertIsNone(error)
+        self.assertFalse([c for c in world.calls if c[:2] == ("mcp", "scroll")])
+        taps = [c[2] for c in world.calls if c[:2] == ("mcp", "tap")]
+        self.assertEqual([t["element"] for t in taps], ["1:49"])
+        # Neither ever shows: the item fails after its scrolls, never tapping.
+        world = FakeAgentWorld()
+        world.offscreen = set(dt.TARGETS)
+        world.scrolls_to_show = 99
+        world, error, _ = self.run_item(45, world)
+        self.assertIn("still offscreen", str(error))
+        self.assertEqual(len([c for c in world.calls if c[:2] == ("mcp", "scroll")]),
+                         dt.SCROLLS_45)
+        self.assertFalse([c for c in world.calls if c[:2] in (("mcp", "tap"),
+                                                              ("mcp", "press_key"))])
+        self.assertEqual(world.windows, {})
 
     def test_item_46_types_and_disables_the_screen(self):
         world, error, _ = self.run_item(46)

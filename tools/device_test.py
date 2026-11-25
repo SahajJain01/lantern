@@ -68,7 +68,8 @@ opened). 44 reads Settings' tree (at least 50 elements, some with text, not trun
 1 s after the read `accessibility_enabled` reads 1, 3 s after it the value it had before (the
 suite never writes it), then `uiautomator dump` works (its file deleted unread); the helper
 logged `ui: attached` and `ui: detached` and no element text. 45 taps the Battery entry (else
-Storage; neither: it fails touching nothing), waits for another page, presses back, takes a
+Storage; neither: it fails touching nothing; both offscreen in a short window: it scrolls them
+into view first), waits for another page, presses back, takes a
 screenshot (PNG header only) and checks display 0's focused app is unchanged. 46 types into the
 companion's test screen (enabled once the companion is ready on the current link, disabled in
 cleanup) and reads it back from the test screen's log line. 47 has "his" Settings window scroll
@@ -2491,6 +2492,11 @@ UI_RELEASED_AFTER = 3.0
 UI_DUMP_44 = "/data/local/tmp/lantern-ui-44.xml"
 # Item 45: Settings' top-page entries that open a sub-page and change nothing (spike S9's TARGETS).
 TARGETS = ("Battery", "Storage")
+# Item 45: when every target is in the tree but offscreen (a window shorter than the page), the
+# agent scrolls the content up this many times at most, SCROLL_NOTCHES_45 wheel notches each at
+# the window's centre, reading the tree after each.
+SCROLLS_45 = 6
+SCROLL_NOTCHES_45 = 3
 TEXT_46 = "lantern agent 46 ✓"
 # Item 47: "his" window's input, one step every 2 s (the window's DEBUG_STEP).
 HIS_STEPS = "scroll:0.5,0.5,-1;scroll:0.5,0.5,1;scroll:0.5,0.5,-1;scroll:0.5,0.5,1"
@@ -2772,11 +2778,13 @@ def tree_texts(tree):
     return out
 
 
-def element_with_text(tree, wants):
-    """The id of the first element whose text is wants[0], else wants[1], ...; None."""
+def element_with_text(tree, wants, visible=False):
+    """The id of the first element whose text is wants[0], else wants[1], ...; None. With
+    `visible`, elements read_tree marks offscreen (no visible area: a tap is refused) are
+    skipped."""
     for want in wants:
         for e in tree.get("elements", []):
-            if e.get("text") == want:
+            if e.get("text") == want and not (visible and e.get("offscreen")):
                 return e["id"]
     return None
 
@@ -5929,10 +5937,13 @@ class Suite:
 
     def agent_taps_and_goes_back(self):
         """Item 45 (automatic, SERIAL): an agent reads Settings' tree, taps the entry whose text
-        is Battery (else Storage; neither: fails touching nothing), waits for a tree whose
-        texts differ, presses back and waits for the top page's texts again, then takes a
-        screenshot (a PNG of the window's video size; header read only). Display 0's focused app
-        is the same before and after (compared, never printed)."""
+        is Battery (else Storage; neither: fails touching nothing). It taps only an entry the
+        tree does not mark offscreen: while both are, it scrolls the content up (at most
+        SCROLLS_45 times, reading the tree after each; none shows: fails, tapping nothing). It
+        then waits for a tree whose texts differ, presses back and waits for the top page's
+        texts again, then takes a screenshot (a PNG of the window's video size; header read
+        only). Display 0's focused app is the same before and after (compared, never
+        printed)."""
         mcp = None
         wins = []
         ok = False
@@ -5946,9 +5957,23 @@ class Suite:
             win, reused = agent_open(mcp, SETTINGS, wins, "45")
             got, top = read_tree(mcp, win)
             check(got, f"read_tree: {tool_refusal(top)}")
-            target = element_with_text(top, TARGETS)
-            check(target, f"neither {' nor '.join(TARGETS)} is on Settings' top page; nothing "
-                          "was tapped")
+            check(element_with_text(top, TARGETS), f"neither {' nor '.join(TARGETS)} is on "
+                                                   "Settings' top page; nothing was tapped")
+            # Acceptance 26 Nov: the tree also lists rows below a short window (marked
+            # offscreen; a tap on one is refused `outside`): scroll until a target shows.
+            target = element_with_text(top, TARGETS, visible=True)
+            scrolls = 0
+            while not target and scrolls < SCROLLS_45:
+                tool_ok(mcp, "scroll", window=win, x=top["width"] // 2, y=top["height"] // 2,
+                        dy=-SCROLL_NOTCHES_45)
+                scrolls += 1
+                got, top = read_tree(mcp, win)
+                check(got, f"read_tree after a scroll: {tool_refusal(top)}")
+                target = element_with_text(top, TARGETS, visible=True)
+            check(target, f"{' and '.join(TARGETS)} are still offscreen after {scrolls} scrolls; "
+                          "nothing was tapped")
+            if scrolls:
+                note(f"scrolled {scrolls} time(s) to bring the target entry into view")
             top_texts = tree_texts(top)
             focus = display0_focus()
             check(focus, "display 0's focused app could not be read")
