@@ -3841,6 +3841,7 @@ class FakeAgentWorld:
         self.active = "org.kde.konsole"
         self.paused_until = 0.0
         self.his = None
+        self.his_killed = False  # set by a test whose his window records its kill
         self.refuse = {}  # tool -> body: answered as an error
         self.texts = list(self.SETTINGS_TEXTS)
 
@@ -4003,7 +4004,7 @@ class FakeAgentWorld:
                  A11Y_SETTLE=0.1, A11Y_DURING=1.0, UI_RELEASED_AFTER=0.05, HIS_QUIET=0.6,
                  A11Y_ORIGINAL=None, LAST_TREE_READ=None, HOLDER_PIDS=set(), HOLDERS=[],
                  suite_state_file=lambda: self.state_path, lanternd_pid=lambda: self.lanternd,
-                 HIS_SETTLE=0.05, KEPT_WAIT=0.3, KEPT_CONFIRM=0.05)
+                 HIS_SETTLE=0.05, KEPT_WAIT=0.3, KEPT_CONFIRM=0.05, LAST_SYNTHETIC_STEP=None)
         p.update(extra)
         return patched(dt, **p)
 
@@ -4217,6 +4218,77 @@ class AgentFlowTests(unittest.TestCase):
         self.assertIn("it worked", str(error))
         self.assertIn(("adb", "shell", "kill", "4242"), world.calls)
         self.assertEqual(world.windows, {})
+
+    def test_items_after_47_wait_for_the_pause_its_input_caused(self):
+        """Acceptance fix 1 (defect B): item 47 failed early (its read_tree refused while he
+        scrolled) and item 49's open_app came 0.1 s later, inside lanternd's pause after his
+        last step: refused user_active. Items 48 and 49 now wait until HIS_QUIET s after the
+        last synthetic step of an earlier item before their first agent call."""
+        acts = {"open_app", "tap", "type_text", "press_key", "swipe", "scroll"}
+        pause = 0.5  # lanternd's pause after his last step, scaled (HIS_QUIET is 0.6 here)
+        for n in (48, 49):
+            world = FakeAgentWorld()
+            real = world.mcp_call
+            refused = []
+
+            def lanternd(name, args, world=world, real=real, refused=refused):
+                his = world.his
+                if name == "read_tree" and his is not None and not world.his_killed:
+                    # Run 1: no window on a fresh attach while he scrolls: item 47 fails early.
+                    return False, {"error": "no_content", "message": "no window on this display yet"}
+                if his is not None and name in acts and time.time() < his.t0 + 0.15 + pause:
+                    refused.append(name)
+                    return False, {"error": "user_active", "message": "his input", "retry_ms": 100}
+                return real(name, args)
+            world.mcp_call = lanternd
+            world.his_killed = False
+            out = io.StringIO()
+            with world.patches(), contextlib.redirect_stdout(out):
+                real_his = dt.Window
+
+                def his_window(*a, **k):
+                    w = real_his(*a, **k)
+                    w.kill = lambda: setattr(world, "his_killed", True)
+                    return w
+                dt.Window = his_window
+                with self.assertRaises(dt.Fail) as e47:
+                    dt.Suite.__new__(dt.Suite).his_input_pauses_the_agent()
+                self.assertIn("read_tree during his input", str(e47.exception))
+                self.assertTrue(world.his_killed)
+                self.assertIsNotNone(dt.LAST_SYNTHETIC_STEP, "item 47 records his last step")
+                refused.clear()
+                getattr(dt.Suite.__new__(dt.Suite), AGENT_ITEMS[n])()
+            self.assertEqual(refused, [], f"item {n} acted inside the pause after item 47")
+
+    def test_wait_after_synthetic_steps_sleeps_only_after_a_step(self):
+        sleeps = []
+        with patched(dt, HIS_QUIET=4.0, LAST_SYNTHETIC_STEP=None), \
+                mock.patch.object(dt.time, "sleep", sleeps.append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.wait_after_synthetic_steps()
+            self.assertEqual(sleeps, [], "no earlier step: no sleep")
+            dt.LAST_SYNTHETIC_STEP = time.time() - 1.0
+            dt.wait_after_synthetic_steps()
+            self.assertEqual(len(sleeps), 1)
+            self.assertTrue(2.5 < sleeps[0] <= 3.0, sleeps)
+            dt.LAST_SYNTHETIC_STEP = time.time() - 10.0
+            dt.wait_after_synthetic_steps()
+            self.assertEqual(len(sleeps), 1, "long past: no sleep")
+        # Item 47 records the last step its window sent, also when it failed early; a window
+        # whose log can't be read counts as a step now (the kill time bounds the last one).
+        with patched(dt, LAST_SYNTHETIC_STEP=None, debug_steps_sent=lambda w: [5.0, 7.0]):
+            dt.note_synthetic_steps(object())
+            self.assertEqual(dt.LAST_SYNTHETIC_STEP, 7.0)
+
+        def unreadable(w):
+            raise OSError("gone")
+        with patched(dt, LAST_SYNTHETIC_STEP=None, debug_steps_sent=unreadable):
+            before = time.time()
+            dt.note_synthetic_steps(object())
+            self.assertGreaterEqual(dt.LAST_SYNTHETIC_STEP, before)
+        with patched(dt, LAST_SYNTHETIC_STEP=None, debug_steps_sent=lambda w: []):
+            dt.note_synthetic_steps(object())
+            self.assertIsNone(dt.LAST_SYNTHETIC_STEP, "no step sent: no wait owed")
 
     def test_cleanup_steps_are_each_guarded(self):
         """A failing window close does not skip stopping lantern mcp or the test screen."""

@@ -301,6 +301,10 @@ today's acceptance records its results on its own branches, not here.
     --workspace --offline` 938 passed, 0 failed, 1 ignored (clippy and fmt clean); helper 321 and
     companion 65 host-JVM tests; `tools/test_device_test.py` Ran 246; `tools/test_acc.py` Ran 132
     (also under `env -i`). Existing goldens unchanged; seven new ones.
+  - Acceptance run 1 (25 Nov, `.superpowers/acceptance-8a-2026-11-25.md`) FAILED: a fresh
+    UiAutomation attach often saw no window yet (items 44, 45, 47 `no_content`), and item 49 began
+    inside the pause item 47's input caused; fix round 1: the helper polls `windows()` every 50 ms
+    for up to 1 s after a fresh attach, and items 48/49 wait `HIS_QUIET` s after item 47's last step.
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-23-lantern-mcp-a/` (copy it to the main checkout before removing
     the worktree).

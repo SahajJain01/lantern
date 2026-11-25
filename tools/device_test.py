@@ -2495,6 +2495,10 @@ TEXT_46 = "lantern agent 46 ✓"
 # Item 47: "his" window's input, one step every 2 s (the window's DEBUG_STEP).
 HIS_STEPS = "scroll:0.5,0.5,-1;scroll:0.5,0.5,1;scroll:0.5,0.5,-1;scroll:0.5,0.5,1"
 HIS_QUIET = 4.0  # s after his last step: lanternd's 3 s pause is over
+# When (time.time()) an earlier item's window last sent a synthetic input step to the phone, if
+# one did (item 47): lanternd pauses agents there for 3 s after it, so later agent items wait
+# until HIS_QUIET s after it before their first agent call (wait_after_synthetic_steps).
+LAST_SYNTHETIC_STEP = None
 HIS_SETTLE = 0.5  # s after his first step is logged before the agent's tap (well inside the pause)
 
 # What the agent items read, kept for the run (never printed): accessibility_enabled as it was
@@ -2521,6 +2525,32 @@ KEPT_SETTINGS = (("secure", "accessibility_enabled"), ("system", "accelerometer_
                  ("system", "user_rotation"))
 KEPT_WAIT = 5.0  # s after the release for them to read as before
 KEPT_CONFIRM = 0.5  # s between a matching read and the read that confirms it
+
+
+def note_synthetic_steps(window):
+    """After `window` (a Window with LANTERN_DEBUG_INPUT steps) is closed: its last step's time
+    becomes LAST_SYNTHETIC_STEP. A log that can't be read counts as a step now (the window was
+    just closed, so it sent none later)."""
+    global LAST_SYNTHETIC_STEP
+    try:
+        sent = debug_steps_sent(window)
+    except Exception:
+        sent = [time.time()]
+    if sent:
+        last = max(sent)
+        LAST_SYNTHETIC_STEP = last if LAST_SYNTHETIC_STEP is None else max(LAST_SYNTHETIC_STEP, last)
+
+
+def wait_after_synthetic_steps():
+    """Before an agent item's first agent call: sleeps until HIS_QUIET s after an earlier item's
+    last synthetic step (lanternd's pause after his input is over by then); no sleep when no
+    earlier item sent one or it is long past."""
+    if LAST_SYNTHETIC_STEP is None:
+        return
+    left = LAST_SYNTHETIC_STEP + HIS_QUIET - time.time()
+    if left > 0:
+        note(f"waiting {left:.1f} s: an earlier item's input paused agents on the phone")
+        time.sleep(left)
 
 
 class McpClient:
@@ -6052,6 +6082,7 @@ class Suite:
         finally:
             with cleanup_block():
                 cleanup(ok, ("close his window", lambda: his and his.kill()),
+                        ("note his last step", lambda: his and note_synthetic_steps(his)),
                         *agent_window_steps(lambda: mcp, wins),
                         ("disable the test screen", lambda: test_activity(False)))
 
@@ -6059,7 +6090,8 @@ class Suite:
         """Item 48 (automatic, SERIAL, real desktop unlocked; refuses --nested and a locked
         desktop, and a Settings window already open, whose reuse would prove nothing): KWin's
         active window is the same before and after an agent opens Settings (once KWin lists its
-        window); then close_window closes it."""
+        window); then close_window closes it. Its first agent call waits until HIS_QUIET s after
+        an earlier item's last synthetic step (item 47's), if any."""
         check(not NESTED, "item 48 needs the real desktop (KWin's active window): run it "
                           "without --nested")
         check(not desktop_locked(), "item 48 needs the real desktop unlocked: unlock it")
@@ -6072,6 +6104,7 @@ class Suite:
                                                   "reuse proves nothing): close it and run again")
             before = active_class()
             kept = settings_before()  # F2
+            wait_after_synthetic_steps()  # item 47's input pauses agents on the phone
             mcp = McpClient("agent-48")
             mcp.start()
             win, reused = agent_open(mcp, SETTINGS, wins, "48")
@@ -6095,7 +6128,9 @@ class Suite:
         (accessibility_enabled back to its original, 3 s since the last agent read), another
         tool holds UiAutomation (`uiautomator events`, found with `pidof uiautomator`); an
         agent's read_tree is refused ui_in_use and the holder keeps running; killed by its pid,
-        read_tree works again within 5 s. Cleanup kills any uiautomator it started."""
+        read_tree works again within 5 s. Cleanup kills any uiautomator it started. Its first
+        agent call waits until HIS_QUIET s after an earlier item's last synthetic step (item
+        47's), if any: his input pauses agents on the phone for 3 s."""
         mcp = None
         wins = []
         ok = False
@@ -6107,6 +6142,7 @@ class Suite:
             if original == "1":
                 raise CannotJudge("accessibility_enabled was 1 before the agent items (an "
                                   "accessibility service is on): the release can't be seen")
+            wait_after_synthetic_steps()  # item 47's input pauses agents on the phone
             mcp = McpClient("agent-49")
             mcp.start()
             win, reused = agent_open(mcp, SETTINGS, wins, "49")
