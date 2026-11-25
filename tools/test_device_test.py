@@ -3652,11 +3652,9 @@ class AgentItemsTests(unittest.TestCase):
         helper, _ = _method_source("a11y_enabled")
         self.assertIn("a11y_enabled()", item)
         self.assertIn('"settings", "get", "secure", "accessibility_enabled"', helper)
-        self.assertNotIn("settings put", src.replace('"settings", "put"', "settings put")
-                         [src.index("# --- Plan 8a"):src.index("class Suite")])
         for text in (item, helper):
             self.assertNotIn('"put"', text)
-            self.assertNotIn("put ", text)
+            self.assertNotRegex(text, r"settings\W+put")
         # Nothing in the agent part of the suite writes the setting.
         agent_part = src[src.index("# --- Plan 8a: the agent connection"):src.index("class Suite")]
         agent_items = src[src.index("# --- Plan 8a: AI agents"):src.index("\nITEMS = [")]
@@ -3670,10 +3668,12 @@ class AgentItemsTests(unittest.TestCase):
         holder, _ = _method_source("start_holder")
         kill, _ = _method_source("kill_phone_pid")
         self.assertIn('"pidof", "uiautomator"', pids)
-        self.assertIn('"uiautomator", "events"', holder)
+        self.assertIn("HOLDER_SHELL", holder)
+        self.assertEqual(dt.HOLDER_SHELL, "echo $$; exec uiautomator events >/dev/null 2>&1")
         self.assertIn('"kill", str(pid)', kill)
-        self.assertIn("uiautomator_pids()", item)
-        self.assertIn("kill_phone_pid(pid)", item)
+        self.assertIn("hpid in uiautomator_pids()", item)
+        self.assertIn("kill_phone_pid(hpid)", item)
+        self.assertNotIn("kill_phone_pid(pid)", item)
         src = (HERE / "device_test.py").read_text()
         agent = src[src.index("# --- Plan 8a: the agent connection"):src.index("class Suite")]
         agent += src[src.index("# --- Plan 8a: AI agents"):src.index("\nITEMS = [")]
@@ -3699,7 +3699,7 @@ class AgentItemsTests(unittest.TestCase):
             screen = "test_activity(False)" in body
             self.assertEqual(screen, name in ("agent_types_into_test_screen",
                                               "his_input_pauses_the_agent"), name)
-            self.assertEqual("stop_holders(started, holder)" in body,
+            self.assertEqual("stop_holders" in body,
                              name == "ui_automation_in_use_by_another_tool", name)
             self.assertEqual("his.kill()" in body, name == "his_input_pauses_the_agent", name)
             # Nothing is started before the try.
@@ -3709,14 +3709,17 @@ class AgentItemsTests(unittest.TestCase):
                 src = ast.unparse(stmt)
                 for started in ("McpClient(", "Window(", "start_holder(", "agent_open("):
                     self.assertNotIn(started, src, f"{name} starts something before its try")
-        steps = dt.agent_window_steps(lambda: None, [3, 5])
-        self.assertEqual([w for w, _ in steps], ["close window 3", "close window 5",
+        entries = [{"serial": "s", "pkg": dt.SETTINGS, "before": [], "lanternd": "1"},
+                   {"serial": "s", "pkg": dt.COMPANION, "before": [3], "lanternd": "1"}]
+        steps = dt.agent_window_steps(lambda: None, entries)
+        self.assertEqual([w for w, _ in steps], [f"close new {dt.SETTINGS} windows",
+                                                 f"close new {dt.COMPANION} windows",
                                                  "stop lantern mcp"])
         # The final cleanup is the backstop: windows lanternd opened for an agent item, the
         # holders item 49 started, the test screen after 46 and 47.
         final, _ = _method_source("final_cleanup")
         self.assertIn("stop_agent_windows()", final)
-        self.assertIn("stop_holders(", final)
+        self.assertIn("stop_holders()", final)
         for name in ("agent_types_into_test_screen", "his_input_pauses_the_agent"):
             self.assertIn(f'"{name}"', final)
 
@@ -3758,6 +3761,27 @@ class AgentItemsTests(unittest.TestCase):
             self.assertEqual(list(dt.lantern_open_pids(procs, dt.SETTINGS)), [10])
 
 
+class FakeChild:
+    """A local child process (the holder's `adb shell`): running until terminated/killed."""
+
+    def __init__(self):
+        self.reaped = False
+        self.signals = []
+
+    def poll(self):
+        return 0 if self.reaped else None
+
+    def terminate(self):
+        self.signals.append("TERM")
+
+    def kill(self):
+        self.signals.append("KILL")
+
+    def wait(self, timeout=None):
+        self.reaped = True
+        return 0
+
+
 class FakeAgentWorld:
     """Items 44-49 against fakes: `lantern mcp` (a fake McpClient that answers from the world),
     the phone (accessibility_enabled, logcat, uiautomator pids), lanternd's status, KWin. By
@@ -3775,6 +3799,11 @@ class FakeAgentWorld:
         self.logcat = []  # (tag, message)
         self.holder_running = False
         self.uia_pids = set()
+        self.foreign_after_start = set()  # another tool's uiautomator appearing with the holder
+        self.holders = []  # every local holder child started
+        self.dump_out = f"UI hierchary dumped to: {dt.UI_DUMP_44}\n"
+        self.state_path = Path(tempfile.mkdtemp(dir=SCRATCH)) / "state.json"
+        self.lanternd = "1000"
         self.active = "org.kde.konsole"
         self.paused_until = 0.0
         self.his = None
@@ -3842,11 +3871,13 @@ class FakeAgentWorld:
             return "1\n" if time.monotonic() < self.attached_until else f"{self.a11y}\n"
         if args[:3] == ("shell", "dumpsys", "window"):
             return "  Display: mDisplayId=0\n    mFocusedApp=ActivityRecord{launcher}\n"
-        if args[:2] in (("shell", "uiautomator"), ("shell", "rm")):
+        if args[:2] == ("shell", "uiautomator"):
+            return self.dump_out
+        if args[:2] == ("shell", "rm"):
             return ""
         if args[:2] == ("shell", "kill"):
             self.uia_pids.discard(int(args[2]))
-            self.holder_running = bool(self.uia_pids)
+            self.holder_running = 4242 in self.uia_pids
             return ""
         raise AssertionError(f"unexpected adb {args}")
 
@@ -3868,20 +3899,32 @@ class FakeAgentWorld:
                 world.calls.append(("mcp close",))
 
         class Holder:
+            def __init__(self):
+                self.reaped = False
+
             def poll(self):
-                return None if world.holder_running else 0
+                return 0 if self.reaped or not world.holder_running else None
 
             def terminate(self):
                 world.calls.append(("holder terminate",))
 
+            def kill(self):
+                world.calls.append(("holder kill",))
+
             def wait(self, t=None):
+                self.reaped = True
+                world.calls.append(("holder reaped",))
                 return 0
 
         def start_holder():
             world.calls.append(("start holder",))
             world.holder_running = True
-            world.uia_pids = {4242}
-            return Holder()
+            world.uia_pids = world.uia_pids | {4242} | world.foreign_after_start
+            holder = Holder()
+            world.holders.append(holder)
+            dt.HOLDERS.append(holder)
+            dt.HOLDER_PIDS.add(4242)
+            return holder, 4242
 
         class His:
             def __init__(self, pkg, tag, debug_input=None, phone=None):
@@ -3918,7 +3961,9 @@ class FakeAgentWorld:
                  kwin_on=lambda *a, **k: ["count=1"],
                  debug_steps_sent=lambda w: [w.t0 + 0.05 * i for i in range(4)],
                  A11Y_SETTLE=0.1, A11Y_DURING=1.0, UI_RELEASED_AFTER=0.05, HIS_QUIET=0.6,
-                 A11Y_ORIGINAL=None, LAST_TREE_READ=None)
+                 A11Y_ORIGINAL=None, LAST_TREE_READ=None, HOLDER_PIDS=set(), HOLDERS=[],
+                 suite_state_file=lambda: self.state_path, lanternd_pid=lambda: self.lanternd,
+                 HIS_SETTLE=0.05)
         p.update(extra)
         return patched(dt, **p)
 
@@ -3974,8 +4019,9 @@ class AgentFlowTests(unittest.TestCase):
         world.mcp_call = never
         _, error, _ = self.run_item(44, world)
         self.assertIn("want 1", str(error))
-        # The dump file is deleted whatever happened.
-        self.assertIn(("adb", "shell", "rm", "-f", dt.UI_DUMP_44), world.calls)
+        # No dump was made before that failure: nothing to delete (a dump made is deleted:
+        # LeftoverFix1Tests).
+        self.assertNotIn(("adb", "shell", "rm", "-f", dt.UI_DUMP_44), world.calls)
         # A text in the helper's log fails without printing it.
         world = FakeAgentWorld()
         world.logcat.append(("lantern", "leak Battery here"))
@@ -4107,8 +4153,10 @@ class AgentFlowTests(unittest.TestCase):
 
         def crashing():
             world.calls.append(("start holder",))
-            return types.SimpleNamespace(poll=lambda: 1, terminate=lambda: None,
-                                         wait=lambda t=None: 1)
+            child = types.SimpleNamespace(poll=lambda: 1, terminate=lambda: None,
+                                          wait=lambda t=None: 1)
+            dt.HOLDERS.append(child)
+            return child, 4242
         world, error, _ = self.run_item(49, world, start_holder=crashing)
         self.assertIn("exited at start", str(error))
         self.assertLess(time.monotonic() - t0, 5)
@@ -4133,7 +4181,7 @@ class AgentFlowTests(unittest.TestCase):
         world.refuse["type_text"] = {"error": "busy", "message": "m"}
         world, error, out = self.run_item(46, world)
         self.assertIn("busy", str(error))
-        self.assertIn("cleanup failed: close window 7", out)
+        self.assertIn(f"cleanup failed: close new {dt.COMPANION} windows", out)
         self.assertIn(("mcp close",), world.calls)
         self.assertEqual(world.calls[-1], ("test screen", False))
 
@@ -4146,13 +4194,819 @@ class AgentFlowTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             dt.stop_agent_windows()
         self.assertEqual(killed, [50], "only the agent's own still-running window is stopped")
-        kills = []
-        with patched(dt, HOLDER_PIDS={4242, 4243}, uiautomator_pids=lambda serial=None: {4242, 9},
-                     kill_phone_pid=lambda pid, serial=None: kills.append(pid)), \
+        # Holders: only the pids their own shells printed are killed (9 is another tool's); a pid
+        # pidof no longer lists is forgotten; every local child is terminated and reaped.
+        kills, running = [], {4242, 9}
+        child = FakeChild()
+
+        def kill(pid, serial=None):
+            kills.append(pid)
+            running.discard(pid)
+        owed, children = {4242, 4243}, [child]
+        with patched(dt, HOLDER_PIDS=owed, HOLDERS=children,
+                     uiautomator_pids=lambda serial=None: set(running), kill_phone_pid=kill), \
                 contextlib.redirect_stdout(io.StringIO()):
-            dt.stop_holders(set(dt.HOLDER_PIDS))
-            self.assertEqual(dt.HOLDER_PIDS, set())
+            dt.stop_holders()
         self.assertEqual(kills, [4242], "a uiautomator the suite did not start was killed")
+        self.assertEqual(owed, set())
+        self.assertEqual(children, [])
+        self.assertTrue(child.reaped)
+
+
+class HolderFix1Tests(unittest.TestCase):
+    """Fix round 1, group 1 (S1, J1): item 49 kills only the pid its holder's own shell printed,
+    an unreadable pidof is never "none", and the local `adb shell` child is always ended."""
+
+    def run49(self, world, **extra):
+        owed, children = set(), []
+        out = io.StringIO()
+        with world.patches(HOLDER_PIDS=owed, HOLDERS=children, **extra), \
+                contextlib.redirect_stdout(out):
+            try:
+                dt.Suite.__new__(dt.Suite).ui_automation_in_use_by_another_tool()
+                error = None
+            except dt.Fail as e:
+                error = e
+        return error, owed, children, out.getvalue()
+
+    def test_a_foreign_uiautomator_is_never_killed(self):
+        world = FakeAgentWorld()
+        world.foreign_after_start = {77}  # appears after the "none running" check
+        error, owed, children, _ = self.run49(world)
+        self.assertIsNone(error)
+        kills = [c for c in world.calls if c[:3] == ("adb", "shell", "kill")]
+        self.assertEqual(kills, [("adb", "shell", "kill", "4242")])
+        self.assertIn(77, world.uia_pids, "another tool's uiautomator was killed")
+        self.assertEqual((owed, children), (set(), []))
+        self.assertTrue(all(h.poll() is not None for h in world.holders))
+
+    def test_an_unreadable_pidof_keeps_the_holder_owed(self):
+        world = FakeAgentWorld()
+        reads = {"n": 0}
+
+        def pidof(serial=None):
+            if world.unreadable:
+                raise dt.Fail("cannot tell which uiautomator runs (adb pidof exit 255)")
+            return set(world.uia_pids)
+        world.unreadable = False
+        real = world.mcp_call
+
+        def tree(name, args):
+            r = real(name, args)
+            if name == "read_tree" and not r[0]:
+                world.unreadable = True  # adb goes away after the refusal
+            return r
+        world.mcp_call = tree
+        error, owed, children, out = self.run49(world, uiautomator_pids=pidof)
+        self.assertIn("cannot tell", str(error))
+        self.assertEqual(owed, {4242}, "an unreadable pidof forgot the holder")
+        self.assertEqual(children, [], "the local adb child was not ended")
+        self.assertIn(("holder reaped",), world.calls)
+        del reads
+
+    def test_a_raising_kill_still_ends_the_local_child(self):
+        world = FakeAgentWorld()
+
+        def kill(pid, serial=None):
+            world.calls.append(("kill", pid))
+            raise dt.Fail("adb -s 20e9318 shell kill 4242 -> 1: error: closed")
+        error, owed, children, _ = self.run49(world, kill_phone_pid=kill)
+        self.assertIn("closed", str(error))
+        self.assertEqual(owed, {4242})
+        self.assertEqual(children, [])
+        self.assertIn(("holder reaped",), world.calls)
+
+    def test_the_local_child_is_ended_on_every_path(self):
+        # Pass; fail after the start (read_tree not refused); a holder that dies at start.
+        world = FakeAgentWorld()
+        error, owed, children, _ = self.run49(world)
+        self.assertIsNone(error)
+        self.assertEqual(children, [])
+        self.assertTrue(world.holders and all(h.poll() is not None for h in world.holders))
+        world = FakeAgentWorld()
+        real = world.mcp_call
+        world.mcp_call = lambda n, a: ((True, {"elements": []})
+                                       if n == "read_tree" and world.holder_running
+                                       else real(n, a))
+        error, owed, children, _ = self.run49(world)
+        self.assertIn("it worked", str(error))
+        self.assertEqual((owed, children), (set(), []))
+        self.assertTrue(world.holders and all(h.poll() is not None for h in world.holders))
+        world = FakeAgentWorld()
+        child = FakeChild()
+        child.poll = lambda: 1 if not child.reaped else 0
+
+        def dying():
+            dt.HOLDERS.append(child)
+            dt.HOLDER_PIDS.add(4242)
+            return child, 4242
+        error, owed, children, _ = self.run49(world, start_holder=dying)
+        self.assertIn("exited at start", str(error))
+        self.assertEqual(children, [])
+        self.assertEqual(owed, set())  # pidof never listed it: nothing to kill
+
+    def test_stop_holders_keeps_an_unreadable_pid_and_ends_the_child(self):
+        child = FakeChild()
+        owed, children = {4242}, [child]
+
+        def pidof(serial=None):
+            raise dt.Fail("cannot tell which uiautomator runs (adb pidof exit 255)")
+        with patched(dt, HOLDER_PIDS=owed, HOLDERS=children, uiautomator_pids=pidof,
+                     kill_phone_pid=lambda *a, **k: self.fail("killed without a read")), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(dt.Fail):
+            dt.stop_holders()
+        self.assertEqual(owed, {4242})
+        self.assertEqual(children, [])
+        self.assertEqual(child.signals, ["TERM"])
+
+    def test_a_pid_still_listed_after_the_kill_stays_owed(self):
+        child = FakeChild()
+        owed, children = {4242}, [child]
+        with patched(dt, HOLDER_PIDS=owed, HOLDERS=children,
+                     uiautomator_pids=lambda serial=None: {4242},
+                     kill_phone_pid=lambda pid, serial=None: None, wait_until=_fast_wait), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(dt.Fail):
+            dt.stop_holders()
+        self.assertEqual(owed, {4242}, "a holder pidof still lists was forgotten")
+        self.assertEqual(children, [])
+
+    def test_uiautomator_pids_is_tri_state(self):
+        def run(rc, out="", err="", exc=None):
+            def fake(args, **kw):
+                self.assertEqual(args[-3:], ["shell", "pidof", "uiautomator"])
+                if exc:
+                    raise exc
+                return types.SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+            proxy = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in
+                                             ("TimeoutExpired", "PIPE", "DEVNULL")}, run=fake)
+            with patched(dt, subprocess=proxy):
+                return dt.uiautomator_pids()
+        self.assertEqual(run(0, "123 456\n"), {123, 456})
+        self.assertEqual(run(1), set())
+        for case in (dict(rc=255, err="error: no devices/emulators found"),
+                     dict(rc=1, err="adb: error"), dict(rc=0, out="pidof: bad\n"),
+                     dict(rc=0), dict(rc=0, exc=subprocess.TimeoutExpired("adb", 20)),
+                     dict(rc=0, exc=FileNotFoundError("adb"))):
+            with self.assertRaises(dt.Fail) as cm:
+                run(**case)
+            self.assertIn("cannot tell", str(cm.exception))
+
+    def test_start_holder_takes_the_pid_its_shell_printed(self):
+        r, w = os.pipe()
+        os.write(w, b"4242\n")
+        stdout = os.fdopen(r, "r")
+        seen = []
+
+        def popen(args, **kw):
+            seen.append(args)
+            return types.SimpleNamespace(stdout=stdout, poll=lambda: None)
+        proxy = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in
+                                         ("TimeoutExpired", "PIPE", "DEVNULL")}, Popen=popen)
+        owed, children = set(), []
+        try:
+            with patched(dt, subprocess=proxy, HOLDER_PIDS=owed, HOLDERS=children,
+                         SERIAL="20e9318"):
+                child, pid = dt.start_holder()
+        finally:
+            os.close(w)
+            stdout.close()
+        self.assertEqual(seen, [["adb", "-s", "20e9318", "shell", dt.HOLDER_SHELL]])
+        self.assertEqual((pid, owed, children), (4242, {4242}, [child]))
+        # No pid printed: refused, the child is still owed (the cleanup ends it).
+        r, w = os.pipe()
+        os.close(w)
+        stdout = os.fdopen(r, "r")
+        owed, children = set(), []
+        try:
+            with patched(dt, subprocess=proxy, HOLDER_PIDS=owed, HOLDERS=children,
+                         HOLDER_START_WAIT=0.2), self.assertRaises(dt.Fail):
+                dt.start_holder()
+        finally:
+            stdout.close()
+        self.assertEqual((owed, len(children)), (set(), 1))
+
+    def test_a_pid_already_gone_is_not_an_error(self):
+        def adb(*args, **kw):
+            raise dt.Fail("adb -s x shell kill 4242 -> 1: /system/bin/sh: kill: 4242: No such process")
+        with patched(dt, adb=adb):
+            dt.kill_phone_pid(4242)
+
+        def adb2(*args, **kw):
+            raise dt.Fail("adb -s x shell kill 4242 -> 1: error: closed")
+        with patched(dt, adb=adb2), self.assertRaises(dt.Fail):
+            dt.kill_phone_pid(4242)
+
+
+class LeftoverFix1Tests(unittest.TestCase):
+    """Fix round 1, group 2 (S3, S4, S6, S7; J2): the dump file and agent-opened windows have a
+    final backstop that also works for a lost open_app answer and a killed run; 44, 45, 49
+    refuse an open Settings window; 47 lets his first step settle; 44 needs "dumped to"."""
+
+    def run_item(self, n, world, **extra):
+        out = io.StringIO()
+        with world.patches(**extra), contextlib.redirect_stdout(out):
+            try:
+                getattr(dt.Suite.__new__(dt.Suite), AGENT_ITEMS[n])()
+                return None, out.getvalue()
+            except dt.Fail as e:
+                return e, out.getvalue()
+
+    def owed(self, world):
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            owed = dt.read_agent_owed()
+        return {"dumps": owed["dumps"], "windows": owed["windows"]}
+
+    def heal(self, world, **extra):
+        out = io.StringIO()
+        with world.patches(**extra), contextlib.redirect_stdout(out):
+            warnings = dt.heal_agent_leftovers()
+        return warnings, out.getvalue()
+
+    def test_the_dump_is_owed_before_it_is_made_and_healed_by_the_final_cleanup(self):
+        world = FakeAgentWorld()
+        seen = {}
+        real = world.adb
+
+        def adb(*args, **kw):
+            if args[:2] == ("shell", "uiautomator"):
+                seen["owed"] = self.owed(world)["dumps"]
+            if args[:2] == ("shell", "rm"):
+                raise dt.Fail("adb: error: closed")  # the item's own delete fails
+            return real(*args, **kw)
+        error, out = self.run_item(44, world, adb=adb)
+        self.assertEqual(seen["owed"], ["20e9318"], "the dump was made before it was owed")
+        self.assertIsNotNone(error)  # the cleanup step failed after a pass: reported
+        self.assertEqual(self.owed(world)["dumps"], ["20e9318"])
+        warnings, out = self.heal(world)
+        self.assertEqual(warnings, [])
+        self.assertIn(("adb", "shell", "rm", "-f", dt.UI_DUMP_44), world.calls)
+        self.assertEqual(self.owed(world)["dumps"], [])
+        # A clean run owes nothing afterwards.
+        world = FakeAgentWorld()
+        self.assertIsNone(self.run_item(44, world)[0])
+        self.assertEqual(self.owed(world), {"dumps": [], "windows": []})
+
+    def test_final_cleanup_runs_the_backstop_whatever_the_items(self):
+        final, _ = _method_source("final_cleanup")
+        self.assertIn("heal_agent_leftovers()", final)
+        heal, _ = _method_source("heal_agent_leftovers")
+        self.assertIn("delete_dump(serial)", heal)
+        delete, _ = _method_source("delete_dump")
+        self.assertIn('"rm", "-f", UI_DUMP_44', delete)
+
+    def test_a_window_whose_open_answer_was_lost_is_closed(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def lost(name, args):
+            r = real(name, args)
+            if name == "open_app":
+                raise dt.Fail("lantern mcp: no answer to tools/call within 40 s")
+            return r
+        world.mcp_call = lost
+        error, _ = self.run_item(45, world)
+        self.assertIn("no answer", str(error))
+        self.assertEqual(world.windows, {}, "the window whose answer was lost stayed open")
+        self.assertEqual(self.owed(world)["windows"], [])
+
+    def test_his_window_in_the_before_set_is_never_closed(self):
+        world = FakeAgentWorld()
+        world.windows = {3: dt.COMPANION}  # his companion window: open_app reuses it
+        error, _ = self.run_item(46, world)
+        self.assertIsNone(error)
+        self.assertEqual(world.windows, {3: dt.COMPANION})
+        self.assertNotIn(("mcp", "close_window", {"window": 3}), world.calls)
+
+    def record(self, world, ids, lanternd=1000, pkg=None, **extra):
+        rec = dict({"key": "k1", "item": "45", "serial": "20e9318", "pkg": pkg or dt.SETTINGS,
+                    "lanternd": lanternd, "ids": ids}, **extra)
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            dt.update_agent_owed(lambda o: o["windows"].append(rec))
+        return rec
+
+    def test_a_killed_runs_windows_are_closed_by_the_next_run(self):
+        # Exact ids only: 9 was recorded; 3 and 10 (his) are never closed.
+        world = FakeAgentWorld()
+        world.windows = {3: dt.SETTINGS, 9: dt.SETTINGS, 10: dt.SETTINGS}
+        self.record(world, [9])
+        warnings, _ = self.heal(world)
+        self.assertEqual(warnings, [])
+        self.assertEqual(world.windows, {3: dt.SETTINGS, 10: dt.SETTINGS})
+        self.assertIn(("mcp close",), world.calls)
+        self.assertEqual(self.owed(world)["windows"], [])
+        # After a lanternd restart its windows are gone (ids restart): nothing is closed.
+        world = FakeAgentWorld()
+        world.windows = {9: dt.SETTINGS}
+        self.record(world, [9], lanternd=999)
+        warnings, _ = self.heal(world)
+        self.assertEqual(world.windows, {9: dt.SETTINGS})
+        self.assertFalse([c for c in world.calls if c[0] == "mcp start"])
+        self.assertEqual(self.owed(world)["windows"], [])
+        # A close that fails keeps the record owed and is reported.
+        world = FakeAgentWorld()
+        world.windows = {9: dt.SETTINGS}
+        world.refuse["close_window"] = {"error": "not_connected", "message": "gone"}
+        self.record(world, [9])
+        warnings, _ = self.heal(world)
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual([r["ids"] for r in self.owed(world)["windows"]], [[9]])
+
+    def test_each_close_is_guarded_on_its_own(self):
+        world = FakeAgentWorld()
+        world.windows = {8: dt.SETTINGS, 9: dt.SETTINGS}
+        real = world.mcp_call
+
+        def first_fails(name, args):
+            if name == "close_window" and args["window"] == 8:
+                return False, {"error": "busy", "message": "m"}
+            return real(name, args)
+        world.mcp_call = first_fails
+        self.record(world, [8, 9])
+        warnings, _ = self.heal(world)
+        self.assertEqual(world.windows, {8: dt.SETTINGS})
+        self.assertIn("window 8", warnings[0])
+        self.assertEqual([r["ids"] for r in self.owed(world)["windows"]], [[8]])
+
+    def test_a_corrupt_state_file_is_never_overwritten(self):
+        world = FakeAgentWorld()
+        world.state_path.write_text("{corrupt")
+        with patched(dt, suite_state_file=lambda: world.state_path), \
+                self.assertRaises(dt.Fail):
+            dt.update_agent_owed(lambda o: o["dumps"].append("x"))
+        self.assertEqual(world.state_path.read_text(), "{corrupt")
+
+    def test_44_45_49_refuse_an_open_settings_window(self):
+        for n in (44, 45, 49):
+            world = FakeAgentWorld()
+            world.windows = {3: dt.SETTINGS}
+            error, _ = self.run_item(n, world)
+            self.assertIn("Settings already has a Lantern window", str(error), n)
+            self.assertFalse([c for c in world.calls if c[0] in ("mcp start", "start holder")
+                              or c[:2] == ("adb", "shell")], n)
+
+    def test_47_lets_his_first_step_settle_before_the_tap(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+        at = {}
+
+        def timed(name, args):
+            if name == "tap" and "first" not in at:
+                at["first"] = time.time() - world.his.t0
+            return real(name, args)
+        world.mcp_call = timed
+        error, _ = self.run_item(47, world, HIS_SETTLE=0.25,
+                                 debug_steps_sent=lambda w: [w.t0 + 0.05 * i for i in range(4)])
+        self.assertIsNone(error)
+        self.assertGreaterEqual(at["first"], 0.25, "the tap did not wait for his step to settle")
+        self.assertEqual(dt.HIS_SETTLE, 0.5)
+
+    def test_44_needs_the_dumped_to_line(self):
+        world = FakeAgentWorld()
+        world.dump_out = "ERROR: could not get idle state.\n"
+        error, out = self.run_item(44, world)
+        self.assertIn("without saying it dumped", str(error))
+        self.assertNotIn("idle state", str(error) + out)
+
+
+FAKE_SILENT_MCP = r'''#!/usr/bin/env python3
+import signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for line in sys.stdin:
+    pass  # never answers
+while True:  # and ignores the end of its stdin
+    time.sleep(1)
+'''
+
+FAKE_EARLY_MCP = r'''#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+        continue
+    # The answer to the NEXT request comes first, then this one's.
+    nxt = {"content": [{"type": "text", "text": json.dumps({"op": "early"})}], "isError": False}
+    now = {"content": [{"type": "text", "text": json.dumps({"op": "now"})}], "isError": False}
+    if msg["id"] % 2 == 0:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"] + 1, "result": nxt}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": now}), flush=True)
+'''
+
+
+class JudgeFix1Tests(unittest.TestCase):
+    """Fix round 1, group 3 (S2, S5, S8; J3): every check the plan names for items 44-49 fails a
+    self-test when it is removed (the reviewer's 16 breaks); 44 and 49 can't judge with an
+    accessibility service on; McpClient's limit and kill."""
+
+    def run_item(self, n, world=None, **extra):
+        world = world or FakeAgentWorld()
+        out = io.StringIO()
+        with world.patches(**extra), contextlib.redirect_stdout(out):
+            try:
+                getattr(dt.Suite.__new__(dt.Suite), AGENT_ITEMS[n])()
+                return world, None
+            except dt.Fail as e:
+                return world, e
+
+    def fake_lantern(self, script):
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        (d / "bin").mkdir()
+        fake = d / "bin" / "lantern"
+        fake.write_text(script.replace("/usr/bin/env python3", sys.executable))
+        fake.chmod(0o755)
+        return d, str(fake)
+
+    # -- S5
+    def test_44_and_49_cannot_judge_with_an_accessibility_service_on(self):
+        self.assertTrue(issubclass(dt.CannotJudge, dt.Fail))
+        for n in (44, 49):
+            world = FakeAgentWorld()
+            world.a11y = "1"
+            world, error = self.run_item(n, world)
+            self.assertIsInstance(error, dt.CannotJudge, n)
+            self.assertIn("accessibility service is on", str(error))
+            self.assertFalse([c for c in world.calls if c[0] in ("mcp start", "start holder")], n)
+        main, _ = _method_source("main")
+        self.assertIn("except CannotJudge", main)
+        self.assertIn('"SKIP" if ok is None', main)
+
+    # -- S8
+    def test_mcp_client_limit_fires_and_the_child_is_killed_and_reaped(self):
+        d, fake = self.fake_lantern(FAKE_SILENT_MCP)
+        with patched(dt, subprocess=subprocess, LANTERN=fake, LOG_DIR=d, MCP_CALL_WAIT=0.5,
+                     MCP_CLOSE_WAIT=0.3):
+            mcp = dt.McpClient("silent")
+            t0 = time.monotonic()
+            with self.assertRaises(dt.Fail) as cm:
+                mcp.start()
+            self.assertIn("no answer to initialize", str(cm.exception))
+            self.assertLess(time.monotonic() - t0, 5)
+            mcp.close()
+        self.assertEqual(mcp.p.returncode, -9, "not killed")
+        self.assertFalse(Path(f"/proc/{mcp.p.pid}").exists(), "not reaped")
+
+    def test_mcp_client_takes_an_answer_that_came_early(self):
+        d, fake = self.fake_lantern(FAKE_EARLY_MCP)
+        with patched(dt, subprocess=subprocess, LANTERN=fake, LOG_DIR=d, MCP_CALL_WAIT=5):
+            with dt.McpClient("early") as mcp:
+                self.assertEqual(mcp.call("list_phones")[1], {"op": "now"})   # id 2
+                self.assertEqual(mcp.call("list_phones")[1], {"op": "early"})  # id 3, parked
+
+    # -- S2: the reviewer's breaks
+    def test_49_waits_for_the_release_before_the_holder(self):
+        world = FakeAgentWorld()
+        world.attached_until = time.monotonic() + 0.3  # an earlier item's read still attached
+        real_start = world.patches
+
+        def start_holder():
+            # S9: a holder started while Lantern's connection is attached crashes at start.
+            crashed = (time.monotonic() < world.attached_until
+                       or time.monotonic() - dt.LAST_TREE_READ < 0.2)
+            child = FakeChild()
+            if crashed:
+                child.poll = lambda: 1
+            else:
+                world.holder_running = True
+                world.uia_pids = {4242}
+            world.holders.append(child)
+            dt.HOLDERS.append(child)
+            dt.HOLDER_PIDS.add(4242)
+            return child, 4242
+        world, error = self.run_item(49, world, start_holder=start_holder,
+                                     LAST_TREE_READ=time.monotonic(), UI_RELEASED_AFTER=0.2,
+                                     A11Y_ORIGINAL="0")
+        self.assertIsNone(error)
+        del real_start
+
+    def test_46_47_recheck_the_test_screen_after_open_app(self):
+        for n in (46, 47):
+            world = FakeAgentWorld()
+            listed = {"v": True}
+            real = world.mcp_call
+
+            def reset(name, args, real=real, listed=listed):
+                if name == "open_app":
+                    listed["v"] = False  # a new companion link reset it
+                return real(name, args)
+            world.mcp_call = reset
+            world, error = self.run_item(n, world, test_activity_listed=lambda serial=None:
+                                         listed["v"])
+            self.assertIn("disabled again", str(error), n)
+
+    def test_the_test_screen_waits_for_the_companion_ready(self):
+        for n in (46, 47):
+            world = FakeAgentWorld()
+            polls = {"n": 0}
+            base = world.patches().attrs["status"]
+
+            def status():
+                polls["n"] += 1
+                st = base()
+                if polls["n"] <= 3:
+                    st["companion"] = "starting"
+                return st
+            enabled_at = []
+
+            def test_activity(on, serial=None):
+                world.calls.append(("test screen", on))
+                if on:
+                    enabled_at.append(polls["n"])
+            world, error = self.run_item(n, world, status=status, test_activity=test_activity)
+            self.assertIsNone(error, n)
+            self.assertTrue(enabled_at and enabled_at[0] > 3,
+                            f"item {n} enabled the test screen before the companion was ready")
+
+    def test_agent_open_records_the_window_process(self):
+        world = FakeAgentWorld()
+        argv = ["/x/lantern", "open", "--phone", "20e9318", "--", dt.SETTINGS]
+        opened = {"v": False}
+        real = world.mcp_call
+
+        def mark(name, args):
+            if name == "open_app":
+                opened["v"] = True
+            return real(name, args)
+        world.mcp_call = mark
+        pids = {}
+        with world.patches(AGENT_PIDS=pids,
+                           proc_cmdlines=lambda: {77: argv} if opened["v"] else {}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.agent_open(types.SimpleNamespace(call=lambda n, **a: world.mcp_call(n, a)),
+                          dt.SETTINGS, [])
+        self.assertEqual(pids, {77: argv})
+
+    def test_44_judges_its_timing_dump_and_detach(self):
+        _, error = self.run_item(44, A11Y_DURING=-1)
+        self.assertIn("can't judge", str(error))
+        world = FakeAgentWorld()
+        real = world.adb
+
+        def adb(*args, **kw):
+            if args[:2] == ("shell", "uiautomator"):
+                raise dt.Fail("adb -s 20e9318 shell uiautomator dump -> 1: ")
+            return real(*args, **kw)
+        _, error = self.run_item(44, world, adb=adb)
+        self.assertIn("uiautomator dump", str(error))
+        world = FakeAgentWorld()
+        real_call = world.mcp_call
+
+        def no_detach(name, args):
+            r = real_call(name, args)
+            world.logcat = [x for x in world.logcat if x[1] != "ui: detached"]
+            return r
+        world.mcp_call = no_detach
+        _, error = self.run_item(44, world)
+        self.assertIn("ui: detached", str(error))
+
+    def test_45_judges_the_screenshot_and_the_way_back(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def shot(width=720, png_w=720):
+            def call(name, args):
+                ok, body = real(name, args)
+                if name == "screenshot":
+                    import base64
+                    body = dict(body, width=width, png=base64.b64encode(
+                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + png_w.to_bytes(4, "big")
+                        + (1440).to_bytes(4, "big") + b"x" * 30).decode())
+                return ok, body
+            return call
+        world.mcp_call = shot(width=704)
+        _, error = self.run_item(45, world)
+        self.assertIn("screenshot size", str(error))
+        world = FakeAgentWorld()
+        real = world.mcp_call
+        world.mcp_call = shot(png_w=360)
+        _, error = self.run_item(45, world)
+        self.assertIn("PNG", str(error))
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def stuck(name, args):
+            r = real(name, args)
+            if name == "press_key":
+                world.page = "sub"  # back went nowhere
+            return r
+        world.mcp_call = stuck
+        _, error = self.run_item(45, world, wait_until=_fast_wait)
+        self.assertIn("the top page again", str(error))
+
+    def test_47_needs_read_tree_during_the_pause(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def refused(name, args):
+            if name == "read_tree" and time.monotonic() < world.paused_until:
+                return False, {"error": "user_active", "message": "his input"}
+            return real(name, args)
+        world.mcp_call = refused
+        _, error = self.run_item(47, world)
+        self.assertIn("read_tree during his input", str(error))
+
+    def test_48_refuses_a_reused_window(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def reused(name, args):
+            ok, body = real(name, args)
+            if name == "open_app":
+                body = dict(body, reused=True)
+            return ok, body
+        world.mcp_call = reused
+        _, error = self.run_item(48, world)
+        self.assertIn("reused", str(error))
+
+    def test_49_judges_the_holder_and_the_read_after_it(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def kills_holder(name, args):
+            r = real(name, args)
+            if name == "read_tree" and not r[0]:
+                world.uia_pids.discard(4242)  # the holder died on Lantern's read
+                world.holder_running = False
+            return r
+        world.mcp_call = kills_holder
+        _, error = self.run_item(49, world)
+        self.assertIn("stopped", str(error))
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def still_refused(name, args):
+            if name == "read_tree" and any(c[:2] == ("adb", "shell") and c[2:3] == ("kill",)
+                                           for c in world.calls):
+                return False, {"error": "ui_in_use", "message": "in use by another tool"}
+            return real(name, args)
+        world.mcp_call = still_refused
+        _, error = self.run_item(49, world, wait_until=_fast_wait)
+        self.assertIn("read_tree works again", str(error))
+
+
+def _fast_wait(what, timeout, fn, interval=0.1):
+    """dt.wait_until with its limits cut to 0.3 s (the fakes never change their mind later)."""
+    return _REAL_WAIT_UNTIL(what, min(timeout, 0.3), fn, interval=0.01)
+
+
+_REAL_WAIT_UNTIL = dt.wait_until
+
+
+class RecordFix2Tests(unittest.TestCase):
+    """Fix round 2 (S-N1, S-N2, S-N3): a later run closes only exact recorded window ids under
+    the same lanternd; a record without ids is warned about and dropped; records are validated;
+    every state-file write is atomic with signals held."""
+
+    run_item = LeftoverFix1Tests.run_item
+    owed = LeftoverFix1Tests.owed
+    heal = LeftoverFix1Tests.heal
+    record = LeftoverFix1Tests.record
+
+    def test_a_record_without_ids_closes_nothing(self):
+        world = FakeAgentWorld()
+        world.windows = {9: dt.SETTINGS, 10: dt.COMPANION}
+        self.record(world, [], item="44")
+        warnings, out = self.heal(world)
+        self.assertEqual(world.windows, {9: dt.SETTINGS, 10: dt.COMPANION})
+        self.assertFalse([c for c in world.calls if c[:2] == ("mcp", "close_window")])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("item 44", warnings[0])
+        self.assertEqual(self.owed(world)["windows"], [])
+
+    def test_the_before_set_is_never_persisted(self):
+        world = FakeAgentWorld()
+        world.windows = {3: dt.COMPANION}
+        seen = []
+        real = world.mcp_call
+
+        def spy(name, args):
+            if name == "open_app":
+                seen.append(self.owed(world)["windows"])
+            return real(name, args)
+        world.mcp_call = spy
+        with world.patches(), contextlib.redirect_stdout(io.StringIO()):
+            owed = []
+            win, reused = dt.agent_open(types.SimpleNamespace(
+                call=lambda n, **a: world.mcp_call(n, a)), dt.SETTINGS, owed, "45")
+        self.assertEqual(len(seen[0]), 1)
+        self.assertEqual(seen[0][0]["ids"], [], "ids recorded before the answer")
+        recs = self.owed(world)["windows"]
+        self.assertEqual([r["ids"] for r in recs], [[win]])
+        self.assertNotIn("before", recs[0])
+        self.assertEqual((recs[0]["item"], recs[0]["lanternd"]), ("45", 1000))
+
+    def test_a_failed_item_close_leaves_only_its_id_for_later(self):
+        # Item 45's close fails: the record keeps its exact id; he opens another Settings
+        # window afterwards; a later run closes only the recorded one.
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def refuse_close(name, args):
+            if name == "close_window":
+                return False, {"error": "busy", "message": "m"}
+            return real(name, args)
+        world.mcp_call = refuse_close
+        error, _ = self.run_item(45, world)
+        self.assertIsNotNone(error)
+        recs = self.owed(world)["windows"]
+        self.assertEqual(len(recs), 1)
+        mine = recs[0]["ids"]
+        self.assertEqual(len(mine), 1)
+        world.mcp_call = real
+        world.windows[50] = dt.SETTINGS  # his, opened later
+        warnings, _ = self.heal(world)
+        self.assertEqual(warnings, [])
+        self.assertEqual(world.windows, {50: dt.SETTINGS})
+
+    def test_a_lost_answer_gets_exact_ids_from_the_same_runs_diff(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+        recorded = []
+
+        def lost(name, args):
+            if name == "close_window":
+                recorded.append(self.owed(world)["windows"])
+            r = real(name, args)
+            if name == "open_app":
+                raise dt.Fail("lantern mcp: no answer to tools/call within 40 s")
+            return r
+        world.mcp_call = lost
+        error, _ = self.run_item(45, world)
+        self.assertIn("no answer", str(error))
+        self.assertEqual([r["ids"] for r in recorded[0]], [[world.next_win - 1]])
+        self.assertEqual(world.windows, {})
+
+    def test_records_are_validated(self):
+        good = {"key": "k", "item": "45", "serial": "20e9318", "pkg": dt.SETTINGS,
+                "lanternd": 1000, "ids": [9]}
+        bad = [dict(good, pkg="com.example.other"), dict(good, ids=["9"]),
+               dict(good, ids=[True]), dict(good, ids=9), dict(good, lanternd="1000"),
+               dict(good, lanternd=True), dict(good, serial=5),
+               {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [], "lanternd": "1000"},
+               "x", None]
+        for rec in bad:
+            world = FakeAgentWorld()
+            world.windows = {9: dt.SETTINGS, 10: "com.example.other"}
+            world.state_path.write_text(json.dumps({"agent_owed": {"dumps": [],
+                                                                   "windows": [rec]}}))
+            warnings, out = self.heal(world)
+            self.assertEqual(world.windows, {9: dt.SETTINGS, 10: "com.example.other"}, rec)
+            self.assertFalse([c for c in world.calls if c[0] == "mcp start"], rec)
+            self.assertEqual(len(warnings), 1, rec)
+            self.assertNotIn("com.example.other", warnings[0])
+            self.assertEqual(self.owed(world)["windows"], [], rec)
+        for dumps in (["20e9318", 5], [["x"]], [""], "20e9318"):
+            world = FakeAgentWorld()
+            world.state_path.write_text(json.dumps({"agent_owed": {"dumps": dumps,
+                                                                   "windows": []}}))
+            warnings, _ = self.heal(world)
+            self.assertFalse([c for c in world.calls if c[:2] == ("adb", "shell")
+                              and c[2] == "rm" and c[-1] != dt.UI_DUMP_44], dumps)
+            rms = [c for c in world.calls if c[:3] == ("adb", "shell", "rm")]
+            self.assertEqual(len(rms), 1 if dumps == ["20e9318", 5] else 0, dumps)
+            self.assertTrue(warnings, dumps)
+            self.assertEqual(self.owed(world)["dumps"], [], dumps)
+        # The valid one is acted on.
+        world = FakeAgentWorld()
+        world.windows = {9: dt.SETTINGS}
+        world.state_path.write_text(json.dumps({"agent_owed": {"dumps": [], "windows": [good]}}))
+        self.assertEqual(self.heal(world)[0], [])
+        self.assertEqual(world.windows, {})
+
+    def test_an_interrupted_write_leaves_the_old_file(self):
+        world = FakeAgentWorld()
+        world.state_path.write_text('{"post_notifications": {"s": true}}\n')
+        old = world.state_path.read_text()
+        depth = []
+
+        def broken(src, dst):
+            depth.append(dt.CLEANUP_DEPTH)
+            raise KeyboardInterrupt("signal 15")
+        fake_os = types.SimpleNamespace(**dict(
+            {k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, replace=broken))
+        with patched(dt, suite_state_file=lambda: world.state_path, os=fake_os), \
+                self.assertRaises(KeyboardInterrupt):
+            dt.update_agent_owed(lambda o: o["dumps"].append("20e9318"))
+        self.assertEqual(world.state_path.read_text(), old)
+        self.assertEqual(sorted(p.name for p in world.state_path.parent.iterdir()),
+                         ["state.json"], "the temp file was left behind")
+        self.assertEqual(depth, [1], "the write was not inside cleanup_block")
+        self.assertEqual(dt.CLEANUP_DEPTH, 0)
+        # A good write replaces the file whole.
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            dt.update_agent_owed(lambda o: o["dumps"].append("20e9318"))
+        self.assertEqual(json.loads(world.state_path.read_text())["agent_owed"]["dumps"],
+                         ["20e9318"])
+
+    def test_every_state_writer_is_atomic(self):
+        for name in ("update_agent_owed", "post_permission", "restore_permissions"):
+            src, _ = _method_source(name)
+            self.assertIn("write_suite_state(", src, name)
+            self.assertNotIn("write_text", src, name)
+        src, _ = _method_source("write_suite_state")
+        for needed in ("cleanup_block()", "mkstemp(", "fsync(", "os.replace("):
+            self.assertIn(needed, src)
 
 
 if __name__ == "__main__":
