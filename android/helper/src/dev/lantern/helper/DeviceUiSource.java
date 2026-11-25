@@ -32,6 +32,12 @@ final class DeviceUiSource implements UiTree.Source {
     private final HandlerThread thread = new HandlerThread("lantern-uiautomation");
     /** Set on lantern-ui; cleared there or by {@link UiTree#close} on the session's thread. */
     private volatile UiAutomation ua;
+    /**
+     * A UiAutomation whose connect failed other than in-use: the system may have registered it
+     * before the failure (connect registers, then waits for the bind), so {@link #disconnect} tries
+     * it once.
+     */
+    private volatile UiAutomation half;
 
     DeviceUiSource() {
         thread.setDaemon(true);
@@ -57,9 +63,14 @@ final class DeviceUiSource implements UiTree.Source {
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             if (inUse(cause)) {
+                // Refused: nothing of ours is registered.
                 throw new UiTree.InUseException();
             }
+            half = u;
             throw cause instanceof Exception ? (Exception) cause : e;
+        } catch (RuntimeException e) {
+            half = u;
+            throw e;
         }
         try {
             AccessibilityServiceInfo info = u.getServiceInfo();
@@ -69,7 +80,11 @@ final class DeviceUiSource implements UiTree.Source {
             u.setServiceInfo(info);
         } catch (RuntimeException e) {
             // Registered but unusable: never leave it attached.
-            disconnect(u);
+            try {
+                disconnect(u);
+            } catch (RuntimeException ignored) {
+                // the setServiceInfo failure is what UiTree reports
+            }
             throw e;
         }
         ua = u;
@@ -111,6 +126,17 @@ final class DeviceUiSource implements UiTree.Source {
 
     @Override
     public void disconnect() {
+        UiAutomation h = half;
+        half = null;
+        if (h != null) {
+            // Half-connected: it may never have registered ("Cannot call disconnect() while
+            // connecting"), so whatever this throws is expected and dropped.
+            try {
+                disconnect(h);
+            } catch (Throwable ignored) {
+                // nothing more to do; the registration, if any, dies with the process
+            }
+        }
         UiAutomation u = ua;
         ua = null;
         if (u != null) {

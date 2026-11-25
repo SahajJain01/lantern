@@ -171,10 +171,17 @@ public final class UiTreeTest {
             return ws == null ? Collections.emptyList() : ws;
         }
 
+        /** Thrown by disconnect() (after counting it), when set. */
+        volatile RuntimeException disconnectFailure;
+
         @Override
         public void disconnect() {
             disconnects.incrementAndGet();
             connected = false;
+            RuntimeException e = disconnectFailure;
+            if (e != null) {
+                throw e;
+            }
         }
 
         void childHook(int i) {
@@ -608,6 +615,49 @@ public final class UiTreeTest {
         check(!r.allText().contains("5813"), "no message in a reply or log");
     }
 
+    /** I1: a connect that fails other than in-use may have registered half-way: disconnect once, no retry. */
+    static void failed_connect_disconnects_and_is_not_retried() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.connectFailure = new IllegalStateException(SECRET);
+        Msg m = r.read(1, 5);
+        eq("ui_unavailable", m.str("code"), "code");
+        eq("UI automation unavailable (java.lang.IllegalStateException)", m.str("error"), "class only");
+        eq(1, r.src.connects.size(), "one connect");
+        eq(1, r.src.disconnects.get(), "one disconnect after the failed connect");
+        eq(0, r.exec.pendingScheduled(), "no retry scheduled");
+        r.exec.advanceTo(30_000);
+        eq(1, r.src.connects.size(), "no retry later either");
+        eq(1, r.src.disconnects.get(), "no second disconnect");
+        check(!r.allText().contains("5813"), "no message in a reply or log");
+        Msg next = r.read(2, 5);
+        eq(2, r.src.connects.size(), "the next request connects once more");
+        eq(TWO_NODES_JSON, next.str("nodes"), "and reads");
+        // In use: nothing of ours was registered, so no disconnect.
+        Rig u = new Rig();
+        u.src.put(5, twoNodes(u.src));
+        u.src.connectFailure = new UiTree.InUseException();
+        eq("ui_in_use", u.read(1, 5).str("code"), "in use");
+        eq(0, u.src.disconnects.get(), "in use: no disconnect");
+    }
+
+    static void disconnect_throwing_after_failed_connect_is_contained() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.connectFailure = new IllegalStateException(SECRET);
+        r.src.disconnectFailure = new IllegalStateException("Cannot call disconnect() while connecting " + SECRET);
+        Msg m = r.read(1, 5);
+        eq("ui_unavailable", m.str("code"), "code");
+        eq("UI automation unavailable (java.lang.IllegalStateException)", m.str("error"), "the connect's class");
+        eq(1, r.src.disconnects.get(), "one disconnect attempt");
+        eq(0, r.exec.pendingScheduled(), "no retry scheduled");
+        check(r.logs.contains("ui: disconnect failed (java.lang.IllegalStateException)"), "class logged: " + r.logs);
+        check(!r.allText().contains("5813") && !r.allText().contains("while connecting"), "no message anywhere");
+        r.src.disconnectFailure = null;
+        r.read(2, 5);
+        eq(2, r.src.connects.size(), "the next request connects once more");
+    }
+
     static void busy_past_the_queue() throws Exception {
         Rig r = new Rig();
         r.src.put(5, twoNodes(r.src));
@@ -707,6 +757,45 @@ public final class UiTreeTest {
         eq(1024, UiTree.MAX_UI_TEXT, "MAX_UI_TEXT");
     }
 
+    /** M1: the 3 MiB cap counts UTF-8 bytes, not chars (CJK: 3 bytes per char). */
+    static void size_cap_counts_utf8_bytes() throws Exception {
+        Rig r = new Rig();
+        StringBuilder cjk = new StringBuilder();
+        for (int i = 0; i < 341; i++) {
+            cjk.append('\u6f22'); // 3 bytes: 341 chars = 1023 bytes
+        }
+        FakeNode root = flat(r.src, 2000);
+        root.text = cjk.toString();
+        root.desc = cjk.toString();
+        for (FakeNode k : root.kids) {
+            k.text = cjk.toString();
+            k.desc = cjk.toString();
+        }
+        r.src.put(5, root);
+        Msg m = r.read(1, 5);
+        String json = m.str("nodes");
+        int bytes = json.getBytes(StandardCharsets.UTF_8).length;
+        check(bytes <= UiTree.MAX_UI_TREE, "at most 3 MiB of UTF-8: " + bytes);
+        check(bytes > UiTree.MAX_UI_TREE - 8 * 1024, "stopped near the cap: " + bytes);
+        check(json.length() < UiTree.MAX_UI_TREE / 2, "far fewer chars than bytes: " + json.length());
+        eq(Boolean.TRUE, m.fields().get("truncated"), "truncated");
+        int n = nodeCount(json);
+        check(n > 1300 && n < 1600, "about 1450 nodes: " + n);
+        check(json.endsWith("}]"), "still a closed list");
+        eq(r.src.fetched.get(), r.src.recycled.get(), "every fetched node recycled");
+    }
+
+    /** A naive recursive walk (the control for the 64 KiB stack): visit, then recurse into child 0. */
+    static int recursiveWalk(UiTree.Node n, int id, int depth) {
+        StringBuilder one = new StringBuilder(128);
+        UiTree.Writer.node(one, id, id - 1, n.cls(), n.text(), n.desc(), n.res(), n.bounds(), n.flags());
+        if (depth >= UiTree.MAX_UI_NODES - 1 || n.childCount() == 0) {
+            return one.length();
+        }
+        UiTree.Node c = n.child(0);
+        return one.length() + (c == null ? 0 : recursiveWalk(c, id + 1, depth + 1));
+    }
+
     static String between(String s, String start, String end) {
         int a = s.indexOf(start);
         check(a >= 0, "missing " + start);
@@ -731,6 +820,19 @@ public final class UiTreeTest {
         check(json.contains("{\"i\":1999,\"p\":1998,"), "a chain: each node's parent is the one before");
         eq(Boolean.TRUE, m.fields().get("truncated"), "truncated");
         eq(r.src.fetched.get(), r.src.recycled.get(), "every node recycled");
+        // Control (M2): a recursive walk of the same 2000-node chain on the same 64 KiB worker must
+        // overflow, or this test proves nothing about recursion on this JVM.
+        Throwable[] got = {null};
+        r.exec.execute(() -> {
+            try {
+                recursiveWalk(root, 0, 0);
+            } catch (Throwable t) {
+                got[0] = t;
+            }
+        });
+        r.exec.idle();
+        check(got[0] instanceof StackOverflowError,
+            "stack too large for this test to mean anything (the recursive control did not overflow: " + got[0] + ")");
     }
 
     static void walk_stops_at_its_time_budget() throws Exception {
@@ -905,8 +1007,11 @@ public final class UiTreeTest {
             {"close_answers_waiting_requests", (Case) UiTreeTest::close_answers_waiting_requests},
             {"in_use_by_another_tool_is_reported_and_not_retried", (Case) UiTreeTest::in_use_by_another_tool_is_reported_and_not_retried},
             {"connect_failure_is_unavailable_by_class", (Case) UiTreeTest::connect_failure_is_unavailable_by_class},
+            {"failed_connect_disconnects_and_is_not_retried", (Case) UiTreeTest::failed_connect_disconnects_and_is_not_retried},
+            {"disconnect_throwing_after_failed_connect_is_contained", (Case) UiTreeTest::disconnect_throwing_after_failed_connect_is_contained},
             {"busy_past_the_queue", (Case) UiTreeTest::busy_past_the_queue},
             {"walk_caps_nodes_text_and_size", (Case) UiTreeTest::walk_caps_nodes_text_and_size},
+            {"size_cap_counts_utf8_bytes", (Case) UiTreeTest::size_cap_counts_utf8_bytes},
             {"deep_tree_is_walked_without_recursion", (Case) UiTreeTest::deep_tree_is_walked_without_recursion},
             {"walk_stops_at_its_time_budget", (Case) UiTreeTest::walk_stops_at_its_time_budget},
             {"throw_during_the_walk_detaches", (Case) UiTreeTest::throw_during_the_walk_detaches},

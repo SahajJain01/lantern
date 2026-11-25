@@ -280,11 +280,17 @@ final class UiTree {
             try {
                 source.connect(CONNECT_FLAGS);
             } catch (InUseException e) {
+                // Android refused the registration ("already registered"): nothing of ours is
+                // registered, so there is nothing to disconnect.
                 log.accept("ui: in use by another tool");
                 fail(r, "ui_in_use", "UI automation is in use by another tool");
                 return;
             } catch (Throwable e) {
+                // Any other failure may come after the system registered us (the platform's connect
+                // registers first, then waits for the bind and throws on its timeout): disconnect
+                // once, best effort, so the phone's one UiAutomation is never left taken. No retry.
                 log.accept("ui: connect failed (" + e.getClass().getName() + ")");
+                disconnect();
                 fail(r, "ui_unavailable", "UI automation unavailable (" + e.getClass().getName() + ")");
                 return;
             }
@@ -363,6 +369,13 @@ final class UiTree {
             }
         }
 
+        /**
+         * The {@link #WALK_LIMIT_MS} budget bounds the walk's node work only, not the whole read:
+         * the queue wait, the connect (the platform waits up to 5 s for its bind), windows(), the
+         * first root() and one binder call still in flight when the budget passes all come on top.
+         * A reply later than lanternd's TREE_LIMIT finds no pending request there and is dropped by
+         * its id; the stale check keeps the queue from compounding it.
+         */
         boolean outOfTime() {
             return clock.now() - t0 >= WALK_LIMIT_MS;
         }

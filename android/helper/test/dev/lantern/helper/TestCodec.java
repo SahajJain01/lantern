@@ -37,9 +37,17 @@ public final class TestCodec implements ControlCodec {
                     end = body.length();
                 }
                 String raw = body.substring(v, end).trim();
-                value = raw.equals("true") || raw.equals("false") ? (Object) Boolean.valueOf(raw) : (Object) Long.parseLong(raw);
+                if (raw.equals("true") || raw.equals("false")) {
+                    value = Boolean.valueOf(raw);
+                } else {
+                    // As Control.decode: an integral number is a Long, any other number is dropped.
+                    double d = Double.parseDouble(raw);
+                    value = d == Math.rint(d) && Math.abs(d) < 1e15 ? (Object) (long) d : null;
+                }
             }
-            fields.put(key, value);
+            if (value != null) {
+                fields.put(key, value);
+            }
             int comma = body.indexOf(',', end);
             i = comma < 0 ? body.length() : comma + 1;
         }
