@@ -394,8 +394,14 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     loop's opener with `OpenFor::Agent`: the marker, the KWin script's pid listing, no token),
     never by the unlock prompt (fix round 4, N0); the prompt reopens only his blocked opens, with
     an inherited marker or activation token removed (N1, the same `open_command` as his other
-    opens). An open is the agent's when an agent's `open_app` waits for that window; if he and
-    an agent both opened the app while the phone was locked, his open wins (one window, his).
+    opens). A window is the agent's when its connection's process (its peer pid, read when
+    lanternd accepts it) is one lanternd spawned for an agent, the pids the KWin script reads,
+    as it claims its app (fix 4 round 1): his click on the app while an agent's spawn of it is in
+    flight is his window, and an agent's window whose agent stopped waiting before the lock's
+    error is still reopened as an agent's. If he and an agent both opened the app while the
+    phone was locked, his open wins (one window, his). An agent's reopen whose app has an opened
+    window on that phone by the unlock reuses it, as `open_app` does: no spawn, nothing sent to
+    that window.
 19. **His focused window keeps the phone's focus after an agent's open (W34's finding on
     `ef1ef29`; Sahaj's choice).** An agent's open moved the phone's top focused display
     (`mTopFocusedDisplayId`) to the agent's display until that window closed, while his Lantern
@@ -408,8 +414,10 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     action's restore (4); his window counts as focused again. The agent window's map-time `focus`
     is not dropped: without Lantern's KWin script that window keeps the PC focus, and dropping it
     would leave his typing there with the phone focused elsewhere. The hand-back is disarmed by
-    another window's `focus`, his input in the agent window, or a release. It never moves PC
-    (KWin) focus. Costs: up to two extra `setFocusedTask` calls and the agent window's display
+    another window's `focus`, his input in the agent window, or a release. Neither send happens
+    while an agent action runs on that phone (a `type` between its `focus` and its commit would
+    lose its text): that action's own restore gives his window the phone's focus at its end
+    (fix 4 round 1). It never moves PC (KWin) focus. Costs: up to two extra `setFocusedTask` calls and the agent window's display
     focused for a moment at the map. No Lantern window of that phone focused (his terminal, a
     browser): nothing is restored, and the phone's focus may stay on the agent's display until
     that window closes or he focuses one of his windows. Without the script, a later leave of an

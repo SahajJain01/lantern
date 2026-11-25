@@ -1119,8 +1119,11 @@ never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
   whose lock stretch is open answers `locked` (Plan 7's prompt path runs as for any open); after
   that phone's unlock lanternd's run loop spawns the app again as an agent's (same environment,
   same KWin listing), not the unlock prompt (which reopens only his blocked opens, with any
-  inherited `LANTERN_AGENT_WINDOW`/`XDG_ACTIVATION_TOKEN` removed). An agent's window stays one
-  when he reuses it (clicks the app while it is open): a resize he makes there is not saved.
+  inherited `LANTERN_AGENT_WINDOW`/`XDG_ACTIVATION_TOKEN` removed); if a window of that app on
+  that phone is open by then, it is reused instead (no spawn, nothing sent to it). A window is
+  an agent's when its connection's peer pid is one lanternd spawned for an agent (the KWin
+  script's listing), checked as it claims its app; it stays one when he reuses it (clicks the
+  app while it is open): a resize he makes there is not saved.
 - `list_apps` comes from the session's catalogue in memory (`synced` = a matching full sync
   arrived).
 - `disconnect` sets the phone's per-phone `off` choice exactly like `lantern disconnect`;
@@ -1176,11 +1179,12 @@ app's display at the launch, and the agent's window sends `focus` at its map (KW
 the script's hand-back, whose leave is a host-only `blur`). So when one of his Lantern windows of
 the same phone holds the PC focus (the last window whose `focus` lanternd saw, not since blurred),
 lanternd sends `focus` (no token) for that window to the phone's helper twice: right after it
-handled the agent window's first `opened` (an open an agent's `open_app` waits for, or an agent's
-open reopened after the unlock), and again when the agent window's first `blur` follows its own
+handled the agent window's first `opened` (a window whose process lanternd spawned for an agent:
+an `open_app`, or an agent's open reopened after the unlock), and again when the agent window's first `blur` follows its own
 `focus` (the map-time enter/leave); lanternd then counts his window as focused again. The second
 is not sent when another window's `focus` came in between, when he gave the agent window input,
-or when either window is released. The agent window's own `focus` is forwarded as before (without
+or when either window is released. Neither is sent while an agent action runs on that phone: the
+action's own restore gives his window the phone's focus at its end. The agent window's own `focus` is forwarded as before (without
 the script, the agent's window keeps the PC focus and his typing there needs the phone's focus).
 No PC (KWin) focus is moved. With none of his Lantern windows of that phone focused, nothing is
 sent and the phone's focus may stay on the agent's display until that window closes or he focuses
