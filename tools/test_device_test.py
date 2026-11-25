@@ -3670,10 +3670,12 @@ class AgentItemsTests(unittest.TestCase):
         holder, _ = _method_source("start_holder")
         kill, _ = _method_source("kill_phone_pid")
         self.assertIn('"pidof", "uiautomator"', pids)
-        self.assertIn('"uiautomator", "events"', holder)
+        self.assertIn("HOLDER_SHELL", holder)
+        self.assertEqual(dt.HOLDER_SHELL, "echo $$; exec uiautomator events >/dev/null 2>&1")
         self.assertIn('"kill", str(pid)', kill)
-        self.assertIn("uiautomator_pids()", item)
-        self.assertIn("kill_phone_pid(pid)", item)
+        self.assertIn("hpid in uiautomator_pids()", item)
+        self.assertIn("kill_phone_pid(hpid)", item)
+        self.assertNotIn("kill_phone_pid(pid)", item)
         src = (HERE / "device_test.py").read_text()
         agent = src[src.index("# --- Plan 8a: the agent connection"):src.index("class Suite")]
         agent += src[src.index("# --- Plan 8a: AI agents"):src.index("\nITEMS = [")]
@@ -3699,7 +3701,7 @@ class AgentItemsTests(unittest.TestCase):
             screen = "test_activity(False)" in body
             self.assertEqual(screen, name in ("agent_types_into_test_screen",
                                               "his_input_pauses_the_agent"), name)
-            self.assertEqual("stop_holders(started, holder)" in body,
+            self.assertEqual("stop_holders" in body,
                              name == "ui_automation_in_use_by_another_tool", name)
             self.assertEqual("his.kill()" in body, name == "his_input_pauses_the_agent", name)
             # Nothing is started before the try.
@@ -3716,7 +3718,7 @@ class AgentItemsTests(unittest.TestCase):
         # holders item 49 started, the test screen after 46 and 47.
         final, _ = _method_source("final_cleanup")
         self.assertIn("stop_agent_windows()", final)
-        self.assertIn("stop_holders(", final)
+        self.assertIn("stop_holders()", final)
         for name in ("agent_types_into_test_screen", "his_input_pauses_the_agent"):
             self.assertIn(f'"{name}"', final)
 
@@ -3758,6 +3760,27 @@ class AgentItemsTests(unittest.TestCase):
             self.assertEqual(list(dt.lantern_open_pids(procs, dt.SETTINGS)), [10])
 
 
+class FakeChild:
+    """A local child process (the holder's `adb shell`): running until terminated/killed."""
+
+    def __init__(self):
+        self.reaped = False
+        self.signals = []
+
+    def poll(self):
+        return 0 if self.reaped else None
+
+    def terminate(self):
+        self.signals.append("TERM")
+
+    def kill(self):
+        self.signals.append("KILL")
+
+    def wait(self, timeout=None):
+        self.reaped = True
+        return 0
+
+
 class FakeAgentWorld:
     """Items 44-49 against fakes: `lantern mcp` (a fake McpClient that answers from the world),
     the phone (accessibility_enabled, logcat, uiautomator pids), lanternd's status, KWin. By
@@ -3775,6 +3798,8 @@ class FakeAgentWorld:
         self.logcat = []  # (tag, message)
         self.holder_running = False
         self.uia_pids = set()
+        self.foreign_after_start = set()  # another tool's uiautomator appearing with the holder
+        self.holders = []  # every local holder child started
         self.active = "org.kde.konsole"
         self.paused_until = 0.0
         self.his = None
@@ -3846,7 +3871,7 @@ class FakeAgentWorld:
             return ""
         if args[:2] == ("shell", "kill"):
             self.uia_pids.discard(int(args[2]))
-            self.holder_running = bool(self.uia_pids)
+            self.holder_running = 4242 in self.uia_pids
             return ""
         raise AssertionError(f"unexpected adb {args}")
 
@@ -3868,20 +3893,32 @@ class FakeAgentWorld:
                 world.calls.append(("mcp close",))
 
         class Holder:
+            def __init__(self):
+                self.reaped = False
+
             def poll(self):
-                return None if world.holder_running else 0
+                return 0 if self.reaped or not world.holder_running else None
 
             def terminate(self):
                 world.calls.append(("holder terminate",))
 
+            def kill(self):
+                world.calls.append(("holder kill",))
+
             def wait(self, t=None):
+                self.reaped = True
+                world.calls.append(("holder reaped",))
                 return 0
 
         def start_holder():
             world.calls.append(("start holder",))
             world.holder_running = True
-            world.uia_pids = {4242}
-            return Holder()
+            world.uia_pids = world.uia_pids | {4242} | world.foreign_after_start
+            holder = Holder()
+            world.holders.append(holder)
+            dt.HOLDERS.append(holder)
+            dt.HOLDER_PIDS.add(4242)
+            return holder, 4242
 
         class His:
             def __init__(self, pkg, tag, debug_input=None, phone=None):
@@ -3918,7 +3955,7 @@ class FakeAgentWorld:
                  kwin_on=lambda *a, **k: ["count=1"],
                  debug_steps_sent=lambda w: [w.t0 + 0.05 * i for i in range(4)],
                  A11Y_SETTLE=0.1, A11Y_DURING=1.0, UI_RELEASED_AFTER=0.05, HIS_QUIET=0.6,
-                 A11Y_ORIGINAL=None, LAST_TREE_READ=None)
+                 A11Y_ORIGINAL=None, LAST_TREE_READ=None, HOLDER_PIDS=set(), HOLDERS=[])
         p.update(extra)
         return patched(dt, **p)
 
@@ -4107,8 +4144,10 @@ class AgentFlowTests(unittest.TestCase):
 
         def crashing():
             world.calls.append(("start holder",))
-            return types.SimpleNamespace(poll=lambda: 1, terminate=lambda: None,
-                                         wait=lambda t=None: 1)
+            child = types.SimpleNamespace(poll=lambda: 1, terminate=lambda: None,
+                                          wait=lambda t=None: 1)
+            dt.HOLDERS.append(child)
+            return child, 4242
         world, error, _ = self.run_item(49, world, start_holder=crashing)
         self.assertIn("exited at start", str(error))
         self.assertLess(time.monotonic() - t0, 5)
@@ -4146,13 +4185,196 @@ class AgentFlowTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             dt.stop_agent_windows()
         self.assertEqual(killed, [50], "only the agent's own still-running window is stopped")
-        kills = []
-        with patched(dt, HOLDER_PIDS={4242, 4243}, uiautomator_pids=lambda serial=None: {4242, 9},
-                     kill_phone_pid=lambda pid, serial=None: kills.append(pid)), \
+        # Holders: only the pids their own shells printed are killed (9 is another tool's); a pid
+        # pidof no longer lists is forgotten; every local child is terminated and reaped.
+        kills, running = [], {4242, 9}
+        child = FakeChild()
+
+        def kill(pid, serial=None):
+            kills.append(pid)
+            running.discard(pid)
+        owed, children = {4242, 4243}, [child]
+        with patched(dt, HOLDER_PIDS=owed, HOLDERS=children,
+                     uiautomator_pids=lambda serial=None: set(running), kill_phone_pid=kill), \
                 contextlib.redirect_stdout(io.StringIO()):
-            dt.stop_holders(set(dt.HOLDER_PIDS))
-            self.assertEqual(dt.HOLDER_PIDS, set())
+            dt.stop_holders()
         self.assertEqual(kills, [4242], "a uiautomator the suite did not start was killed")
+        self.assertEqual(owed, set())
+        self.assertEqual(children, [])
+        self.assertTrue(child.reaped)
+
+
+class HolderFix1Tests(unittest.TestCase):
+    """Fix round 1, group 1 (S1, J1): item 49 kills only the pid its holder's own shell printed,
+    an unreadable pidof is never "none", and the local `adb shell` child is always ended."""
+
+    def run49(self, world, **extra):
+        owed, children = set(), []
+        out = io.StringIO()
+        with world.patches(HOLDER_PIDS=owed, HOLDERS=children, **extra), \
+                contextlib.redirect_stdout(out):
+            try:
+                dt.Suite.__new__(dt.Suite).ui_automation_in_use_by_another_tool()
+                error = None
+            except dt.Fail as e:
+                error = e
+        return error, owed, children, out.getvalue()
+
+    def test_a_foreign_uiautomator_is_never_killed(self):
+        world = FakeAgentWorld()
+        world.foreign_after_start = {77}  # appears after the "none running" check
+        error, owed, children, _ = self.run49(world)
+        self.assertIsNone(error)
+        kills = [c for c in world.calls if c[:3] == ("adb", "shell", "kill")]
+        self.assertEqual(kills, [("adb", "shell", "kill", "4242")])
+        self.assertIn(77, world.uia_pids, "another tool's uiautomator was killed")
+        self.assertEqual((owed, children), (set(), []))
+        self.assertTrue(all(h.poll() is not None for h in world.holders))
+
+    def test_an_unreadable_pidof_keeps_the_holder_owed(self):
+        world = FakeAgentWorld()
+        reads = {"n": 0}
+
+        def pidof(serial=None):
+            if world.unreadable:
+                raise dt.Fail("cannot tell which uiautomator runs (adb pidof exit 255)")
+            return set(world.uia_pids)
+        world.unreadable = False
+        real = world.mcp_call
+
+        def tree(name, args):
+            r = real(name, args)
+            if name == "read_tree" and not r[0]:
+                world.unreadable = True  # adb goes away after the refusal
+            return r
+        world.mcp_call = tree
+        error, owed, children, out = self.run49(world, uiautomator_pids=pidof)
+        self.assertIn("cannot tell", str(error))
+        self.assertEqual(owed, {4242}, "an unreadable pidof forgot the holder")
+        self.assertEqual(children, [], "the local adb child was not ended")
+        self.assertIn(("holder reaped",), world.calls)
+        del reads
+
+    def test_a_raising_kill_still_ends_the_local_child(self):
+        world = FakeAgentWorld()
+
+        def kill(pid, serial=None):
+            world.calls.append(("kill", pid))
+            raise dt.Fail("adb -s 20e9318 shell kill 4242 -> 1: error: closed")
+        error, owed, children, _ = self.run49(world, kill_phone_pid=kill)
+        self.assertIn("closed", str(error))
+        self.assertEqual(owed, {4242})
+        self.assertEqual(children, [])
+        self.assertIn(("holder reaped",), world.calls)
+
+    def test_the_local_child_is_ended_on_every_path(self):
+        # Pass; fail after the start (read_tree not refused); a holder that dies at start.
+        world = FakeAgentWorld()
+        error, owed, children, _ = self.run49(world)
+        self.assertIsNone(error)
+        self.assertEqual(children, [])
+        self.assertTrue(world.holders and all(h.poll() is not None for h in world.holders))
+        world = FakeAgentWorld()
+        real = world.mcp_call
+        world.mcp_call = lambda n, a: ((True, {"elements": []})
+                                       if n == "read_tree" and world.holder_running
+                                       else real(n, a))
+        error, owed, children, _ = self.run49(world)
+        self.assertIn("it worked", str(error))
+        self.assertEqual((owed, children), (set(), []))
+        self.assertTrue(world.holders and all(h.poll() is not None for h in world.holders))
+        world = FakeAgentWorld()
+        child = FakeChild()
+        child.poll = lambda: 1 if not child.reaped else 0
+
+        def dying():
+            dt.HOLDERS.append(child)
+            dt.HOLDER_PIDS.add(4242)
+            return child, 4242
+        error, owed, children, _ = self.run49(world, start_holder=dying)
+        self.assertIn("exited at start", str(error))
+        self.assertEqual(children, [])
+        self.assertEqual(owed, set())  # pidof never listed it: nothing to kill
+
+    def test_stop_holders_keeps_an_unreadable_pid_and_ends_the_child(self):
+        child = FakeChild()
+        owed, children = {4242}, [child]
+
+        def pidof(serial=None):
+            raise dt.Fail("cannot tell which uiautomator runs (adb pidof exit 255)")
+        with patched(dt, HOLDER_PIDS=owed, HOLDERS=children, uiautomator_pids=pidof,
+                     kill_phone_pid=lambda *a, **k: self.fail("killed without a read")), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(dt.Fail):
+            dt.stop_holders()
+        self.assertEqual(owed, {4242})
+        self.assertEqual(children, [])
+        self.assertEqual(child.signals, ["TERM"])
+
+    def test_uiautomator_pids_is_tri_state(self):
+        def run(rc, out="", err="", exc=None):
+            def fake(args, **kw):
+                self.assertEqual(args[-3:], ["shell", "pidof", "uiautomator"])
+                if exc:
+                    raise exc
+                return types.SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+            proxy = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in
+                                             ("TimeoutExpired", "PIPE", "DEVNULL")}, run=fake)
+            with patched(dt, subprocess=proxy):
+                return dt.uiautomator_pids()
+        self.assertEqual(run(0, "123 456\n"), {123, 456})
+        self.assertEqual(run(1), set())
+        for case in (dict(rc=255, err="error: no devices/emulators found"),
+                     dict(rc=1, err="adb: error"), dict(rc=0, out="pidof: bad\n"),
+                     dict(rc=0), dict(rc=0, exc=subprocess.TimeoutExpired("adb", 20)),
+                     dict(rc=0, exc=FileNotFoundError("adb"))):
+            with self.assertRaises(dt.Fail) as cm:
+                run(**case)
+            self.assertIn("cannot tell", str(cm.exception))
+
+    def test_start_holder_takes_the_pid_its_shell_printed(self):
+        r, w = os.pipe()
+        os.write(w, b"4242\n")
+        stdout = os.fdopen(r, "r")
+        seen = []
+
+        def popen(args, **kw):
+            seen.append(args)
+            return types.SimpleNamespace(stdout=stdout, poll=lambda: None)
+        proxy = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in
+                                         ("TimeoutExpired", "PIPE", "DEVNULL")}, Popen=popen)
+        owed, children = set(), []
+        try:
+            with patched(dt, subprocess=proxy, HOLDER_PIDS=owed, HOLDERS=children,
+                         SERIAL="20e9318"):
+                child, pid = dt.start_holder()
+        finally:
+            os.close(w)
+            stdout.close()
+        self.assertEqual(seen, [["adb", "-s", "20e9318", "shell", dt.HOLDER_SHELL]])
+        self.assertEqual((pid, owed, children), (4242, {4242}, [child]))
+        # No pid printed: refused, the child is still owed (the cleanup ends it).
+        r, w = os.pipe()
+        os.close(w)
+        stdout = os.fdopen(r, "r")
+        owed, children = set(), []
+        try:
+            with patched(dt, subprocess=proxy, HOLDER_PIDS=owed, HOLDERS=children,
+                         HOLDER_START_WAIT=0.2), self.assertRaises(dt.Fail):
+                dt.start_holder()
+        finally:
+            stdout.close()
+        self.assertEqual((owed, len(children)), (set(), 1))
+
+    def test_a_pid_already_gone_is_not_an_error(self):
+        def adb(*args, **kw):
+            raise dt.Fail("adb -s x shell kill 4242 -> 1: /system/bin/sh: kill: 4242: No such process")
+        with patched(dt, adb=adb):
+            dt.kill_phone_pid(4242)
+
+        def adb2(*args, **kw):
+            raise dt.Fail("adb -s x shell kill 4242 -> 1: error: closed")
+        with patched(dt, adb=adb2), self.assertRaises(dt.Fail):
+            dt.kill_phone_pid(4242)
 
 
 if __name__ == "__main__":

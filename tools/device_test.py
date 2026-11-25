@@ -2418,10 +2418,18 @@ HIS_QUIET = 4.0  # s after his last step: lanternd's 3 s pause is over
 # before the suite's first agent tree read, and when the last one ended (time.monotonic()).
 A11Y_ORIGINAL = None
 LAST_TREE_READ = None
-# `lantern open` processes an agent item's open_app made lanternd start ({pid: argv}) and the
-# phone's uiautomator pids item 49 started: the final cleanup stops any still running.
+# `lantern open` processes an agent item's open_app made lanternd start ({pid: argv}): the final
+# cleanup stops any still running.
 AGENT_PIDS = {}
+# Item 49's holders: the phone pids their own shell printed (owed a kill until pidof no longer
+# lists them) and the local `adb shell` children that run them (owed a terminate and a reap).
+# Nothing else is ever killed (J1).
 HOLDER_PIDS = set()
+HOLDERS = []
+# The holder's phone command: its shell prints its own pid, then becomes uiautomator (`exec`
+# keeps the pid); the events (screen text) go to /dev/null on the phone, never to the PC.
+HOLDER_SHELL = "echo $$; exec uiautomator events >/dev/null 2>&1"
+HOLDER_START_WAIT = 15  # s for the holder's shell to print its pid
 
 
 class McpClient:
@@ -2709,37 +2717,90 @@ def stop_agent_windows():
 
 
 def uiautomator_pids(serial=None):
-    """The phone's `uiautomator` processes (`pidof uiautomator`; none: empty)."""
-    out = sh("adb", "-s", serial or SERIAL, "shell", "pidof", "uiautomator", check_rc=False)
-    return {int(p) for p in out.split() if p.isdigit()}
+    """The phone's `uiautomator` pids (`pidof uiautomator`): a set, empty when none runs. A read
+    that can't tell (adb failing, timing out, an odd answer) raises Fail ("cannot tell"); it is
+    never taken for "none"."""
+    args = ["adb", "-s", serial or SERIAL, "shell", "pidof", "uiautomator"]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(f"cannot tell which uiautomator runs (adb pidof: {type(e).__name__})")
+    words = r.stdout.split()
+    if r.returncode == 0 and words and all(w.isdigit() for w in words):
+        return {int(w) for w in words}
+    if r.returncode == 1 and not words and not r.stderr.strip():
+        return set()
+    raise Fail(f"cannot tell which uiautomator runs (adb pidof exit {r.returncode})")
+
+
+def first_line(stream, timeout):
+    """The first line `stream` gives within `timeout` s ("" at EOF or when it gives none)."""
+    import select
+    ready, _, _ = select.select([stream], [], [], timeout)
+    return stream.readline() if ready else ""
 
 
 def start_holder(serial=None):
-    """Another tool holding UiAutomation: `adb shell uiautomator events` in the background. Its
-    output (the phone's accessibility events, with screen text) is never read."""
-    return subprocess.Popen(["adb", "-s", serial or SERIAL, "shell", "uiautomator", "events"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+    """Another tool holding UiAutomation: `uiautomator events` started through HOLDER_SHELL.
+    Returns (the local `adb shell` child, the holder's phone pid as its own shell printed it).
+    Both are owed (HOLDERS, HOLDER_PIDS) before anything else can fail."""
+    p = subprocess.Popen(["adb", "-s", serial or SERIAL, "shell", HOLDER_SHELL],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True)
+    HOLDERS.append(p)
+    line = first_line(p.stdout, HOLDER_START_WAIT).strip()
+    check(line.isdigit(), "the uiautomator holder's shell printed no pid")
+    HOLDER_PIDS.add(int(line))
+    return p, int(line)
 
 
 def kill_phone_pid(pid, serial=None):
-    adb("shell", "kill", str(pid), serial=serial)
+    """`kill <pid>` on the phone; a pid already gone ("No such process") is not an error."""
+    try:
+        adb("shell", "kill", str(pid), serial=serial)
+    except Fail as e:
+        if "No such process" not in str(e):
+            raise
 
 
-def stop_holders(started, holder=None):
-    """Kills the phone's uiautomator pids in `started` that still run (re-read with pidof), then
-    the local `adb shell` that started them."""
-    left = uiautomator_pids() & set(started)
-    for pid in sorted(left):
-        kill_phone_pid(pid)
-        note(f"killed the uiautomator holder (pid {pid})")
-    HOLDER_PIDS.difference_update(started)
-    if holder is not None and holder.poll() is None:
-        holder.terminate()
+def end_local(child):
+    """Terminates (then kills) and reaps a local child; forgets it in HOLDERS."""
+    if child is None:
+        return
+    if child.poll() is None:
+        child.terminate()
         try:
-            holder.wait(3)
+            child.wait(3)
         except subprocess.TimeoutExpired:
-            holder.kill()
+            child.kill()
+            child.wait(3)
+    if child in HOLDERS:
+        HOLDERS.remove(child)
+
+
+def stop_holders():
+    """Every holder this run started and still owes: each phone pid its shell printed is killed
+    while pidof lists it and forgotten only once pidof no longer does (an unreadable pidof keeps
+    it owed); every local `adb shell` child is terminated and reaped whatever happened before.
+    Nothing else is killed (J1)."""
+    errors = []
+    for pid in sorted(HOLDER_PIDS):
+        try:
+            if pid in uiautomator_pids():
+                kill_phone_pid(pid)
+                note(f"killed the uiautomator holder (pid {pid})")
+            wait_until(f"the holder (pid {pid}) gone", 5, lambda: pid not in uiautomator_pids(),
+                       interval=0.3)
+            HOLDER_PIDS.discard(pid)
+        except Exception as e:
+            errors.append(f"holder pid {pid}: {e}")
+    for child in list(HOLDERS):
+        try:
+            end_local(child)
+        except Exception as e:
+            errors.append(f"local adb child: {e}")
+    if errors:
+        raise Fail("; ".join(errors))
 
 
 def active_class():
@@ -5698,8 +5759,6 @@ class Suite:
         read_tree works again within 5 s. Cleanup kills any uiautomator it started."""
         mcp = None
         wins = []
-        holder = None
-        started = set()
         ok = False
         try:
             wait_ready(15)
@@ -5718,34 +5777,31 @@ class Suite:
             note(f"released ({secs:.1f} s)")
             check(not uiautomator_pids(), "a uiautomator is already running on the phone "
                                           "(another tool): stop it and run again")
-            holder = start_holder()
+            holder, hpid = start_holder()
 
             def holding():
                 abort_if(holder.poll() is not None, "the uiautomator holder exited at start "
                                                     "(was a UiAutomation connection still attached?)")
-                return uiautomator_pids()
-            pids, _ = wait_until("the uiautomator holder running", 15, holding, interval=0.3)
-            started |= pids
-            HOLDER_PIDS.update(pids)
-            note(f"holder running ({len(pids)} pid(s))")
+                return hpid in uiautomator_pids()
+            wait_until("the uiautomator holder running", 15, holding, interval=0.3)
+            note(f"holder running (pid {hpid}, printed by its own shell)")
             got, body = read_tree(mcp, win)
             check(not got and body.get("error") == "ui_in_use"
                   and "in use by another tool" in body.get("message", ""),
                   "read_tree with another tool holding UiAutomation: "
                   + ("it worked" if got else tool_refusal(body)))
             note(f"read_tree refused: {tool_refusal(body)}")
-            check(holder.poll() is None and pids <= uiautomator_pids(),
+            check(holder.poll() is None and hpid in uiautomator_pids(),
                   "the other tool's uiautomator stopped (Lantern must never take it over)")
-            for pid in sorted(pids):
-                kill_phone_pid(pid)
-            wait_until("the holder gone", 5, lambda: not (uiautomator_pids() & pids), interval=0.3)
+            kill_phone_pid(hpid)
+            wait_until("the holder gone", 5, lambda: hpid not in uiautomator_pids(), interval=0.3)
             _, secs = wait_until("read_tree works again", 5, lambda: read_tree(mcp, win)[0],
                                  interval=0.5)
             note(f"read_tree works again {secs:.1f} s after the kill")
             ok = True
         finally:
             with cleanup_block():
-                cleanup(ok, ("kill the uiautomator it started", lambda: stop_holders(started, holder)),
+                cleanup(ok, ("stop the uiautomator holder it started", stop_holders),
                         *agent_window_steps(lambda: mcp, wins))
 
 
@@ -6278,7 +6334,7 @@ def final_cleanup(items, previous, running=False):
             # Item 49's holder never outlives the run (by pid, only those it started), and
             # no window lanternd opened for an agent item stays open.
             try:
-                stop_holders(set(HOLDER_PIDS))
+                stop_holders()
             except Exception as e:
                 print(f"WARNING: could not stop item 49's uiautomator: {e}", flush=True)
             try:
