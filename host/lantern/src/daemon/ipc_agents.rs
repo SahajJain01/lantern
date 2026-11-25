@@ -14,9 +14,14 @@
 //! packages and counts, never an app label, a reply or a call's text.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex as StdMutex};
 
-use lantern_proto::{code, AgentApp, AgentCall, AgentPhone, AgentWindow};
+use lantern_proto::{
+    code, AgentApp, AgentCall, AgentPhone, AgentWindow, ImeOp, PointerAction, ShotPng, UiText,
+    UiTreeJson,
+};
 
+use super::super::agent_input::{self, Gesture, UserActivity};
 use super::*;
 
 /// The agents' side of the hub: request ids, waiting requests, spawn requests for the run loop,
@@ -45,7 +50,6 @@ pub(super) struct Pending {
 }
 
 /// What a [`Pending`] request waits for.
-#[allow(dead_code)] // Task 5 sends `ui_tree`/`shot` and runs actions: it builds Tree, Shot, Act.
 pub(super) enum Wait {
     /// `open_app`: the window of `serial|pkg:user` to get `opened` (`win` once it is known).
     Open {
@@ -56,16 +60,145 @@ pub(super) enum Wait {
     },
     /// `close_window`: the window's release.
     Close { win: u32 },
-    /// `read_tree`: the helper's `ui_tree_result` (Task 5).
+    /// `read_tree`: phone `serial`'s helper's `ui_tree_result` for window `win`.
     Tree { serial: String, win: u32 },
-    /// `screenshot`: the window's `shot_result` (Task 5).
+    /// `screenshot`: window `win`'s `shot_result`.
     Shot { win: u32 },
-    /// An action's task (Task 5).
+    /// An input action's task ([`act`]) on window `win` of phone `serial`.
     Act {
         serial: String,
         win: u32,
         task: Option<AbortHandle>,
+        /// Shared with the task: the hub stops it here (and cancels a pressed pointer).
+        gate: Arc<StdMutex<ActGate>>,
+        /// The session's helper queue the task sends to (a cancel goes there too).
+        helper: mpsc::Sender<Frame>,
+        /// His PC-focused window on that phone, which gets the phone's focus back at the end.
+        restore: Option<u32>,
     },
+}
+
+/// What an action's task and the hub share. The task sends each frame only while holding the
+/// lock and only while not `stopped`, and records where its pointer is down; the hub stops it
+/// under the same lock and cancels the pointer at `down`. So once the hub has stopped a task,
+/// no frame of it reaches the helper, and its cancel is queued before anything the hub sends
+/// next.
+#[derive(Default)]
+pub(super) struct ActGate {
+    pub(super) stopped: bool,
+    pub(super) down: Option<(f32, f32)>,
+}
+
+/// One frame of an action, `after` its start; `down` is how it moves the pointer
+/// (`Some(Some(at))` pressed at `at`, `Some(None)` released, `None` unchanged).
+pub(super) struct ActStep {
+    after: Duration,
+    frame: Frame,
+    down: Option<Option<(f32, f32)>>,
+}
+
+/// What an action's task holds: its frames, that session's helper queue, his activity, the
+/// pause, its request id and the hub's event queue (its only way to report).
+pub(super) struct ActRun {
+    rid: u64,
+    serial: String,
+    win: u32,
+    size: (u32, u32),
+    steps: Vec<ActStep>,
+    helper: mpsc::Sender<Frame>,
+    gate: Arc<StdMutex<ActGate>>,
+    user: UserActivity,
+    pause: Duration,
+    events: mpsc::Sender<ClientEvent>,
+}
+
+fn lock_gate(gate: &StdMutex<ActGate>) -> std::sync::MutexGuard<'_, ActGate> {
+    gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn input_frame(win: u32, event: InputEvent) -> Frame {
+    Frame {
+        kind: Kind::Input,
+        stream: win,
+        payload: event.encode(),
+    }
+}
+
+/// How an input event moves the agent's pointer.
+fn pointer_effect(event: &InputEvent) -> Option<Option<(f32, f32)>> {
+    match *event {
+        InputEvent::Pointer { action, x, y, .. } => match action {
+            PointerAction::Down | PointerAction::Move => Some(Some((x, y))),
+            PointerAction::Up | PointerAction::Cancel => Some(None),
+            PointerAction::HoverMove => None,
+        },
+        _ => None,
+    }
+}
+
+/// `user_active` with the time left (Decision 8).
+fn user_active(pause: Duration, left: Duration) -> AgentError {
+    let msg = format!(
+        "user is using this phone; agent actions wait until {} after the last input",
+        span(pause)
+    );
+    AgentError {
+        retry_ms: Some((left.as_millis() as u64).max(1)),
+        ..error(code::USER_ACTIVE, msg)
+    }
+}
+
+/// Queues a cancel the helper queue had no room for when the hub stopped its action: nothing
+/// of that action can follow it, so it may wait (bounded) on its own.
+fn late_cancel(late: Option<(mpsc::Sender<Frame>, Frame)>) {
+    if let Some((helper, frame)) = late {
+        tokio::spawn(async move {
+            let _ = timeout(HELPER_SEND_TIMEOUT, helper.send(frame)).await;
+        });
+    }
+}
+
+/// One agent action: its frames at their times to that session's helper, then
+/// `ClientEvent::AgentDone`. Before each frame after the first it checks his activity (the
+/// hub's stop on his input is the first line); every frame goes out under the [`ActGate`].
+pub(super) async fn act(run: ActRun) {
+    let rid = run.rid;
+    let events = run.events.clone();
+    if let Some(outcome) = run_steps(run).await {
+        let _ = events.send(ClientEvent::AgentDone { rid, outcome }).await;
+    }
+}
+
+/// The frames of `run`; `None` when the hub stopped it (the hub answers then).
+async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
+    let start = Instant::now();
+    for (i, step) in run.steps.into_iter().enumerate() {
+        tokio::time::sleep_until(start + step.after).await;
+        let Ok(permit) = run.helper.reserve().await else {
+            let msg = format!("phone {}'s session ended", run.serial);
+            return Some(Err(error(code::SESSION_ENDED, msg)));
+        };
+        let mut gate = lock_gate(&run.gate);
+        if gate.stopped {
+            return None;
+        }
+        if i > 0 {
+            if let Some(left) = run.user.busy(&run.serial, Instant::now(), run.pause) {
+                gate.stopped = true;
+                if let Some(at) = gate.down.take() {
+                    permit.send(input_frame(run.win, agent_input::cancel(at)));
+                }
+                return Some(Err(user_active(run.pause, left)));
+            }
+        }
+        permit.send(step.frame);
+        if let Some(down) = step.down {
+            gate.down = down;
+        }
+        drop(gate);
+    }
+    let (w, h) = run.size;
+    Some(Ok(AgentResult::Done { win: run.win, w, h }))
 }
 
 /// One phone's apps as its session's catalogue messages left them. A full sync (`apps_end`
@@ -166,6 +299,27 @@ fn error(code: &str, msg: impl Into<String>) -> AgentError {
     AgentError::new(code, msg)
 }
 
+/// The companion's msg when Sahaj switched the Lantern keyboard off.
+const KEYBOARD_OFF: &str = "keyboard off in Lantern settings";
+
+/// `ui_unavailable` for a node list Lantern can't use (the reason quotes nothing of it).
+fn unusable_tree(why: lantern_proto::UiTreeError) -> AgentError {
+    let msg = format!("the phone sent a tree Lantern can't use ({why})");
+    error(code::UI_UNAVAILABLE, msg)
+}
+
+/// A checked action: its phone, window, the window's size, that session's helper queue, its
+/// frames, whether it moves the phone's focus to the window, and whether it types.
+pub(super) struct Planned {
+    serial: String,
+    win: u32,
+    size: (u32, u32),
+    helper: mpsc::Sender<Frame>,
+    steps: Vec<ActStep>,
+    moves_focus: bool,
+    typing: bool,
+}
+
 impl Hub {
     /// The agent limits (tests pass smaller ones).
     pub fn set_agent_limits(&mut self, limits: AgentLimits) {
@@ -208,6 +362,8 @@ impl Hub {
                 Wait::Act { .. } => "the action did not finish in time".to_owned(),
             };
             tracing::info!(rid, "agent request timed out");
+            // A pressed pointer is cancelled: no touch stays down on the phone.
+            late_cancel(self.stop_act(rid));
             self.answer(rid, Err(error(code::TIMEOUT, msg)));
         }
     }
@@ -281,6 +437,14 @@ impl Hub {
             tracing::debug!(rid, "answer for no waiting agent request; dropped");
             return;
         };
+        // An action answered for any reason sends nothing more (a window or session end
+        // needs no cancel; his input, the deadline and a gone agent cancelled it already).
+        if let Wait::Act { gate, task, .. } = &pending.wait {
+            lock_gate(gate).stopped = true;
+            if let Some(task) = task {
+                task.abort();
+            }
+        }
         self.reply_now(pending.cid, pending.id, reply);
     }
 
@@ -321,10 +485,24 @@ impl Hub {
     /// Agent `cid` is gone (or dropped): its connection closes now and its waiting requests go
     /// without an answer; their late answers find no entry.
     pub(super) fn drop_agent(&mut self, cid: u64) {
+        if self.clients.get(&cid).map(|c| c.kind) != Some(ClientKind::Agent) {
+            return;
+        }
         let Some(client) = self.clients.remove(&cid) else {
             return;
         };
         client.kill();
+        // Its running actions stop, a pressed pointer cancelled.
+        let acts: Vec<u64> = self
+            .agents
+            .pending
+            .iter()
+            .filter(|(_, p)| p.cid == cid && matches!(p.wait, Wait::Act { .. }))
+            .map(|(rid, _)| *rid)
+            .collect();
+        for rid in acts {
+            late_cancel(self.stop_act(rid));
+        }
         let before = self.agents.pending.len();
         self.agents.pending.retain(|_, p| p.cid != cid);
         let dropped = before - self.agents.pending.len();
@@ -395,9 +573,10 @@ impl Hub {
             AgentCall::Connect { serial } => {
                 self.agent_command(cid, id, DaemonCmd::Connect, serial)
             }
-            AgentCall::Disconnect { serial } => {
-                self.agent_command(cid, id, DaemonCmd::Disconnect, serial)
-            }
+            AgentCall::Disconnect { serial } => match self.paused(&serial) {
+                Err(e) => self.reply_now(cid, id, Err(e)),
+                Ok(()) => self.agent_command(cid, id, DaemonCmd::Disconnect, serial),
+            },
             AgentCall::ListApps { serial } => {
                 let reply = self.agent_apps(serial);
                 self.reply_now(cid, id, reply);
@@ -410,10 +589,9 @@ impl Hub {
                 self.agent_open(cid, id, serial, pkg, user.unwrap_or(0))
             }
             AgentCall::CloseWindow { win } => return self.agent_close(cid, id, win).await,
-            _ => {
-                let msg = "this lanternd does not do that yet; update Lantern";
-                self.reply_now(cid, id, Err(error(code::BAD_REQUEST, msg)));
-            }
+            AgentCall::ReadTree { win } => return self.agent_read_tree(cid, id, win).await,
+            AgentCall::Screenshot { win } => return self.agent_screenshot(cid, id, win).await,
+            call => self.agent_act(cid, id, call),
         }
         Ok(())
     }
@@ -523,6 +701,10 @@ impl Hub {
             self.reply_now(cid, id, Err(reply));
             return;
         }
+        if let Err(e) = self.paused(&serial) {
+            self.reply_now(cid, id, Err(e));
+            return;
+        }
         if !valid_pkg(&pkg) {
             let msg = "pkg is not an Android package name";
             self.reply_now(cid, id, Err(error(code::BAD_REQUEST, msg)));
@@ -621,15 +803,542 @@ impl Hub {
             self.reply_now(cid, id, Err(error(code::NO_WINDOW, msg)));
             return Ok(());
         }
+        let on = self
+            .windows
+            .get(&win)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        if let Err(e) = self.paused(&on) {
+            self.reply_now(cid, id, Err(e));
+            return Ok(());
+        }
+        // Nothing to send it to: answered at once rather than at the limit.
+        let Some((serial, helper)) = self.window_helper(win) else {
+            let msg = format!("window {win}'s phone is not connected");
+            self.reply_now(cid, id, Err(error(code::NOT_CONNECTED, msg)));
+            return Ok(());
+        };
         let limit = self.agent_limits.close;
         self.wait_for(cid, id, limit, Wait::Close { win });
         tracing::info!(cid, id, win, "agent close: closing the window");
-        match self.window_helper(win) {
-            Some((serial, helper)) => {
-                to_helper(&serial, &helper, control(win, Control::Close)).await
+        to_helper(&serial, &helper, control(win, Control::Close)).await
+    }
+
+    /// Window `win` exists and has opened: its phone.
+    fn opened_window(&self, win: u32) -> Result<String, AgentError> {
+        let Some((_, serial)) = self.windows.get(&win) else {
+            return Err(error(
+                code::NO_WINDOW,
+                format!("no window {win}; list windows"),
+            ));
+        };
+        if !self.opened.contains(&win) || !self.agents.sizes.contains_key(&win) {
+            let msg = format!("window {win} has not opened yet");
+            return Err(error(code::NOT_OPENED, msg));
+        }
+        Ok(serial.clone())
+    }
+
+    /// `read_tree`: `ui_tree{id: rid, win}` to the window's phone's helper on stream 0;
+    /// answered by its `ui_tree_result` with that id ([`Self::agents_tree_result`]).
+    async fn agent_read_tree(&mut self, cid: u64, id: u64, win: u32) -> Result<(), HelperWedged> {
+        let serial = match self.opened_window(win) {
+            Ok(serial) => serial,
+            Err(e) => {
+                self.reply_now(cid, id, Err(e));
+                return Ok(());
             }
+        };
+        let Some(helper) = self.link(&serial).map(|link| link.helper.clone()) else {
+            let msg = format!("phone {serial} is not connected");
+            self.reply_now(cid, id, Err(error(code::NOT_CONNECTED, msg)));
+            return Ok(());
+        };
+        let limit = self.agent_limits.tree;
+        let wait = Wait::Tree {
+            serial: serial.clone(),
+            win,
+        };
+        let rid = self.wait_for(cid, id, limit, wait);
+        tracing::info!(
+            cid,
+            id,
+            rid,
+            win,
+            serial,
+            "agent tree read: asking the phone"
+        );
+        to_helper(
+            &serial,
+            &helper,
+            control(0, Control::UiTree { id: rid, win }),
+        )
+        .await
+    }
+
+    /// `screenshot`: `shot{id: rid}` to the window's client on its stream; answered by its
+    /// `shot_result` with that id ([`Self::agents_shot_result`]).
+    async fn agent_screenshot(&mut self, cid: u64, id: u64, win: u32) -> Result<(), HelperWedged> {
+        if let Err(e) = self.opened_window(win) {
+            self.reply_now(cid, id, Err(e));
+            return Ok(());
+        }
+        let Some(&(owner, _)) = self.windows.get(&win) else {
+            return Ok(());
+        };
+        let limit = self.agent_limits.shot;
+        let rid = self.wait_for(cid, id, limit, Wait::Shot { win });
+        tracing::info!(cid, id, rid, win, "agent screenshot: asking the window");
+        // A window that cannot take it is dropped and released: that answers `window_closed`.
+        self.send_to_client(owner, control(win, Control::Shot { id: rid }))
+            .await
+    }
+
+    /// A `ui_tree_result` from phone `serial`'s helper: credited only to the waiting tree read
+    /// with that `id` on that phone and window. Logged by id, serial and sizes only.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn agents_tree_result(
+        &mut self,
+        serial: &str,
+        id: u64,
+        win: u32,
+        w: u32,
+        h: u32,
+        nodes: Option<UiTreeJson>,
+        truncated: bool,
+        failed: Option<(Option<String>, Option<String>)>,
+    ) {
+        let ours = self.agents.pending.get(&id).is_some_and(
+            |p| matches!(&p.wait, Wait::Tree { serial: s, win: w } if s == serial && *w == win),
+        );
+        if !ours {
+            tracing::debug!(id, serial, win, "tree result for no waiting read; dropped");
+            return;
+        }
+        tracing::info!(
+            id,
+            serial,
+            win,
+            w,
+            h,
+            bytes = nodes.as_ref().map_or(0, UiTreeJson::len),
+            truncated,
+            failed = failed.is_some(),
+            "agent tree read: the phone answered"
+        );
+        let reply = match (failed, nodes) {
+            (Some((msg, code)), _) => {
+                let code = code.unwrap_or_else(|| code::UI_UNAVAILABLE.to_owned());
+                let msg = msg.unwrap_or_else(|| "the phone could not read the tree".to_owned());
+                Err(error(&code, msg))
+            }
+            (None, nodes) => match nodes.as_ref().map(UiTreeJson::parse) {
+                Some(Ok(nodes)) => Ok(AgentResult::Tree {
+                    win,
+                    w,
+                    h,
+                    nodes,
+                    truncated,
+                }),
+                Some(Err(why)) => Err(unusable_tree(why)),
+                None => Err(unusable_tree(lantern_proto::UiTreeError::Malformed)),
+            },
+        };
+        self.answer(id, reply);
+    }
+
+    /// A `shot_result` from window `win`'s client on `stream`: credited only to the waiting
+    /// screenshot with that `id` of that window on its own stream; anything else is dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn agents_shot_result(
+        &mut self,
+        cid: u64,
+        win: u32,
+        stream: u32,
+        id: u64,
+        (w, h, scale): (u32, u32, u32),
+        png: Option<ShotPng>,
+        failed: Option<(Option<String>, Option<String>)>,
+    ) {
+        let ours = stream == win
+            && self
+                .agents
+                .pending
+                .get(&id)
+                .is_some_and(|p| matches!(p.wait, Wait::Shot { win: w } if w == win));
+        if !ours {
+            tracing::debug!(
+                cid,
+                win,
+                stream,
+                id,
+                "shot result for no waiting screenshot; dropped"
+            );
+            return;
+        }
+        tracing::info!(
+            id,
+            win,
+            w,
+            h,
+            scale,
+            bytes = png.as_ref().map_or(0, ShotPng::len),
+            "agent screenshot: the window answered"
+        );
+        let reply = match (failed, png) {
+            (None, Some(png)) => Ok(AgentResult::Shot {
+                win,
+                w,
+                h,
+                scale,
+                png,
+            }),
+            (failed, _) => {
+                let (msg, code) = failed.unwrap_or((None, None));
+                let code = code.unwrap_or_else(|| code::NO_PICTURE.to_owned());
+                let msg = msg.unwrap_or_else(|| "the window sent no picture".to_owned());
+                Err(error(&code, msg))
+            }
+        };
+        self.answer(id, reply);
+    }
+
+    /// Stops running action `rid` (if it is one) through its [`ActGate`]: no frame of it goes
+    /// out after this, a pressed pointer gets its `Cancel` (id 1, at that point) on the
+    /// action's window stream to the same helper queue, and its task is aborted. Returns the
+    /// cancel when that queue had no room for it (the caller queues it; nothing of the action
+    /// can overtake it).
+    pub(super) fn stop_act(&self, rid: u64) -> Option<(mpsc::Sender<Frame>, Frame)> {
+        let Some(Wait::Act {
+            win,
+            task,
+            gate,
+            helper,
+            ..
+        }) = self.agents.pending.get(&rid).map(|p| &p.wait)
+        else {
+            return None;
+        };
+        let mut late = None;
+        let mut gate = lock_gate(gate);
+        gate.stopped = true;
+        let pressed = gate.down.take();
+        if let Some(at) = pressed {
+            match helper.try_send(input_frame(*win, agent_input::cancel(at))) {
+                Ok(()) | Err(TrySendError::Closed(_)) => {}
+                Err(TrySendError::Full(frame)) => late = Some((helper.clone(), frame)),
+            }
+        }
+        drop(gate);
+        if let Some(task) = task {
+            task.abort();
+        }
+        tracing::info!(
+            rid,
+            win,
+            cancelled = pressed.is_some(),
+            "agent action stopped"
+        );
+        late
+    }
+
+    /// His input on phone `serial` (before his frame is forwarded): every running action of
+    /// that phone stops, its pressed pointer cancelled, and is answered `user_active`. Returns
+    /// the cancels the helper queue had no room for: the caller queues them before his frame.
+    pub(super) fn agents_his_input(&mut self, serial: &str) -> Vec<(mpsc::Sender<Frame>, Frame)> {
+        let acts: Vec<u64> = self
+            .agents
+            .pending
+            .iter()
+            .filter(|(_, p)| matches!(&p.wait, Wait::Act { serial: s, .. } if s == serial))
+            .map(|(rid, _)| *rid)
+            .collect();
+        let pause = self.agent_limits.user_pause;
+        let mut late = Vec::new();
+        for rid in acts {
+            late.extend(self.stop_act(rid));
+            self.answer(rid, Err(user_active(pause, pause)));
+        }
+        late
+    }
+
+    /// Action `rid`'s task finished: its restore moved the phone's focus to his window, and
+    /// its agent gets the outcome.
+    pub(super) fn agents_done(&mut self, rid: u64, outcome: Result<AgentResult, AgentError>) {
+        if let (
+            Ok(_),
+            Some(Wait::Act {
+                serial,
+                restore: Some(back),
+                ..
+            }),
+        ) = (&outcome, self.agents.pending.get(&rid).map(|p| &p.wait))
+        {
+            self.focused_on_phone
+                .insert(serial.clone(), (*back, Instant::now()));
+        }
+        self.answer(rid, outcome);
+    }
+
+    /// Decision 8: an action on phone `serial` waits until `user_pause` after his last input
+    /// in any of its windows (reads always run).
+    fn paused(&self, serial: &str) -> Result<(), AgentError> {
+        let pause = self.agent_limits.user_pause;
+        match self.user.busy(serial, Instant::now(), pause) {
+            Some(left) => Err(user_active(pause, left)),
             None => Ok(()),
         }
+    }
+
+    /// Whether phone `serial` has an action running (one per phone: one focused display and
+    /// one Lantern keyboard).
+    fn phone_acting(&self, serial: &str) -> bool {
+        self.agents
+            .pending
+            .values()
+            .any(|p| matches!(&p.wait, Wait::Act { serial: s, .. } if s == serial))
+    }
+
+    /// An input action (`tap`, `long_press`, `swipe`, `scroll`, `key`, `type`): checked, then
+    /// run as one task in the hub's [`JoinSet`] that sends only on window `win`'s stream (and a
+    /// restore on his window's) to that session's helper queue.
+    fn agent_act(&mut self, cid: u64, id: u64, call: AgentCall) {
+        match self.plan_act(&call) {
+            Ok(planned) => self.start_act(cid, id, planned),
+            Err(e) => self.reply_now(cid, id, Err(e)),
+        }
+    }
+
+    fn start_act(&mut self, cid: u64, id: u64, planned: Planned) {
+        let Planned {
+            serial,
+            win,
+            size,
+            helper,
+            mut steps,
+            moves_focus,
+            typing,
+        } = planned;
+        let l = self.agent_limits;
+        let now = Instant::now();
+        // His PC-focused window on this phone gets the phone's focus back afterwards.
+        let restore = self
+            .focused
+            .filter(|b| *b != win)
+            .filter(|b| self.windows.get(b).is_some_and(|(_, s)| *s == serial));
+        if let Some(back) = restore {
+            let last = steps.last().map_or(Duration::ZERO, |s| s.after);
+            let after = if typing { last + l.ime_settle } else { last };
+            let focus = Control::Focus {
+                activation_token: None,
+            };
+            steps.push(ActStep {
+                after,
+                frame: control(back, focus),
+                down: None,
+            });
+        }
+        let length = steps.last().map_or(Duration::ZERO, |s| s.after);
+        let limit = l.act_deadline.unwrap_or(if typing {
+            ACT_MARGIN + 2 * l.ime_settle
+        } else {
+            length + ACT_MARGIN
+        });
+        if moves_focus {
+            self.focused_on_phone.insert(serial.clone(), (win, now));
+        }
+        let gate = Arc::new(StdMutex::new(ActGate::default()));
+        let wait = Wait::Act {
+            serial: serial.clone(),
+            win,
+            task: None,
+            gate: gate.clone(),
+            helper: helper.clone(),
+            restore,
+        };
+        let rid = self.wait_for(cid, id, limit, wait);
+        tracing::info!(
+            cid,
+            id,
+            rid,
+            win,
+            serial,
+            frames = steps.len(),
+            restore = restore.map_or_else(String::new, |b| b.to_string()),
+            "agent action started"
+        );
+        let run = ActRun {
+            rid,
+            serial,
+            win,
+            size,
+            steps,
+            helper,
+            gate,
+            user: self.user.clone(),
+            pause: l.user_pause,
+            events: self.events_tx.clone(),
+        };
+        // Finished tasks are reaped here; the set (and every task) goes with the hub.
+        while self.acts.try_join_next().is_some() {}
+        let task = self.acts.spawn(act(run));
+        if let Some(Pending {
+            wait: Wait::Act { task: slot, .. },
+            ..
+        }) = self.agents.pending.get_mut(&rid)
+        {
+            *slot = Some(task);
+        }
+    }
+    /// Checks input action `call` and builds its frames (Decision 8's pause first, then the
+    /// snapshot size, one action per phone, the point, the gesture, the key, the keyboard).
+    fn plan_act(&self, call: &AgentCall) -> Result<Planned, AgentError> {
+        let Some(win) = call_win(call) else {
+            return Err(error(code::BAD_REQUEST, "not an action"));
+        };
+        let serial = self.opened_window(win)?;
+        let Some(link) = self.link(&serial) else {
+            let msg = format!("phone {serial} is not connected");
+            return Err(error(code::NOT_CONNECTED, msg));
+        };
+        let size = self.agents.sizes.get(&win).copied().unwrap_or((0, 0));
+        self.paused(&serial)?;
+        let snapshot = match call {
+            AgentCall::Tap { size, .. }
+            | AgentCall::LongPress { size, .. }
+            | AgentCall::Swipe { size, .. }
+            | AgentCall::Scroll { size, .. } => *size,
+            _ => None,
+        };
+        if snapshot.is_some_and(|[w, h]| (w, h) != size) {
+            let msg = "the window was resized since the tree was read; read it again";
+            return Err(error(code::STALE_TREE, msg));
+        }
+        if self.phone_acting(&serial) {
+            let msg = format!("phone {serial} is doing another agent action; wait for its answer");
+            return Err(error(code::BUSY, msg));
+        }
+        let mut planned = Planned {
+            serial,
+            win,
+            size,
+            helper: link.helper.clone(),
+            steps: Vec::new(),
+            moves_focus: false,
+            typing: false,
+        };
+        let (gesture, at) = match *call {
+            AgentCall::Tap { x, y, .. } => (Gesture::Tap, (x, y)),
+            AgentCall::LongPress { x, y, ms, .. } => (Gesture::LongPress { ms }, (x, y)),
+            AgentCall::Swipe {
+                x1, y1, x2, y2, ms, ..
+            } => (Gesture::Swipe { to: (x2, y2), ms }, (x1, y1)),
+            AgentCall::Scroll { x, y, dx, dy, .. } => (Gesture::Scroll { dx, dy }, (x, y)),
+            AgentCall::Key { keycode, .. } => {
+                if agent_input::key_refused(keycode) {
+                    let msg = format!("{keycode} acts on the whole phone, not the window");
+                    return Err(error(code::REFUSED_KEY, msg));
+                }
+                planned.steps = self.input_steps(win, agent_input::key_steps(keycode));
+                return Ok(planned);
+            }
+            AgentCall::Type { ref text, .. } => {
+                self.type_steps(link, &mut planned, text)?;
+                return Ok(planned);
+            }
+            _ => return Err(error(code::BAD_REQUEST, "not an action")),
+        };
+        let (vw, vh) = agent_input::video_size(size.0, size.1);
+        let outside = |what: &str| {
+            let msg = format!(
+                "{what} is outside window {win}'s captured area ({vw}x{vh} pixels from 0,0)"
+            );
+            error(code::OUTSIDE, msg)
+        };
+        if agent_input::to_norm(at.0, at.1, size.0, size.1).is_none() {
+            return Err(outside(&format!("({}, {})", at.0, at.1)));
+        }
+        let steps = agent_input::plan(&gesture, at, size).map_err(|why| {
+            if why == agent_input::MS_ERROR {
+                error(code::BAD_REQUEST, why)
+            } else {
+                outside("the end point")
+            }
+        })?;
+        planned.moves_focus = !matches!(gesture, Gesture::Scroll { .. });
+        planned.steps = self.input_steps(win, steps);
+        Ok(planned)
+    }
+
+    fn input_steps(&self, win: u32, steps: Vec<agent_input::Step>) -> Vec<ActStep> {
+        steps
+            .into_iter()
+            .map(|s| ActStep {
+                after: s.after,
+                frame: input_frame(win, s.event),
+                down: pointer_effect(&s.event),
+            })
+            .collect()
+    }
+
+    /// `type`: refused while the phone's lock is in the way or its keyboard is not ready; the
+    /// commit goes after a `focus` (and the settle) unless the phone's focus is already on this
+    /// window, waiting out the settle of the event that put it there. The text is never logged
+    /// or formatted (`Control::Ime`'s derived `Debug` would print it).
+    fn type_steps(
+        &self,
+        link: &Link,
+        planned: &mut Planned,
+        text: &UiText,
+    ) -> Result<(), AgentError> {
+        if link.locked {
+            let msg = format!(
+                "phone {} is locked; agents can't type while its lock is in the way",
+                link.serial
+            );
+            return Err(error(code::LOCKED, msg));
+        }
+        match &link.companion {
+            Some((CompanionState::Ready, msg)) if msg.as_deref() != Some(KEYBOARD_OFF) => {}
+            Some((_, Some(msg))) => return Err(error(code::KEYBOARD_UNAVAILABLE, msg.clone())),
+            _ => {
+                let msg = "the Lantern keyboard is not ready on this phone";
+                return Err(error(code::KEYBOARD_UNAVAILABLE, msg));
+            }
+        }
+        if text.len() > MAX_IME_TEXT {
+            let msg = format!("text is over {MAX_IME_TEXT} bytes");
+            return Err(error(code::BAD_REQUEST, msg));
+        }
+        let win = planned.win;
+        let settle = self.agent_limits.ime_settle;
+        let now = Instant::now();
+        let commit_after = match self.focused_on_phone.get(&planned.serial) {
+            Some(&(on, at)) if on == win => (at + settle).saturating_duration_since(now),
+            _ => {
+                let focus = Control::Focus {
+                    activation_token: None,
+                };
+                planned.steps.push(ActStep {
+                    after: Duration::ZERO,
+                    frame: control(win, focus),
+                    down: None,
+                });
+                planned.moves_focus = true;
+                settle
+            }
+        };
+        let commit = Control::Ime {
+            op: ImeOp::Commit,
+            text: text.expose().to_owned(),
+        };
+        planned.steps.push(ActStep {
+            after: commit_after,
+            frame: control(win, commit),
+            down: None,
+        });
+        planned.typing = true;
+        Ok(())
     }
 
     /// Phone `serial`'s session is ending (before its windows are released): its waiting
@@ -664,7 +1373,8 @@ impl Hub {
     }
 
     /// Window `win` is being released: its size goes; a waiting `close` is answered closed, a
-    /// waiting `open` or screenshot `window_closed`.
+    /// waiting `open`, tree read, screenshot or action `window_closed` (an action's task is
+    /// stopped by [`Self::answer`]).
     pub(super) fn agents_release(&mut self, win: u32) {
         self.agents.sizes.remove(&win);
         let mut closed = Vec::new();
@@ -672,7 +1382,12 @@ impl Hub {
         for (rid, p) in &self.agents.pending {
             match &p.wait {
                 Wait::Close { win: w } if *w == win => closed.push(*rid),
-                Wait::Open { win: Some(w), .. } | Wait::Shot { win: w } if *w == win => {
+                Wait::Open { win: Some(w), .. }
+                | Wait::Shot { win: w }
+                | Wait::Tree { win: w, .. }
+                | Wait::Act { win: w, .. }
+                    if *w == win =>
+                {
                     gone.push(*rid)
                 }
                 _ => {}
@@ -859,6 +1574,35 @@ mod tests {
         assert_eq!(reply(&mut theirs).await, (10, code::WINDOW_CLOSED.into()));
         quiet(&mut ours).await;
         assert!(hub.agents.pending.contains_key(&first));
+    }
+
+    #[tokio::test]
+    async fn drop_agent_drops_only_agents() {
+        let mut hub = Hub::new(None);
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        hub.add_client(theirs);
+        let window = hub.next_cid;
+        hub.drop_agent(window);
+        assert!(
+            hub.clients.contains_key(&window),
+            "a non-agent client was dropped"
+        );
+        let (cid, _ours) = agent(&mut hub).await;
+        hub.drop_agent(cid);
+        assert!(!hub.clients.contains_key(&cid));
+    }
+
+    #[tokio::test]
+    async fn close_without_a_link_is_answered_at_once() {
+        let mut hub = Hub::new(None);
+        let (cid, mut ours) = agent(&mut hub).await;
+        hub.windows.insert(5, (999, "gone".into()));
+        hub.agent_close(cid, 7, 5).await.unwrap();
+        assert_eq!(reply(&mut ours).await, (7, code::NOT_CONNECTED.into()));
+        assert!(
+            hub.agents.pending.is_empty(),
+            "the close waits for its limit"
+        );
     }
 
     #[tokio::test]

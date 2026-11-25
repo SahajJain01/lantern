@@ -18,8 +18,9 @@ use lantern::daemon::session::{handshake, HelloOpts, SessionConn};
 use lantern::daemon::{serve_with, Parts, RetryPolicy};
 use lantern_proto::{
     code, read_frame_async, write_frame_async, AgentCall, AgentError, AgentPhone, AgentResult,
-    AgentWindow, CloseReason, Control, DaemonCmd, Frame, Kind, LockReason, PhoneState,
-    StatusReport,
+    AgentWindow, CloseReason, CompanionState, Control, DaemonCmd, Frame, ImeOp, InputEvent,
+    KeyAction, Kind, LockReason, PhoneState, PointerAction, ShotPng, StatusReport, UiText,
+    UiTreeJson, MAX_IME_TEXT,
 };
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot};
@@ -1242,7 +1243,8 @@ async fn agent_paths_log_no_text() {
     );
     let id = agent.call(open_app("com.example.zq7secret", None)).await;
     opens_until(&opens, 1).await;
-    let (_client, win) = start_window(&daemon.sock, &mut helper, "com.example.zq7secret", 0).await;
+    let (mut client, win) =
+        start_window(&daemon.sock, &mut helper, "com.example.zq7secret", 0).await;
     helper.send(opened(win, 1280, 800));
     assert_eq!(
         agent.reply(id).await,
@@ -1257,6 +1259,41 @@ async fn agent_paths_log_no_text() {
     );
     let (code, _) = err_code(agent.ask(open_app("com.example.work", None)).await);
     assert_eq!(code, code::NOT_ON_PHONE);
+    // Task 5: a tree with the secret in t, d, r and c, a typed secret, a screenshot with it.
+    helper.send(companion_ready(None));
+    let id = agent.call(AgentCall::ReadTree { win }).await;
+    let rid = ui_tree_id(&mut helper, win).await;
+    let node = format!(
+        r#"[{{"i":0,"p":-1,"c":"{SECRET}","t":"{SECRET}","d":"{SECRET}","r":"{SECRET}","b":[0,0,9,9],"f":"n"}}]"#
+    );
+    helper.send(tree_reply(rid, win, 1280, &node));
+    let Ok(AgentResult::Tree { nodes, .. }) = agent.reply(id).await else {
+        panic!("no tree");
+    };
+    assert!(nodes[0].t.as_ref().is_some_and(|t| t.expose() == SECRET));
+    assert_eq!(
+        agent.ask(type_text(win, SECRET)).await,
+        done(win, 1280, 800)
+    );
+    assert!(helper
+        .drain()
+        .await
+        .iter()
+        .any(|f| f.stream == win && is_commit(f, SECRET)));
+    assert!(matches!(
+        recv(&mut client).await.map(|f| decode(&f)),
+        Some(Control::Opened { .. })
+    ));
+    let id = agent.call(AgentCall::Screenshot { win }).await;
+    let rid = shot_id(&mut client, win).await;
+    let png = format!("{PNG_1X1}{SECRET}");
+    send(&mut client, &shot_result(win, rid, &png)).await;
+    assert!(matches!(
+        agent.reply(id).await,
+        Ok(AgentResult::Shot { .. })
+    ));
+    // An error with a code from the helper, and a tree for another id, are logged by id only.
+    helper.send(golden_tree(rid + 1000, win));
     daemon.shutdown().await;
     let log = capture.log.without_timestamps();
     assert!(log.contains("agent call"), "no agent call line");
@@ -1266,5 +1303,1193 @@ async fn agent_paths_log_no_text() {
         .filter(|line| line.contains("5813") && !line.contains(": helper app pkg="))
         .count();
     // Not printing the lines: they would carry the text this test says is absent.
-    assert_eq!(leaks, 0, "a label reached a log line");
+    assert_eq!(
+        leaks, 0,
+        "a label, tree text, typed text or picture reached a log line"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task 5: trees, screenshots, input, his input pausing the phone, his window's focus.
+
+const TWO: &str = "com.example.two";
+/// How far apart two frames sent by one task with a delay between them may arrive closer than
+/// that delay (each is timestamped when the test reads it, not when lanternd sent it).
+const JITTER: Duration = Duration::from_millis(30);
+/// A 1×1 PNG, base64.
+const PNG_1X1: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+impl FakeHelper {
+    /// The next frame within `d`, if any.
+    async fn within(&mut self, d: Duration) -> Option<Frame> {
+        timeout(d, self.from_daemon.recv()).await.ok().flatten()
+    }
+
+    /// The daemon sends this helper nothing for `d`.
+    async fn assert_quiet(&mut self, d: Duration) {
+        if let Some(f) = self.within(d).await {
+            panic!("helper got a frame: {:?} on stream {}", f.kind, f.stream);
+        }
+    }
+
+    /// Every frame until the daemon is quiet for 300 ms.
+    async fn drain(&mut self) -> Vec<Frame> {
+        let mut got = Vec::new();
+        while let Some(f) = self.within(Duration::from_millis(300)).await {
+            got.push(f);
+        }
+        got
+    }
+}
+
+fn input(win: u32, event: InputEvent) -> Frame {
+    Frame {
+        kind: Kind::Input,
+        stream: win,
+        payload: event.encode(),
+    }
+}
+
+/// His pointer event (a mouse: id 0, button 1) on window `win`.
+fn his(win: u32, action: PointerAction) -> Frame {
+    input(
+        win,
+        InputEvent::Pointer {
+            action,
+            id: 0,
+            x: 0.25,
+            y: 0.25,
+            buttons: 1,
+            pressure: 1.0,
+        },
+    )
+}
+
+/// The input event of `f`, if it is one.
+fn event(f: &Frame) -> Option<InputEvent> {
+    (f.kind == Kind::Input).then(|| InputEvent::decode(&f.payload).unwrap())
+}
+
+/// The pointer action, id and point of `f`, if it is a pointer event.
+fn ptr(f: &Frame) -> Option<(PointerAction, u64, f32, f32)> {
+    match event(f)? {
+        InputEvent::Pointer {
+            action, id, x, y, ..
+        } => Some((action, id, x, y)),
+        _ => None,
+    }
+}
+
+fn is_focus(f: &Frame) -> bool {
+    f.kind == Kind::Control && matches!(decode(f), Control::Focus { .. })
+}
+
+fn is_commit(f: &Frame, text: &str) -> bool {
+    f.kind == Kind::Control
+        && matches!(decode(f), Control::Ime { op: ImeOp::Commit, text: ref t } if t == text)
+}
+
+fn tap(win: u32, x: i32, y: i32) -> AgentCall {
+    AgentCall::Tap {
+        win,
+        x,
+        y,
+        size: None,
+    }
+}
+
+fn type_text(win: u32, text: &str) -> AgentCall {
+    AgentCall::Type {
+        win,
+        text: UiText::new(text.into()),
+    }
+}
+
+fn companion_ready(msg: Option<&str>) -> Frame {
+    control(
+        0,
+        Control::Companion {
+            state: CompanionState::Ready,
+            msg: msg.map(str::to_owned),
+        },
+    )
+}
+
+/// The Task 1 golden `ui_tree_result` (2 nodes, truncated) with `id` and `win`.
+fn golden_tree(id: u64, win: u32) -> Frame {
+    let bytes = include_bytes!("../../proto/golden/control_ui_tree_result.bin");
+    let frame = lantern_proto::read_frame(&mut &bytes[..]).unwrap().unwrap();
+    match decode(&frame) {
+        Control::UiTreeResult {
+            w,
+            h,
+            nodes,
+            truncated,
+            error,
+            code,
+            ..
+        } => control(
+            0,
+            Control::UiTreeResult {
+                id,
+                win,
+                w,
+                h,
+                nodes,
+                truncated,
+                error,
+                code,
+            },
+        ),
+        _ => panic!("golden is not a ui_tree_result"),
+    }
+}
+
+fn tree_reply(id: u64, win: u32, w: u32, nodes: &str) -> Frame {
+    control(
+        0,
+        Control::UiTreeResult {
+            id,
+            win,
+            w,
+            h: 1440,
+            nodes: Some(UiTreeJson::new(nodes.into())),
+            truncated: false,
+            error: None,
+            code: None,
+        },
+    )
+}
+
+fn tree_error(id: u64, win: u32, code: &str, msg: &str) -> Frame {
+    control(
+        0,
+        Control::UiTreeResult {
+            id,
+            win,
+            w: 720,
+            h: 1440,
+            nodes: None,
+            truncated: false,
+            error: Some(msg.into()),
+            code: Some(code.into()),
+        },
+    )
+}
+
+/// The `ui_tree` the helper got next: its id (it must name `win`).
+async fn ui_tree_id(helper: &mut FakeHelper, win: u32) -> u64 {
+    let f = helper.next_not_bye().await;
+    assert_eq!(f.stream, 0, "ui_tree goes on stream 0");
+    match decode(&f) {
+        Control::UiTree { id, win: got } => {
+            assert_eq!(got, win);
+            id
+        }
+        _ => panic!("helper got something else than ui_tree"),
+    }
+}
+
+/// The `shot` the window client got next: its id (on the window's own stream).
+async fn shot_id(client: &mut UnixStream, win: u32) -> u64 {
+    let f = recv(client).await.expect("window got EOF");
+    assert_eq!(f.stream, win);
+    match decode(&f) {
+        Control::Shot { id } => id,
+        _ => panic!("window got something else than shot"),
+    }
+}
+
+fn shot_result(stream: u32, id: u64, png: &str) -> Frame {
+    control(
+        stream,
+        Control::ShotResult {
+            id,
+            w: 720,
+            h: 1440,
+            scale: 1,
+            png: Some(ShotPng::new(png.into())),
+            error: None,
+            code: None,
+        },
+    )
+}
+
+/// Phone `dev` with windows w1 (Settings) and w2 (`TWO`), both 720×1440.
+async fn two_windows(
+    limits: AgentLimits,
+) -> (Daemon, FakeHelper, (UnixStream, u32), (UnixStream, u32)) {
+    let (daemon, mut helper, _) = rig(limits).await;
+    let one = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let two = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    (daemon, helper, one, two)
+}
+
+/// Phones `dev` and `b`, both ready, with their fake helpers.
+async fn two_phones(parts: Parts) -> (Daemon, FakeHelper, FakeHelper) {
+    let (mut dev, dev_port) = FakeHelper::spawn().await;
+    let (mut b, b_port) = FakeHelper::spawn().await;
+    let daemon = start_phones(&[("dev", dev_port), ("b", b_port)], parts);
+    dev.next_session().await;
+    b.next_session().await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let deadline = Instant::now() + STEP;
+    loop {
+        if let Ok(AgentResult::Phones { phones }) = agent.ask(AgentCall::ListPhones).await {
+            if phones.len() == 2 && phones.iter().all(|p| p.state == PhoneState::Ready) {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "phones never ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (daemon, dev, b)
+}
+
+/// Waits until the hub has taken `frame` from the window (the helper got it).
+async fn his_frame(client: &mut UnixStream, helper: &mut FakeHelper, frame: Frame) {
+    send(client, &frame).await;
+    assert_eq!(helper.next().await, frame);
+}
+
+fn done(win: u32, w: u32, h: u32) -> Reply {
+    Ok(AgentResult::Done { win, w, h })
+}
+
+#[tokio::test]
+async fn read_tree_relays_by_id() {
+    let (daemon, mut helper, _one, (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::ReadTree { win: w2 }).await;
+    let rid = ui_tree_id(&mut helper, w2).await;
+    helper.send(golden_tree(rid, w2));
+    match agent.reply(id).await {
+        Ok(AgentResult::Tree {
+            win,
+            w,
+            h,
+            nodes,
+            truncated,
+        }) => {
+            assert_eq!(
+                (win, w, h, nodes.len(), truncated),
+                (w2, 720, 1440, 2, true)
+            );
+            assert_eq!(nodes[1].b, [24, 96, 696, 160]);
+        }
+        _ => panic!("no tree"),
+    }
+    let (code, _) = err_code(agent.ask(AgentCall::ReadTree { win: w2 + 100 }).await);
+    assert_eq!(code, code::NO_WINDOW);
+    daemon.shutdown().await;
+}
+
+/// The anti-goal "trees only of a Lantern window's display": every `ui_tree` names a window.
+#[tokio::test]
+async fn ui_tree_names_a_window_never_a_display() {
+    let (daemon, mut helper, (_c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    for win in [w1, w2, w1] {
+        let id = agent.call(AgentCall::ReadTree { win }).await;
+        let f = helper.next_not_bye().await;
+        let json: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(json["t"], "ui_tree");
+        assert_eq!(json["win"], win, "ui_tree names the window asked for");
+        assert!([w1, w2].contains(&(json["win"].as_u64().unwrap() as u32)));
+        assert!(json.get("display").is_none(), "ui_tree carries a display");
+        helper.send(golden_tree(json["id"].as_u64().unwrap(), win));
+        assert!(agent.reply(id).await.is_ok());
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn tree_reply_for_another_id_or_phone_is_dropped() {
+    let (daemon, mut dev, b) = two_phones(Parts::default()).await;
+    let (_client, w) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::ReadTree { win: w }).await;
+    let rid = ui_tree_id(&mut dev, w).await;
+    dev.send(golden_tree(rid + 1, w));
+    b.send(golden_tree(rid, w));
+    assert_quiet_client(&mut agent.stream).await;
+    dev.send(golden_tree(rid, w));
+    assert!(matches!(
+        agent.reply(id).await,
+        Ok(AgentResult::Tree { .. })
+    ));
+    dev.send(golden_tree(rid, w));
+    assert_quiet_client(&mut agent.stream).await;
+    let probe = agent.call(list_windows()).await;
+    assert!(agent.reply(probe).await.is_ok());
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn tree_timeout_then_late_reply_is_dropped() {
+    let limits = limits_with(|l| l.tree = Duration::from_millis(300));
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(limits).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::ReadTree { win: w1 }).await;
+    let late = ui_tree_id(&mut helper, w1).await;
+    let (code, msg) = err_code(agent.reply(id).await);
+    assert_eq!(code, code::TIMEOUT);
+    assert!(
+        msg.starts_with("the phone did not read the tree within"),
+        "{msg}"
+    );
+    helper.send(golden_tree(late, w1));
+    let id = agent.call(AgentCall::ReadTree { win: w1 }).await;
+    let rid = ui_tree_id(&mut helper, w1).await;
+    assert_ne!(rid, late);
+    helper.send(tree_reply(rid, w1, 99, "[]"));
+    // Its own reply (w 99, no nodes), not the late golden one.
+    match agent.reply(id).await {
+        Ok(AgentResult::Tree { w, nodes, .. }) => assert_eq!((w, nodes.len()), (99, 0)),
+        _ => panic!("no tree"),
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn tree_error_codes_pass_through() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    for (code, msg) in [
+        (code::UI_IN_USE, "UI automation is in use by another tool"),
+        (
+            code::NO_CONTENT,
+            "the window shows nothing UI automation can read",
+        ),
+        (code::BUSY, "too many tree reads are waiting"),
+    ] {
+        let id = agent.call(AgentCall::ReadTree { win: w1 }).await;
+        let rid = ui_tree_id(&mut helper, w1).await;
+        helper.send(tree_error(rid, w1, code, msg));
+        assert_eq!(err_code(agent.reply(id).await), (code.into(), msg.into()));
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversize_tree_from_the_helper_is_refused() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::ReadTree { win: w1 }).await;
+    let rid = ui_tree_id(&mut helper, w1).await;
+    let nodes: Vec<String> = (0..2001)
+        .map(|i| format!(r#"{{"i":{i},"p":-1,"c":"x","b":[0,0,1,1],"f":"n"}}"#))
+        .collect();
+    helper.send(tree_reply(rid, w1, 720, &format!("[{}]", nodes.join(","))));
+    // `next_reply` reads one whole frame: none over MAX_PAYLOAD reaches the agent.
+    let (code, msg) = err_code(agent.reply(id).await);
+    assert_eq!(code, code::UI_UNAVAILABLE);
+    assert!(
+        msg.starts_with("the phone sent a tree Lantern can't use"),
+        "{msg}"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_end_answers_waiting_reads() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let read = agent.call(AgentCall::ReadTree { win: w1 }).await;
+    ui_tree_id(&mut helper, w1).await;
+    let press = agent
+        .call(AgentCall::LongPress {
+            win: w1,
+            x: 10,
+            y: 10,
+            ms: 2000,
+            size: None,
+        })
+        .await;
+    let down = helper.next().await;
+    assert_eq!(ptr(&down).map(|p| p.0), Some(PointerAction::Down));
+    let started = Instant::now();
+    helper.die();
+    let mut got = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let (id, reply) = agent.next_reply().await;
+        got.insert(id, reply.map_err(|e| e.code));
+    }
+    assert!(started.elapsed() < Duration::from_secs(1), "not at once");
+    assert_eq!(got[&read], Err(code::SESSION_ENDED.to_owned()));
+    assert_eq!(got[&press], Err(code::SESSION_ENDED.to_owned()));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn three_agents_get_their_own_trees() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agents = Vec::new();
+    for _ in 0..3 {
+        agents.push(FakeAgent::connect(&daemon.sock).await);
+    }
+    let mut asked = Vec::new();
+    for agent in &mut agents {
+        // Each agent's own call id is 1, then 2: ids from different agents collide on purpose.
+        agent.ask(list_windows()).await.unwrap();
+        let id = agent.call(AgentCall::ReadTree { win: w1 }).await;
+        asked.push((id, ui_tree_id(&mut helper, w1).await));
+    }
+    for (k, (_, rid)) in asked.iter().enumerate().rev() {
+        helper.send(tree_reply(*rid, w1, 100 + k as u32, "[]"));
+    }
+    for (k, agent) in agents.iter_mut().enumerate() {
+        match agent.reply(asked[k].0).await {
+            Ok(AgentResult::Tree { w, .. }) => assert_eq!(w, 100 + k as u32, "agent {k}"),
+            _ => panic!("no tree for agent {k}"),
+        }
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn screenshot_relays_by_id_and_stream() {
+    let (daemon, mut helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::Screenshot { win: w1 }).await;
+    let rid = shot_id(&mut c1, w1).await;
+    // Another stream, another id: dropped; the window stays.
+    send(&mut c1, &shot_result(0, rid, PNG_1X1)).await;
+    send(&mut c1, &shot_result(w1 + 1, rid, PNG_1X1)).await;
+    send(&mut c1, &shot_result(w1, rid + 1, PNG_1X1)).await;
+    assert_quiet_client(&mut agent.stream).await;
+    send(&mut c1, &shot_result(w1, rid, PNG_1X1)).await;
+    assert_eq!(
+        agent.reply(id).await,
+        Ok(AgentResult::Shot {
+            win: w1,
+            w: 720,
+            h: 1440,
+            scale: 1,
+            png: ShotPng::new(PNG_1X1.into()),
+        })
+    );
+    // The window client was not dropped, and no shot_result reached the helper.
+    assert_quiet_client(&mut c1).await;
+    let video = Frame {
+        kind: Kind::Video,
+        stream: w1,
+        payload: vec![1; 8],
+    };
+    helper.send(video.clone());
+    assert_eq!(recv(&mut c1).await, Some(video));
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    // An error passes through with its code.
+    let id = agent.call(AgentCall::Screenshot { win: w1 }).await;
+    let rid = shot_id(&mut c1, w1).await;
+    let err = Control::ShotResult {
+        id: rid,
+        w: 0,
+        h: 0,
+        scale: 1,
+        png: None,
+        error: Some("no picture yet".into()),
+        code: Some(code::NO_PICTURE.into()),
+    };
+    send(&mut c1, &control(w1, err)).await;
+    assert_eq!(
+        err_code(agent.reply(id).await),
+        (code::NO_PICTURE.into(), "no picture yet".into())
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn window_gone_answers_waiting_shots() {
+    let (daemon, _helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::Screenshot { win: w1 }).await;
+    shot_id(&mut c1, w1).await;
+    drop(c1);
+    assert_eq!(err_code(agent.reply(id).await).0, code::WINDOW_CLOSED);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_input_goes_only_to_the_named_window() {
+    let (daemon, mut helper, _one, (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 360, 720)).await, done(w2, 720, 1440));
+    let down = helper.next().await;
+    let up = helper.next().await;
+    assert_eq!((down.stream, up.stream), (w2, w2));
+    assert_eq!(ptr(&down), Some((PointerAction::Down, 1, 0.5, 0.5)));
+    assert_eq!(ptr(&up), Some((PointerAction::Up, 1, 0.5, 0.5)));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    // Outside the captured video: refused, nothing sent.
+    let (code, msg) = err_code(agent.ask(tap(w2, 720, 0)).await);
+    assert_eq!(code, code::OUTSIDE);
+    assert!(msg.contains("720x1440"), "{msg}");
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_phones_agent_input_stays_on_its_phone() {
+    let (daemon, mut dev, mut b) = two_phones(Parts::default()).await;
+    let (_on_dev, w_dev) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+    let (_on_b, _w_b) = open_window_on(&daemon.sock, &mut b, SETTINGS, "b").await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w_dev, 10, 10)).await, done(w_dev, 1280, 800));
+    assert_eq!(dev.next().await.stream, w_dev);
+    assert_eq!(dev.next().await.stream, w_dev);
+    b.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn input_before_opened_is_refused() {
+    let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+    let (_client, win) = start_window(&daemon.sock, &mut helper, SETTINGS, 0).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    for call in [
+        tap(win, 1, 1),
+        type_text(win, "x"),
+        AgentCall::ReadTree { win },
+    ] {
+        assert_eq!(err_code(agent.ask(call).await).0, code::NOT_OPENED);
+    }
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_size_is_refused() {
+    let (daemon, mut helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let resized = control(w1, Control::Resized { w: 1000, h: 1000 });
+    helper.send(resized.clone());
+    assert_eq!(recv(&mut c1).await, Some(resized));
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let call = AgentCall::Tap {
+        win: w1,
+        x: 10,
+        y: 10,
+        size: Some([1280, 800]),
+    };
+    let (code, msg) = err_code(agent.ask(call).await);
+    assert_eq!(code, code::STALE_TREE);
+    assert_eq!(
+        msg,
+        "the window was resized since the tree was read; read it again"
+    );
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    // The current size goes through.
+    let call = AgentCall::Tap {
+        win: w1,
+        x: 10,
+        y: 10,
+        size: Some([1000, 1000]),
+    };
+    assert_eq!(agent.ask(call).await, done(w1, 1000, 1000));
+    daemon.shutdown().await;
+}
+
+/// His window w1 sends `frame`; then an agent tap on w2 of the same phone. A refused tap sends
+/// the helper nothing.
+async fn tap_after_his(frame: impl Fn(u32) -> Frame) -> Reply {
+    let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    his_frame(&mut c1, &mut helper, frame(w1)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let reply = agent.ask(tap(w2, 1, 1)).await;
+    if reply.is_err() {
+        helper.assert_quiet(Duration::from_millis(300)).await;
+    }
+    daemon.shutdown().await;
+    reply
+}
+
+#[tokio::test]
+async fn his_input_pauses_actions_on_every_window_of_that_phone() {
+    let reply = tap_after_his(|w1| his(w1, PointerAction::Down)).await;
+    let Err(AgentError {
+        code,
+        msg,
+        retry_ms,
+    }) = reply
+    else {
+        panic!("the tap went through while he was using the phone");
+    };
+    assert_eq!(code, code::USER_ACTIVE);
+    assert_eq!(
+        msg,
+        "user is using this phone; agent actions wait until 60 s after the last input"
+    );
+    assert!(
+        retry_ms.is_some_and(|ms| ms > 0 && ms <= 60_000),
+        "{retry_ms:?}"
+    );
+    // A key and an ime count too; a hover move does not.
+    let key = |w1| {
+        input(
+            w1,
+            InputEvent::Key {
+                action: KeyAction::Down,
+                keycode: 29,
+                meta: 0,
+                repeat: 0,
+            },
+        )
+    };
+    assert_eq!(err_code(tap_after_his(key).await).0, code::USER_ACTIVE);
+    let ime = |w1| {
+        let ime = Control::Ime {
+            op: ImeOp::Commit,
+            text: "a".into(),
+        };
+        control(w1, ime)
+    };
+    assert_eq!(err_code(tap_after_his(ime).await).0, code::USER_ACTIVE);
+    let hover = tap_after_his(|w1| his(w1, PointerAction::HoverMove)).await;
+    assert!(
+        matches!(hover, Ok(AgentResult::Done { .. })),
+        "hover paused the phone"
+    );
+}
+
+#[tokio::test]
+async fn reads_work_while_paused() {
+    let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(
+        err_code(agent.ask(tap(w2, 1, 1)).await).0,
+        code::USER_ACTIVE
+    );
+    let id = agent.call(AgentCall::ReadTree { win: w2 }).await;
+    let rid = ui_tree_id(&mut helper, w2).await;
+    helper.send(golden_tree(rid, w2));
+    assert!(matches!(
+        agent.reply(id).await,
+        Ok(AgentResult::Tree { .. })
+    ));
+    let id = agent.call(AgentCall::Screenshot { win: w1 }).await;
+    let rid = shot_id(&mut c1, w1).await;
+    send(&mut c1, &shot_result(w1, rid, PNG_1X1)).await;
+    assert!(matches!(
+        agent.reply(id).await,
+        Ok(AgentResult::Shot { .. })
+    ));
+    assert!(matches!(
+        agent.ask(list_windows()).await,
+        Ok(AgentResult::Windows { .. })
+    ));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn other_phone_is_not_paused() {
+    let parts = Parts {
+        agent_limits: limits_with(|l| l.user_pause = Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let (daemon, mut dev, mut b) = two_phones(parts).await;
+    let (mut on_dev, w_dev) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+    let (_on_b, w_b) = open_window_on(&daemon.sock, &mut b, SETTINGS, "b").await;
+    his_frame(&mut on_dev, &mut dev, his(w_dev, PointerAction::Down)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(
+        err_code(agent.ask(tap(w_dev, 1, 1)).await).0,
+        code::USER_ACTIVE
+    );
+    assert_eq!(agent.ask(tap(w_b, 1, 1)).await, done(w_b, 1280, 800));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn pause_ends() {
+    let limits = limits_with(|l| l.user_pause = Duration::from_millis(1));
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    daemon.shutdown().await;
+}
+
+/// Binding: the hub queues the agent's cancel before it forwards his first frame, on the
+/// multi-threaded runtime lanternd runs on; 50 rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn his_input_cancels_a_running_gesture() {
+    let limits = limits_with(|l| l.user_pause = Duration::from_millis(1));
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    for round in 0..50 {
+        let swipe = AgentCall::Swipe {
+            win: w2,
+            x1: 100,
+            y1: 100,
+            x2: 600,
+            y2: 1300,
+            ms: 2000,
+            size: None,
+        };
+        let id = agent.call(swipe).await;
+        loop {
+            let f = helper.next().await;
+            assert_eq!(f.stream, w2, "round {round}");
+            if ptr(&f).map(|p| p.0) == Some(PointerAction::Move) {
+                break;
+            }
+        }
+        let down = his(w1, PointerAction::Down);
+        send(&mut c1, &down).await;
+        let mut cancelled = false;
+        loop {
+            let f = helper.next().await;
+            if f == down {
+                break;
+            }
+            assert_eq!(f.stream, w2, "round {round}: a frame on another stream");
+            assert!(!cancelled, "round {round}: an agent frame after its cancel");
+            match ptr(&f) {
+                Some((PointerAction::Cancel, 1, ..)) => cancelled = true,
+                Some((PointerAction::Move, 1, ..)) => {}
+                _ => panic!("round {round}: unexpected agent frame"),
+            }
+        }
+        assert!(
+            cancelled,
+            "round {round}: his down reached the helper before the cancel"
+        );
+        helper.assert_quiet(Duration::from_millis(50)).await;
+        assert_eq!(err_code(agent.reply(id).await).0, code::USER_ACTIVE);
+        his_frame(&mut c1, &mut helper, his(w1, PointerAction::Up)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    daemon.shutdown().await;
+}
+
+/// A 2000 ms long press on w1 whose agent goes (`gone`) or whose deadline passes after the
+/// down: the helper gets the cancel at the down's point and nothing after it.
+async fn pressed_pointer_is_cancelled(gone: bool) {
+    let limits = limits_with(|l| {
+        if !gone {
+            l.act_deadline = Some(Duration::from_millis(300));
+        }
+    });
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(limits).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let press = AgentCall::LongPress {
+        win: w1,
+        x: 360,
+        y: 720,
+        ms: 2000,
+        size: None,
+    };
+    let id = agent.call(press).await;
+    let down = helper.next().await;
+    let pressed = Instant::now();
+    assert_eq!(ptr(&down), Some((PointerAction::Down, 1, 0.5, 0.5)));
+    if gone {
+        drop(agent);
+    } else {
+        let (code, msg) = err_code(agent.reply(id).await);
+        assert_eq!(
+            (code.as_str(), msg.as_str()),
+            (code::TIMEOUT, "the action did not finish in time")
+        );
+    }
+    let cancel = helper.next().await;
+    assert_eq!(cancel.stream, w1);
+    assert_eq!(ptr(&cancel), Some((PointerAction::Cancel, 1, 0.5, 0.5)));
+    // Past the press's own end: no up, nothing.
+    let rest = Duration::from_millis(2300).saturating_sub(pressed.elapsed());
+    helper.assert_quiet(rest).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn gone_agent_and_deadline_cancel_a_pressed_pointer() {
+    pressed_pointer_is_cancelled(true).await;
+    pressed_pointer_is_cancelled(false).await;
+}
+
+#[tokio::test]
+async fn second_gesture_on_a_phone_is_busy() {
+    let (daemon, mut dev, mut b) = two_phones(Parts::default()).await;
+    let (_c1, w1) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+    let (_c2, w2) = open_window_on(&daemon.sock, &mut dev, TWO, "dev").await;
+    let (_cb, w_b) = open_window_on(&daemon.sock, &mut b, SETTINGS, "b").await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let press = AgentCall::LongPress {
+        win: w1,
+        x: 1,
+        y: 1,
+        ms: 2000,
+        size: None,
+    };
+    let id = agent.call(press).await;
+    assert_eq!(
+        ptr(&dev.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    for win in [w1, w2] {
+        assert_eq!(
+            err_code(agent.ask(tap(win, 1, 1)).await).0,
+            code::BUSY,
+            "win {win}"
+        );
+    }
+    assert_eq!(agent.ask(tap(w_b, 1, 1)).await, done(w_b, 1280, 800));
+    assert_eq!(agent.reply(id).await, done(w1, 1280, 800));
+    daemon.shutdown().await;
+}
+
+/// The helper's frames before this are handled: a tree read answered on the same connection.
+async fn sync(agent: &mut FakeAgent, helper: &mut FakeHelper, win: u32) {
+    let id = agent.call(AgentCall::ReadTree { win }).await;
+    let rid = ui_tree_id(helper, win).await;
+    helper.send(golden_tree(rid, win));
+    assert!(agent.reply(id).await.is_ok());
+}
+
+#[tokio::test]
+async fn type_after_a_tap_waits_for_the_keyboard() {
+    let (daemon, mut helper, (_c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let settle = AgentLimits::default().ime_settle;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    helper.send(companion_ready(None));
+    sync(&mut agent, &mut helper, w2).await;
+    let id = agent.call(tap(w2, 1, 1)).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    let down_at = Instant::now();
+    helper.next().await;
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    let id = agent.call(type_text(w2, "x")).await;
+    let commit = helper.next().await;
+    assert!(
+        is_commit(&commit, "x") && commit.stream == w2,
+        "commit first, on w2"
+    );
+    assert!(
+        down_at.elapsed() + JITTER >= settle,
+        "the commit came {:?} after the tap's down",
+        down_at.elapsed()
+    );
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    // Typing in w1 after a tap in w2: focus w1 first, then the commit after the settle.
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    helper.next().await;
+    helper.next().await;
+    let id = agent.call(type_text(w1, "y")).await;
+    let focus = helper.next().await;
+    assert!(is_focus(&focus) && focus.stream == w1, "focus on w1 first");
+    let focused_at = Instant::now();
+    let commit = helper.next().await;
+    assert!(is_commit(&commit, "y") && commit.stream == w1);
+    assert!(
+        focused_at.elapsed() + JITTER >= settle,
+        "commit before the settle"
+    );
+    assert_eq!(agent.reply(id).await, done(w1, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn phone_wide_keys_are_refused() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    for keycode in [26, 3] {
+        let (code, msg) = err_code(agent.ask(AgentCall::Key { win: w1, keycode }).await);
+        assert_eq!(code, code::REFUSED_KEY);
+        assert_eq!(
+            msg,
+            format!("{keycode} acts on the whole phone, not the window")
+        );
+    }
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    assert_eq!(
+        agent
+            .ask(AgentCall::Key {
+                win: w1,
+                keycode: 4
+            })
+            .await,
+        done(w1, 720, 1440)
+    );
+    for action in [KeyAction::Down, KeyAction::Up] {
+        let f = helper.next().await;
+        assert_eq!(f.stream, w1);
+        assert_eq!(
+            event(&f),
+            Some(InputEvent::Key {
+                action,
+                keycode: 4,
+                meta: 0,
+                repeat: 0
+            })
+        );
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn type_focuses_then_commits_and_restores_his_focus() {
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let settle = AgentLimits::default().ime_settle;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    helper.send(companion_ready(None));
+    sync(&mut agent, &mut helper, w2).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let id = agent.call(type_text(w2, "Lantern test")).await;
+    let first = helper.next().await;
+    assert!(is_focus(&first) && first.stream == w2, "focus on w2 first");
+    let focused_at = Instant::now();
+    let commit = helper.next().await;
+    assert!(is_commit(&commit, "Lantern test") && commit.stream == w2);
+    assert!(
+        focused_at.elapsed() + JITTER >= settle,
+        "commit before the settle"
+    );
+    let committed_at = Instant::now();
+    let restore = helper.next().await;
+    assert!(
+        is_focus(&restore) && restore.stream == w1,
+        "his window's focus back"
+    );
+    assert!(
+        committed_at.elapsed() + JITTER >= settle,
+        "restore {:?} after the commit",
+        committed_at.elapsed()
+    );
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_action_restores_his_window_focus() {
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Up)
+    );
+    let restore = helper.next().await;
+    assert!(
+        is_focus(&restore) && restore.stream == w1,
+        "his window's focus back"
+    );
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+    // No PC-focused window: nothing after the up.
+    let (daemon, mut helper, _one, (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    helper.next().await;
+    helper.next().await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn type_is_refused_while_locked_or_without_the_keyboard() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    // No companion state yet.
+    assert_eq!(
+        err_code(agent.ask(type_text(w1, "x")).await).0,
+        code::KEYBOARD_UNAVAILABLE
+    );
+    helper.send(companion_ready(Some("keyboard off in Lantern settings")));
+    sync(&mut agent, &mut helper, w1).await;
+    assert_eq!(
+        err_code(agent.ask(type_text(w1, "x")).await).0,
+        code::KEYBOARD_UNAVAILABLE
+    );
+    helper.send(companion_ready(None));
+    sync(&mut agent, &mut helper, w1).await;
+    let long = "a".repeat(MAX_IME_TEXT + 1);
+    assert_eq!(
+        err_code(agent.ask(type_text(w1, &long)).await).0,
+        code::BAD_REQUEST
+    );
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    assert_eq!(agent.ask(type_text(w1, "x")).await, done(w1, 720, 1440));
+    helper.drain().await;
+    helper.send(control(
+        0,
+        Control::Locked {
+            reason: LockReason::Clipboard,
+        },
+    ));
+    sync(&mut agent, &mut helper, w1).await;
+    assert_eq!(
+        err_code(agent.ask(type_text(w1, "x")).await).0,
+        code::LOCKED
+    );
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_only_agent_frames_never_reach_a_helper() {
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let mut seen = Vec::new();
+    let id = agent.call(open_app(SETTINGS, None)).await;
+    opens_until(&opens, 1).await;
+    let (mut client, win) = start_window(&daemon.sock, &mut helper, SETTINGS, 0).await;
+    seen.push(open(SETTINGS, 0, None)); // the Open start_window checked
+    helper.send(opened(win, 720, 1440));
+    assert!(agent.reply(id).await.is_ok());
+    helper.send(companion_ready(None));
+    let read = agent.call(AgentCall::ReadTree { win }).await;
+    let f = helper.next().await;
+    seen.push(f.clone());
+    let rid = match decode(&f) {
+        Control::UiTree { id, .. } => id,
+        _ => panic!("no ui_tree"),
+    };
+    helper.send(golden_tree(rid, win));
+    assert!(agent.reply(read).await.is_ok());
+    let shot = agent.call(AgentCall::Screenshot { win }).await;
+    // The opened and the shot reach the window.
+    assert!(matches!(
+        recv(&mut client).await.map(|f| decode(&f)),
+        Some(Control::Opened { .. })
+    ));
+    let rid = shot_id(&mut client, win).await;
+    send(&mut client, &shot_result(win, rid, PNG_1X1)).await;
+    assert!(agent.reply(shot).await.is_ok());
+    for call in [
+        tap(win, 1, 1),
+        AgentCall::Key { win, keycode: 4 },
+        type_text(win, "x"),
+        AgentCall::Scroll {
+            win,
+            x: 1,
+            y: 1,
+            dx: 0,
+            dy: 1,
+            size: None,
+        },
+        AgentCall::Swipe {
+            win,
+            x1: 1,
+            y1: 1,
+            x2: 100,
+            y2: 100,
+            ms: 50,
+            size: None,
+        },
+        AgentCall::CloseWindow { win },
+    ] {
+        let id = agent.call(call).await;
+        seen.extend(helper.drain().await);
+        // Each action is done (the close waits for a `closed` nobody sends).
+        if let Ok(reply) = timeout(Duration::from_millis(100), agent.reply(id)).await {
+            assert!(matches!(reply, Ok(AgentResult::Done { .. })));
+        }
+    }
+    assert!(seen.len() > 8, "too few frames seen: {}", seen.len());
+    for f in &seen {
+        match f.kind {
+            Kind::Input => {}
+            Kind::Control => {
+                let json: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let t = json["t"].as_str().unwrap().to_owned();
+                assert!(
+                    ["open", "focus", "close", "ime", "ui_tree"].contains(&t.as_str()),
+                    "the helper got {t}"
+                );
+            }
+            Kind::Video => panic!("the helper got video"),
+        }
+    }
+    daemon.shutdown().await;
+}
+
+// Task 4 review carry-overs.
+
+#[tokio::test]
+async fn open_whose_window_goes_before_opened_is_window_closed() {
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(SETTINGS, None)).await;
+    opens_until(&opens, 1).await;
+    let (client, _win) = start_window(&daemon.sock, &mut helper, SETTINGS, 0).await;
+    drop(client);
+    assert_eq!(err_code(agent.reply(id).await).0, code::WINDOW_CLOSED);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_limit_passing_is_timeout() {
+    let limits = limits_with(|l| l.close = Duration::from_millis(300));
+    let (daemon, mut helper, _) = rig(limits).await;
+    let (_client, win) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (1280, 800)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::CloseWindow { win }).await;
+    assert_eq!(decode(&helper.next().await), Control::Close);
+    let (code, msg) = err_code(agent.reply(id).await);
+    assert_eq!(code, code::TIMEOUT);
+    assert_eq!(msg, "the window did not close within 300 ms");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn no_opener_is_open_failed() {
+    let (daemon, _helper, _) = rig_with(AgentLimits::default(), |p| p.opener = None).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let (code, msg) = err_code(agent.ask(open_app(SETTINGS, None)).await);
+    assert_eq!(code, code::OPEN_FAILED);
+    assert_eq!(msg, "Lantern can't open windows here");
+    daemon.shutdown().await;
+}
+
+/// Decision 8: `open_app`, `close_window` and `disconnect_phone` wait too; `connect_phone` and
+/// the reads do not.
+#[tokio::test]
+async fn his_input_pauses_open_close_and_disconnect() {
+    let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+    let (daemon, mut helper, opens) = rig(limits).await;
+    let (mut client, win) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    his_frame(&mut client, &mut helper, his(win, PointerAction::Down)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    for call in [
+        open_app("com.example.a", None),
+        AgentCall::CloseWindow { win },
+        AgentCall::Disconnect {
+            serial: "dev".into(),
+        },
+    ] {
+        assert_eq!(err_code(agent.ask(call).await).0, code::USER_ACTIVE);
+    }
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    assert!(opens.lock().unwrap().is_empty(), "the opener was asked");
+    assert_eq!(
+        agent
+            .ask(AgentCall::Connect {
+                serial: "dev".into()
+            })
+            .await,
+        Ok(AgentResult::Queued)
+    );
+    assert!(agent.ask(list_windows()).await.is_ok());
+    daemon.shutdown().await;
 }

@@ -35,9 +35,10 @@ use lantern_proto::{
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{timeout, Instant};
 
+use super::agent_input::{counts_as_his_input, UserActivity};
 use super::catalog::{AppEntry, Catalog};
 use super::control::{Command, View};
 use super::registry::{Claim, Registry};
@@ -95,6 +96,8 @@ pub const IME_SETTLE: Duration = Duration::from_millis(300);
 pub const MAX_AGENTS: usize = 16;
 /// Requests one agent connection may have waiting at once.
 pub const MAX_INFLIGHT: usize = 8;
+/// An agent action may take its gesture's length plus this (an action without one: this).
+pub const ACT_MARGIN: Duration = Duration::from_secs(2);
 
 /// The agent limits (Decision 17); tests pass smaller ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +110,9 @@ pub struct AgentLimits {
     pub ime_settle: Duration,
     pub max_agents: usize,
     pub max_inflight: usize,
+    /// Tests only: every action's deadline is this, instead of its gesture's length plus
+    /// [`ACT_MARGIN`] (so a deadline can pass while a pointer is still pressed).
+    pub act_deadline: Option<Duration>,
 }
 
 impl Default for AgentLimits {
@@ -120,6 +126,7 @@ impl Default for AgentLimits {
             ime_settle: IME_SETTLE,
             max_agents: MAX_AGENTS,
             max_inflight: MAX_INFLIGHT,
+            act_deadline: None,
         }
     }
 }
@@ -548,6 +555,13 @@ pub struct Hub {
     /// Agent requests, their ids and what the agents read (apps, window sizes).
     agents: agents::AgentState,
     agent_limits: AgentLimits,
+    /// Per phone, the window of the last frame lanternd forwarded or injected that moves the
+    /// phone's focus (any `focus`, his or the agent's pointer down, a restore), and when.
+    focused_on_phone: HashMap<String, (u32, Instant)>,
+    /// When Sahaj last used each phone (agent actions pause for `user_pause` after it).
+    user: UserActivity,
+    /// The agents' action tasks (aborted when the hub drops).
+    acts: JoinSet<()>,
 }
 
 impl Hub {
@@ -590,6 +604,9 @@ impl Hub {
             clicks: Vec::new(),
             agents: agents::AgentState::default(),
             agent_limits: AgentLimits::default(),
+            focused_on_phone: HashMap::new(),
+            user: UserActivity::default(),
+            acts: JoinSet::new(),
         }
     }
 
@@ -1734,7 +1751,7 @@ impl Hub {
             ClientEvent::Gone(cid) => return self.drop_client(cid).await,
             ClientEvent::Frame(cid, frame) => (cid, frame),
             ClientEvent::AgentDone { rid, outcome } => {
-                self.answer(rid, outcome);
+                self.agents_done(rid, outcome);
                 return Ok(());
             }
         };
@@ -1747,20 +1764,75 @@ impl Hub {
             ClientKind::Window(win) => win,
         };
         let (stream, kind) = (frame.stream, frame.kind);
-        // The focus rule: `focus` (forwarded below) marks this window focused; `blur` is
-        // host-only and ends here. Only this window's own blur clears it: another window's
-        // `focus` may have arrived before this late blur.
-        if stream == win && kind == Kind::Control {
+        let mut moves_focus = false;
+        if kind == Kind::Control {
             match Control::decode(&frame.payload) {
-                Ok(Control::Blur) => {
+                // The answer to an agent's screenshot: host-only, never forwarded, and never a
+                // protocol error (a stray one is dropped). Never formatted: it holds pixels.
+                Ok(Control::ShotResult {
+                    id,
+                    w,
+                    h,
+                    scale,
+                    png,
+                    error,
+                    code,
+                }) => {
+                    let failed = (error.is_some() || code.is_some()).then_some((error, code));
+                    self.agents_shot_result(cid, win, stream, id, (w, h, scale), png, failed);
+                    return Ok(());
+                }
+                // Tree reads go between lanternd and helpers only.
+                Ok(Control::UiTree { .. } | Control::UiTreeResult { .. }) => {
+                    tracing::debug!(
+                        cid,
+                        win,
+                        stream,
+                        t = control_type(&frame.payload),
+                        len = frame.payload.len(),
+                        "tree frame from a window; dropped"
+                    );
+                    return Ok(());
+                }
+                // The focus rule: `focus` (forwarded below) marks this window focused; `blur`
+                // is host-only and ends here. Only this window's own blur clears it: another
+                // window's `focus` may have arrived before this late blur.
+                Ok(Control::Blur) if stream == win => {
                     if self.focused == Some(win) {
                         self.focused = None;
                     }
                     tracing::debug!(cid, win, "window lost the focus");
                     return Ok(());
                 }
-                Ok(Control::Focus { .. }) => self.focused = Some(win),
+                Ok(Control::Focus { .. }) if stream == win => {
+                    self.focused = Some(win);
+                    moves_focus = true;
+                }
                 _ => {}
+            }
+        }
+        if stream == win {
+            let serial = self.windows.get(&win).map(|(_, s)| s.clone());
+            if let Some(serial) = serial {
+                // His input: the phone is in use. Every running agent action on it stops (its
+                // pointer cancelled) before his frame is forwarded, in this same call.
+                if counts_as_his_input(&frame) {
+                    self.user.mark(&serial, Instant::now());
+                    for (helper, cancel) in self.agents_his_input(&serial) {
+                        to_helper(&serial, &helper, cancel).await?;
+                    }
+                }
+                let down = kind == Kind::Input
+                    && matches!(
+                        InputEvent::decode(&frame.payload),
+                        Ok(InputEvent::Pointer {
+                            action: lantern_proto::PointerAction::Down,
+                            ..
+                        })
+                    );
+                if moves_focus || down {
+                    self.focused_on_phone.insert(serial, (win, Instant::now()));
+                }
             }
         }
         match (stream == win)
@@ -2053,6 +2125,33 @@ impl Hub {
                     self.on_catalogue(serial, c);
                 }
                 Ok(Control::Clip { text }) => self.on_phone_clip(serial, text),
+                Ok(Control::UiTreeResult {
+                    id,
+                    win,
+                    w,
+                    h,
+                    nodes,
+                    truncated,
+                    error,
+                    code,
+                }) => {
+                    let failed = (error.is_some() || code.is_some()).then_some((error, code));
+                    self.agents_tree_result(serial, id, win, w, h, nodes, truncated, failed);
+                }
+                // Host-only types never come from a helper (never formatted: type and size).
+                Ok(
+                    Control::Agent
+                    | Control::AgentCall { .. }
+                    | Control::AgentReply { .. }
+                    | Control::Shot { .. }
+                    | Control::ShotResult { .. }
+                    | Control::UiTree { .. },
+                ) => tracing::debug!(
+                    serial,
+                    t = control_type(&frame.payload),
+                    len = frame.payload.len(),
+                    "host-only frame from a helper; dropped"
+                ),
                 Ok(Control::Notif {
                     key,
                     pkg,
@@ -2183,6 +2282,13 @@ impl Hub {
                     | Control::NotifRemoved { .. }
                     | Control::NotifState { .. }
                     | Control::NotifOpen { .. }
+                    | Control::UiTree { .. }
+                    | Control::UiTreeResult { .. }
+                    | Control::Agent
+                    | Control::AgentCall { .. }
+                    | Control::AgentReply { .. }
+                    | Control::Shot { .. }
+                    | Control::ShotResult { .. }
             )
         ) {
             tracing::debug!(
@@ -2190,7 +2296,7 @@ impl Hub {
                 stream = win,
                 t = control_type(&frame.payload),
                 len = frame.payload.len(),
-                "notification frame on a window stream; dropped"
+                "stream-0 or host-only frame on a window stream; dropped"
             );
             return Ok(());
         }

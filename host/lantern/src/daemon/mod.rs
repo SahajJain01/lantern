@@ -1,3 +1,4 @@
+pub mod agent_input;
 pub mod catalog;
 pub mod companion;
 pub mod control;
