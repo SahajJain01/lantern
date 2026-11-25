@@ -17,9 +17,20 @@ never `GetSecret`, never a monitor of the Secret Service); `journal pin` prints 
 saved-PIN lines (serial, the fixed phrase and its ok/reason/why/count/on fields) and whether an
 automatic attempt is in flight; `flags` also shows `remember_pin` and `pin_rejected`.
 
-Plan 8a (docs/HANDOFF.md, "Plan 8a device acceptance"): `a11y <serial>` prints
-`accessibility_enabled` (0, 1 or UNKNOWN) and the number of user 0's bound accessibility
-services from `dumpsys accessibility` (never a name); `procs <serial>` the session helper's
+Plan 8a (docs/HANDOFF.md, "Plan 8a device acceptance"; its own backup directory
+~/lantern-acceptance-8a): `a11y <serial>` prints `accessibility_enabled` (0, 1 or UNKNOWN), the
+number of user 0's bound accessibility services from `dumpsys accessibility` (never a name) and
+the rotation keys `accelerometer_rotation` and `user_rotation` (Android writes both back at every
+UiAutomation detach); `--record` keeps the four values once, `--compare` says SAME AS RECORDED
+or DIFFERS per value. `holder <serial>` compares the pid R1b's holder printed for itself (the last
+`holder pid N` line of holder.log) with `pidof uiautomator` (SAME PID, LISTED WITH OTHERS,
+DIFFERENT PID, NOT RUNNING); `kill-holder <serial>` kills that pid only, and only while pidof lists
+it. `locked [--wait S]` prints the time and the PC's lock state from logind's LockedHint of this
+user's graphical session (read only). `windows-save <name>` keeps the window ids lanternd lists and
+its MainPID once; `windows-new <name>` lists the windows that came since (all of them after a
+lanternd restart), each marked whether this sheet's `mcp open_app` opened it (opened.txt, which
+`mcp open_app` appends to). `suite-state` says whether the suite's state file reads cleanly
+(counts only, never written). `procs <serial>` prints the session helper's
 thread count and the phone's `uiautomator` pids (numbers only); `mcp <tool> [<json-args>]` runs
 one `lantern mcp` session (argument vector `lantern mcp`): initialize, `list_windows` first when
 the tool names a window (lantern mcp takes only window ids listed on its own connection, and the
@@ -1676,24 +1687,84 @@ def bound_services(dump):
     return n
 
 
-def cmd_a11y(a):
-    """`accessibility_enabled` and user 0's bound accessibility services (a count only)."""
-    rc = 0
+# The rotation keys Android itself writes back at every UiAutomation detach (final review F2;
+# Lantern never writes them): (namespace, key, allowed values). `null` (absent) is a value.
+ROTATION = (("system", "accelerometer_rotation", ("0", "1")),
+            ("system", "user_rotation", ("0", "1", "2", "3")))
+A11Y_KEYS = ("accessibility_enabled", "bound services", "accelerometer_rotation", "user_rotation")
+
+
+def a11y_values(serial):
+    """({key: value or None}, rc): the four values `a11y` prints (None: UNKNOWN), printing each
+    line as it is read."""
+    vals, rc = {}, 0
     try:
-        v = read_setting(a.serial, "secure", "accessibility_enabled")
+        v = read_setting(serial, "secure", "accessibility_enabled")
         if v not in ("0", "1"):
             raise Unknown("absent" if v == "null" else "not 0 or 1")
-        print(f"{a.serial} accessibility_enabled: {v}")
+        vals["accessibility_enabled"] = v
+        print(f"{serial} accessibility_enabled: {v}")
     except Unknown as e:
-        print(f"{a.serial} accessibility_enabled: UNKNOWN ({str(e).split(': ')[-1]})")
+        vals["accessibility_enabled"] = None
+        print(f"{serial} accessibility_enabled: UNKNOWN ({str(e).split(': ')[-1]})")
         rc = 2
     try:
-        n = bound_services(shell_read(a.serial, "dumpsys accessibility",
-                                      "dumpsys accessibility"))
-        print(f"{a.serial} bound services: {n}")
+        n = bound_services(shell_read(serial, "dumpsys accessibility", "dumpsys accessibility"))
+        vals["bound services"] = str(n)
+        print(f"{serial} bound services: {n}")
     except Unknown as e:
-        print(f"{a.serial} bound services: UNKNOWN ({str(e).split(': ', 1)[-1]})")
+        vals["bound services"] = None
+        print(f"{serial} bound services: UNKNOWN ({str(e).split(': ', 1)[-1]})")
         rc = 2
+    for ns, key, allowed in ROTATION:
+        try:
+            v = read_setting(serial, ns, key)
+            if v == "null":
+                v = "absent"
+            elif v not in allowed:
+                raise Unknown("not " + " or ".join(allowed))
+            vals[key] = v
+            print(f"{serial} {key}: {v}")
+        except Unknown as e:
+            vals[key] = None
+            print(f"{serial} {key}: UNKNOWN ({str(e).split(': ')[-1]})")
+            rc = 2
+    return vals, rc
+
+
+def cmd_a11y(a):
+    """`accessibility_enabled`, user 0's bound accessibility services (a count only) and the
+    two rotation keys. --record keeps the four values once (step 1); --compare says SAME AS
+    RECORDED or DIFFERS per value."""
+    if a.record and a.compare:
+        raise Refused("--record or --compare, not both")
+    f = path(f"a11y-{a.serial}.json")
+    if a.record and f.exists():
+        raise Refused(f"{f.name} is already recorded ({read_json(f).get('time', '?')}); step "
+                      "1's record is never overwritten")
+    vals, rc = a11y_values(a.serial)
+    if a.record:
+        if rc:
+            print(f"NOT RECORDED: {a.serial}: a value is UNKNOWN; run it again")
+            return 2
+        DIR.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(dict(vals, time=datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                     + "\n")
+        print(f"RECORDED: {a.serial}: " + ", ".join(f"{k} {vals[k]}" for k in A11Y_KEYS))
+        return 0
+    if a.compare:
+        if not f.exists():
+            print(f"UNKNOWN: {a.serial}: nothing recorded (step 1's `a11y {a.serial} --record`)")
+            return 2
+        was = read_json(f)
+        differs = [k for k in A11Y_KEYS if vals.get(k) != was.get(k)]
+        for k in differs:
+            print(f"{a.serial} DIFFERS: {k} was {was.get(k)}, now "
+                  f"{vals.get(k) if vals.get(k) is not None else 'UNKNOWN'}")
+        if not differs:
+            print(f"{a.serial} SAME AS RECORDED")
+            return 0
+        return 2 if rc else 1
     return rc
 
 
@@ -1727,6 +1798,281 @@ def cmd_procs(a):
     pids = [p for l in lines[:-1] for p in l.split()]
     print(f"{a.serial} uiautomator: " + (f"pids {' '.join(pids)}" if pids else "NONE"))
     return rc
+
+
+def uiautomator_pids(serial):
+    """The phone's `uiautomator` pids (a list, maybe empty); Unknown when pidof can't be read."""
+    code, out, err = shell(serial, f"pidof uiautomator; echo {END}")
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if code != 0 or not lines or lines[-1] != END or \
+            any(not p.isdigit() for l in lines[:-1] for p in l.split()):
+        raise Unknown(f"uiautomator pids can't be read ({first(err, f'adb exit {code}')})")
+    return [int(p) for l in lines[:-1] for p in l.split()]
+
+
+HOLDER_LINE = re.compile(r"^holder pid (\d+)\s*$")
+
+
+def holder_pid(serial):
+    """The pid R1b's holder printed for itself (`echo holder pid $$; exec uiautomator …`), the
+    last such line of holder.log in the backup directory; Refused-like word when there is none."""
+    try:
+        lines = path("holder.log").read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    pids = [int(m.group(1)) for m in map(HOLDER_LINE.match, lines) if m]
+    if not pids:
+        raise McpWord(f"{serial} NO HOLDER PID", "holder.log in the backup directory has no "
+                      "`holder pid N` line (the holder's shell printed none); nothing is killed")
+    return pids[-1]
+
+
+def pids_text(pids):
+    return f"pids {' '.join(map(str, pids))}" if pids else "NONE"
+
+
+def holder_word(n, pids):
+    if n not in pids:
+        return "DIFFERENT PID" if pids else "NOT RUNNING"
+    return "SAME PID" if pids == [n] else "LISTED WITH OTHERS"
+
+
+def cmd_holder(a):
+    """R1b's holder: the pid its own shell printed (holder.log) against `pidof uiautomator`:
+    SAME PID, LISTED WITH OTHERS, DIFFERENT PID or NOT RUNNING. Numbers only."""
+    try:
+        n = holder_pid(a.serial)
+        pids = uiautomator_pids(a.serial)
+    except McpWord as w:
+        print(f"{w.word}: {w.detail}")
+        return 2
+    except Unknown as e:
+        print(f"{a.serial} HOLDER PID {n}: UNKNOWN ({e})")
+        return 2
+    word = holder_word(n, pids)
+    print(f"{a.serial} HOLDER PID {n}: {word} (uiautomator: {pids_text(pids)})")
+    return 0 if word == "SAME PID" else 1
+
+
+def cmd_kill_holder(a):
+    """Kills R1b's holder by the pid its own shell printed (holder.log), only while `pidof
+    uiautomator` lists that pid, then waits up to 5 s for it to go. Never any other pid."""
+    try:
+        n = holder_pid(a.serial)
+        pids = uiautomator_pids(a.serial)
+    except McpWord as w:
+        print(f"{w.word}: {w.detail}")
+        return 2
+    except Unknown as e:
+        print(f"{a.serial} NOT KILLED: holder pid {n}: {e}")
+        return 2
+    if n not in pids:
+        if pids:
+            print(f"{a.serial} NOTHING KILLED: holder pid {n} is not listed (uiautomator: "
+                  f"{pids_text(pids)}): those are not this sheet's; never killed here")
+            return 1
+        print(f"{a.serial} NOTHING TO KILL: holder pid {n} is not running (uiautomator: NONE)")
+        return 0
+    code, _, err = shell(a.serial, f"kill {n}")
+    if code != 0:
+        print(f"{a.serial} NOT KILLED: holder pid {n}: kill failed "
+              f"({first(err, f'adb exit {code}')})")
+        return 1
+
+    def gone():
+        try:
+            now = uiautomator_pids(a.serial)
+        except Unknown:
+            return False, None
+        return n not in now, now
+    done, now, _ = wait_until(5, gone)
+    if not done:
+        print(f"{a.serial} NOT KILLED: holder pid {n} still listed 5 s after the kill")
+        return 1
+    print(f"{a.serial} KILLED HOLDER PID {n} (uiautomator: {pids_text(now)})")
+    return 0
+
+
+GRAPHICAL = ("wayland", "x11")
+
+
+def pc_locked():
+    """("LOCKED"|"NOT LOCKED"|"UNKNOWN", why): logind's LockedHint of this user's graphical
+    sessions (`loginctl show-session`, read only). Any locked one: LOCKED; all read `no`: NOT
+    LOCKED; none found or a value it can't read: UNKNOWN."""
+    code, out, err = run("loginctl", "list-sessions", "--no-legend")
+    if code != 0:
+        return "UNKNOWN", f"loginctl list-sessions: {first(err, f'exit {code}')}"
+    uid, hints = str(os.getuid()), []
+    for sid in [l.split()[0] for l in out.splitlines() if l.split()]:
+        code, props, err = run("loginctl", "show-session", sid, "-p", "User", "-p", "Type",
+                               "-p", "LockedHint")
+        if code != 0:
+            return "UNKNOWN", f"loginctl show-session: {first(err, f'exit {code}')}"
+        kv = dict(l.split("=", 1) for l in props.splitlines() if "=" in l)
+        if kv.get("User") == uid and kv.get("Type") in GRAPHICAL:
+            hints.append(kv.get("LockedHint"))
+    if not hints:
+        return "UNKNOWN", "no graphical session of this user in logind"
+    if any(h not in ("yes", "no") for h in hints):
+        return "UNKNOWN", "a LockedHint that is neither yes nor no"
+    return ("LOCKED" if "yes" in hints else "NOT LOCKED"), ""
+
+
+def cmd_locked(a):
+    """The PC's lock state now (logind's LockedHint, read only), with the time; --wait SECS
+    polls until LOCKED or SECS pass."""
+    t0 = time.monotonic()
+    while True:
+        word, why = pc_locked()
+        took = time.monotonic() - t0
+        if word == "LOCKED" or a.wait is None or took >= a.wait:
+            break
+        time.sleep(POLL)
+    stamp = datetime.now().strftime("%H:%M:%S")
+    tail = f" ({why})" if word == "UNKNOWN" else ""
+    if a.wait is not None and word == "LOCKED":
+        tail = f" (after {took:.0f} s)"
+    elif a.wait is not None and word == "NOT LOCKED":
+        tail = f" (waited {took:.0f} s)"
+    print(f"{stamp} {word}{tail}")
+    return {"LOCKED": 0, "NOT LOCKED": 1}.get(word, 2)
+
+
+WINDOWS_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")
+OPENED = "opened.txt"  # `<window id> <lanternd pid>` of every window `mcp open_app` opened
+
+
+def lanternd_mainpid():
+    code, out, err = run("systemctl", "--user", "show", "-p", "MainPID", "--value", "lanternd")
+    if code != 0 or not out.strip().isdigit():
+        raise Unknown(f"lanternd's MainPID can't be read ({first(err, f'exit {code}')})")
+    return int(out.strip())
+
+
+def windows_now():
+    """(windows, lanternd's MainPID) from one `lantern mcp` session's list_windows."""
+    pid = lanternd_mainpid()
+    s = McpSession(MCP_SECS)
+    try:
+        s.initialize()
+        ok, body, _ = s.call("list_windows", {})
+    finally:
+        s.close()
+    if not ok:
+        code = body.get("error") if CODE_WORD.fullmatch(str(body.get("error"))) else "?"
+        raise McpWord("UNKNOWN", f"list_windows: {code}")
+    wins = [w for w in body.get("windows") or [] if isinstance(w, dict)]
+    if any(not isinstance(w.get("win"), int) or isinstance(w.get("win"), bool) for w in wins):
+        raise McpWord("UNKNOWN", "list_windows: a window without a number")
+    return wins, pid
+
+
+def windows_file(name):
+    if not WINDOWS_NAME.fullmatch(name or ""):
+        raise Refused("the name is letters, digits, - and _ only (for example r1)")
+    return path(f"windows-{name}.json")
+
+
+def cmd_windows_save(a):
+    """Saves the window ids lanternd lists now and its MainPID under NAME (never overwritten)."""
+    f = windows_file(a.name)
+    if f.exists():
+        raise Refused(f"{f.name} is already saved; it is never overwritten (use another name)")
+    try:
+        wins, pid = windows_now()
+    except McpWord as w:
+        print(f"{w.word}: {w.detail}")
+        return w.rc
+    ids = sorted(w["win"] for w in wins)
+    DIR.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"lanternd": pid, "ids": ids,
+                             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+    print(f"SAVED: {f.name}: {len(ids)} windows ({', '.join(map(str, ids)) or 'none'}), "
+          f"lanternd pid {pid}")
+    return 0
+
+
+def opened_by_sheet():
+    try:
+        lines = path(OPENED).read_text().splitlines()
+    except OSError:
+        return set()
+    return {tuple(map(int, l.split())) for l in lines if re.fullmatch(r"\d+ \d+", l.strip())}
+
+
+def cmd_windows_new(a):
+    """The windows lanternd lists now that NAME's save did not have (all of them after a
+    lanternd restart, which closes every window), each marked whether this sheet's `mcp
+    open_app` printed it. Result words and counts only."""
+    f = windows_file(a.name)
+    if not f.exists():
+        print(f"UNKNOWN: nothing saved under {a.name} (`windows-save {a.name}`)")
+        return 2
+    was = read_json(f)
+    try:
+        wins, pid = windows_now()
+    except McpWord as w:
+        print(f"{w.word}: {w.detail}")
+        return 2
+    restarted = was.get("lanternd") != pid
+    if restarted:
+        print(f"lanternd restarted since {a.name} (pid {was.get('lanternd')}, now {pid}): every "
+              "window listed now came after it")
+    new = [w for w in sorted(wins, key=lambda w: w["win"])
+           if restarted or w["win"] not in (was.get("ids") or [])]
+    if not new:
+        print(f"NO NEW WINDOWS since {a.name} ({len(wins)} listed)")
+        return 0
+    mine = opened_by_sheet()
+    known = known_serials()
+    print(f"NEW WINDOWS since {a.name}: {len(new)}")
+    for w in new:
+        line = mcp_report("list_windows", {"windows": [w]}, None, known)[1]
+        print(line + (" (opened by this sheet)" if (w["win"], pid) in mine
+                      else " (not opened by this sheet)"))
+    return 1
+
+
+def cmd_suite_state(a):
+    """Whether the suite's state file reads cleanly (the permission originals and the agent
+    items' owed records). Counts only; never written."""
+    f = home() / SUITE_STATE
+    try:
+        text = f.read_text()
+    except FileNotFoundError:
+        print("SUITE STATE FILE: NONE (the suite starts a new one)")
+        return 0
+    except OSError as e:
+        print(f"SUITE STATE FILE: UNREADABLE ({type(e).__name__}): " + SUITE_STATE_BAD)
+        return 1
+    why = None
+    try:
+        state = json.loads(text)
+    except ValueError:
+        state, why = None, "not JSON"
+    if why is None and not isinstance(state, dict):
+        why = "not a JSON object"
+    if why is None:
+        posts = state.get("post_notifications", {})
+        owed = state.get("agent_owed", {})
+        if not isinstance(posts, dict) or any(not isinstance(g, bool) for g in posts.values()):
+            why = "post_notifications is not an object of true/false"
+        elif not isinstance(owed, dict) or any(not isinstance(owed.get(k, []), list)
+                                               for k in ("dumps", "windows")):
+            why = "agent_owed is not an object of lists"
+    if why:
+        print(f"SUITE STATE FILE: UNREADABLE ({why}): " + SUITE_STATE_BAD)
+        return 1
+    n = len(posts)
+    m = len(owed.get("dumps", [])) + len(owed.get("windows", []))
+    print(f"SUITE STATE FILE: READS CLEANLY ({n} permission original{'s' * (n != 1)}, {m} agent "
+          f"record{'s' * (m != 1)} owed)")
+    return 0
+
+
+SUITE_STATE_BAD = ("the suite's permission and agent items refuse to run with it; don't edit or "
+                   "delete it by hand: show it to the controller")
 
 
 TEST_TAG = "LanternTest"
@@ -2105,6 +2451,14 @@ def cmd_mcp(a):
     print(f"{a.tool}: ok")
     for line in lines:
         print(line)
+    if a.tool == "open_app" and body.get("reused") is False and isinstance(body.get("win"), int):
+        try:  # R10 and the stop box tell this sheet's windows from his by this file
+            pid = lanternd_mainpid()
+            with open(path(OPENED), "a") as f:
+                f.write(f"{body['win']} {pid}\n")
+        except (Unknown, OSError) as e:
+            print(f"NOT NOTED: window {body['win']} is not in {OPENED} ({type(e).__name__}): "
+                  "close it by this id")
     return 0
 
 
@@ -2185,8 +2539,11 @@ def parser():
     p = add("run", cmd_run, "run a command with the clean environment", (("--log",), {
         "help": "also append its output to this file in the backup directory"}))
     p.add_argument("argv", nargs=argparse.REMAINDER)
-    add("a11y", cmd_a11y, "Plan 8a: accessibility_enabled and user 0's bound accessibility "
-        "services, a count (read only)", "serial")
+    add("a11y", cmd_a11y, "Plan 8a: accessibility_enabled, user 0's bound accessibility "
+        "services (a count) and the two rotation keys; --record once (step 1), --compare "
+        "(read only)", "serial",
+        ((("--record",), {"action": "store_true", "help": "keep the four values (once)"})),
+        ((("--compare",), {"action": "store_true", "help": "against the recorded values"})))
     add("procs", cmd_procs, "Plan 8a: the helper's thread count and the phone's uiautomator "
         "pids (read only)", "serial")
     p = add("mcp", cmd_mcp, "Plan 8a: one agent tool call through `lantern mcp`, result word and "
@@ -2198,6 +2555,19 @@ def parser():
             ((("--package-file",), {"help": "open_app: the package from this file in the backup "
                                             "directory (never printed)"})),
             secs(MCP_SECS))
+    add("holder", cmd_holder, "Plan 8a: R1b's holder pid (holder.log) against pidof uiautomator "
+        "(read only)", "serial")
+    add("kill-holder", cmd_kill_holder, "Plan 8a: kill R1b's holder by the pid its own shell "
+        "printed, only while pidof lists it", "serial")
+    add("locked", cmd_locked, "Plan 8a: the PC's lock state from logind, with the time (read "
+        "only)", ((("--wait",), {"type": float, "help": "poll until locked, at most this many "
+                                                         "seconds"})))
+    add("windows-save", cmd_windows_save, "Plan 8a: save the window ids lanternd lists now under "
+        "a name (once)", "name")
+    add("windows-new", cmd_windows_new, "Plan 8a: the windows listed now that a save lacks, "
+        "marked whether this sheet opened them (read only)", "name")
+    add("suite-state", cmd_suite_state, "Plan 8a: whether the suite's state file reads cleanly "
+        "(read only)")
     add("test-screen", cmd_test_screen, "Plan 8a: the companion's test screen on (phone ready) "
         "or off, read back", "serial", (("state",), {"choices": ["on", "off"]}))
     add("test-text", cmd_test_text, "Plan 8a: whether the test screen's last typed text is "
@@ -2208,7 +2578,7 @@ def parser():
 READ_ONLY = {"show", "phones", "flags", "env", "attached", "released", "wait-released", "down",
              "wait-down", "settle", "zen", "same3", "heal-check", "listeners", "post", "pid",
              "unit", "pins", "journal", "choices", "wait-boot", "saved-pins", "a11y", "procs",
-             "test-text"}
+             "test-text", "holder", "locked", "windows-new", "suite-state"}
 
 
 def main(argv=None):

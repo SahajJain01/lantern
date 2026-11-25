@@ -59,22 +59,42 @@ Plan 8a items 44-49 (automatic, SERIAL) act as an AI agent: each runs `lantern m
 (`McpClient`, argument vector `lantern mcp`, JSON-RPC 2.0 by line), opens its windows only through
 `open_app` and closes them in its cleanup (the final cleanup stops any `lantern open` an agent
 item caused that still runs). Tree texts and pictures stay in memory: nothing an agent reads is
-printed or logged. 44 reads Settings' tree (at least 50 elements, some with text, not
-truncated); within 1 s after the read `accessibility_enabled` reads 1, 3 s after it the value it
-had before (the suite never writes it), then `uiautomator dump` works (its file deleted unread);
-the helper logged `ui: attached` and `ui: detached` and no element text. 45 taps the Battery
-entry (else Storage; neither: it fails touching nothing), waits for another page, presses back,
-takes a screenshot (PNG header only) and checks display 0's focused app is unchanged. 46 types
-into the companion's test screen (enabled once the companion is ready on the current link,
-disabled in cleanup) and reads it back from the test screen's log line. 47 has "his" Settings
-window scroll (LANTERN_DEBUG_INPUT steps) while an agent's tap on the test screen is refused
-`user_active` and its read_tree works; 4 s after his last step the tap goes through (refuses a
-locked desktop without --nested). 48 (real desktop, unlocked; refuses --nested, a locked desktop
-and a Settings window already open) checks KWin's active window is unchanged by an agent's
-`open_app`. 49 waits until Lantern's UiAutomation is released, starts another holder (`adb
-shell uiautomator events`, found by `pidof uiautomator`, its output never read), checks
-read_tree is refused `ui_in_use` while the holder keeps running, kills the holder by its pid and
-reads again within 5 s; cleanup kills any uiautomator it started.
+printed or logged. Each of 44-49 reads `accessibility_enabled`, `accelerometer_rotation` and
+`user_rotation` before it starts and, once Lantern's UiAutomation is released, fails if any of
+them differs from its before value at its end (Android writes the rotation keys back itself at
+each detach; the suite and the helper write none of them). 44, 45 and 47-49 refuse to start
+while Settings already has a Lantern window on the phone (its cleanup would close a window he
+opened). 44 reads Settings' tree (at least 50 elements, some with text, not truncated); within
+1 s after the read `accessibility_enabled` reads 1, 3 s after it the value it had before (the
+suite never writes it), then `uiautomator dump` works (its file deleted unread); the helper
+logged `ui: attached` and `ui: detached` and no element text. 45 taps the Battery entry (else
+Storage; neither: it fails touching nothing), waits for another page, presses back, takes a
+screenshot (PNG header only) and checks display 0's focused app is unchanged. 46 types into the
+companion's test screen (enabled once the companion is ready on the current link, disabled in
+cleanup) and reads it back from the test screen's log line. 47 has "his" Settings window scroll
+(LANTERN_DEBUG_INPUT steps); once his first step is seen (plus 0.5 s for its frame to reach
+lanternd) an agent's tap on the test screen is refused `user_active` and its read_tree works; 4
+s after his last step the tap goes through (refuses a locked desktop without --nested). 48 (real
+desktop, unlocked; refuses --nested and a locked desktop) checks KWin's active window is
+unchanged by an agent's `open_app`. 49 refuses to start while any `uiautomator` runs on the
+phone, waits until Lantern's UiAutomation is released, starts another holder (`adb shell 'echo
+$$; exec uiautomator events'`, its output never read: the pid its own shell printed, kept across
+`exec`, must be listed by `pidof uiautomator`), checks read_tree is refused `ui_in_use` while the
+holder keeps running, kills that pid only and reads again within 5 s; cleanup kills only the
+holders it started, by their printed pid. 44 and 49 print `SKIP <n> <name> (cannot judge: …)`
+when `accessibility_enabled` already reads 1 (one of his accessibility services is on): their
+check can't see Lantern's attach and release then. That is not a pass (the summary then reads
+fewer than N/N PASS): Sahaj decides (switch the service off for a re-run, or accept it as
+unjudged).
+Backstops: each agent item records in the suite's state file, before acting, what it owes (item
+44's dump file; the Settings/companion windows it opens: the ids its `open_app` answered or that
+came since its before-list, with lanternd's MainPID). The
+final cleanup (also of a later run, after a killed one) deletes an owed dump file and closes only
+those exact recorded window ids that are still that package on that phone while the same
+lanternd runs; a record without ids (an answer lost) is warned about, never closed by guess. The
+state file is validated and written atomically; one that can't be read is never treated as
+empty or overwritten: the items that write it fail first (the agent items' records, and the
+notification items' permission originals), touching nothing.
 
 Plan 7 item 43 (manual, the Motorola only, real session bus; refused before any change with
 --nested, without --manual, on a locked desktop, with Do Not Disturb on, for another phone, with

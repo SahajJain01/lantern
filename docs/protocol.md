@@ -1013,7 +1013,7 @@ message types, no change to any existing message or golden.
 
 `agent`, `agent_call`, `agent_reply`, `shot` and `shot_result` are host-only: lanternd never
 forwards them to a helper (test `host_only_agent_frames_never_reach_a_helper`). Each optional
-field is omitted when absent.
+field is omitted when absent; `phones[].name` and `windows[].label` are `null` when unknown.
 
 `AgentCall` ops: `list_phones`; `connect {serial}`; `disconnect {serial}`; `list_apps {serial}`;
 `open_app {serial, pkg, user?}`; `close_window {win}`; `list_windows {serial?}`; `read_tree
@@ -1023,9 +1023,9 @@ keycode}`; `type {win, text}`. Coordinates are whole pixels of the window (the p
 pixels: the tree's bounds and the screenshot use the same space). `size` is the `[w, h]` of the
 tree snapshot an element point came from; absent for a plain point.
 
-`AgentResult` ops: `phones {phones: [{serial, name, state, locked, windows}]}`; `queued` (connect,
+`AgentResult` ops: `phones {phones: [{serial, name|null, state, locked, windows}]}`; `queued` (connect,
 disconnect); `apps {serial, synced, apps: [{pkg, user, label, work}]}`; `opened {win, reused}`;
-`closed {win}`; `windows {windows: [{win, serial, pkg, user, label, w, h, opened}]}`; `tree {win,
+`closed {win}`; `windows {windows: [{win, serial, pkg, user, label|null, w, h, opened}]}`; `tree {win,
 w, h, nodes, truncated}`; `shot {win, w, h, scale, png}`; `done {win, w, h}` (every action; the
 window's size when lanternd answers).
 
@@ -1041,12 +1041,17 @@ Error codes (`err.code`): `not_connected`, `no_phone`, `no_window`, `not_opened`
   order.
 - `lantern mcp` → lanternd: `agent_call.id`, `lantern mcp`'s own counter (from 1, never reused in
   its process); `agent_reply.id` echoes it. When a call's limit passes, `lantern mcp` removes its
-  entry, so a late reply finds nothing.
+  entry, so a late reply finds nothing. A call whose frame could not be written whole (the write
+  failed, or the call's limit passed or the call was cancelled mid-frame) ends the connection:
+  `lantern mcp` shuts the socket, answers every waiting call `not_connected` at once and removes
+  their entries; the next call connects again (a cut frame would make lanternd misread every
+  later one). A write never waits unbounded while it holds the connection.
 - lanternd → helper (`ui_tree.id`) and lanternd → window (`shot.id`): one counter for lanternd's
   run, from 1, never reused. The reply echoes it, and lanternd also checks the reply's phone
   (helper) or stream (window) against the waiting entry.
-- Every agent request in lanternd has a waiting entry with a deadline and is answered exactly
-  once: its result, an error, `timeout`, or the end of what it waits on (`session_ended`,
+- Every agent request lanternd cannot answer at once has a waiting entry with a deadline (the
+  rest, such as the lists, `connect` and refusals, are answered at once); each is answered
+  exactly once: its result, an error, `timeout`, or the end of what it waits on (`session_ended`,
   `window_closed`; an agent connection that ends drops its entries). A phone's session end
   answers that phone's entries before its windows are released (a close → `closed`, everything
   else → `session_ended`). A reply after its deadline finds no entry and is dropped (debug log,
@@ -1055,14 +1060,21 @@ Error codes (`err.code`): `not_connected`, `no_phone`, `no_window`, `not_opened`
 ### Limits
 
 lanternd: `TREE_LIMIT` 10 s (for `ui_tree_result`), `SHOT_LIMIT` 5 s, `OPEN_LIMIT` 20 s (for the
-new window's `opened`), `CLOSE_LIMIT` 5 s, `MAX_AGENTS` 16 connections (more: `too_many`),
+new window's `opened`), `CLOSE_LIMIT` 5 s; an action's deadline is its length (the time of its last
+step) + `ACT_MARGIN` 2 s, a `type`'s `ACT_MARGIN` + 2 × `IME_SETTLE`.
+`MAX_AGENTS` 16 connections: a further connection's `agent` frame is answered
+`error{msg:"too many agent connections"}` and the connection is closed (`lantern mcp` reports
+`not_connected` "lanternd has too many agent connections; try again later");
 `MAX_INFLIGHT` 8 waiting requests per connection (more: `too_many`). An agent connection that
-stops reading is dropped like a slow window. Gestures: long press default 2000 ms, swipe default
-300 ms, both 10–5000 ms, one move every 16 ms; a tap is a 50 ms press. Every action uses one touch
-pointer (id 1, no buttons, pressure 1.0); scroll is the existing scroll event at the point.
+stops reading is dropped like a slow window; its reply queue is capped by frame count, and a
+screenshot is the largest frame it holds. Gestures: `ms` 10–5000 (required on the wire), one
+move every 16 ms; a tap is a 50 ms press. Every action uses one touch pointer (id 1, no
+buttons, pressure 1.0); scroll is the existing scroll event at the point.
 
-`lantern mcp`: waits for lanternd at most the call's lanternd limit (a gesture's `ms` + 1 s, a
-`type` 2 s + 2 × `IME_SETTLE`, anything else 2 s) plus `MCP_MARGIN` 5 s; a stdin line is at most
+`lantern mcp`: a long press without `ms` is 2000 ms, a swipe 300 ms. It waits for lanternd at
+most its own figure for the call (a tree 10 s, a screenshot 5 s, an open 20 s, a close 5 s, a
+gesture its `ms` + 1 s, a tap 50 ms + 1 s, a `type` 2 s + 2 × `IME_SETTLE`, anything else 2 s)
+plus `MCP_MARGIN` 5 s, which is never shorter than lanternd's own limit; a stdin line is at most
 1 MiB (longer: `-32600` "message too large", the server goes on); stdin EOF waits at most 2 s for
 running calls, then exits 0. Its stdout carries only JSON-RPC; its logs (`mcp: call <tool>
 id=<rpc id> ok=<bool> ms=<t>`, never arguments or results) go to stderr.
@@ -1071,7 +1083,9 @@ The tree: at most `MAX_UI_NODES` 2000 nodes, each `t`/`d` at most `MAX_UI_TEXT` 
 on a character boundary), the node list's JSON at most `MAX_UI_TREE` 3 MiB, and the walk stops
 after `WALK_LIMIT_MS` 3 s; past any of these the reply says `truncated`. A screenshot's PNG is at
 most `MAX_SHOT_PNG` 5 MiB: over it the window halves the picture (2×2 average) and tries again,
-at most twice (`scale` 2, then 4); still over → `too_large`. Keycodes: 1..=316 (`MAX_KEYCODE`).
+at most twice (`scale` 2, then 4); still over → `too_large`. Encoding a big window with busy
+content (a photo maximised on a 4K screen) can take longer than `SHOT_LIMIT`: then `timeout`,
+never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
 
 ### Windows, elements and phones
 
@@ -1110,6 +1124,13 @@ at most twice (`scale` 2, then 4); still over → `too_large`. Keycodes: 1..=316
   Lantern window of the same phone is another window B (read at the action's end), lanternd sends
   `focus` for B (after a `type`, `IME_SETTLE` after the commit). His own input after the action's
   last frame drops the restore (his input decides the phone's focus then).
+- His typing lands in his window whatever ended an agent action: before lanternd forwards his
+  key, `ime` or scroll frame from window B, if the phone's last focused Lantern window
+  (`focused_on_phone`) is not B (an agent action moved it and was stopped, or its restore was
+  dropped), it first sends `focus` for B on B's stream to that helper, through the same send
+  path and after any owed releases, and records B. His pointer down needs nothing extra: it
+  moves the phone's focus itself. The keyboard needs about 300 ms to follow, so his first
+  character or two right after such a switch may be lost.
 - One action at a time per phone: a second one gets `busy`.
 
 ### Sahaj's input pauses agent actions (`user_active`)
@@ -1118,13 +1139,22 @@ lanternd marks a phone "in use" from the input frames his windows already send t
 (pointer down, up, move and cancel, scroll, key, `ime`; a hover move does not count). Actions
 (`open_app`, `close_window`, `disconnect`, `tap`, `long_press`, `swipe`, `scroll`, `key`, `type`)
 on that phone are refused `user_active` with `retry_ms` until `USER_PAUSE` 3 s after his last
-input in any window of that phone. Reads (`list_*`, `read_tree`, `screenshot`) and `connect`
-always run. A gesture already running when his input arrives is stopped by the hub before it
+input in any window of that phone. What he holds pressed keeps the phone in use however long he
+holds it still (a still button sends no frames): lanternd tracks per phone a pointer from its
+down until its up or cancel (per pointer id and window; a cancel releases every pointer of
+that window) and a key from its down until its up; while anything is held, actions answer
+`user_active` (`retry_ms` = the whole pause), and the 3 s run from the last release. A held entry
+is cleared when its window is released or the phone's session ends. Reads (`list_*`,
+`read_tree`, `screenshot`) and `connect` always run. A gesture already running when his input
+arrives is stopped by the hub before it
 forwards his frame: the agent's pointer gets a `Cancel` (id 1) and a pressed key its key up, sent
 to the helper ahead of his frame, and the action answers `user_active`. Any other stop after a
 down (the agent gone, the deadline) also releases what is pressed; a release the helper's queue
-can't take at once is kept owed and sent before anything else to that phone. An action that had
-already sent its last frame answers `done`.
+can't take at once is kept owed and sent before every later frame lanternd sends that phone's
+helper (his input, focus, close, open, tree read, unlock, the PC clipboard's `clip`), and by
+the run loop within 100 ms. An action that had already sent its last frame answers `done`.
+A hover from his mouse during an agent's long press or swipe can still cancel the agent's
+gesture on the phone (never his own; unchecked on a device, a known minor issue).
 
 ### Refused keys (`refused_key`)
 
@@ -1148,16 +1178,25 @@ ALL_APPS 284, RECENT_APPS 312, and anything outside 1..=316. `lantern mcp`'s `pr
   without reading.
 - It disconnects 2 s after the last read ends, at session end, and (the system) on helper death.
   A connect another tool holds fails `ui_in_use` ("UI automation is in use by another tool") and
-  is not retried by itself; any other connect failure is `ui_unavailable` and the half-made
-  connection is disconnected. Lantern never writes, journals or restores `accessibility_enabled`:
-  Android sets it to 1 itself while the connection is up and puts it back after it closes.
+  is not retried by itself: the refused connection's own looper thread (which the platform starts
+  before the system refuses) is stopped by reflection, best effort, and for 1 s after an in-use
+  answer new reads answer `ui_in_use` without connecting, so no thread is left per refusal. Any
+  other connect failure is `ui_unavailable` and the half-made connection is disconnected.
+  Lantern never writes, journals or restores `accessibility_enabled`, `accelerometer_rotation` or
+  `user_rotation`: Android sets `accessibility_enabled` to 1 itself while the connection is up and
+  puts it back after it closes, and at each detach Android's `UiAutomationConnection` itself
+  writes both rotation keys back to the rotation state it stored at connect (normally his own
+  values; with his rotation lock on while an app had turned the phone's own screen at connect,
+  `user_rotation` ends at that turned rotation). Lantern does not fight it (that would itself be
+  a write); the suite's items 44–49 and the run sheet compare all three before and after.
 - The node list: `[{"i", "p", "c", "t"?, "d"?, "r"?, "b": [l, t, r, b], "f"}]`, `i` the node's
   index, `p` its parent's (-1 for a root), `c` the class, `t` text, `d` content description, `r`
   resource id, `b` bounds in the display's pixels, `f` flags one letter each (`c` clickable, `l`
   long-clickable, `f` focusable, `F` focused, `e` editable, `k` checked, `n` enabled, `s`
   scrollable, `S` selected, `p` password). A password field's text is never read.
 - Privacy: the tree's text travels only in `nodes`; the helper logs counts (`ui: attached`, `ui:
-  detached`, node counts) and, on a failure, the exception's class name only.
+  detached` only when a connection was attached or a timed-out connect was really unregistered,
+  node counts) and, on a failure, the exception's class name only.
 
 ### Old peers
 
@@ -1166,12 +1205,17 @@ only its own helper and windows. Still: an old helper ends its session on the un
 an old window logs and ignores `shot` (lanternd answers `timeout`); an old lanternd answers
 `agent` with "first frame must be open on stream 0", which `lantern mcp` reports as
 `not_connected` "lanternd is older than this lantern; restart it (or install the same build)".
+The one `error` that does not mean an older lanternd is "too many agent connections"
+(`MAX_AGENTS`, above), which `lantern mcp` reports as such.
 
 ## Golden vectors
 
 `host/proto/golden/*.bin` are complete encoded frames (header + payload) used by both the Rust and
 Java test suites. The values they encode are listed at the top of `host/proto/tests/golden.rs`.
 Regenerate with `LANTERN_WRITE_GOLDEN=1 cargo test -p lantern-proto --test golden`.
+On the phone the helper's org.json writes `/` as `\/` (every resource id has one), so a real
+`ui_tree_result`'s bytes differ from `control_ui_tree_result`; the meaning is the same
+(`Control::decode` reads `\/` as `/`).
 
 The files: `control_open`, `control_open_token`, `control_opened_moved`, `control_focus`,
 `control_ime`, `control_app`, `control_hello_keyboard_off`, `control_hello_screen_on`,

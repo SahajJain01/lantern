@@ -9,6 +9,9 @@ Start here in a new session. Read this file, then `README.md`, then the spec
 branches; merge order 5, 6, 7, then 8a.** The Plan 5, 6 and 7 lines below are as this branch
 (`plan8-mcp`) took them from `plan7-saved-pin` on 2026-11-23; their acceptance results are not
 copied here.
+(2026-11-25) The Plan 5 + 6 status lines below (Pass A 27/27, item 39, item 42 part A, "not
+committed on any branch yet"), here, in the Plan 7 sheet and under "Next", are as of 23 Nov;
+today's acceptance records its results on its own branches, not here.
 
 - **Plan 1** (`docs/superpowers/plans/2026-11-07-lantern-core.md`) is done and merged into
   `main`.
@@ -259,12 +262,22 @@ copied here.
   **Merge order: Plan 5, 6, 7, then 8a** (each fast-forwards over the one before). Device steps
   were deferred to one acceptance run (see "Plan 8a device acceptance (pending)"). Tasks 1–4
   passed review (Task 2 after one fix round: the helper disconnects after any failed
-  UiAutomation connect); Task 5's fix rounds 1–3 are merged (`cbf62ac`: a key or touch an agent
+  UiAutomation connect); Task 5 after three fix rounds (`cbf62ac`: a key or touch an agent
   pressed is always released, owed releases are sent first, his window's focus is restored at
   the action's end, `done` carries the window's size then, an oversized screenshot is
-  `too_large`), Task 6 under review, Task 7 (these
-  docs, `acc.py a11y|procs|mcp|test-screen|test-text`) under review; the final whole-branch
-  review comes after. What it adds:
+  `too_large`); Task 6 after two (`2e08800`: item 49 kills only its own holder, by the pid its
+  own shell printed; backstops for item 44's dump file and agent windows by exact recorded id;
+  refusals; "cannot judge"); Task 7 (these docs, `acc.py`) was reviewed in two halves (run
+  sheet, prose), whose findings went into the final fix wave's docs lane. The final
+  whole-branch review (three angles: phone side, seams, a day in use; started early on product
+  code stable since `cbf62ac`) was followed by one final fix wave in three lanes (helper, host
+  and suite code, docs; `.superpowers/sdd/2026-11-23-lantern-mcp-a/final-fix-contract.md`):
+  his held button or key keeps the phone busy (F1); his key, typed text or scroll moves the
+  phone's focus back to his window first (S1/D1); owed releases go before a PC clip too (S2);
+  `lantern mcp` ends a connection whose write was cut (W3/S3); `DebugStep` redacts typed text
+  (W1); the helper stops a refused UiAutomation's thread and waits 1 s after an in-use answer
+  (M3); items 44–49 check the rotation keys (F2); `post_permission` refuses an unreadable
+  state file (W4); `tests/agent.rs` uses the shared fixture (E3). What it adds:
   - Proto (v1, new types only): host-only `agent`, `agent_call`, `agent_reply`, `shot`,
     `shot_result`; helper `ui_tree`, `ui_tree_result`; redacting `UiText`, `UiTreeJson`,
     `ShotPng` (their `Debug` prints sizes only); seven new goldens, every old one unchanged.
@@ -281,8 +294,9 @@ copied here.
     3 s, his window's focus given back.
   - `lantern mcp` (`mcp/`): JSON-RPC 2.0 on stdio (2025-06-18, tools only), 15 tools, element
     ids per tree snapshot, window ids per lanternd connection; stdout carries only protocol.
-  - Suite: items 44–49 (all automatic; 48 on the real, unlocked desktop). Tools: `acc.py a11y`,
-    `procs`, `mcp`, `test-screen`, `test-text` for the run sheet.
+  - Suite: items 44–49 (all automatic; 48 on the real, unlocked desktop). Tools: `acc.py a11y`
+    (with `--record`/`--compare`), `procs`, `mcp`, `test-screen`, `test-text`, `holder`,
+    `kill-holder`, `locked`, `windows-save`, `windows-new`, `suite-state` for the run sheet.
   - Tests (filled in after the final review): `cargo test --workspace --offline` <CARGO_COUNT>;
     helper <HELPER_COUNT> and companion <COMPANION_COUNT> host-JVM tests;
     `tools/test_device_test.py` Ran <DEVICE_TEST_RAN>; `tools/test_acc.py` Ran <ACC_RAN>.
@@ -319,15 +333,19 @@ phones or lanternd:
    tools/build.py all`, both suite self-tests).
 4. Then this sheet.
 
-**Its own backup directory.** Every command is `python3 tools/acc.py --dir
-~/lantern-acceptance/plan8a <subcommand>`, run from the worktree's top directory. R1's `record-pc`
-and `record` write this sheet's own step-1 records there (his PC files, the unit's state, each
-phone's on/off choice and settings); R10 restores to them. The Plan 5 + 6 and Plan 7 files in
-`~/lantern-acceptance` itself are never read or written by this sheet (a sub-directory's `--dir`
-sees only its own files), so this sheet can run before or after those directories are deleted.
-Its own files: the step-1 records, `windows-r1.txt`, `install8a.log`, `passA8a.log`,
-`item48.log`, `holder.log`, `r2-package`, `r7.txt`. Delete `~/lantern-acceptance/plan8a` once
-Plan 8a is merged (R10's last line), or keep it outside any repository.
+**Its own backup directory: `~/lantern-acceptance-8a`**, a top-level directory of its own, not
+inside `~/lantern-acceptance`. The earlier sheets' last step (the Plan 5 + 6 sheet's 9j, and the
+Plan 7 sheet after it) deletes `~/lantern-acceptance` once their merge is done, which can happen
+during or after this sheet: nothing of this sheet is in there, so their delete never takes R10's
+restore targets. This sheet never reads or writes `~/lantern-acceptance`. Every command is
+`python3 tools/acc.py --dir ~/lantern-acceptance-8a <subcommand>`, run from the worktree's top
+directory. R1's `record-pc`, `record` and `a11y --record` write this sheet's own step-1 records
+there (his PC files, the unit's state, each phone's on/off choice and settings, the
+accessibility and rotation values); R10 restores to them and compares with them. Its other
+files: `windows-r1.json`, `windows-r7.json`, `opened.txt` (every window this sheet's `mcp
+open_app` opened, id and lanternd's pid), `install8a.log`, `passA8a.log`, `item48.log`,
+`holder.log`, `r2-package`, `r6d.txt`, `r7.txt`. Delete `~/lantern-acceptance-8a` once Plan 8a
+is merged (R10's last line).
 
 **The tool for agent calls.** `acc.py mcp <tool> [<json-args>]` is one MCP session through
 `lantern mcp`, like an AI agent's: for a tool that names a window it first calls `list_windows` in
@@ -337,7 +355,9 @@ PNG's size from its header), or `<tool>: <error code>`, never a screen text, a l
 package (Settings' and the companion's excepted) or the picture. Other words: `ABSENT` (the phone
 named, or the phone owning the window, is not `ready` in `lantern status`; nothing sent), `NO
 WINDOW` (lanternd lists no such window; nothing sent), `NO ELEMENT` (below; nothing tapped),
-`TIMEOUT` (`lantern mcp` didn't answer within 60 s; it was stopped), `REFUSED`, `UNKNOWN`.
+`TIMEOUT` (`lantern mcp` didn't answer within 60 s; it was stopped), `REFUSED`, `UNKNOWN`. A
+screenshot of a big window with busy content (a photo or video maximised on a 4K screen) can take
+longer than the 5 s screenshot limit: expect `screenshot: timeout` there, not a hang.
 - **`--element-text <exact text>`** (for `tap`, `long_press`, `scroll`): the same session reads
   the window's tree, picks the first element whose text is exactly that (a password field never),
   prints only its id (`element 1:17 …`) and taps it. No such element: `NO ELEMENT`, nothing
@@ -346,9 +366,31 @@ WINDOW` (lanternd lists no such window; nothing sent), `NO ELEMENT` (below; noth
 - **`open_app … --package-file <file>`** reads the package from a file in this backup directory
   (R2: one of his work apps). The package goes only into `lantern mcp`'s input: never in a
   command line, never printed. The controller never reads that file aloud or with `cat`.
-- `<W>` in a command is the window id the step's `open_app` printed (`window <W> reused=false`).
-  Each step closes every window it opened with `mcp close_window '{"window": <W>}'` before it
-  ends.
+- `<W>` in a command is the window id the step's `open_app` printed (`window <W> reused=false`;
+  the same id goes into `opened.txt`). Each step closes every window it opened with `mcp
+  close_window '{"window": <W>}'` before it ends.
+
+**The other Plan 8a subcommands** (each prints a result word for both outcomes; numbers only):
+- `a11y <serial>`: `accessibility_enabled`, the number of his bound accessibility services, and
+  the two rotation keys `accelerometer_rotation` and `user_rotation` (Android writes both back
+  itself each time a UiAutomation connection closes; Lantern never writes them). `--record` keeps
+  the four values once (R1); `--compare` prints `SAME AS RECORDED` or a `DIFFERS: <key> was …,
+  now …` line per value.
+- `holder <serial>`: the pid R1b's holder printed for itself (`holder pid N`, the last such line
+  of `holder.log`) against `pidof uiautomator`: `SAME PID`, `LISTED WITH OTHERS`, `DIFFERENT
+  PID` or `NOT RUNNING`. `kill-holder <serial>` kills that pid only, and only while `pidof`
+  lists it, then waits up to 5 s for it to go (`KILLED HOLDER PID N`); it never kills another
+  pid (`NOTHING KILLED`, `NOTHING TO KILL`, `NO HOLDER PID`).
+- `locked [--wait <s>]`: the PC's lock state now, with the time (`HH:MM:SS LOCKED`, `NOT
+  LOCKED` or `UNKNOWN`), read from logind (`loginctl show-session … -p LockedHint` of his
+  graphical session; read only). `--wait` polls until `LOCKED` or the seconds pass.
+- `windows-save <name>` keeps the window ids lanternd lists now and lanternd's pid (once per
+  name); `windows-new <name>` prints `NO NEW WINDOWS since <name>`, or `NEW WINDOWS since
+  <name>: N` and one line per window that came since (all of them after a lanternd restart,
+  which closes every window), each marked `(opened by this sheet)` (in `opened.txt`) or `(not
+  opened by this sheet)`.
+- `suite-state`: whether the suite's state file (the permission originals and what the agent
+  items owe) reads cleanly: `NONE`, `READS CLEANLY (…)` or `UNREADABLE (…)`.
 
 **Rules added for this sheet** (the Plan 5 + 6 sheet's "Rules for the whole session" apply too:
 one command per line, result words, `BAD ENV`, settle, the approval gate, re-running one item
@@ -365,29 +407,36 @@ alone, stopping a suite run, the PIN rules):
   (it would crash while Lantern's UiAutomation is attached, or make the reads fail `ui_in_use`):
   check `procs <serial>` prints `uiautomator: NONE` at each step's start; otherwise wait.
 - **Nothing is typed into his apps.** The only typing is his, into the companion's test screen
-  (R6); the only agent taps are on Settings' top page and a Settings dialog's Cancel (R8).
+  (R6, R6c); the only agent taps are on Settings' top page and a Settings dialog's Cancel (R8).
+- **A check that can't see what it checks says so.** Where R1 recorded `accessibility_enabled: 1`
+  (one of his accessibility services is on), Lantern's attach and release can't be seen in that
+  value: record "cannot judge (an accessibility service is on)" for those checks (R1b, R3),
+  never a pass. The same for R3's "stay bound" with `bound services: 0`. The suite does the same:
+  `SKIP <n> <name> (… cannot judge: …)` is not a pass (see R1).
 - **Restarts.** R1 (install, each suite run) restarts lanternd, which closes every Lantern window
   on both phones; R10's Quit ends every session. Ask before each whether he is using a Lantern
   window.
-- **Raw `adb` only through `run --`**, and only the commands written here (the holder in R1b, its
-  `kill`). Never read the phone's log or dump its screen's elements by hand: their output holds screen
-  text.
+- **Raw `adb` only through `run --`**, and only the commands written here (R1b's holder; R10's
+  kill of a leftover only with his OK). Never read the phone's log or dump its screen's elements
+  by hand: their output holds screen text.
 
 **PIN attempts, per path: none planned.** The Xiaomi has a swipe lock. R2 starts with the
-Motorola unlocked by him. If it locks during R2, `open_app` answers `locked` and meets Plan 7's
-path: with "Remember edge 50 pro's PIN" kept on, the saved PIN is tried once by itself, which
-costs nothing when it is right; otherwise "Unlock your edge 50 pro" shows and he types the PIN
-only if he chooses to (a mistype counts toward the phone's lockout). A `connect` of the
-Motorola (R2, R10) may show the same notice: his choice, nothing here needs it.
+Motorola unlocked by him, and R3's Motorola part comes right after it. If the Motorola locks
+during R2 or R3, `open_app` answers `locked` and meets Plan 7's path: with "Remember edge 50
+pro's PIN" kept on, the saved PIN is tried once by itself, which costs nothing when it is right;
+otherwise "Unlock your edge 50 pro" shows and he types the PIN only if he chooses to (a mistype
+counts toward the phone's lockout), or skips the Motorola part of that step. A `connect` of the
+Motorola (R2, R10) may show the same notice: his choice, nothing here needs it. At most: one
+PIN per Motorola lock he chooses to undo, none on the all-pass path.
 
 > **If you stop before the end** (any step, any reason), do this, in this order:
 >
-> 1. If the R1b holder runs (`procs 20e9318` lists `uiautomator: pids …`): `run -- adb -s
->    20e9318 shell kill <pid>` for the pid R1b recorded (never another), then `procs 20e9318`
->    must print `uiautomator: NONE`.
-> 2. `mcp list_windows` and `cat ~/lantern-acceptance/plan8a/windows-r1.txt`: close with `mcp
->    close_window '{"window": <W>}'` each window this sheet opened that is still listed (the ids
->    its `open_app` lines printed; never one in `windows-r1.txt`).
+> 1. `kill-holder 20e9318` (it reads the holder's own pid from `holder.log`, so it works after a
+>    lost transcript; `NOTHING TO KILL` or `NO HOLDER PID` is fine). If R1b's, R6d's or R7's
+>    background command still runs, stop it (the agent's process tool).
+> 2. `windows-new r1` (once R1 saved it): close with `mcp close_window '{"window": <W>}'` each
+>    window marked `(opened by this sheet)`; a window marked `(not opened by this sheet)`: ask
+>    him whether he opened it; close it only when he says no (an open whose answer was lost).
 > 3. `test-screen 20e9318 off` (prints `20e9318 TEST SCREEN OFF`).
 > 4. Then R10 as written.
 >
@@ -400,158 +449,214 @@ R0. **Tell Sahaj first** (one message, before R1):
    > work app of your choice on the Motorola), and Lantern restarts during the install and each
    > suite run (its windows close on both phones). No other project's UI test may run on either
    > phone until R5 is done. While a tree is read, the phone's `accessibility_enabled` setting
-   > reads 1 for about 2 s (Android does that; Lantern never writes it). Nothing is typed into
-   > your apps (only you type, into Lantern's test screen in R6), nothing touches either
-   > clipboard, and no PIN is planned: if the Motorola locks in R2 you may unlock it or not. You
-   > are needed for R2 (pick a work app, say what the phone shows), R5 (resize a window), R6
-   > (type two short texts), R6b (scroll once), R7 (lock the PC for 3 minutes), R8 (open a
-   > Settings dialog) and R9 (one answer), and for the tray's Quit at the end.
+   > reads 1 for about 2 s, and when that reading ends Android puts the phone's screen-rotation
+   > settings back to what they were when it began (Android does both; Lantern never writes
+   > them). Nothing is typed into your apps (only you type, into Lantern's test screen in R6 and
+   > R6c), nothing touches either clipboard, and no PIN is planned: if the Motorola locks in R2
+   > or R3 you may unlock it or not. You are needed for R2 (pick a work app, say what the phone
+   > shows), R5 (resize a window), R6 and R6c (type short texts), R6b (scroll once), R6d (hold
+   > the mouse button still for 15 s), R7 (lock the PC for 5 minutes), R8 (open a Settings
+   > dialog) and R9 (one answer), and for the tray's Quit at the end.
    - **Sahaj:** says go, and whether the Motorola takes part. **PIN:** none.
 
 R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a record-pc
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a record 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a record ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a procs 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a procs ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp list_windows | tee ~/lantern-acceptance/plan8a/windows-r1.txt
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a record-pc
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a record 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a record ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a procs 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a procs ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318 --record
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y ZD222LMDFV --record
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a suite-state
    ```
 
    - `record-pc` and `record` behave as in the Plan 5 + 6 sheet's step 1 (its text says what each
      choice means, `NOT RELEASED`, `UNKNOWN … run this again in 15 s`, and a `REFUSED` first run:
-     an earlier attempt's records; move `~/lantern-acceptance/plan8a` aside only with his OK).
+     an earlier attempt's records; move `~/lantern-acceptance-8a` aside only with his OK).
      `record-pc` must end `NO LANTERN_ VARIABLES`. Write down each phone's choice: R10's targets.
    - `procs`: `uiautomator: NONE` on both (else another tool holds UiAutomation: stop and ask).
-     `a11y` prints `accessibility_enabled: 0|1` and `bound services: N`: write both values down
-     per phone (R3 and R10 compare with them). `UNKNOWN` for bound services: the phone's
-     `dumpsys accessibility` has a layout the tool doesn't know: record it and go on (R3 then
-     compares `accessibility_enabled` only).
-   - `windows-r1.txt` holds the windows he had (ids only); R10 compares with it.
+   - `a11y --record` ends `RECORDED: <serial>: accessibility_enabled …, bound services …,
+     accelerometer_rotation …, user_rotation …` per phone (R1b, R3 and R10 compare with these).
+     These are his values: no UiAutomation of Lantern's has been attached yet, and no Lantern
+     session ever writes them. `NOT RECORDED` (a value `UNKNOWN`): run it again once; an
+     `UNKNOWN` for bound services that stays means the phone's `dumpsys accessibility` has a
+     layout the tool doesn't know: record it and go on (R3 then compares `accessibility_enabled`
+     only). `accessibility_enabled: 1`: one of his services is on; see "A check that can't see
+     what it checks".
+   - `suite-state` (before the first item that writes the suite's state file: items 44–49 record
+     what they owe there, and the notification items their permission originals) must print
+     `NONE` or `READS CLEANLY`. `UNREADABLE`: stop and show the controller; never edit or delete
+     it (it may hold the Xiaomi's notification-permission original for the Plan 5 + 6 sheet's
+     restore); the suite's items refuse to run with it anyway.
 
    Then install the Plan 8a build and run the agent items (each line is a separate run; settle
    after each). Tell him first: "While the next two runs go (a few minutes), please don't open
    Settings or Lantern's test screen on the Xiaomi by hand." (The suite closes any such window
    that an item opened and that wasn't there before the item, so a window he opened during an
-   item would be closed under him.)
+   item would be closed under him; and items 44, 45 and 47–49 refuse to start while Settings
+   already has a Lantern window on the Xiaomi.)
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a run --log install8a.log -- python3 tools/build.py install
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a phones
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a run --log passA8a.log -- python3 -u tools/device_test.py --only 44 45 46 47 49
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a settle 20e9318 ready
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a run --log item48.log -- python3 -u tools/device_test.py --only 48
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a settle 20e9318 ready
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a run --log install8a.log -- python3 tools/build.py install
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a phones
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a run --log passA8a.log -- python3 -u tools/device_test.py --only 44 45 46 47 49
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a settle 20e9318 ready
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a run --log item48.log -- python3 -u tools/device_test.py --only 48
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a settle 20e9318 ready
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a windows-save r1
    ```
 
    - Expect `EXIT 0` for the install, `5/5 PASS` in `passA8a.log` and `1/1 PASS` in
      `item48.log`. The suite serves only the Xiaomi (its preflight pins `LANTERN_SERIAL`) and
-     puts lanternd back as before; the Motorola then reads `waiting` if it was connected.
-   - **Item 49's holder pid** (review-found): `passA8a.log` shows the pid item 49 printed for its
-     holder and the pid(s) `pidof uiautomator` listed while it ran (the phone's shell keeps its
-     pid across `exec`, so they must be the same). Record `SAME PID` or `DIFFERENT PID` only. If
-     the log does not show both, record "item 49: not shown" and use R1b's check of the same rule.
-   - Item notes to copy into the results (counts only): 44's element count and `accessibility_enabled`
-     readings, 45's PNG size, 49's `ui_in_use`. Item 48 needs the real, unlocked desktop and must
-     not be run with a Settings window already open (it refuses).
+     puts lanternd back as before; the Motorola then reads `waiting` if it was connected. After a
+     lost transcript, the result lines are read back with:
+
+     ```sh
+     grep -E '^(PASS|FAIL|SKIP) [0-9]|^[0-9]+/[0-9]+ PASS|holder running' ~/lantern-acceptance-8a/passA8a.log
+     ```
+
+   - **`SKIP 44 …` or `SKIP 49 … (cannot judge: …)`** (R1's `accessibility_enabled` read 1: one
+     of his accessibility services is on): not a pass, not a failure, and the summary then reads
+     fewer than `5/5 PASS`. Ask him: switch that service off on the Xiaomi for a re-run of `--only
+     44 49` (he switches it back on himself afterwards), or accept 44 and 49 as "unjudged: an
+     accessibility service is on". Record his choice and the result.
+   - **Item 49's holder pid:** its log line `holder running (pid N, printed by its own shell)` is
+     the pid the holder's own shell printed (`echo $$; exec uiautomator events`), and item 49
+     passes only when `pidof uiautomator` lists that pid while the holder runs. So item 49's
+     `PASS` records `item 49: SAME PID`. A `FAIL` at "the uiautomator holder running": record
+     its line and use R1b's `holder` check of the same rule.
+   - `a11y --compare` must print `SAME AS RECORDED` (items 44–49 also compare
+     `accessibility_enabled` and both rotation keys before and after each item and fail when one
+     differs). `DIFFERS: user_rotation …` or `accelerometer_rotation …`: the finding; record it,
+     and tell him which one: he puts the phone's rotation back the way he wants it himself (the
+     sheet never writes a phone setting).
+   - `windows-save r1` (after the last restart of this sheet, so its ids stay valid until R10)
+     ends `SAVED: windows-r1.json: N windows (…)`: the windows he has open now.
+   - Item notes to copy into the results (counts only): 44's element count and
+     `accessibility_enabled` readings, 45's PNG size, 49's `ui_in_use`. Item 48 needs the real,
+     unlocked desktop.
    - **Sahaj:** keeps the desktop unlocked; leaves the Xiaomi alone. **PIN:** none (the Xiaomi).
    - **If it fails:** an install `EXIT` not 0: stop (the old build keeps running). An item
      `FAIL`: record its line, then re-run it alone once (the Plan 5 + 6 sheet's "Re-running one
-     item alone"); a second `FAIL` is the finding. `NOT SETTLED` after a run: `connect 20e9318`.
+     item alone"); a second `FAIL` is the finding. An item that refuses (a Settings window open,
+     a `uiautomator` running, the state file unreadable): its line says what to fix; fix it,
+     then re-run that item alone. `NOT SETTLED` after a run: `connect 20e9318`.
 
 R1b. **Review-found checks on the Xiaomi** (helper threads at refused reads; the UiAutomation
    released after a failed connect). With the Xiaomi `ready`:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a procs 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a procs 20e9318
    ```
 
-   `a11y` must print R1's `accessibility_enabled` (Lantern's connection released; if it reads 1
-   where R1 read 0, wait 5 s and read again). Write down `helper threads: T0`. Then start the other
-   tool, in the background (`terminal(background=true)`; its output goes to `/dev/null` on the
-   phone, so no screen text reaches the log):
+   `a11y --compare` must print `SAME AS RECORDED` (Lantern's connection released; a `DIFFERS:
+   accessibility_enabled was 0, now 1`: wait 5 s and run it again). Write down `helper threads:
+   T0 (pid H)`. Then start the other tool, in the background (`terminal(background=true)`; its
+   output goes to `/dev/null` on the phone, so no screen text reaches the log; its shell prints
+   its own pid first and keeps it across `exec`):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a run --log holder.log -- adb -s 20e9318 shell 'echo holder pid $$; exec uiautomator events >/dev/null 2>&1'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a run --log holder.log -- adb -s 20e9318 shell 'echo holder pid $$; exec uiautomator events >/dev/null 2>&1'
    ```
 
    After 5 s:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a procs 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a holder 20e9318
    ```
 
-   It must list `uiautomator: pids <P>` (one pid): write `<P>` down (the stop box kills only it).
-   `holder.log` starts `holder pid N` (the shell's pid, kept across its `exec`): record `SAME PID`
-   if `N` is `<P>`, else `DIFFERENT PID` (the result word only).
-   `NONE`: the holder crashed (Lantern still attached?): wait 5 s and start it once more; a second
-   `NONE`: record it and skip to the window's close. Then five refused reads, one per line:
+   - `HOLDER PID N: SAME PID (uiautomator: pids N)`: go on; this sheet only ever kills `N`.
+   - `NOT RUNNING (uiautomator: NONE)`: the holder crashed at start (Lantern still attached?):
+     wait 5 s and start it once more (the new pid is appended to `holder.log`; `holder` reads the
+     last one); a second `NOT RUNNING`: record it and skip to the window's close.
+   - `DIFFERENT PID` or `LISTED WITH OTHERS`: another `uiautomator` runs (not this sheet's):
+     record the word, `kill-holder 20e9318` (it kills `N` only if listed, never another pid),
+     stop the background command, and ask him about the other tool before going on.
+   - `NO HOLDER PID`: the holder's shell printed nothing (adb failed): record it, stop the
+     background command and skip to the window's close.
+
+   Then two batches of five refused reads, each batch as one terminal call (the 2 s gaps let
+   every read reach a real connect, past the helper's 1 s quiet time after an in-use answer):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a procs 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   sleep 2
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   sleep 2
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   sleep 2
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   sleep 2
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   sleep 3
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a procs 20e9318
    ```
 
-   - Expect `read_tree: ui_in_use` five times and `procs` still listing `<P>` (the other tool
-     keeps running). Write down `helper threads: T1`. **Thread check (Task 2 minor M3):** `T1 −
-     T0` below 5 passes; 5 or more (a thread per refused connect) confirms the leak: record both
-     numbers as the finding (it is not fixed in 8a; each refused read would cost one thread for
-     the session's life).
-   - Then stop the holder and check the release (review check: after a failed connect the
-     UiAutomation is released):
+   Write down `helper threads: T1 (pid …)`; then the same call again and write down `T2`.
+
+   - Expect `read_tree: ui_in_use` ten times and `procs` still listing the holder's pid (the
+     other tool keeps running).
+   - **Thread check** (the helper now stops the half-made connection's own thread after an
+     in-use answer, so no thread is expected per refused read): `H` must be the same pid in all
+     three `procs` lines (otherwise the helper restarted: record "cannot judge"). A leak is
+     `T1 − T0` and `T2 − T1` both 4 or more (a thread per refused connect grows by 5 per
+     batch); anything else passes (a pool thread or two that appears in the first batch and
+     stays is not a leak). Record `T0`, `T1`, `T2` either way.
+
+   Then stop the holder and check the release, in one terminal call (the `sleep 3` times the
+   "within 3 s"):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a run -- adb -s 20e9318 shell kill <P>
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a procs 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a kill-holder 20e9318
+   sleep 3
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a procs 20e9318
    ```
 
-   Run the `a11y` line again 3 s later if the first read was 1. Expect `uiautomator: NONE`, the
-   background command's `EXIT`, and `accessibility_enabled` back at R1's value within 3 s (with
-   the holder gone, a 1 that stays means a connection Lantern left registered after a refused
-   connect: the finding). Then a read works again, and the window is closed:
+   Expect `KILLED HOLDER PID N (uiautomator: NONE)`, the background command's `EXIT` within 10 s
+   of the kill (none: stop that background process with the agent's process tool), `SAME AS
+   RECORDED` 3 s after the kill (with the holder gone, `accessibility_enabled` at 1 means a
+   connection Lantern left registered after a refused connect: the finding; where R1 recorded
+   1, "cannot judge"), and `uiautomator: NONE`. `NOT KILLED`: run `kill-holder 20e9318` once
+   more; still `NOT KILLED`: record it, and tell him which pid is left (`holder 20e9318`). Then
+   a read works again, and the window is closed:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <W>}'
    ```
 
    `read_tree: ok` with a node count (and `truncated false`), then `close_window: ok`.
    - **Sahaj:** nothing. **PIN:** none.
    - **If it fails:** a `read_tree: ok` while the holder runs: record it (the holder may not hold
-     UiAutomation on this Android build). `kill` failing: `procs 20e9318` again and kill only the
-     pid R1b recorded.
+     UiAutomation on this Android build).
 
 R2. **A work-profile app on the Motorola** (with him; the Motorola unlocked).
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a phones
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a phones
    ```
 
    `ZD222LMDFV` not `ready`: `connect ZD222LMDFV`. Ask him, in one message: "Please unlock the
    Motorola, then type the package name of one work-profile app you don't mind an agent opening
    and reading (for example from its Play Store page) into the file
-   `~/lantern-acceptance/plan8a/r2-package`, one line, and tell me when it's there. I won't read
+   `~/lantern-acceptance-8a/r2-package`, one line, and tell me when it's there. I won't read
    it out; it only goes to Lantern." When he says done:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp list_apps '{"serial": "ZD222LMDFV"}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "ZD222LMDFV", "user": 10}' --package-file r2-package
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp list_apps '{"serial": "ZD222LMDFV"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "ZD222LMDFV", "user": 10}' --package-file r2-package
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <W>}'
    ```
 
    - Expect `list_apps: ok` with a `user 10` count above 0 and `synced=true`; `open_app: ok`
@@ -568,32 +673,34 @@ R2. **A work-profile app on the Motorola** (with him; the Motorola unlocked).
      accessibility), close the window.
 
 R3. **His accessibility services stay bound** (both phones; counts only). On each attached phone
-   in turn (`20e9318`, then `ZD222LMDFV` if it takes part), with it `ready`:
+   in turn (`20e9318`, then `ZD222LMDFV` if it takes part, right after R2 while it is still
+   unlocked: if it locked, "PIN attempts" applies, and he may skip the Motorola part), with it
+   `ready`:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
    ```
 
-   then these two lines in one terminal call (the second starts right after the read returns,
-   well within 1 s of it), then the third one 3 s later:
+   then these lines in one terminal call (the first `a11y` starts right after the read returns,
+   well within 1 s of it; the `sleep 3` times the second):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318
+   sleep 3
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <W>}'
    ```
 
-   ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <W>}'
-   ```
-
-   (The same five lines with `ZD222LMDFV`.) Expect: `bound services` the same number before,
-   right after and 3 s after the read (his enabled services stay bound); `accessibility_enabled`
-   `1` right after and back to R1's value 3 s after (it reads `1` throughout if one of his own
-   services is on). A changed count: record it; that is the finding.
-   - **Sahaj:** nothing. **PIN:** none.
+   (The same with `ZD222LMDFV`.) Expect: `bound services` the same number before, right after
+   and 3 s after the read (his enabled services stay bound; with `bound services: 0` in R1:
+   "cannot judge"); `accessibility_enabled` `1` right after and `SAME AS RECORDED` 3 s after (with
+   R1's `accessibility_enabled: 1`: "cannot judge" for the flip). A changed count, or a
+   `DIFFERS` 3 s after: record it; that is the finding.
+   - **Sahaj:** nothing (the Motorola: unlocks it only if he chooses). **PIN:** see "PIN
+     attempts" (Motorola part only).
 
 R4. **A phone that dozes: not reachable while a session runs.** A Lantern session keeps the phone
    awake (it journals `stay_on_while_plugged_in`), so a plugged phone with a session never sleeps
@@ -602,11 +709,11 @@ R4. **A phone that dozes: not reachable while a session runs.** A Lantern sessio
    is, on the Xiaomi (its panel is then off while connected):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp screenshot '{"window": <W>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp screenshot '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <W>}'
    ```
 
    Record the result codes (`ok` expected; spike S9 already read a tree with the panel off).
@@ -615,17 +722,17 @@ R4. **A phone that dozes: not reachable while a session runs.** A Lantern sessio
 R5. **A resized window** (Xiaomi; with him):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp read_tree '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp read_tree '{"window": <W>}'
    ```
 
    Ask him: "Please resize the Settings window on your desktop by dragging a corner (make it
    clearly bigger or smaller), and tell me when." When he says done:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp list_windows
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp tap '{"window": <W>}' --element-text Battery
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp list_windows
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp tap '{"window": <W>}' --element-text Battery
    ```
 
    - Expect `list_windows` to show window `<W>` with a size other than `read_tree`'s; `element
@@ -633,8 +740,8 @@ R5. **A resized window** (Xiaomi; with him):
      the entry is after the resize). Then:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp press_key '{"window": <W>, "key": "back"}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp press_key '{"window": <W>, "key": "back"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <W>}'
    ```
 
    - The `stale_tree` half (a tap by an element of a tree read before the resize is refused) is
@@ -649,11 +756,11 @@ R6. **His typing after an agent action** (Decision 11; Xiaomi; with him). B is t
    test screen, A is Settings, both on the Xiaomi:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a settle 20e9318 ready
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a test-screen 20e9318 on
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "20e9318", "package": "dev.lantern.companion"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a settle 20e9318 ready
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-screen 20e9318 on
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "dev.lantern.companion"}'
    ```
 
    The first `open_app` printed A's id `<A>`, the second B's id `<B>`. Ask him: "Click into the
@@ -661,7 +768,7 @@ R6. **His typing after an agent action** (Decision 11; Xiaomi; with him). B is t
    keyboard alone until I ask again." 4 s after he says done:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp tap '{"window": <A>}' --element-text Battery
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp tap '{"window": <A>}' --element-text Battery
    ```
 
    `tap: ok` (`user_active`: he was still typing; wait 4 s, run it again). Then ask him: "Now
@@ -669,10 +776,10 @@ R6. **His typing after an agent action** (Decision 11; Xiaomi; with him). B is t
    done:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a test-text 20e9318 'r6 one two'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <A>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <B>}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a test-screen 20e9318 off
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-text 20e9318 'r6 one two'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <A>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <B>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-screen 20e9318 off
    ```
 
    - Expect `20e9318 SEEN: the test screen's last text is 'r6 one two'` (his second part landed
@@ -685,8 +792,8 @@ R6b. **A touch released after an agent action stopped by his input** (review-fou
    him):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
    ```
 
    Ask him: "Watch that Settings window: I'll start a 5-second press on its Battery entry. While
@@ -695,15 +802,15 @@ R6b. **A touch released after an agent action stopped by his input** (review-fou
    (`terminal(background=true)`):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp long_press '{"window": <W>, "ms": 5000}' --element-text Battery
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp long_press '{"window": <W>, "ms": 5000}' --element-text Battery
    ```
 
    When it has printed its result, 4 s after his scroll:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp tap '{"window": <W>}' --element-text Battery
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp press_key '{"window": <W>, "key": "back"}'
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp tap '{"window": <W>}' --element-text Battery
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp press_key '{"window": <W>, "key": "back"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <W>}'
    ```
 
    - Expect `long_press: user_active (retry_ms …)` (his scroll stopped it and lifted the touch);
@@ -714,60 +821,152 @@ R6b. **A touch released after an agent action stopped by his input** (review-fou
      for keys; it is host-tested only (a key press is too short to interrupt by hand).
    - **Sahaj:** scrolls once; says what he sees. **PIN:** none.
 
+R6c. **His typing during an agent action** (final review: his window gets the phone's focus back
+   before his typing is forwarded, whatever ended the action; Xiaomi; with him). B is the test
+   screen, A Settings:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a settle 20e9318 ready
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-screen 20e9318 on
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "dev.lantern.companion"}'
+   ```
+
+   Ask him: "Click into the text field of the Lantern test window, type `r6c one` and tell me;
+   then keep your eyes on the Settings window: a few seconds after your message I'll start a
+   5-second press on its Battery entry. While the entry shows pressed, type ` two` (a space, then
+   two) into the test window without clicking anywhere first, then leave the mouse and keyboard
+   alone and tell me what you saw." 4 s after he says he typed `r6c one` (his typing would
+   otherwise stop the press at once), start in the background (`terminal(background=true)`):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp long_press '{"window": <A>, "ms": 5000}' --element-text Battery
+   ```
+
+   When it has printed its result and he says done:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-text 20e9318 'r6c one two'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <A>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <B>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-screen 20e9318 off
+   ```
+
+   - Expect `long_press: user_active (retry_ms …)` (his typing stopped it) and `SEEN: … 'r6c one
+     two'`. `NOT SEEN`: ask him what the field shows. The keyboard needs about 300 ms to move
+     back to his window, so his first character or two after the press may be lost: record
+     "first characters lost" when only the start of ` two` is missing; anything more (nothing of
+     ` two`, or text in Settings) is the finding. `long_press: ok` (he typed after the 5 s; the
+     press may have opened something: he says what and presses back himself): run R6c again
+     once.
+   - **Sahaj:** types the two parts, says what he sees. **PIN:** none.
+
+R6d. **A mouse button he holds still keeps the phone busy** (final review; Xiaomi; with him):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a settle 20e9318 ready
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-screen 20e9318 on
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "dev.lantern.companion"}'
+   ```
+
+   A is Settings, B the test screen. Start the agent's probe in the background
+   (`terminal(background=true)`; about a minute; a scroll of 0 notches in A every 3 s, which
+   moves nothing and is paused like any action; result lines and times only, into `r6d.txt`):
+
+   ```sh
+   sh -c 'A="python3 tools/acc.py --dir $HOME/lantern-acceptance-8a"; F=$HOME/lantern-acceptance-8a/r6d.txt; : > $F; i=0; while [ $i -lt 20 ]; do date +%T >> $F; $A mcp scroll "{\"window\": <A>, \"dy\": 0}" --element-text Battery >> $F 2>&1; sleep 2; i=$((i+1)); done; echo R6D-DONE >> $F'
+   ```
+
+   Ask him right away: "Press and hold the left mouse button on an empty part of the Lantern test
+   window (not on its text field), keep the mouse completely still for about 15 seconds, then let
+   go, and tell me." When the background command has ended:
+
+   ```sh
+   cat ~/lantern-acceptance-8a/r6d.txt
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <A>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <B>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-screen 20e9318 off
+   ```
+
+   - Expect a run of consecutive `scroll: user_active (retry_ms …)` lines whose times span his
+     hold plus 3 s (10 s or more), with `scroll: ok` before and after it: while his button is
+     down lanternd keeps the phone busy, and for 3 s after he lets go. `user_active` for only
+     about 3 s right after his press, then `ok` while he still held: the finding. No
+     `user_active` at all: he held outside the minute (or moved the mouse: any movement also
+     keeps it busy, which doesn't show the rule); run R6d again once.
+   - **Sahaj:** holds the button still, then says done. **PIN:** none.
+
 R7. **The locked PC** (decides whether Plan 8c is needed; Xiaomi; with him). Before he locks,
-   check the phone, then start the second command in the background from the worktree's top
-   directory (`terminal(background=true)`; it waits 90 s, then works while the PC is locked,
-   writing result lines only to `r7.txt`):
+   check the phone and save the window list, then start the third command in the background from
+   the worktree's top directory (`terminal(background=true)`). It waits up to 5 minutes for the
+   lock (`locked --wait`; `NOT LOCKED` at the end: it does nothing more), then 15 s more, then
+   makes each call with the time and the lock state before and after it, writing result lines
+   only to `r7.txt`:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   sh -c 'sleep 90; A="python3 tools/acc.py --dir $HOME/lantern-acceptance/plan8a"; F=$HOME/lantern-acceptance/plan8a/r7.txt; $A mcp open_app "{\"serial\": \"20e9318\", \"package\": \"com.android.settings\"}" > $F 2>&1; W=$(sed -n "s/^window \([0-9]*\) reused=.*/\1/p" $F); [ -n "$W" ] || W=0; $A mcp read_tree "{\"window\": $W}" >> $F 2>&1; $A mcp screenshot "{\"window\": $W}" >> $F 2>&1; $A mcp tap "{\"window\": $W}" --element-text Battery >> $F 2>&1; echo R7-DONE >> $F'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a windows-save r7
+   sh -c 'A="python3 tools/acc.py --dir $HOME/lantern-acceptance-8a"; F=$HOME/lantern-acceptance-8a/r7.txt; $A locked --wait 300 > $F 2>&1 || exit 0; sleep 15; $A locked >> $F 2>&1; $A mcp open_app "{\"serial\": \"20e9318\", \"package\": \"com.android.settings\"}" >> $F 2>&1; $A locked >> $F 2>&1; W=$(sed -n "s/^window \([0-9]*\) reused=.*/\1/p" $F); [ -n "$W" ] || W=0; $A mcp read_tree "{\"window\": $W}" >> $F 2>&1; $A locked >> $F 2>&1; $A mcp screenshot "{\"window\": $W}" >> $F 2>&1; $A locked >> $F 2>&1; $A mcp tap "{\"window\": $W}" --element-text Battery >> $F 2>&1; $A locked >> $F 2>&1; echo R7-DONE >> $F'
    ```
 
-   Ask him right away: "Lock the PC now (Meta+L), within the next minute, and unlock it after 3
-   minutes; then tell me whether a Settings window from the Xiaomi is on your desktop and
-   whether it reacts to a click." When he is back, read the file (result lines only):
+   Ask him right away: "Lock the PC now (Meta+L), and unlock it after 5 minutes (not before);
+   then tell me whether a Settings window from the Xiaomi is on your desktop and whether it
+   reacts to a click." When he is back and the background command has ended, read the file
+   (result lines and times only), then find and close what R7 opened:
 
    ```sh
-   cat ~/lantern-acceptance/plan8a/r7.txt
+   cat ~/lantern-acceptance-8a/r7.txt
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a windows-new r7
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <W>}'
    ```
 
-   - Expect `open_app: ok` with `window <W> reused=false`, `read_tree: ok`, `screenshot: ok` with
-     a PNG size, `element …` and `tap: ok`, then `R7-DONE`; and from him: the window is on his
-     desktop and responds. **All pass: Plan 8c is not needed** (the outline says what remains).
-     **Any failure** (`open_app: timeout`, `screenshot: no_picture`, a window missing or frozen
-     after the unlock): record which, and Plan 8c is written. Then close it:
-
-   ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <W>}'
-   ```
-
-   - **Sahaj:** locks, unlocks after 3 minutes, says what he sees. **PIN:** none (the PC's own
+   - **Which calls count:** a call counts only when the `locked` lines right before and right
+     after it both read `LOCKED`. The file starts with `HH:MM:SS LOCKED (after N s)`; a first
+     line `NOT LOCKED (waited 300 s)`: he didn't lock; nothing ran: run R7 again (with a new
+     `windows-save` name, `r7b`). A call with a `NOT LOCKED` or `UNKNOWN` beside it ran while
+     the PC was unlocked (or its state is unknown): "not judged".
+   - Expect, all counted: `open_app: ok` with `window <W> reused=false`, `read_tree: ok`,
+     `screenshot: ok` with a PNG size, `element …` and `tap: ok`, then `R7-DONE`; and from him:
+     the window is on his desktop and responds. **All pass: Plan 8c is not needed** (the outline
+     says what remains). **Any counted failure** (`open_app: timeout`, `screenshot: no_picture`
+     or `timeout`, a window missing or frozen after the unlock): record which, and Plan 8c is
+     written. Too few counted calls to judge (he unlocked early): close the window and run R7
+     again once.
+   - `windows-new r7` lists R7's window even when the open's answer was lost (`open_app:
+     timeout`, `W=0`): close each new Settings window on `20e9318` it lists with that id as
+     `<W>` (he was locked, so none is his; ask him if unsure). `NO NEW WINDOWS`: nothing to
+     close.
+   - **Sahaj:** locks, unlocks after 5 minutes, says what he sees. **PIN:** none (the PC's own
      password is his, at his lock screen).
-   - **If it fails:** he didn't lock in time (the file's lines came before the lock): run R7
-     again after closing the window.
 
 R8. **A dialog not at 0,0** (Xiaomi; with him):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a attached 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp open_app '{"serial": "20e9318", "package": "com.android.settings"}'
    ```
 
    Ask him: "In that Settings window, open any dialog that has a Cancel button and doesn't change
-   anything by opening it (for example a list of choices such as the screen timeout), and leave
-   it open; tell me when." 4 s after he says done:
+   anything by opening it (for example a list of choices such as the screen timeout); before you
+   open it, note what it is set to now; leave the dialog open and tell me." 4 s after he says
+   done:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp tap '{"window": <W>}' --element-text Cancel
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp close_window '{"window": <W>}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp tap '{"window": <W>}' --element-text Cancel
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a mcp close_window '{"window": <W>}'
    ```
 
-   - Expect `element …`, `tap: ok`; he says the dialog closed and the setting is unchanged. A
-     choice in the list is never tapped (it would change a phone setting); Cancel exercises the
-     same bounds. `NO ELEMENT`: the button's label differs: ask him for its exact label and use
-     it in `--element-text` (a button label, never another text).
-   - **Sahaj:** opens the dialog; says what he sees. **PIN:** none.
+   - Expect `element …`, `tap: ok`; he says the dialog closed and the setting still shows what
+     he noted. A choice in the list is never tapped on purpose; Cancel exercises the same bounds.
+     If the setting changed (the tap landed on a choice: wrong dialog bounds), he sets it back to
+     what he noted himself, and that is the finding: record which setting (its name only) and
+     that he put it back. `NO ELEMENT`: the button's label differs: ask him for its exact label
+     and use it in `--element-text` (a button label, never another text).
+   - **Sahaj:** notes the setting, opens the dialog, says what he sees (and puts the setting
+     back if it changed). **PIN:** none.
 
 R9. **His answer on Home** (Decision 9): agents are refused HOME (and the other whole-phone keys).
    Ask him: "Keep Home refused for agents (recommended), or try it once with a throwaway build to
@@ -779,68 +978,83 @@ R10. **Restore** (also the end after any stop). Everything goes back to what R1 
    with lanternd running:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a env
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a mcp list_windows
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a test-screen 20e9318 off
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a procs 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a procs ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a restore-flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a env
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a windows-new r1
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a test-screen 20e9318 off
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a holder 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a procs 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a procs ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a restore-flags
    ```
 
-   - `env`: `NO LANTERN_ VARIABLES` (else as the Plan 5 + 6 sheet's 9a). `list_windows`: only
-     the ids of `windows-r1.txt` (a window this sheet opened still listed: `mcp close_window` it;
-     never one he had). `TEST SCREEN OFF`. `uiautomator: NONE` on both. A pid R1b recorded: kill
-     it as the stop box says. Any other pid is most likely a holder a killed suite run left
-     behind (the next suite run refuses to start while it lives): ask him first whether another
-     tool of his is running a UI test on that phone; only when he says no, end it by the pid
-     `procs` printed (its `pidof uiautomator`) with `run -- adb -s <serial> shell kill <pid>`,
-     then `procs <serial>` again must print `uiautomator: NONE`; if he says yes, leave it and
-     record it. `restore-flags` as the Plan 5 + 6 sheet's 9b.
+   - `env`: `NO LANTERN_ VARIABLES` (else as the Plan 5 + 6 sheet's 9a). `windows-new r1`: `NO
+     NEW WINDOWS`, or close each window marked `(opened by this sheet)` with `mcp close_window`;
+     for one marked `(not opened by this sheet)`, ask him whether he opened it, and close it only
+     when he says no (an open whose answer was lost). `TEST SCREEN OFF`.
+   - `holder 20e9318`: `SAME PID` or `LISTED WITH OTHERS`: `kill-holder 20e9318`. `procs`:
+     `uiautomator: NONE` on both. Any other pid is most likely a holder a killed suite run left
+     behind (item 49 refuses to start while any `uiautomator` runs on the phone): ask him first
+     whether another tool of his is running a UI test on that phone; only when he says no, end
+     it by the pid `procs` printed (its `pidof uiautomator`) with `run -- adb -s <serial> shell
+     kill <pid>`, then `procs <serial>` again must print `uiautomator: NONE`; if he says yes,
+     leave it and record it. `restore-flags` as the Plan 5 + 6 sheet's 9b.
    - Then his **Quit** from the tray, exactly as the Plan 5 + 6 sheet's 9c (the message to him,
      the fallback if he can't reach the tray, the approval gate). When he says done:
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a wait-down 20e9318 ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a flags
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a same3 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a same3 ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y 20e9318
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a a11y ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a toml
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a run -- systemctl --user start lanternd
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a reconnect
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a choices
-   python3 tools/acc.py --dir ~/lantern-acceptance/plan8a unit
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a wait-down 20e9318 ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a same3 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a same3 ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y ZD222LMDFV --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a toml
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a run -- systemctl --user start lanternd
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a reconnect
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a choices
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a unit
    ```
 
    - `DOWN AND RELEASED`; `same3` `SAME` on both (as the Plan 5 + 6 sheet's 9d: `put-back` for a
-     `DIFFERENT`); `a11y` both values as R1 read them; `toml` `SAME`; the start and `reconnect`
-     as 9h (only the phones R1 found live are connected); `choices` `AS FOUND` per phone and
-     `unit` `SAME` (Start at login: as 9i, `run -- systemctl --user disable lanternd` if R1
-     recorded it disabled). Then delete his package file, and tell him which phone is
-     connected, and anything left different with the one action that gets it back:
+     `DIFFERENT`); `a11y --compare` `SAME AS RECORDED` on both (`accessibility_enabled`, his
+     bound services and both rotation keys as R1 recorded them; a `DIFFERS` on a rotation key:
+     tell him which, he sets the phone's rotation the way he wants it himself; the sheet never
+     writes it); `toml` `SAME`; the start and `reconnect` as 9h (only the phones R1 found live
+     are connected); `choices` `AS FOUND` per phone and `unit` `SAME` (Start at login: as 9i,
+     `run -- systemctl --user disable lanternd` if R1 recorded it disabled). Then delete his
+     package file, and tell him which phone is connected, and anything left different with the
+     one action that gets it back:
 
    ```sh
-   rm -f ~/lantern-acceptance/plan8a/r2-package
+   rm -f ~/lantern-acceptance-8a/r2-package
    ```
 
-   - After Plan 8a is merged: `rm -rf ~/lantern-acceptance/plan8a` (it names his apps' records).
+   - After Plan 8a is merged: `rm -rf ~/lantern-acceptance-8a` (it names his apps' records).
    - **Sahaj:** clicks Quit; nothing else unless a hand restore is needed. **PIN:** only at a
      Motorola connect (`reconnect`), optional.
 
 **Check while you're there** (open facts; record each answer, or "unverified" with why):
-- Whether a refused UiAutomation connect leaks a helper thread (R1b's `T1 − T0`; Task 2 minor
-  M3).
+- Whether a refused UiAutomation connect still leaves a helper thread (R1b's `T0`, `T1`, `T2`).
 - Whether a work-profile app's tree comes through, and whether Intune reacts to Lantern's
   UiAutomation (R2).
 - Whether `accessibility_enabled` flips while a tree is read on the Motorola (R3), and whether
   his own accessibility services stay bound (the `bound services` count, R3).
 - Whether `dumpsys accessibility` on each phone has the layout `acc.py a11y` reads (an
   `UNKNOWN` for `bound services` in R1 says no).
+- Whether the rotation keys stay as found after Lantern's reads (R1, R10). Not run: a read with
+  his rotation lock on while an app turns the phone's own screen to landscape (where Android
+  would put `user_rotation` back to the turned value): it would itself leave his setting
+  changed; unverified.
+- Whether his typing reaches his window after an agent action his input stopped (R6c), and
+  whether a mouse button he holds still keeps the phone busy (R6d).
 - Whether an agent's window comes up, decodes and takes input while the PC is locked (R7; it
   decides Plan 8c).
 - Whether Android's long-press timeout on these phones is at most 2 s (R6b's 5 s press is a long
   press either way).
+- Not run on a device (host-tested): a 4K screenshot past the 5 s limit (`timeout`); lanternd
+  killed with a `read_tree` pending (`not_connected` at once, then `no_window` for an old id);
+  his mouse hovering over a window during an agent's long press or swipe (it may cancel the
+  agent's gesture, never his).
 
 ### Plan 7 device acceptance (pending)
 
@@ -1637,10 +1851,14 @@ off stays off, and the tool prints the one action that gets it back.
        `SAME`. Then go on. `NOT RELEASED` after 60 s at the disconnect: the restore hung; stop
        and report.
    - **3b. Pass A** (both phones attached, the preflight pins `LANTERN_SERIAL=20e9318`). The
-     Xiaomi's Do Not Disturb must be off, then the run:
+     Xiaomi's Do Not Disturb must be off, and (added by Plan 8a's final fix wave) the suite's
+     state file must read cleanly before its first notification item records a permission
+     original there: `suite-state` prints `NONE` or `READS CLEANLY`; `UNREADABLE`: stop and show
+     the controller (never edit or delete it; the items refuse to run with it). Then the run:
 
      ```sh
      python3 tools/acc.py --dir ~/lantern-acceptance zen 20e9318
+     python3 tools/acc.py --dir ~/lantern-acceptance suite-state
      python3 tools/acc.py --dir ~/lantern-acceptance run --log passA.log -- python3 -u tools/device_test.py
      python3 tools/acc.py --dir ~/lantern-acceptance settle 20e9318 ready
      ```
@@ -2405,15 +2623,23 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
 
 ### Still unverified
 - **All of Plan 8a on a device** (pending acceptance above): agents are host-tested only against
-  a fake helper and a fake MCP client. The open facts the run sheet records: whether a refused
-  UiAutomation connect leaks a helper thread (R1b, Task 2 minor M3); whether the UiAutomation is
-  released after a failed connect (R1b); whether a work-profile app's tree comes through and
+  a fake helper and a fake MCP client. The open facts the run sheet records: whether the
+  helper's stop of a refused UiAutomation's own thread works on these phones, so no thread is
+  left per refused connect (R1b's two batches; the reflection is best effort, and the 1 s
+  in-use cool-down bounds a leak to one thread a second otherwise); whether the UiAutomation is
+  released after a failed connect (R1b); whether the rotation keys stay as he had them after
+  Lantern's reads (R1, R10, items 44–49; not run: his rotation lock on while an app turns the
+  phone's own screen, which would itself leave his setting changed); whether a work-profile app's tree comes through and
   whether Intune reacts (R2); whether his enabled accessibility services stay bound while a tree
   is read, and whether `dumpsys accessibility` has the layout `acc.py a11y` counts (R1, R3);
   whether a tap by element lands after a real resize (R5; the `stale_tree` refusal is
   host-tested only, `tests/mcp.rs` `end_to_end_tree_tap_by_element`); whether his typing in one
-  window survives an agent tap in another (R6); whether his input lifts an agent's touch on a
-  real phone (R6b; a pressed key's release is host-tested only); whether an agent's window comes
+  window survives an agent tap in another (R6) and an agent action his typing stopped (R6c);
+  whether a mouse button he holds still keeps the phone busy (R6d); whether his input lifts an
+  agent's touch on a real phone (R6b; a pressed key's release is host-tested only); whether his
+  mouse hovering over a window cancels an agent's long press or swipe (not run; hurts only the
+  agent); whether a 4K busy screenshot passes the 5 s limit (not run; `timeout` either way);
+  whether an agent's window comes
   up, decodes and takes input while the PC is locked (R7, decides Plan 8c); taps on a dialog not
   at 0,0 (R8); where HOME would land on a Lantern display (R9, not tried unless he asks); and the
   helper's real read time against `TREE_LIMIT` on a large tree.
@@ -2528,9 +2754,9 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
 | `docs/protocol.md` | The wire spec, including the companion link. Keep it in step with both sides. |
 | `docs/spikes/RESULTS.md` | Risk-spike measurements, plus the Plan 2 IME display policy finding. |
 | `tools/build.py` | Targets: `helper`, `companion`, `all`, `install` (also the Lantern launcher `dev.lantern.Lantern.desktop`), `uninstall` (runs `lantern undo-setup` best effort, removes the launcher). |
-| `tools/acc.py` | The device-acceptance run sheet's helper ("Plan 5 + Plan 6 device acceptance" and "Plan 7 device acceptance"): `--dir <backup dir>` (outside the repository) then a subcommand (`--help` lists them). Records each phone's on/off choice and settings and his PC files once, checks them during the session, and puts them back; it never writes a phone setting while a session is live there, and reads every write back. Plan 7's `saved-pins` reads KDE Wallet only as counts (the collection's `Locked`, then `SearchItems` paths, never a secret) and `journal pin` lanternd's saved-PIN lines. Plan 8a's `a11y`, `procs`, `mcp` (one agent call through `lantern mcp`, result words and counts only), `test-screen` and `test-text` serve the "Plan 8a device acceptance" sheet. Self-tests: `python3 -m unittest tools/test_acc.py`. |
+| `tools/acc.py` | The device-acceptance run sheet's helper ("Plan 5 + Plan 6 device acceptance" and "Plan 7 device acceptance"): `--dir <backup dir>` (outside the repository) then a subcommand (`--help` lists them). Records each phone's on/off choice and settings and his PC files once, checks them during the session, and puts them back; it never writes a phone setting while a session is live there, and reads every write back. Plan 7's `saved-pins` reads KDE Wallet only as counts (the collection's `Locked`, then `SearchItems` paths, never a secret) and `journal pin` lanternd's saved-PIN lines. Plan 8a's `a11y` (`--record`/`--compare`: `accessibility_enabled`, bound services and the two rotation keys), `procs`, `mcp` (one agent call through `lantern mcp`, result words and counts only; `open_app` ids go to `opened.txt`), `test-screen`, `test-text`, `holder`/`kill-holder` (R1b's holder by the pid its own shell printed, never another), `locked` (logind's `LockedHint`, read only), `windows-save`/`windows-new` and `suite-state` serve the "Plan 8a device acceptance" sheet (backup directory `~/lantern-acceptance-8a`). Self-tests: `python3 -m unittest tools/test_acc.py`. |
 | `tools/key_probe.py` | Ctrl-shortcut probe for Windows App (field finding 3): types four encodings of Ctrl+Backspace through the helper jar's `KeyProbe` into the focused remote field, then `--readout "<line>"` judges which work. Needs `--serial`; never runs on its own. |
-| `tools/device_test.py` | On-device acceptance suite, items 1–49 (see its docstring; 44–49 are Plan 8a's agent items through `lantern mcp`, 48 on the real desktop; the list below dates from items 1–26; 38–42 are Plan 6's notification items, 39 runs only when named in `--only`, 42 and 43 need `--manual`, 43 is Plan 7's saved PIN on the Motorola; `--restore-permissions` puts back the companion's `POST_NOTIFICATIONS` after a run): `--manual` adds the manual items (8, 14, 21, 24–27, 33, 42, 43: replugs, PIN, clicks; each wait for Sahaj prints `>>>` and lasts up to `LANTERN_MANUAL_WAIT`, default 3600 s; the suite never uses `adb reconnect`), `--only N…` (numbers or names), `--nested` (headless KWin for a locked desktop; items 20 and 26 still need the real session bus), `--state`. The preflight pins `LANTERN_SERIAL` (restored afterwards), so other phones may stay plugged in, except for items 24–26: they lift it and refuse to run while another phone is attached (run them as their own pass). |
+| `tools/device_test.py` | On-device acceptance suite, items 1–49 (see its docstring; 44–49 are Plan 8a's agent items through `lantern mcp`, 48 on the real desktop; each checks `accessibility_enabled` and the rotation keys at its end; 49 kills only its own holder, by the pid its own shell printed; 44 and 49 `SKIP … (cannot judge: …)` with an accessibility service on, not a pass; a later run's cleanup closes only exact recorded agent window ids and deletes item 44's dump file; the list below dates from items 1–26; 38–42 are Plan 6's notification items, 39 runs only when named in `--only`, 42 and 43 need `--manual`, 43 is Plan 7's saved PIN on the Motorola; `--restore-permissions` puts back the companion's `POST_NOTIFICATIONS` after a run): `--manual` adds the manual items (8, 14, 21, 24–27, 33, 42, 43: replugs, PIN, clicks; each wait for Sahaj prints `>>>` and lasts up to `LANTERN_MANUAL_WAIT`, default 3600 s; the suite never uses `adb reconnect`), `--only N…` (numbers or names), `--nested` (headless KWin for a locked desktop; items 20 and 26 still need the real session bus), `--state`. The preflight pins `LANTERN_SERIAL` (restored afterwards), so other phones may stay plugged in, except for items 24–26: they lift it and refuse to run while another phone is attached (run them as their own pass). |
 
 ## Environment facts
 - Phone: Xiaomi 11T Pro, serial `20e9318`, Android 17 / SDK 37, LineageOS 24, swipe keyguard, USB
@@ -3144,12 +3370,23 @@ winning over the agent's. The plan's numbering, as built:
    it again, so it stays under the 8 MiB payload), 3 s walk; past any: `truncated`. A password
    field's text is never read.
 6. **Idle detach 2 s** after the last tree read (spike S9).
+   After another tool's hold answers `ui_in_use`, the helper stops the refused connection's own
+   looper thread (by reflection, best effort; class name only in logs) and answers new reads
+   `ui_in_use` for 1 s without connecting, so no thread is left per refusal (final review M3).
+   `ui: detached` is logged only when a connection was attached or a timed-out connect was
+   really unregistered (W2-N1). Android itself writes `accessibility_enabled` and, at each
+   detach, `accelerometer_rotation` and `user_rotation` (design amendment 12); Lantern writes
+   none of them, and items 44–49 and the run sheet check all three.
 7. **His input is derived, not reported:** lanternd marks a phone in use from the input frames
    his windows send through it (pointer down/up/move/cancel, scroll, key, `ime`; not hover).
+   What he holds pressed (a pointer from down to up or cancel, per pointer id and window; a key
+   from down to up) keeps the phone in use for as long as he holds it; a window's release or the
+   session's end clears it (final review F1, design amendment 13).
 8. **The pause:** actions on a phone (`open_app`, `close_window`, `disconnect_phone` and every
    gesture, key and typing) are `user_active` until 3 s after his last input there; reads and
    `connect_phone` always run. A running gesture is stopped by the hub, which queues the agent's
-   pointer cancel (and key up) to the helper before his frame.
+   pointer cancel (and key up) to the helper before his frame. Owed releases go before every
+   later frame to that helper, the PC clipboard's `clip` included (S2).
 9. **Whole-phone keys are refused** (`refused_key`): HOME, call keys, volume, power, camera,
    media, brightness, sleep/wake, assistant, app switch and the rest listed in
    `docs/protocol.md` "Refused keys", and anything outside 1..=316. HOME is refused because a
@@ -3163,6 +3400,10 @@ winning over the agent's. The plan's numbering, as built:
     `focus` for the window B of the same phone that has his PC focus at that moment (after a
     `type`, `IME_SETTLE` after the commit), so his next typing in B lands (acceptance R6); if his
     own input came after the action's last frame, the restore is dropped.
+    Whatever ended the action (stopped by him, the restore dropped), his key, `ime` or scroll from
+    B while the phone's last focused window is another one first sends `focus` for B (after any
+    owed releases); his pointer down moves the focus itself (final review S1/D1, design amendment
+    14; acceptance R6c).
 12. **Locked PC is deferred, with evidence:** on a locked desktop `lantern open` still got
     `opened` and a display in Plan 2's acceptance (only frames were missing), and the window
     decodes independently of drawing; 8a opens apps the same way whatever the screen lock. Until
@@ -3184,7 +3425,10 @@ winning over the agent's. The plan's numbering, as built:
     requests per connection, 4 waiting tree reads in the helper (a read that waited 10 s is
     `busy`); long press 2000 ms by default (Android's long-press timeout can be 1.5 s), swipe
     300 ms, both 10–5000 ms, a move every 16 ms; `lantern mcp` waits the call's limit plus 5 s,
-    and takes stdin lines up to 1 MiB.
+    and takes stdin lines up to 1 MiB. A call whose frame could not be written whole (failed,
+    or cut by its limit or a cancel) ends that `lantern mcp` connection: every waiting call gets
+    `not_connected` at once and the next call reconnects (W3/S3). A 17th agent connection is
+    refused with lanternd's `error` and closed (`lantern mcp`: `not_connected`).
 18. **The agent's pointer is one touch** (id 1, no buttons, pressure 1.0); scroll is the existing
     scroll event.
 19. **"In Cleanup" is met by the system:** Cleanup is a separate process and can't hold the
@@ -3195,8 +3439,10 @@ winning over the agent's. The plan's numbering, as built:
 
 **Plan 8a (this branch):**
 
-A. The final whole-branch review of `plan8-mcp` (Task 5's fix rounds are merged, `cbf62ac`);
-   then fill the test counts in "Where things stand".
+A. Merge the final fix wave's three lanes (helper `plan8-final-helper`, host and suite code
+   `plan8-final-host`, docs on `plan8-mcp`), run the full gate, check the docs' statements that
+   depend on the code lanes, one scoped re-review; then fill the test counts in "Where things
+   stand" (the Task 6 fix rounds are merged, `2e08800`; the final whole-branch review is done).
 B. Plans 5, 6 and 7: their acceptance (under way, 25 Nov) and merges, in that order, as their
    own branches' HANDOFF says; then rebase or merge `plan8-mcp` onto the result and run the full
    gate.
@@ -3343,17 +3589,38 @@ Lantern, so the phone display keeps that aspect and the PC window letterboxes in
 - **Packaging:** the unit uses `Restart=on-failure`, because SIGTERM means an operator stop.
 
 ## Known minor issues (deferred; none leaves the phone changed)
-- **Plan 8a (before the final review; the final review may change this list):**
+- **Plan 8a (after the final review: every `minor (deferred)` line of the ledger that the three
+  final reviews called OK-TO-DEFER; the final fix wave fixed Task 2 M3 and Task 3 M3):**
+  - Task 1: the size-omitted check is tested on `tap` only (the serde attribute is the same on
+    every variant); the runtime test proves the tree's bound at about 5/3x, the 2x bound is held
+    by a const assert; `UiNode.f` is an unvalidated free string that `Debug` prints (the helper
+    writes it from fixed letters only); a tree past `MAX_UI_NODES` is found only after building
+    every node (about 22 MB peak, bounded by the 3 MiB check); `phones[].name` and
+    `windows[].label` serialize `null` when unknown.
   - Task 2: `TestCodec` (the helper's host-test JSON reader) drops integers of 1e15 and above
-    that the phone's decoder keeps (no test affected); a possible UiAutomation thread leak per
-    refused connect (`ui_in_use`), checked by the run sheet's R1b thread count; the Router's
-    reader may wait behind a big tree frame for its own reply.
-  - Task 3: the RGB test uses one fixed chroma (the code was checked by the reviewer's probe); an
-    unknown `LANTERN_DEBUG_INPUT` step is logged raw (a test hook only, from before); `shot.rs`'s
-    comment says "as the shader does" though chroma is taken per 2×2 block, not bilinear.
+    that the phone's decoder keeps (no test affected); the Router's reader may wait behind a big
+    tree frame for its own reply (about 0.2 s per read at the 6 MB worst case).
+  - Task 3: the RGB test uses one fixed chroma (the code was checked by the reviewer's probe);
+    `shot.rs`'s comment says "as the shader does" though chroma is taken per 2×2 block, not
+    bilinear.
   - Task 4: an agent's spawn meeting his own window of the same app sends it a token-less
     `focus` (Decision 16's accepted residual); a spawn after its phone's session ended can
-    trigger an unasked connect offer.
+    trigger an unasked connect offer (it only offers).
+  - Task 5: `focused_on_phone` is set at an action's start even if its first frame never goes
+    out (A6); the deadline may answer `timeout` for a finished action whose `done` is still
+    queued (L4; `timeout` means "outcome unknown"); a committed `type` is answered
+    `window_closed`/`session_ended` if its window or session ends during the 300 ms restore
+    wait (A-R2-N1); the run loop's flush of owed releases is verified by reading only (A-N2).
+  - Task 6: `lantern mcp`'s gesture limits are `ms` + 1 s rather than `ACT_MARGIN` (H-M5; the
+    real margin is still at least 4 s); a failed state-file write in an agent item's own
+    cleanup skips its closes (S-R2-N1; only a lost-answer window stays open, warned).
+  - Final review: his mouse hovering over a window during an agent's long press or swipe may
+    cancel the agent's gesture, never his (F3; device check only); a screenshot of a maximised
+    window with busy content on a 4K screen can take longer than the 5 s limit and answer
+    `timeout` (D2; never a hang); `lantern mcp` keeps one tree snapshot per window it has read
+    until its connection changes (D3); an agent's reply queue in lanternd is capped by frame
+    count, not bytes, and `lantern mcp`'s stdout queue is unbounded (D4; a screenshot is the
+    largest frame).
 Plan 1's phone-safety items (journal trust, anchored `pgrep`, journal on uninstall, directory
 fsync, prune after the wait) were fixed in Plan 2 Task 1.
 

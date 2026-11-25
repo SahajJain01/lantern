@@ -447,7 +447,9 @@ lanternd must be running.
       command: lantern
       args: [mcp]
   ```
-- Any other MCP client: run `lantern mcp` as a stdio server (no arguments, no environment).
+- Any other MCP client: run `lantern mcp` as a stdio server (no arguments; it needs your
+  session's `XDG_RUNTIME_DIR` to find lanternd, which most clients pass on; without it every
+  call answers `not_connected`).
 
 **What an agent can do** (tools): list your phones (`list_phones`), connect or disconnect one
 (`connect_phone`, `disconnect_phone`), list a phone's apps (`list_apps`), open an app in its
@@ -466,10 +468,15 @@ maps, some web views) have little or no tree: the agent then works from the scre
 - Take your keyboard focus: a window an agent opens comes up without taking focus, and when an
   agent acts in one window of a phone while you are typing in another window of that phone,
   Lantern gives your window the phone's focus back when the action ends, so your next typing
-  lands there.
+  lands there. If the action was stopped early (by your input), your next key, typed text or
+  scroll in your window first moves the phone's focus back to it; the keyboard takes about
+  300 ms to follow, so the first character or two right then may be lost.
 - Act while you are using that phone: any input of yours in any window of a phone pauses agent
   actions on that phone for 3 s (the agent is told to retry); a gesture it was making is stopped
-  at once and its touch lifted. Reads (trees, screenshots, lists) keep working.
+  at once and its touch lifted. A mouse button or key you hold down counts as using the phone for
+  as long as you hold it, even with the mouse still, and the 3 s run from when you let go.
+  Reads (trees, screenshots, lists) keep working. (Only your mouse passing over a window without
+  a button pressed is not input: it may spoil an agent's long press or swipe, never your own.)
 - Press Home, power, volume, brightness, media, call, camera, assistant, app-switch or other keys
   that act on the whole phone rather than the window (refused; see `docs/protocol.md`). Back,
   Enter, Tab, arrows and the like work.
@@ -482,6 +489,12 @@ maps, some web views) have little or no tree: the agent then works from the scre
   see accessibility as switched on (Android does that while a UiAutomation connection is up, and
   puts it back after it closes; Lantern closes it about 2 s after the last read and never writes
   the setting itself). An agent that reads the tree all the time keeps it on all the time.
+- Each time that connection closes, Android itself writes the phone's two screen-rotation
+  settings (`accelerometer_rotation`, `user_rotation`) back to how they were when it opened.
+  Normally that leaves them as you had them; but if you change auto-rotate on the phone while an
+  agent keeps reading, your change is undone at the close, and with rotation locked while an app
+  had turned the phone's own screen, the lock can end at that app's rotation. Lantern never
+  writes these settings (that would fight Android); set the rotation again on the phone if so.
 - Another project's UI test or `uiautomator` on the same phone crashes if it starts during those
   seconds; the other way round, while such a tool runs, the agent's `read_tree` is refused "UI
   automation is in use by another tool" (Lantern doesn't retry it by itself).
@@ -500,7 +513,9 @@ maps, some web views) have little or no tree: the agent then works from the scre
   20 s. The acceptance run (R7) checks it.
 - **Locked phone:** a PIN-locked phone answers `open_app` with `locked` and Lantern's usual
   "Unlock your …" notice (or its saved PIN, Plan 7) appears; the agent can't unlock it.
-- **Limits** an agent meets: a tree read waits up to 10 s, a screenshot 5 s, an open 20 s; at
+- **Limits** an agent meets: a tree read waits up to 10 s, a screenshot 5 s (a maximised window
+  with a busy picture on a 4K screen can take longer: the agent then gets `timeout`, never a
+  hang), an open 20 s; at
   most 2000 elements per tree (longer trees say `truncated`), a screenshot at most 5 MiB (bigger
   ones are halved, up to twice); one action at a time per phone (a second one is `busy`); at most
   16 agents connected at once, each with at most 8 requests waiting.
@@ -669,7 +684,13 @@ unticks the row and checks no item is left in KDE Wallet, which it reads only as
 `accessibility_enabled` goes back and another tool can use UiAutomation afterwards), 45 taps an
 entry, goes back and takes a screenshot, 46 types into the test screen, 47 your input pauses the
 agent, 48 an agent-opened window takes no keyboard focus (real, unlocked desktop), 49 another
-tool holding UiAutomation is reported as "in use". Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
+tool holding UiAutomation is reported as "in use" (the suite starts that holder itself and kills
+only it, by the pid its own shell printed). Each of 44–49 also checks that
+`accessibility_enabled` and both rotation settings read as before at its end; 44, 45 and 47–49
+refuse to start while Settings already has a Lantern window on the phone (close it first); 44
+and 49 print `SKIP … (cannot judge: …)` when one of your accessibility services is on, which is
+not a pass. If a run is killed, the next run's cleanup deletes item 44's dump file and closes
+only the exact agent windows it recorded (same lanternd run only). Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
 exactly two phones attached (`LANTERN_OTHER_SERIAL`, else the only other one) and puts both phones, both records
 and the settings back afterwards. Manual items print every step up front, never read the
 keyboard, and wait on what the suite can see (adb, `lantern status`, the lanternd journal,

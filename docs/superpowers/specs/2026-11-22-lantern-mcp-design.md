@@ -319,3 +319,25 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     changed"; Home because a Lantern display has no home screen and where it lands is not
     verified. Until he answers, the plan keeps the refusal; this item is replaced by his answer.
 
+12. **The rotation keys are the system's too (final review, 2026-11-25).** Like
+    `accessibility_enabled`, Android's own `UiAutomationConnection` stores the rotation state at
+    connect and writes it back at every disconnect (`freezeRotation` or `thawRotation`), which
+    writes `system accelerometer_rotation` and `user_rotation`. Lantern's helper writes neither
+    and never "restores" them (that would itself be a write, and fight the platform). The values
+    end as he had them unless (a) his rotation lock was on while an app had turned the phone's
+    own screen at connect (then `user_rotation` ends at that turned rotation) or (b) he changed
+    auto-rotate on the phone while a connection was held (an agent that polls holds it). Spike
+    S9's fingerprint had no rotation keys, so this was never measured. The suite's items 44–49
+    read both keys (with `accessibility_enabled`) before and after and fail if either differs at
+    the item's end; the run sheet records them in step R1 and compares in R10.
+13. **What he holds keeps the phone busy (final review).** A mouse button or key he holds still
+    sends no frames, so "in use" is not only "a frame came within 3 s": lanternd tracks, per
+    phone, the pointers (per window and pointer id, until up or cancel) and keys (until up) his
+    windows hold pressed; while anything is held, actions answer `user_active`, and the 3 s run
+    from the last release. A window's release or the session's end clears what it held.
+14. **His typing follows his window, whatever ended the agent's action (final review).** 4's
+    restore is skipped when the action was stopped or his input came first, so the phone's focus
+    could stay on the agent's window and his typing be dropped. Before lanternd forwards his
+    key, `ime` or scroll from window B while the phone's last focused window is another one, it
+    sends `focus` for B first (after any owed releases). His pointer down moves the focus itself.
+    Cost: the keyboard follows in about 300 ms, so his first character or two may be lost.
