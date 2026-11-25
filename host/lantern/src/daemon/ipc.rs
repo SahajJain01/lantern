@@ -1740,6 +1740,7 @@ impl Hub {
             self.release(win);
             tracing::info!(cid, win, "window client gone; closing window");
             if let Some((serial, helper)) = helper {
+                self.flush_owed(&serial).await?;
                 return to_helper(&serial, &helper, control(win, Control::Close)).await;
             }
         }
@@ -1821,9 +1822,7 @@ impl Hub {
                 // pointer cancelled) before his frame is forwarded, in this same call.
                 if counts_as_his_input(&frame) {
                     self.user.mark(&serial, Instant::now());
-                    for (helper, cancel) in self.agents_his_input(&serial) {
-                        to_helper(&serial, &helper, cancel).await?;
-                    }
+                    self.agents_his_input(&serial);
                 }
                 let down = kind == Kind::Input
                     && matches!(
@@ -1843,7 +1842,11 @@ impl Hub {
             .flatten()
         {
             Some(frame) => match self.window_helper(win) {
-                Some((serial, helper)) => to_helper(&serial, &helper, frame).await,
+                Some((serial, helper)) => {
+                    // A stopped action's releases go before his frame (I-B).
+                    self.flush_owed(&serial).await?;
+                    to_helper(&serial, &helper, frame).await
+                }
                 None => Ok(()),
             },
             None => {
@@ -1990,7 +1993,10 @@ impl Hub {
                     phone: None,
                 };
                 match self.link(&serial).map(|link| link.helper.clone()) {
-                    Some(helper) => to_helper(&serial, &helper, control(win, open)).await,
+                    Some(helper) => {
+                        self.flush_owed(&serial).await?;
+                        to_helper(&serial, &helper, control(win, open)).await
+                    }
                     None => Ok(()),
                 }
             }
