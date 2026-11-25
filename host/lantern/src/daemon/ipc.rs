@@ -877,6 +877,9 @@ impl Hub {
     pub fn session_down(&mut self, serial: &str) {
         // Before the windows are released (which would answer them `window_closed`).
         self.agents_session_down(serial);
+        // The display goes with the session: nothing stays held or focused on it.
+        self.user.forget_phone(serial);
+        self.focused_on_phone.remove(serial);
         let wins: Vec<(u32, u64)> = self
             .windows
             .iter()
@@ -1160,8 +1163,9 @@ impl Hub {
     }
 
     /// The PC selection changed: its text goes to each live phone [`ClipFan::pc_changed`]
-    /// names, as `clip{text}` on stream 0. Every send is tried at once; helpers whose queue is
-    /// full then share one [`HELPER_SEND_TIMEOUT`] wait. Each one still full is returned, and
+    /// names, as `clip{text}` on stream 0, after the agent releases owed to that phone. Every
+    /// send is tried at once; helpers whose queue is full then share one [`HELPER_SEND_TIMEOUT`]
+    /// wait. Each one still full (or whose owed releases could not be sent) is returned, and
     /// only its session should end.
     pub async fn on_pc_clip(&mut self, offer: PcOffer) -> Vec<HelperWedged> {
         if !self.clip_on() {
@@ -1179,7 +1183,13 @@ impl Hub {
             return Vec::new();
         }
         let mut full = Vec::new();
+        let mut wedged = Vec::new();
         for (serial, text) in sends {
+            // Releases owed to that phone go before its clip too (S2).
+            if let Err(w) = self.flush_owed(&serial).await {
+                wedged.push(w);
+                continue;
+            }
             let Some(link) = self.link(&serial) else {
                 continue;
             };
@@ -1190,19 +1200,18 @@ impl Hub {
             }
         }
         if full.is_empty() {
-            return Vec::new();
+            return wedged;
         }
         let deadline = Instant::now() + HELPER_SEND_TIMEOUT;
-        join_all(full.into_iter().map(|(serial, helper, frame)| async move {
+        let still_full = join_all(full.into_iter().map(|(serial, helper, frame)| async move {
             match tokio::time::timeout_at(deadline, helper.send(frame)).await {
                 Ok(_) => None,
                 Err(_) => Some(HelperWedged { serial }),
             }
         }))
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+        .await;
+        wedged.extend(still_full.into_iter().flatten());
+        wedged
     }
 
     /// A `clip` from phone `serial`: onto the PC clipboard (the other phones get it when its
@@ -1618,6 +1627,8 @@ impl Hub {
     /// Forgets window `win` (registry and status); agents waiting on it are answered.
     fn release(&mut self, win: u32) {
         self.agents_release(win);
+        // Nothing he held pressed in it keeps its phone busy (F1).
+        self.user.forget_window(win);
         if self.focused == Some(win) {
             self.focused = None;
             self.agents_focus_changed();
@@ -1827,24 +1838,39 @@ impl Hub {
                 _ => {}
             }
         }
+        // S1/D1: his key, `ime` or scroll on this window while the phone's focus is on another
+        // window (an agent action moved it and was stopped, or its restore dropped): `focus` for
+        // this window goes first.
+        let mut refocus = false;
         if stream == win {
             let serial = self.windows.get(&win).map(|(_, s)| s.clone());
             if let Some(serial) = serial {
+                let event = (kind == Kind::Input)
+                    .then(|| InputEvent::decode(&frame.payload).ok())
+                    .flatten();
                 // His input: the phone is in use. Every running agent action on it stops (its
                 // pointer cancelled) before his frame is forwarded, in this same call.
                 if counts_as_his_input(&frame) {
                     self.user.mark(&serial, Instant::now());
+                    if let Some(event) = &event {
+                        self.user.track(&serial, win, event);
+                    }
                     self.agents_his_input(&serial);
+                    let typing = match &event {
+                        Some(InputEvent::Key { .. } | InputEvent::Scroll { .. }) => true,
+                        Some(InputEvent::Pointer { .. }) => false,
+                        None => kind == Kind::Control,
+                    };
+                    refocus = typing && self.phone_focus(&serial).is_some_and(|on| on != win);
                 }
-                let down = kind == Kind::Input
-                    && matches!(
-                        InputEvent::decode(&frame.payload),
-                        Ok(InputEvent::Pointer {
-                            action: lantern_proto::PointerAction::Down,
-                            ..
-                        })
-                    );
-                if moves_focus || down {
+                let down = matches!(
+                    event,
+                    Some(InputEvent::Pointer {
+                        action: lantern_proto::PointerAction::Down,
+                        ..
+                    })
+                );
+                if moves_focus || down || refocus {
                     self.focused_on_phone.insert(serial, (win, Instant::now()));
                 }
             }
@@ -1855,8 +1881,16 @@ impl Hub {
         {
             Some(frame) => match self.window_helper(win) {
                 Some((serial, helper)) => {
-                    // A stopped action's releases go before his frame (I-B).
+                    // A stopped action's releases go before his frame (I-B), then the focus
+                    // for his window (S1), all on the same path.
                     self.flush_owed(&serial).await?;
+                    if refocus {
+                        tracing::debug!(win, "his input: phone focus back to his window");
+                        let focus = Control::Focus {
+                            activation_token: None,
+                        };
+                        to_helper(&serial, &helper, control(win, focus)).await?;
+                    }
                     to_helper(&serial, &helper, frame).await
                 }
                 None => Ok(()),

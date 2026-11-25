@@ -128,7 +128,17 @@ fn remember_size_in(path: &Path, key: &str, (w, h): (u32, u32)) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // Socket threads
 
-fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot, shots: ShotServer) {
+fn reader(sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot, shots: ShotServer) {
+    read_from(sock, |e| proxy.send_event(e).is_ok(), slot, shots)
+}
+
+/// The reader's loop: each event goes to `send` (false: the event loop is gone).
+fn read_from(
+    mut sock: UnixStream,
+    send: impl Fn(UserEvent) -> bool,
+    slot: Slot,
+    shots: ShotServer,
+) {
     let mut decoder: Option<Decoder> = None;
     let mut route = Route::default();
     let mut decode_errors = 0u32;
@@ -154,9 +164,7 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot, sh
                     match Decoder::new(codec) {
                         Ok(d) => decoder = Some(d),
                         Err(error) => {
-                            let _ = proxy.send_event(UserEvent::Fatal(format!(
-                                "decoder for {codec}: {error:#}"
-                            )));
+                            send(UserEvent::Fatal(format!("decoder for {codec}: {error:#}")));
                             return;
                         }
                     }
@@ -164,10 +172,7 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot, sh
                 let Some(c) = route.control(frame.stream, c, &shots) else {
                     continue;
                 };
-                if proxy
-                    .send_event(UserEvent::Control(frame.stream, c))
-                    .is_err()
-                {
+                if !send(UserEvent::Control(frame.stream, c)) {
                     return;
                 }
             }
@@ -186,7 +191,7 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot, sh
                             let last = Arc::new(last);
                             shots.frame(last.clone());
                             let was_empty = slot.lock().unwrap().replace(last).is_none();
-                            if was_empty && proxy.send_event(UserEvent::FrameReady).is_err() {
+                            if was_empty && !send(UserEvent::FrameReady) {
                                 return;
                             }
                         }
@@ -202,7 +207,7 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot, sh
             Kind::Input => {}
         }
     }
-    let _ = proxy.send_event(UserEvent::Disconnected);
+    send(UserEvent::Disconnected);
 }
 
 /// Ends the reader thread: its blocked read returns end-of-stream. The reader holds the
@@ -256,7 +261,7 @@ fn writer(mut sock: UnixStream, rx: mpsc::Receiver<Frame>, done: mpsc::Sender<()
 // ---------------------------------------------------------------------------------------------
 // Debug input (smoke tests drive the real input path without a physical mouse)
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum DebugStep {
     /// Click at a fraction of the window.
     Tap(f64, f64),
@@ -269,6 +274,23 @@ enum DebugStep {
     /// What the window does on keyboard focus (for compositors that give none, e.g. headless).
     Focus,
     Close,
+}
+
+/// Never prints an input-method step's text: `Ime(Commit, 5 bytes)` (no typed text in `Debug`
+/// output).
+impl std::fmt::Debug for DebugStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DebugStep::Tap(x, y) => f.debug_tuple("Tap").field(x).field(y).finish(),
+            DebugStep::Scroll(x, y, v) => {
+                f.debug_tuple("Scroll").field(x).field(y).field(v).finish()
+            }
+            DebugStep::Key(code, ctrl) => f.debug_tuple("Key").field(code).field(ctrl).finish(),
+            DebugStep::Ime(op, text) => write!(f, "Ime({op:?}, {} bytes)", text.len()),
+            DebugStep::Focus => f.write_str("Focus"),
+            DebugStep::Close => f.write_str("Close"),
+        }
+    }
 }
 
 /// A `key:` step's argument: `Escape`, `Enter`, `Down`, `Up`, `Tab`, a letter or digit, or
@@ -315,7 +337,11 @@ fn parse_debug_steps(s: &str) -> Vec<DebugStep> {
         };
         match parsed {
             Some(p) => out.push(p),
-            None => tracing::warn!(step, "ignoring unknown LANTERN_DEBUG_INPUT step"),
+            // By length only: a mistyped `text:` step would carry its text.
+            None => tracing::warn!(
+                len = step.len(),
+                "ignoring unknown LANTERN_DEBUG_INPUT step"
+            ),
         }
     }
     out
@@ -1206,9 +1232,9 @@ mod tests {
             [
                 "Focus",
                 "Tap(0.5, 0.15)",
-                "Ime(Commit, \"Tiếng Việt 👍\")",
-                "Ime(Compose, \"việ\")",
-                "Ime(Finish, \"\")",
+                "Ime(Commit, 19 bytes)",
+                "Ime(Compose, 5 bytes)",
+                "Ime(Finish, 0 bytes)",
                 "Key(KeyC, true)",
                 "Key(KeyV, true)",
                 "Key(KeyA, false)",
@@ -1216,6 +1242,12 @@ mod tests {
                 "Close",
             ]
         );
+        // The texts themselves (the `Debug` above never shows them).
+        assert!(matches!(
+            &steps[2..4],
+            [DebugStep::Ime(ImeOp::Commit, a), DebugStep::Ime(ImeOp::Compose, b)]
+                if a == "Tiếng Việt 👍" && b == "việ"
+        ));
         // Text keeps inner spaces and commas.
         assert!(matches!(
             &parse_debug_steps("text:a, b")[..],
@@ -1375,6 +1407,102 @@ mod tests {
         assert!(matches!(
             Control::decode(&replies[0].payload).unwrap(),
             Control::ShotResult { id: 3, .. }
+        ));
+    }
+
+    /// W1 (T3-M2): `DebugStep`'s `Debug` never prints an input-method step's text, so a
+    /// `?step` anywhere cannot log it; (T3-M3) an unknown step is logged by its length, not its
+    /// text.
+    #[test]
+    fn debug_step_debug_and_unknown_step_log_have_no_text() {
+        for step in [
+            DebugStep::Ime(ImeOp::Commit, SECRET.into()),
+            DebugStep::Ime(ImeOp::Compose, SECRET.into()),
+        ] {
+            let shown = format!("{step:?} {step:#?}");
+            assert!(!shown.contains("zq7"), "Debug shows the text: {shown}");
+            assert!(
+                shown.contains(&format!("{} bytes", SECRET.len())),
+                "{shown}"
+            );
+        }
+        crate::test_log::logs(|log| {
+            let typo = format!("txt:{SECRET}");
+            assert!(parse_debug_steps(&format!("focus;{typo}")).len() == 1);
+            let text = log.text();
+            assert!(!text.contains("zq7"), "unknown step's text in the log");
+            assert_eq!(
+                log.count("WARN", "ignoring unknown LANTERN_DEBUG_INPUT step"),
+                1,
+                "{text}"
+            );
+            assert_eq!(log.count("WARN", &format!("len={}", typo.len())), 1);
+        });
+    }
+
+    /// W1: the reader hands a `shot` for its window to the shot server (its answer goes out on
+    /// the window's stream) and never forwards it to the event loop; everything else is.
+    #[test]
+    fn reader_routes_shot_to_the_shot_server() {
+        let (mut daemon, ours) = UnixStream::pair().unwrap();
+        let (tx, replies) = mpsc::channel();
+        let shots = ShotServer::new(tx);
+        let (events_tx, events) = mpsc::channel();
+        let reading = std::thread::spawn(move || {
+            let send = move |e: UserEvent| {
+                let seen = match e {
+                    UserEvent::Control(stream, c) => {
+                        format!("control {stream} {}", c.encode().len())
+                    }
+                    UserEvent::FrameReady => "frame".into(),
+                    UserEvent::Disconnected => "disconnected".into(),
+                    UserEvent::Fatal(_) => "fatal".into(),
+                };
+                events_tx.send(seen).is_ok()
+            };
+            read_from(ours, send, Slot::default(), shots);
+        });
+        let opened = Control::Opened {
+            display: 5,
+            task: 6,
+            codec: "h264".into(),
+            w: 720,
+            h: 1440,
+            moved: false,
+            label: None,
+            work: false,
+        };
+        let resized = Control::Resized { w: 1, h: 2 };
+        for (stream, c) in [
+            (3, opened.clone()),
+            (3, Control::Shot { id: 7 }),
+            (3, resized.clone()),
+        ] {
+            let frame = Frame {
+                kind: Kind::Control,
+                stream,
+                payload: c.encode(),
+            };
+            write_frame(&mut daemon, &frame).unwrap();
+        }
+        drop(daemon);
+        reading.join().unwrap();
+        let got: Vec<String> = events.iter().collect();
+        assert_eq!(
+            got,
+            [
+                format!("control 3 {}", opened.encode().len()),
+                format!("control 3 {}", resized.encode().len()),
+                "disconnected".to_owned(),
+            ],
+            "a shot reached the event loop, or another control did not"
+        );
+        // The shot server answered it on stream 3 with its id (no picture yet).
+        let reply = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.stream, 3);
+        assert!(matches!(
+            Control::decode(&reply.payload).unwrap(),
+            Control::ShotResult { id: 7, .. }
         ));
     }
 

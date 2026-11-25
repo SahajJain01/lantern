@@ -1268,6 +1268,36 @@ class NotificationItemsTests(unittest.TestCase):
             dt.post_permission(serial)
         self.assertEqual(at_grant, [False])
 
+    def test_post_permission_refuses_an_unusable_state_file(self):
+        """W4: a corrupt or wrongly shaped state file is never treated as empty: post_permission
+        fails before any adb call, no `pm grant` runs, and the file (with its recorded false)
+        is left byte for byte."""
+        path = dt.suite_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        saved = path.read_bytes() if path.exists() else None
+        try:
+            for bad in ('{"post_notifications": {"20e9318": false}',  # cut short
+                        '{"post_notifications": {"20e9318": "no"}}',  # not true/false
+                        '["20e9318"]'):  # not an object
+                path.write_text(bad)
+                calls = []
+
+                def adb(*args, serial=None, **kw):
+                    calls.append(args)
+                    return "User 0:\n  android.permission.POST_NOTIFICATIONS: granted=false\n"
+                with patched(dt, adb=adb), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(dt.Fail) as caught:
+                        dt.post_permission("20e9318")
+                self.assertIn("cannot use the suite state file", str(caught.exception))
+                self.assertIn("nothing granted", str(caught.exception))
+                self.assertEqual(calls, [], f"adb ran with a bad state file: {bad}")
+                self.assertEqual(path.read_text(), bad, "the state file was overwritten")
+        finally:
+            if saved is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(saved)
+
     def test_item_42_steps_and_no_stdin(self):
         """B4: item 42's steps name its own notifications ('Lantern test 42 …'), tell him to
         leave items 40 and 41's popups alone, and where to find one whose popup has gone."""
@@ -3793,6 +3823,10 @@ class FakeAgentWorld:
         self.calls = []
         self.a11y = "0"
         self.attached_until = 0.0
+        # F2: the rotation keys as Android keeps them, and what they read while Lantern is
+        # attached (his auto-rotate change during an attach: the detach puts the old one back).
+        self.rotation = {"accelerometer_rotation": "1", "user_rotation": "0"}
+        self.rotation_attached = {}
         self.windows = {}  # win -> pkg
         self.next_win = 7
         self.page = "top"
@@ -3868,7 +3902,13 @@ class FakeAgentWorld:
     def adb(self, *args, timeout=20, serial=None):
         self.calls.append(("adb",) + args)
         if args[:3] == ("shell", "settings", "get"):
-            return "1\n" if time.monotonic() < self.attached_until else f"{self.a11y}\n"
+            attached = time.monotonic() < self.attached_until
+            key = args[4]
+            if key == "accessibility_enabled":
+                return "1\n" if attached else f"{self.a11y}\n"
+            if attached and key in self.rotation_attached:
+                return f"{self.rotation_attached[key]}\n"
+            return f"{self.rotation[key]}\n"
         if args[:3] == ("shell", "dumpsys", "window"):
             return "  Display: mDisplayId=0\n    mFocusedApp=ActivityRecord{launcher}\n"
         if args[:2] == ("shell", "uiautomator"):
@@ -3963,7 +4003,7 @@ class FakeAgentWorld:
                  A11Y_SETTLE=0.1, A11Y_DURING=1.0, UI_RELEASED_AFTER=0.05, HIS_QUIET=0.6,
                  A11Y_ORIGINAL=None, LAST_TREE_READ=None, HOLDER_PIDS=set(), HOLDERS=[],
                  suite_state_file=lambda: self.state_path, lanternd_pid=lambda: self.lanternd,
-                 HIS_SETTLE=0.05)
+                 HIS_SETTLE=0.05, KEPT_WAIT=0.3, KEPT_CONFIRM=0.05)
         p.update(extra)
         return patched(dt, **p)
 
@@ -3996,7 +4036,11 @@ class AgentFlowTests(unittest.TestCase):
         self.assertIsNone(error)
         gets = [c for c in world.calls if c[:3] == ("adb", "shell", "settings")]
         self.assertTrue(all(c[3] == "get" for c in gets))
-        self.assertEqual(len(gets), 4)  # the run's original, before, during, after
+        a11y, rot = "accessibility_enabled", ("accelerometer_rotation", "user_rotation")
+        # before, the run's original, the rotation keys before (F2), during, after, then the
+        # end check: all three, read again to confirm.
+        self.assertEqual([c[5] for c in gets],
+                         [a11y, a11y, *rot, a11y, a11y, a11y, *rot, a11y, *rot])
         # Still attached after the settle time: fails.
         world = FakeAgentWorld()
         real = world.mcp_call
@@ -4679,6 +4723,58 @@ class JudgeFix1Tests(unittest.TestCase):
                                      A11Y_ORIGINAL="0")
         self.assertIsNone(error)
         del real_start
+
+    # -- final fix item 7 (F2)
+    def test_44_to_49_fail_when_a_rotation_key_differs_at_the_end(self):
+        """Every agent item reads accelerometer_rotation and user_rotation before Lantern
+        attaches and fails, naming the key and both values, if one differs at the end."""
+        for n in AGENT_ITEMS:
+            for key, was, now in (("user_rotation", "0", "3"),
+                                  ("accelerometer_rotation", "1", "0")):
+                world = FakeAgentWorld()
+                real = world.mcp_call
+
+                def turned(name, args, real=real, world=world, key=key, now=now):
+                    if name not in ("open_app", "list_windows"):  # an action, after `before`
+                        world.rotation[key] = now  # the item's detach wrote another value
+                    return real(name, args)
+                world.mcp_call = turned
+                world, error = self.run_item(n, world)
+                self.assertIsInstance(error, dt.Fail, f"item {n} {key}")
+                self.assertNotIsInstance(error, dt.CannotJudge, n)
+                self.assertIn(f"{key} {was!r} -> {now!r}", str(error), n)
+
+    def test_44_to_49_take_before_from_before_lantern_attached(self):
+        """An earlier item's read is still attached when the item starts (accessibility_enabled
+        reads 1, and he changed auto-rotate meanwhile: the detach puts the old value back). The
+        item's `before` is the run's original accessibility_enabled and the rotation keys read
+        after that release, so the item passes; a `before` taken while attached would fail."""
+        for n in AGENT_ITEMS:
+            world = FakeAgentWorld()
+            world.attached_until = time.monotonic() + 0.3
+            world.rotation_attached = {"accelerometer_rotation": "0"}
+            world, error = self.run_item(n, world, LAST_TREE_READ=time.monotonic(),
+                                         UI_RELEASED_AFTER=0.35, A11Y_ORIGINAL="0")
+            self.assertIsNone(error, f"item {n}: {error}")
+
+    def test_settings_check_never_passes_vacuously(self):
+        """A match is confirmed by a second read (Android restores the rotation keys just after
+        it turns accessibility_enabled off), and a `before` without every key is refused."""
+        before = {"accessibility_enabled": "0", "accelerometer_rotation": "1",
+                  "user_rotation": "0"}
+        reads = [dict(before)] + [dict(before, user_rotation="3")] * 50
+        with patched(dt, kept_settings=lambda serial=None: reads.pop(0), LAST_TREE_READ=None,
+                     KEPT_WAIT=0.2, KEPT_CONFIRM=0.01), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(dt.Fail) as caught:
+                dt.check_settings_kept(before)
+        self.assertIn("user_rotation '0' -> '3'", str(caught.exception))
+        for bad in ({}, {"accessibility_enabled": "0"}, dict(before, user_rotation="")):
+            with patched(dt, kept_settings=lambda serial=None: dict(bad), LAST_TREE_READ=None,
+                         KEPT_WAIT=0.2, KEPT_CONFIRM=0.01), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(dt.Fail) as caught:
+                    dt.check_settings_kept(bad)
+            self.assertIn("can't judge the phone settings", str(caught.exception))
 
     def test_46_47_recheck_the_test_screen_after_open_app(self):
         for n in (46, 47):

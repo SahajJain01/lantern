@@ -1172,14 +1172,15 @@ def post_permission(serial=None):
     """Grants the companion POST_NOTIFICATIONS (its TEST_NOTIFY posts need it) and returns
     whether it was granted before. The original is recorded in the suite's state file first.
     No item revokes it (R8: a revoke kills the companion's process mid-session); the run
-    sheet's final restore does, where it was not granted before."""
+    sheet's final restore does, where it was not granted before. A state file that can't be
+    used (unreadable, not JSON, a bad shape) is never treated as empty: that would record the
+    suite's own earlier grant as the original. It fails first, nothing read or granted (W4)."""
     serial = serial or SERIAL
-    granted = post_granted(adb("shell", "dumpsys", "package", COMPANION, serial=serial)) is True
     path = suite_state_file()
-    try:
-        state = json.loads(path.read_text())
-    except (OSError, ValueError):
-        state = {}
+    state, why = read_suite_state(path)
+    if state is None:
+        raise Fail(f"cannot use the suite state file {path}: {why}; nothing granted")
+    granted = post_granted(adb("shell", "dumpsys", "package", COMPANION, serial=serial)) is True
     write_suite_state(path, record_original(state, serial, granted))
     if not granted:
         adb("shell", "pm", "grant", "--user", "0", COMPANION, POST_NOTIFICATIONS, serial=serial)
@@ -2508,6 +2509,14 @@ HOLDERS = []
 # keeps the pid); the events (screen text) go to /dev/null on the phone, never to the PC.
 HOLDER_SHELL = "echo $$; exec uiautomator events >/dev/null 2>&1"
 HOLDER_START_WAIT = 15  # s for the holder's shell to print its pid
+# F2: the phone settings a UiAutomation connection changes or makes Android write. Android turns
+# accessibility_enabled on while it is attached, and restores accelerometer_rotation and
+# user_rotation itself at each detach (the helper writes none of them). Items 44-49 read all
+# three before and after, and fail if one differs from its before value at the end.
+KEPT_SETTINGS = (("secure", "accessibility_enabled"), ("system", "accelerometer_rotation"),
+                 ("system", "user_rotation"))
+KEPT_WAIT = 5.0  # s after the release for them to read as before
+KEPT_CONFIRM = 0.5  # s between a matching read and the read that confirms it
 
 
 class McpClient:
@@ -2641,6 +2650,61 @@ def a11y_enabled(serial=None):
     """`settings get secure accessibility_enabled` (read only; Lantern never writes it)."""
     return adb("shell", "settings", "get", "secure", "accessibility_enabled",
                serial=serial).strip()
+
+
+def kept_settings(serial=None):
+    """{key: value} of KEPT_SETTINGS (read only; values are small numbers or `null`)."""
+    return {key: adb("shell", "settings", "get", ns, key, serial=serial).strip()
+            for ns, key in KEPT_SETTINGS}
+
+
+def wait_ui_released():
+    """Sleeps until UI_RELEASED_AFTER s since the run's last agent tree read (Lantern's
+    UiAutomation connection is held 2 s after a read)."""
+    if LAST_TREE_READ is not None:
+        time.sleep(max(0.0, LAST_TREE_READ + UI_RELEASED_AFTER - time.monotonic()))
+
+
+def settings_before(serial=None):
+    """KEPT_SETTINGS as they were before Lantern attached, for check_settings_kept: the run's
+    original accessibility_enabled (an earlier item's read may still be attached now), and the
+    rotation keys read once that connection is released (its detach writes them)."""
+    wait_ui_released()
+    original = a11y_original()
+    if LAST_TREE_READ is not None:
+        wait_until("Lantern's UiAutomation connection released before the item", KEPT_WAIT,
+                   lambda: a11y_enabled(serial) == original, interval=0.5)
+    return {key: original if key == "accessibility_enabled"
+            else adb("shell", "settings", "get", ns, key, serial=serial).strip()
+            for ns, key in KEPT_SETTINGS}
+
+
+def check_settings_kept(before, serial=None):
+    """At the end of an agent item: once Lantern's UiAutomation connection is released
+    (UI_RELEASED_AFTER since the run's last tree read), every KEPT_SETTINGS key reads as in
+    `before` (from settings_before) within KEPT_WAIT s, twice KEPT_CONFIRM s apart (Android
+    restores the rotation keys just after it turns accessibility_enabled off); else Fail naming
+    each changed key with both values. A `before` without a value for every key is refused."""
+    keys = [key for _, key in KEPT_SETTINGS]
+    if sorted(before) != sorted(keys) or not all(before.values()):
+        raise Fail(f"can't judge the phone settings: no before value for "
+                   f"{[k for k in keys if not before.get(k)]} (a suite bug)")
+    wait_ui_released()
+    deadline = time.monotonic() + KEPT_WAIT
+    while True:
+        now = kept_settings(serial)
+        if now == before:
+            time.sleep(KEPT_CONFIRM)
+            now = kept_settings(serial)
+        if now == before:
+            note("phone settings as before the item: " + ", ".join(
+                f"{k}={v}" for k, v in now.items()))
+            return
+        if time.monotonic() >= deadline:
+            changed = ", ".join(f"{k} {before[k]!r} -> {now.get(k)!r}" for k in before
+                                if now.get(k) != before[k])
+            raise Fail(f"phone settings differ at the end of the item: {changed}")
+        time.sleep(0.5)
 
 
 def a11y_original():
@@ -5776,6 +5840,7 @@ class Suite:
             wait_ready(15)
             check(not settings_windows(status()), "Settings already has a Lantern window (the "
                                                   "agent would act in it): close it and run again")
+            wait_ui_released()
             before = a11y_enabled()
             a11y_original()
             note(f"accessibility_enabled before the item: {before}")
@@ -5783,6 +5848,7 @@ class Suite:
                 raise CannotJudge("accessibility_enabled is 1 before the item (an accessibility "
                                   "service is on): Lantern's attach and release can't be seen")
             since = phone_now()
+            kept = settings_before()  # F2
             mcp = McpClient("agent-44")
             mcp.start()
             win, reused = agent_open(mcp, SETTINGS, wins, "44")
@@ -5820,6 +5886,7 @@ class Suite:
                       if any(t in m for t in words)]
             check(not leaked, f"{len(leaked)} helper/companion log line(s) hold element text "
                               "(not printed)")
+            check_settings_kept(kept)
             ok = True
         finally:
             with cleanup_block():
@@ -5839,6 +5906,7 @@ class Suite:
             wait_ready(15)
             check(not settings_windows(status()), "Settings already has a Lantern window (the "
                                                   "agent would act in it): close it and run again")
+            kept = settings_before()  # F2
             mcp = McpClient("agent-45")
             mcp.start()
             win, reused = agent_open(mcp, SETTINGS, wins, "45")
@@ -5876,6 +5944,7 @@ class Suite:
             check(size == (-(-want[0] // scale), -(-want[1] // scale)),
                   f"PNG {size}, want {want} / {scale}")
             check(display0_focus() == focus, "display 0's focused app changed (not printed)")
+            check_settings_kept(kept)
             ok = True
         finally:
             with cleanup_block():
@@ -5893,6 +5962,7 @@ class Suite:
             wait_ready(15)
             companion_ready_with_test_screen()
             since = phone_now()
+            kept = settings_before()  # F2
             mcp = McpClient("agent-46")
             mcp.start()
             win, reused = agent_open(mcp, COMPANION, wins, "46")
@@ -5913,6 +5983,7 @@ class Suite:
             leaked = [m for _, m in logcat_since(since, ["lantern", "LanternCompanion"])
                       if TEXT_46 in m or "agent 46" in m]
             check(not leaked, f"{len(leaked)} helper/companion log line(s) hold the typed text")
+            check_settings_kept(kept)
             ok = True
         finally:
             with cleanup_block():
@@ -5937,6 +6008,7 @@ class Suite:
             check(not settings_windows(status()), "Settings already has a Lantern window (his "
                                                   "steps would go to it): close it and run again")
             companion_ready_with_test_screen()
+            kept = settings_before()  # F2
             mcp = McpClient("agent-47")
             mcp.start()
             win, reused = agent_open(mcp, COMPANION, wins, "47")
@@ -5971,6 +6043,7 @@ class Suite:
             got, body = mcp.call("tap", window=win, x=x, y=y)
             check(got, f"the tap {HIS_QUIET:.0f} s after his last step: {tool_refusal(body)}")
             note(f"the tap goes through {HIS_QUIET:.0f} s after his last step")
+            check_settings_kept(kept)
             ok = True
         finally:
             with cleanup_block():
@@ -5994,6 +6067,7 @@ class Suite:
             check(not settings_windows(status()), "Settings already has a Lantern window (a "
                                                   "reuse proves nothing): close it and run again")
             before = active_class()
+            kept = settings_before()  # F2
             mcp = McpClient("agent-48")
             mcp.start()
             win, reused = agent_open(mcp, SETTINGS, wins, "48")
@@ -6006,6 +6080,7 @@ class Suite:
             note("KWin's active window unchanged")
             close_agent_window(mcp, win)
             note(f"close_window closed window {win}")
+            check_settings_kept(kept)
             ok = True
         finally:
             with cleanup_block():
@@ -6038,6 +6113,7 @@ class Suite:
             _, secs = wait_until("Lantern's UiAutomation connection released", 15, released,
                                  interval=0.5)
             note(f"released ({secs:.1f} s)")
+            kept = settings_before()  # F2: after the release, before the holder or a read
             check(not uiautomator_pids(), "a uiautomator is already running on the phone "
                                           "(another tool): stop it and run again")
             holder, hpid = start_holder()
@@ -6061,6 +6137,7 @@ class Suite:
             _, secs = wait_until("read_tree works again", 5, lambda: read_tree(mcp, win)[0],
                                  interval=0.5)
             note(f"read_tree works again {secs:.1f} s after the kill")
+            check_settings_kept(kept)
             ok = True
         finally:
             with cleanup_block():

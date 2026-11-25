@@ -5,6 +5,7 @@
 //! Nothing here logs a call, a reply or a frame: ids, the connection's number and counts only.
 
 use std::collections::HashMap;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,6 +27,9 @@ pub const CLOSED: &str = "lanternd closed the connection";
 /// lanternd answered the `agent` frame with an error: it does not know agents.
 pub const OLDER: &str =
     "lanternd is older than this lantern; restart it (or install the same build)";
+/// A call's frame could not be written whole in time (lanternd stopped reading) or its write
+/// failed: the connection was ended.
+pub const CUT: &str = "lanternd stopped reading the connection; it was closed";
 /// lanternd's answer when it already has `MAX_AGENTS` agent connections.
 const TOO_MANY_AGENTS: &str = "too many agent connections";
 
@@ -44,7 +48,26 @@ struct Conn {
     generation: u64,
     alive: bool,
     writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    /// The socket's descriptor, open while `writer` is (to shut the socket without its lock).
+    fd: RawFd,
     waiting: HashMap<u64, oneshot::Sender<Reply>>,
+}
+
+/// While a call's frame is being written: if the write does not end (the call is cancelled or
+/// its limit passes mid-frame), dropping this ends the connection, as a cut frame would make
+/// lanternd misread every later one.
+struct Writing<'a> {
+    link: &'a Link,
+    generation: u64,
+    done: bool,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.link.end(self.generation, CUT);
+        }
+    }
 }
 
 struct State {
@@ -142,16 +165,30 @@ impl Link {
             stream: 0,
             payload: Control::AgentCall { id, call }.encode(),
         };
-        let exchange = async {
-            {
-                let mut w = writer.lock().await;
-                if write_frame_async(&mut *w, &frame).await.is_err() {
-                    return Err(not_connected(CLOSED));
-                }
-            }
-            rx.await.unwrap_or_else(|_| Err(not_connected(CLOSED)))
+        let deadline = tokio::time::Instant::now() + limit;
+        // The write is bounded too (it holds the connection's writer). A write that fails, is
+        // cut by the limit or is cancelled ends the connection (S3).
+        let write = async {
+            let mut w = writer.lock().await;
+            let mut writing = Writing {
+                link: self,
+                generation: generation_now,
+                done: false,
+            };
+            let wrote = write_frame_async(&mut *w, &frame).await.is_ok();
+            writing.done = wrote;
+            wrote
         };
-        match tokio::time::timeout(limit, exchange).await {
+        match tokio::time::timeout_at(deadline, write).await {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                self.end(generation_now, CUT);
+                tracing::debug!(id, "mcp: call not written; connection ended");
+                return (Err(not_connected(CUT)), generation_now);
+            }
+        }
+        let wait = async { rx.await.unwrap_or_else(|_| Err(not_connected(CLOSED))) };
+        match tokio::time::timeout_at(deadline, wait).await {
             Ok(reply) => (reply, generation_now),
             Err(_) => {
                 // The late reply must find nothing: drop this id now.
@@ -160,6 +197,37 @@ impl Link {
                 let msg = format!("lanternd did not answer within {} s", limit.as_secs());
                 (Err(AgentError::new(code::TIMEOUT, msg)), generation_now)
             }
+        }
+    }
+
+    /// Ends connection `generation` (if it is still the live one): no call registers on it
+    /// again, its socket is shut both ways (lanternd and the reader see its end), and every
+    /// waiting call gets `not_connected` (`why`) at once. The next call connects again.
+    fn end(&self, generation: u64, why: &str) {
+        let waiting = {
+            let mut st = self.state();
+            match st
+                .conn
+                .as_mut()
+                .filter(|c| c.generation == generation && c.alive)
+            {
+                Some(conn) => {
+                    conn.alive = false;
+                    // SAFETY: `fd` is the socket `conn.writer` keeps open; shutdown closes
+                    // nothing, it only ends both directions.
+                    unsafe { libc::shutdown(conn.fd, libc::SHUT_RDWR) };
+                    std::mem::take(&mut conn.waiting)
+                }
+                None => return,
+            }
+        };
+        tracing::info!(
+            generation,
+            failed = waiting.len(),
+            "mcp: lanternd connection ended after a write that did not finish"
+        );
+        for (_, tx) in waiting {
+            let _ = tx.send(Err(not_connected(why)));
         }
     }
 
@@ -259,6 +327,7 @@ impl Link {
             st.conn = Some(Conn {
                 generation: st.generation,
                 alive: true,
+                fd: wr.as_ref().as_raw_fd(),
                 writer: Arc::new(tokio::sync::Mutex::new(wr)),
                 waiting: HashMap::new(),
             });
@@ -520,6 +589,101 @@ mod tests {
         assert_eq!(r.unwrap_err().code, code::NO_WINDOW);
         assert_eq!(generation, 2);
         assert_eq!(link.waiting(), 0, "a refused call left a waiter");
+    }
+
+    /// H-M1/S3: a call whose frame cannot be written whole in time (lanternd stopped reading)
+    /// ends the connection: it and every waiting call get `not_connected` at once, no waiter is
+    /// left, lanternd sees the socket end, and the next call connects again.
+    #[tokio::test]
+    async fn a_cut_write_ends_the_connection() {
+        let path = sock();
+        let listener = UnixListener::bind(&path).unwrap();
+        let link = Link::at(path);
+        let mut waiter = link.clone();
+        let pending = tokio::spawn(async move {
+            waiter
+                .call(AgentCall::ReadTree { win: 1 }, Duration::from_secs(30))
+                .await
+        });
+        let mut s = accept(&listener).await;
+        next_call(&mut s).await;
+        // The fake lanternd reads nothing more; a 4 MiB call fills the socket mid-frame.
+        let big = AgentCall::ListApps {
+            serial: "x".repeat(4 << 20),
+        };
+        let mut cut = link.clone();
+        let err = tokio::time::timeout(STEP, cut.call(big, Duration::from_millis(300)))
+            .await
+            .expect("the write was not bounded by the call's limit")
+            .unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.msg.as_str()),
+            (code::NOT_CONNECTED, CUT)
+        );
+        let err = tokio::time::timeout(Duration::from_millis(500), pending)
+            .await
+            .expect("the waiting call was not failed at once")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, code::NOT_CONNECTED);
+        assert_eq!(link.waiting(), 0, "a waiter was left");
+        // lanternd's side ends (a cut frame, then EOF), within STEP.
+        let ended = tokio::time::timeout(STEP, async {
+            while let Ok(Some(_)) = read_frame_async(&mut s).await {}
+        })
+        .await;
+        assert!(ended.is_ok(), "the connection was not shut");
+        // The next call opens connection 2.
+        let mut next = link.clone();
+        let t = tokio::spawn(async move { next.call(AgentCall::ListPhones, STEP).await });
+        let mut s = accept(&listener).await;
+        let (id, _) = next_call(&mut s).await;
+        write_frame_async(&mut s, &reply(id, AgentResult::Phones { phones: vec![] }))
+            .await
+            .unwrap();
+        assert!(t.await.unwrap().is_ok());
+        assert_eq!(link.generation(), 2);
+    }
+
+    /// H-M1: a call cancelled while its frame is half written ends the connection too.
+    #[tokio::test]
+    async fn a_cancelled_write_ends_the_connection() {
+        let path = sock();
+        let listener = UnixListener::bind(&path).unwrap();
+        let link = Link::at(path);
+        let mut waiter = link.clone();
+        let pending = tokio::spawn(async move {
+            waiter
+                .call(AgentCall::ReadTree { win: 1 }, Duration::from_secs(30))
+                .await
+        });
+        let mut s = accept(&listener).await;
+        next_call(&mut s).await;
+        let mut cut = link.clone();
+        let big = tokio::spawn(async move {
+            let call = AgentCall::ListApps {
+                serial: "x".repeat(4 << 20),
+            };
+            cut.call(call, Duration::from_secs(30)).await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        big.abort();
+        let _ = big.await;
+        let err = tokio::time::timeout(Duration::from_millis(500), pending)
+            .await
+            .expect("the waiting call was not failed at once")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.msg.as_str()),
+            (code::NOT_CONNECTED, CUT)
+        );
+        assert_eq!(link.waiting(), 0);
+        let ended = tokio::time::timeout(STEP, async {
+            while let Ok(Some(_)) = read_frame_async(&mut s).await {}
+        })
+        .await;
+        assert!(ended.is_ok(), "the connection was not shut");
     }
 
     #[tokio::test]

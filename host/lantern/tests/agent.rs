@@ -2,606 +2,25 @@
 //! whose phone sessions are fake helpers on local TCP sockets. No phone, no adb, no desktop:
 //! the opener is a recording fake and every runtime dir is a scratch one.
 
+#[path = "common/agent_fixture.rs"]
+mod agent_fixture;
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_fixture::*;
 use common::capture;
-use futures_util::stream::{self, StreamExt};
-use lantern::adb::{Adb, DeviceEvent};
-use lantern::daemon::control::Opener;
 use lantern::daemon::ipc::{self, AgentLimits};
-use lantern::daemon::session::{handshake, HelloOpts, SessionConn};
-use lantern::daemon::{serve_with, Parts, RetryPolicy};
+use lantern::daemon::Parts;
 use lantern_proto::{
     code, read_frame_async, write_frame_async, AgentCall, AgentError, AgentPhone, AgentResult,
     AgentWindow, CloseReason, CompanionState, Control, DaemonCmd, Frame, ImeOp, InputEvent,
-    KeyAction, Kind, LockReason, PhoneState, PointerAction, ShotPng, StatusReport, UiText,
-    UiTreeJson, MAX_IME_TEXT,
+    KeyAction, Kind, LockReason, PhoneState, PointerAction, ShotPng, UiText, UiTreeJson,
+    MAX_IME_TEXT,
 };
-use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
 use tokio::time::{timeout, Instant};
-
-const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-const STEP: Duration = Duration::from_secs(2);
-const SETTINGS: &str = "com.android.settings";
-/// The synthetic secret (never a real label).
-const SECRET: &str = "zq7-agent-secret-5813";
-
-static DIRS: AtomicUsize = AtomicUsize::new(0);
-
-/// A fresh, private stand-in for `$XDG_RUNTIME_DIR` (short: socket paths stay under 108 bytes).
-fn runtime_dir() -> PathBuf {
-    let n = DIRS.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("lantern-agent-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn control(stream: u32, c: Control) -> Frame {
-    Frame {
-        kind: Kind::Control,
-        stream,
-        payload: c.encode(),
-    }
-}
-
-fn open(pkg: &str, user: u32, token: Option<&str>) -> Frame {
-    open_frame(pkg, user, token, None)
-}
-
-fn open_on(pkg: &str, user: u32, phone: &str) -> Frame {
-    open_frame(pkg, user, None, Some(phone))
-}
-
-fn open_frame(pkg: &str, user: u32, token: Option<&str>, phone: Option<&str>) -> Frame {
-    control(
-        0,
-        Control::Open {
-            pkg: pkg.into(),
-            user,
-            w: 1280,
-            h: 800,
-            dpi: 160,
-            activation_token: token.map(str::to_owned),
-            phone: phone.map(str::to_owned),
-        },
-    )
-}
-
-fn decode(f: &Frame) -> Control {
-    assert_eq!(f.kind, Kind::Control, "expected a control frame");
-    Control::decode(&f.payload).unwrap()
-}
-
-fn opened(win: u32, w: u32, h: u32) -> Frame {
-    control(
-        win,
-        Control::Opened {
-            display: 7,
-            task: 9,
-            codec: "h264".into(),
-            w,
-            h,
-            moved: false,
-            label: None,
-            work: false,
-        },
-    )
-}
-
-fn app(pkg: &str, user: u32, label: &str) -> Frame {
-    control(
-        0,
-        Control::App {
-            pkg: pkg.into(),
-            user,
-            label: label.into(),
-            work: user != 0,
-            icon: String::new(),
-        },
-    )
-}
-
-fn apps_end(count: u32) -> Frame {
-    control(0, Control::AppsEnd { count })
-}
-
-enum HelperCmd {
-    Send(Frame),
-    Die,
-}
-
-/// The fake phone side: handshakes every connection the daemon makes, reports every frame the
-/// daemon sends (Hello excluded), writes what the test asks, and can drop the connection.
-struct FakeHelper {
-    from_daemon: mpsc::UnboundedReceiver<Frame>,
-    cmds: mpsc::UnboundedSender<HelperCmd>,
-    sessions: mpsc::UnboundedReceiver<usize>,
-}
-
-impl FakeHelper {
-    async fn spawn() -> (Self, u16) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (frames_tx, from_daemon) = mpsc::unbounded_channel();
-        let (cmds, mut cmd_rx) = mpsc::unbounded_channel::<HelperCmd>();
-        let (sessions_tx, sessions) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut n = 0;
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let (mut rd, mut wr) = socket.into_split();
-                let hello = read_frame_async(&mut rd).await.unwrap().unwrap();
-                assert!(matches!(decode(&hello), Control::Hello { .. }));
-                let reply = control(
-                    0,
-                    Control::Hello {
-                        version: 1,
-                        token: String::new(),
-                        keyboard: true,
-                        screen_off: true,
-                        notifications: true,
-                    },
-                );
-                write_frame_async(&mut wr, &reply).await.unwrap();
-                let _ = sessions_tx.send(n);
-                n += 1;
-                let frames_tx = frames_tx.clone();
-                let reader = tokio::spawn(async move {
-                    while let Ok(Some(frame)) = read_frame_async(&mut rd).await {
-                        let _ = frames_tx.send(frame);
-                    }
-                });
-                loop {
-                    match cmd_rx.recv().await {
-                        Some(HelperCmd::Send(frame)) => {
-                            if write_frame_async(&mut wr, &frame).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(HelperCmd::Die) => break,
-                        None => return,
-                    }
-                }
-                reader.abort();
-                drop(wr);
-            }
-        });
-        (
-            Self {
-                from_daemon,
-                cmds,
-                sessions,
-            },
-            port,
-        )
-    }
-
-    fn send(&self, frame: Frame) {
-        let _ = self.cmds.send(HelperCmd::Send(frame));
-    }
-
-    fn die(&self) {
-        let _ = self.cmds.send(HelperCmd::Die);
-    }
-
-    /// The next frame the daemon sent to the helper.
-    async fn next(&mut self) -> Frame {
-        timeout(STEP, self.from_daemon.recv())
-            .await
-            .expect("helper received nothing from the daemon")
-            .unwrap()
-    }
-
-    /// The next frame the daemon sent that is not a `bye`.
-    async fn next_not_bye(&mut self) -> Frame {
-        loop {
-            let frame = self.next().await;
-            if frame.stream != 0 || decode(&frame) != Control::Bye {
-                return frame;
-            }
-        }
-    }
-
-    async fn next_session(&mut self) -> usize {
-        timeout(STEP, self.sessions.recv())
-            .await
-            .expect("no helper session")
-            .unwrap()
-    }
-}
-
-fn fast_policy() -> RetryPolicy {
-    RetryPolicy {
-        initial: Duration::from_millis(50),
-        max: Duration::from_millis(200),
-        stable_after: Duration::from_secs(60),
-    }
-}
-
-struct Daemon {
-    sock: PathBuf,
-    stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<anyhow::Result<()>>,
-}
-
-/// Starts `serve_with` on a private runtime dir. With `port`, phone `dev` is online and every
-/// session goes to the fake helper on `port`; without, no device ever appears.
-fn start_daemon_parts(port: Option<u16>, parts: Parts) -> Daemon {
-    let ports: Vec<(&str, u16)> = port.map(|port| ("dev", port)).into_iter().collect();
-    start_phones(&ports, parts)
-}
-
-/// The two-phone daemon: each `(serial, port)` is online from the start and its sessions go to
-/// its own fake helper.
-fn start_phones(ports: &[(&str, u16)], parts: Parts) -> Daemon {
-    let rt = runtime_dir();
-    let listener = ipc::bind(&rt).unwrap();
-    let sock = ipc::socket_path_in(&rt);
-    let online: Vec<DeviceEvent> = ports
-        .iter()
-        .map(|(serial, _)| DeviceEvent::Online((*serial).into()))
-        .collect();
-    let events = stream::iter(online).chain(stream::pending()).boxed();
-    let ports: std::collections::HashMap<String, u16> = ports
-        .iter()
-        .map(|(serial, port)| ((*serial).to_owned(), *port))
-        .collect();
-    let starter = move |serial: String| {
-        let port = ports.get(&serial).copied();
-        async move {
-            let port = port.ok_or_else(|| anyhow::anyhow!("no fake helper for {serial}"))?;
-            let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-            let stream = handshake(stream, TOKEN, HelloOpts::default()).await?;
-            Ok(SessionConn::attach(stream, Adb::new(serial), "sha"))
-        }
-    };
-    let (stop, stop_rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(serve_with(
-        listener,
-        parts,
-        None,
-        events,
-        starter,
-        async move {
-            let _ = stop_rx.await;
-            "test-stop"
-        },
-        fast_policy(),
-    ));
-    Daemon {
-        sock,
-        stop: Some(stop),
-        task,
-    }
-}
-
-impl Daemon {
-    async fn shutdown(mut self) {
-        let _ = self.stop.take().unwrap().send(());
-        timeout(Duration::from_secs(5), self.task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-}
-
-/// Every `(serial, pkg, user, token)` the opener was asked to open.
-type Opens = Arc<Mutex<Vec<(String, String, u32, Option<String>)>>>;
-
-fn recording_opener() -> (Opener, Opens) {
-    let opens: Opens = Arc::default();
-    let seen = opens.clone();
-    let opener: Opener = Arc::new(
-        move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
-            seen.lock().unwrap().push((
-                serial.to_owned(),
-                pkg.to_owned(),
-                user,
-                token.map(str::to_owned),
-            ));
-        },
-    );
-    (opener, opens)
-}
-
-/// Waits until the opener has been asked `n` times; returns what it saw.
-async fn opens_until(opens: &Opens, n: usize) -> Vec<(String, String, u32, Option<String>)> {
-    let deadline = Instant::now() + STEP;
-    loop {
-        let got = opens.lock().unwrap().clone();
-        if got.len() >= n {
-            return got;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the opener saw {} opens",
-            got.len()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// A daemon with phone `dev` on a fresh fake helper, the recording opener and `limits`.
-async fn rig(limits: AgentLimits) -> (Daemon, FakeHelper, Opens) {
-    rig_with(limits, |_| {}).await
-}
-
-async fn rig_with(
-    limits: AgentLimits,
-    more: impl FnOnce(&mut Parts),
-) -> (Daemon, FakeHelper, Opens) {
-    let (mut helper, port) = FakeHelper::spawn().await;
-    let (opener, opens) = recording_opener();
-    let mut parts = Parts {
-        opener: Some(opener),
-        agent_limits: limits,
-        ..Default::default()
-    };
-    more(&mut parts);
-    let daemon = start_daemon_parts(Some(port), parts);
-    helper.next_session().await;
-    (daemon, helper, opens)
-}
-
-async fn send(client: &mut UnixStream, frame: &Frame) {
-    write_frame_async(client, frame).await.unwrap();
-}
-
-/// The next frame the daemon sent this client; `None` is EOF.
-async fn recv(client: &mut UnixStream) -> Option<Frame> {
-    timeout(STEP, read_frame_async(client))
-        .await
-        .expect("client got neither a frame nor EOF")
-        .unwrap_or(None)
-}
-
-async fn assert_eof(client: &mut UnixStream) {
-    let got = recv(client).await;
-    assert!(got.is_none(), "expected EOF, got a frame");
-}
-
-/// Reads (and drops) frames until EOF, within `STEP`.
-async fn drain_to_eof(client: &mut UnixStream) -> usize {
-    let deadline = Instant::now() + STEP;
-    let mut frames = 0;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match timeout(left, read_frame_async(client)).await {
-            Ok(Ok(Some(_))) => frames += 1,
-            Ok(_) => return frames,
-            Err(_) => panic!("no EOF after {frames} frames"),
-        }
-    }
-}
-
-/// The client receives nothing (and no EOF) for 300 ms.
-async fn assert_quiet_client(client: &mut UnixStream) {
-    if let Ok(read) = timeout(Duration::from_millis(300), read_frame_async(client)).await {
-        panic!(
-            "client got {:?}",
-            read.map(|f| f.map(|f| (f.kind, f.stream)))
-        );
-    }
-}
-
-/// Connects a window client and sends `open` for `pkg` (with a token, as a desktop launch
-/// would), retrying while the daemon has no phone session; the helper must get the Open on the
-/// new window's stream. Returns (client, win) before any `opened`.
-async fn start_window(
-    sock: &Path,
-    helper: &mut FakeHelper,
-    pkg: &str,
-    user: u32,
-) -> (UnixStream, u32) {
-    let client = {
-        let deadline = Instant::now() + STEP;
-        loop {
-            let mut client = UnixStream::connect(sock).await.unwrap();
-            send(&mut client, &open(pkg, user, Some("tok-first"))).await;
-            match timeout(Duration::from_millis(200), read_frame_async(&mut client)).await {
-                Err(_) => break client,
-                Ok(Ok(Some(f))) if matches!(decode(&f), Control::Error { ref msg, .. } if msg == ipc::NOT_CONNECTED) =>
-                {
-                    assert!(
-                        Instant::now() < deadline,
-                        "phone session never became active"
-                    );
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Ok(other) => panic!(
-                    "unexpected reply to open: {:?}",
-                    other.map(|f| f.map(|f| decode(&f)))
-                ),
-            }
-        }
-    };
-    let fwd = helper.next_not_bye().await;
-    let win = fwd.stream;
-    assert!(win > 0);
-    assert!(
-        matches!(decode(&fwd), Control::Open { pkg: ref got, activation_token: None, phone: None, .. } if got == pkg),
-        "helper must get the Open minus token and phone"
-    );
-    (client, win)
-}
-
-/// Opens a NEW window whose helper answers `opened` with display size `w`×`h`.
-async fn open_window(
-    sock: &Path,
-    helper: &mut FakeHelper,
-    pkg: &str,
-    user: u32,
-    (w, h): (u32, u32),
-) -> (UnixStream, u32) {
-    let (mut client, win) = start_window(sock, helper, pkg, user).await;
-    let opened = opened(win, w, h);
-    helper.send(opened.clone());
-    assert_eq!(recv(&mut client).await, Some(opened));
-    (client, win)
-}
-
-/// Opens a NEW window on `phone` (open{phone}); its helper gets the Open with `phone` stripped
-/// and answers Opened (1280×800). Returns (client, win).
-async fn open_window_on(
-    sock: &Path,
-    helper: &mut FakeHelper,
-    pkg: &str,
-    phone: &str,
-) -> (UnixStream, u32) {
-    let mut client = UnixStream::connect(sock).await.unwrap();
-    send(&mut client, &open_on(pkg, 0, phone)).await;
-    let fwd = helper.next().await;
-    let win = fwd.stream;
-    assert!(win > 0);
-    assert!(
-        matches!(decode(&fwd), Control::Open { pkg: ref got, phone: None, .. } if got == pkg),
-        "helper must get the Open minus phone"
-    );
-    let opened = opened(win, 1280, 800);
-    helper.send(opened.clone());
-    assert_eq!(recv(&mut client).await, Some(opened));
-    (client, win)
-}
-
-async fn status(sock: &Path) -> StatusReport {
-    let mut client = UnixStream::connect(sock).await.unwrap();
-    send(&mut client, &control(0, Control::Status)).await;
-    match recv(&mut client).await.map(|f| decode(&f)) {
-        Some(Control::StatusReport(report)) => report,
-        _ => panic!("no status report"),
-    }
-}
-
-/// `lantern mcp` as lanternd sees it: an `agent` first frame, then `agent_call`s numbered from
-/// 1, each answered by the `agent_reply` with its id.
-struct FakeAgent {
-    stream: UnixStream,
-    next_id: u64,
-}
-
-type Reply = Result<AgentResult, AgentError>;
-
-impl FakeAgent {
-    async fn connect(sock: &Path) -> Self {
-        let mut stream = UnixStream::connect(sock).await.unwrap();
-        send(&mut stream, &control(0, Control::Agent)).await;
-        Self { stream, next_id: 1 }
-    }
-
-    /// Sends `call`; returns its id.
-    async fn call(&mut self, call: AgentCall) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        send(
-            &mut self.stream,
-            &control(0, Control::AgentCall { id, call }),
-        )
-        .await;
-        id
-    }
-
-    /// The next `agent_reply`, within `STEP`: (id, ok or err).
-    async fn next_reply(&mut self) -> (u64, Reply) {
-        let frame = recv(&mut self.stream).await.expect("agent got EOF");
-        assert_eq!((frame.kind, frame.stream), (Kind::Control, 0));
-        match Control::decode(&frame.payload).unwrap() {
-            Control::AgentReply {
-                id,
-                ok: Some(ok),
-                err: None,
-            } => (id, Ok(ok)),
-            Control::AgentReply {
-                id,
-                ok: None,
-                err: Some(err),
-            } => (id, Err(err)),
-            _ => panic!("agent got a frame that is not one agent_reply"),
-        }
-    }
-
-    /// Waits (`STEP`) for the reply to `id`; it must be the next reply (no stray reply first).
-    async fn reply(&mut self, id: u64) -> Reply {
-        let (got, reply) = self.next_reply().await;
-        assert_eq!(got, id, "a reply for another id came first");
-        reply
-    }
-
-    async fn ask(&mut self, call: AgentCall) -> Reply {
-        let id = self.call(call).await;
-        self.reply(id).await
-    }
-}
-
-fn err_code(reply: Reply) -> (String, String) {
-    match reply {
-        Err(AgentError { code, msg, .. }) => (code, msg),
-        Ok(_) => panic!("expected an error reply"),
-    }
-}
-
-fn open_app(pkg: &str, user: Option<u32>) -> AgentCall {
-    AgentCall::OpenApp {
-        serial: "dev".into(),
-        pkg: pkg.into(),
-        user,
-    }
-}
-
-fn list_windows() -> AgentCall {
-    AgentCall::ListWindows { serial: None }
-}
-
-type App = (String, u32, String);
-
-/// Polls `list_apps` on `dev` until it reports `synced` with `n` apps.
-async fn apps_until(agent: &mut FakeAgent, n: usize) -> Vec<App> {
-    apps_matching(agent, |apps| apps.len() == n).await
-}
-
-/// Polls `list_apps` on `dev` until it reports `synced` with apps that `ok` accepts.
-async fn apps_matching(agent: &mut FakeAgent, ok: impl Fn(&[App]) -> bool) -> Vec<App> {
-    let deadline = Instant::now() + STEP;
-    loop {
-        let reply = agent
-            .ask(AgentCall::ListApps {
-                serial: "dev".into(),
-            })
-            .await;
-        if let Ok(AgentResult::Apps {
-            synced: true, apps, ..
-        }) = reply
-        {
-            let apps: Vec<App> = apps.into_iter().map(|a| (a.pkg, a.user, a.label)).collect();
-            if ok(&apps) {
-                return apps;
-            }
-        }
-        assert!(Instant::now() < deadline, "apps never matched");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-fn has(apps: &[App], pkg: &str, user: u32) -> bool {
-    apps.iter().any(|(p, u, _)| p == pkg && *u == user)
-}
-
-/// Small limits for timing tests; the rest are the defaults.
-fn limits_with(f: impl FnOnce(&mut AgentLimits)) -> AgentLimits {
-    let mut limits = AgentLimits::default();
-    f(&mut limits);
-    limits
-}
 
 // ---------------------------------------------------------------------------------------------
 
@@ -1342,67 +761,6 @@ const JITTER: Duration = Duration::from_millis(30);
 const PNG_1X1: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-impl FakeHelper {
-    /// The next frame within `d`, if any.
-    async fn within(&mut self, d: Duration) -> Option<Frame> {
-        timeout(d, self.from_daemon.recv()).await.ok().flatten()
-    }
-
-    /// The daemon sends this helper nothing for `d`.
-    async fn assert_quiet(&mut self, d: Duration) {
-        if let Some(f) = self.within(d).await {
-            panic!("helper got a frame: {:?} on stream {}", f.kind, f.stream);
-        }
-    }
-
-    /// Every frame until the daemon is quiet for 300 ms.
-    async fn drain(&mut self) -> Vec<Frame> {
-        let mut got = Vec::new();
-        while let Some(f) = self.within(Duration::from_millis(300)).await {
-            got.push(f);
-        }
-        got
-    }
-}
-
-fn input(win: u32, event: InputEvent) -> Frame {
-    Frame {
-        kind: Kind::Input,
-        stream: win,
-        payload: event.encode(),
-    }
-}
-
-/// His pointer event (a mouse: id 0, button 1) on window `win`.
-fn his(win: u32, action: PointerAction) -> Frame {
-    input(
-        win,
-        InputEvent::Pointer {
-            action,
-            id: 0,
-            x: 0.25,
-            y: 0.25,
-            buttons: 1,
-            pressure: 1.0,
-        },
-    )
-}
-
-/// The input event of `f`, if it is one.
-fn event(f: &Frame) -> Option<InputEvent> {
-    (f.kind == Kind::Input).then(|| InputEvent::decode(&f.payload).unwrap())
-}
-
-/// The pointer action, id and point of `f`, if it is a pointer event.
-fn ptr(f: &Frame) -> Option<(PointerAction, u64, f32, f32)> {
-    match event(f)? {
-        InputEvent::Pointer {
-            action, id, x, y, ..
-        } => Some((action, id, x, y)),
-        _ => None,
-    }
-}
-
 fn is_focus(f: &Frame) -> bool {
     f.kind == Kind::Control && matches!(decode(f), Control::Focus { .. })
 }
@@ -2043,6 +1401,8 @@ async fn pause_ends() {
     let limits = limits_with(|l| l.user_pause = Duration::from_millis(1));
     let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
     his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    // A held pointer keeps the phone in use (F1): the pause runs from his up.
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Up)).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
@@ -2656,7 +2016,9 @@ async fn oversize_screenshot_is_too_large() {
 }
 
 /// Fix round 3, A-N1 (I-C): a type is finished at its commit; his input during the settle before
-/// the restore only drops the restore, and the agent gets `Done`.
+/// the restore only drops the restore, and the agent gets `Done`. Final wave S1/D1: the phone's
+/// focus is still on w2 then, so lanternd sends `focus` for w1 before his key (his window keeps
+/// the PC focus and sends no new one).
 #[tokio::test]
 async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_active() {
     let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
@@ -2682,7 +2044,7 @@ async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_activ
             repeat: 0,
         },
     );
-    his_frame(&mut c1, &mut helper, key).await;
+    refocused_then(&mut c1, &mut helper, key).await;
     // A PC-focus change after his input does not bring the dropped restore back.
     let again = Control::Focus {
         activation_token: None,
@@ -2691,5 +2053,276 @@ async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_activ
     assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
     // No restore focus for that action afterwards.
     helper.assert_quiet(Duration::from_millis(600)).await;
+    daemon.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Final fix wave: F1 (his held input keeps the phone busy), S1/D1 (his typing goes to his
+// window after any agent action).
+
+/// His key event (keycode 29) on window `win`.
+fn his_key(win: u32, action: KeyAction) -> Frame {
+    input(
+        win,
+        InputEvent::Key {
+            action,
+            keycode: 29,
+            meta: 0,
+            repeat: 0,
+        },
+    )
+}
+
+/// F1: a pointer (or key) he holds still keeps the phone paused past the pause, with the whole
+/// pause as `retry_ms`; the pause runs again from his up.
+#[tokio::test]
+async fn his_held_pointer_keeps_the_phone_paused() {
+    let pause = Duration::from_millis(500);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    // The key first: after the first round's tap on w2, his key on w1 would get a `focus`
+    // for w1 first (S1); a pointer down needs none.
+    let held = [
+        (
+            his_key(w1, KeyAction::Down),
+            his_key(w1, KeyAction::Up),
+            "key",
+        ),
+        (
+            his(w1, PointerAction::Down),
+            his(w1, PointerAction::Up),
+            "pointer",
+        ),
+    ];
+    for (down, up, what) in held {
+        his_frame(&mut c1, &mut helper, down).await;
+        tokio::time::sleep(pause * 2).await;
+        match agent.ask(tap(w2, 1, 1)).await {
+            Err(AgentError { code, retry_ms, .. }) => {
+                assert_eq!(code, code::USER_ACTIVE, "{what}");
+                assert_eq!(retry_ms, Some(500), "{what}: retry_ms is the pause");
+            }
+            Ok(_) => panic!("{what}: a tap went through while he held it"),
+        }
+        helper.assert_quiet(Duration::from_millis(100)).await;
+        his_frame(&mut c1, &mut helper, up).await;
+        let up_at = Instant::now();
+        assert_eq!(
+            err_code(agent.ask(tap(w2, 1, 1)).await).0,
+            code::USER_ACTIVE,
+            "{what}: the pause runs from the up"
+        );
+        tokio::time::sleep_until(up_at + pause + Duration::from_millis(50)).await;
+        assert_eq!(
+            agent.ask(tap(w2, 1, 1)).await,
+            done(w2, 720, 1440),
+            "{what}"
+        );
+        assert_eq!(
+            ptr(&helper.next().await).map(|p| p.0),
+            Some(PointerAction::Down)
+        );
+        assert_eq!(
+            ptr(&helper.next().await).map(|p| p.0),
+            Some(PointerAction::Up)
+        );
+    }
+    daemon.shutdown().await;
+}
+
+/// F1: what he held in a window that is released no longer pauses the phone.
+#[tokio::test]
+async fn his_held_pointer_ends_with_its_window() {
+    let pause = Duration::from_millis(300);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    drop(c1);
+    let close = helper.next().await;
+    assert_eq!(
+        (close.stream, decode(&close)),
+        (w1, Control::Close),
+        "the window was not released"
+    );
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    daemon.shutdown().await;
+}
+
+/// F1: what he held on a phone whose session ended no longer pauses it in the next session.
+#[tokio::test]
+async fn his_held_pointer_ends_with_the_session() {
+    let pause = Duration::from_millis(300);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, _) = rig(limits).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    helper.die();
+    helper.next_session().await;
+    assert_eof(&mut c1).await;
+    let (_c2, w2) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    daemon.shutdown().await;
+}
+
+/// F1: a pointer he holds on one phone does not pause another.
+#[tokio::test]
+async fn his_held_pointer_pauses_only_its_phone() {
+    let pause = Duration::from_millis(300);
+    let parts = Parts {
+        agent_limits: limits_with(|l| l.user_pause = pause),
+        ..Default::default()
+    };
+    let (daemon, mut dev, mut b) = two_phones(parts).await;
+    let (mut on_dev, w_dev) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+    let (_on_b, w_b) = open_window_on(&daemon.sock, &mut b, SETTINGS, "b").await;
+    his_frame(&mut on_dev, &mut dev, his(w_dev, PointerAction::Down)).await;
+    tokio::time::sleep(pause * 2).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w_b, 1, 1)).await, done(w_b, 1280, 800));
+    assert_eq!(
+        err_code(agent.ask(tap(w_dev, 1, 1)).await).0,
+        code::USER_ACTIVE
+    );
+    daemon.shutdown().await;
+}
+
+/// He has the PC focus on w1; an agent's 2000 ms long press on w2 has pressed (the phone's
+/// focus is on w2 now).
+async fn pressing_w2_while_w1_has_focus(
+    limits: AgentLimits,
+) -> (
+    Daemon,
+    FakeHelper,
+    FakeAgent,
+    u64,
+    (UnixStream, u32),
+    (UnixStream, u32),
+) {
+    let (daemon, mut helper, (mut c1, w1), (c2, w2)) = two_windows(limits).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let press = AgentCall::LongPress {
+        win: w2,
+        x: 360,
+        y: 720,
+        ms: 2000,
+        size: None,
+    };
+    let id = agent.call(press).await;
+    let down = helper.next().await;
+    assert_eq!(
+        (down.stream, ptr(&down).map(|p| p.0)),
+        (w2, Some(PointerAction::Down))
+    );
+    (daemon, helper, agent, id, (c1, w1), (c2, w2))
+}
+
+/// His `frame` on `win`: the helper gets `focus` for `win` and then the frame, nothing else.
+async fn refocused_then(client: &mut UnixStream, helper: &mut FakeHelper, frame: Frame) {
+    let win = frame.stream;
+    send(client, &frame).await;
+    let first = helper.next().await;
+    assert!(
+        is_focus(&first) && first.stream == win,
+        "his frame went to the phone without its window's focus first"
+    );
+    assert_eq!(helper.next().await, frame);
+}
+
+fn is_cancel_on(f: &Frame, win: u32) -> bool {
+    f.stream == win && matches!(ptr(f), Some((PointerAction::Cancel, 1, ..)))
+}
+
+/// S1/D1: his key in his window w1 stops an agent's press on w2: the cancel, then `focus` for
+/// w1, then his key; his next key needs no second focus.
+#[tokio::test]
+async fn his_key_after_a_stopped_action_refocuses_his_window() {
+    let limits = limits_with(|l| l.user_pause = Duration::from_millis(1));
+    let (daemon, mut helper, mut agent, id, (mut c1, w1), (_c2, w2)) =
+        pressing_w2_while_w1_has_focus(limits).await;
+    send(&mut c1, &his_key(w1, KeyAction::Down)).await;
+    assert!(is_cancel_on(&helper.next().await, w2), "no cancel first");
+    let focus = helper.next().await;
+    assert!(
+        is_focus(&focus) && focus.stream == w1,
+        "his key before his window's focus"
+    );
+    assert_eq!(helper.next().await, his_key(w1, KeyAction::Down));
+    assert_eq!(err_code(agent.reply(id).await).0, code::USER_ACTIVE);
+    // The phone's focus is on w1 now: no second focus.
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Up)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// S1/D1: after an action stopped because its agent went (scroll) or by its deadline (ime),
+/// his input in w1 gets `focus` for w1 first.
+#[tokio::test]
+async fn his_input_after_an_agent_gone_or_deadline_refocuses_his_window() {
+    // The agent goes: the cancel, then on his scroll `focus` for w1 first.
+    let (daemon, mut helper, agent, _id, (mut c1, w1), (_c2, w2)) =
+        pressing_w2_while_w1_has_focus(AgentLimits::default()).await;
+    drop(agent);
+    assert!(is_cancel_on(&helper.next().await, w2), "no cancel");
+    let scroll = InputEvent::Scroll {
+        x: 0.5,
+        y: 0.5,
+        h: 0.0,
+        v: 1.0,
+    };
+    refocused_then(&mut c1, &mut helper, input(w1, scroll)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+    // The deadline: the cancel, then on his ime `focus` for w1 first.
+    let limits = limits_with(|l| l.act_deadline = Some(Duration::from_millis(300)));
+    let (daemon, mut helper, mut agent, id, (mut c1, w1), (_c2, w2)) =
+        pressing_w2_while_w1_has_focus(limits).await;
+    assert_eq!(err_code(agent.reply(id).await).0, code::TIMEOUT);
+    assert!(is_cancel_on(&helper.next().await, w2), "no cancel");
+    let ime = Control::Ime {
+        op: ImeOp::Commit,
+        text: "a".into(),
+    };
+    refocused_then(&mut c1, &mut helper, control(w1, ime)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// S1: no extra `focus` when the phone's focus is already on his window (the agent's restore
+/// put it there, or he never left it).
+#[tokio::test]
+async fn his_key_sends_no_focus_when_the_phone_focus_is_his() {
+    let pause = Duration::from_millis(100);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Down)).await;
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Up)).await;
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Up)
+    );
+    let restore = helper.next().await;
+    assert!(is_focus(&restore) && restore.stream == w1, "no restore");
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Down)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
     daemon.shutdown().await;
 }
