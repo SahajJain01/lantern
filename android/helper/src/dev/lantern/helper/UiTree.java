@@ -18,8 +18,10 @@ import java.util.function.Consumer;
  * never blocks: at most {@link #QUEUE} reads wait, more are answered {@code busy} at once. The
  * source is connected on the first read with {@link #CONNECT_FLAGS} only, never retried by itself
  * when that fails, and detached {@link #IDLE_DETACH_MS} after the last read, at {@link #close}, or
- * after any throw while reading (the next read connects afresh). Only the requested display's
- * windows are asked for.
+ * after any throw while reading (the next read connects afresh). After an in-use refusal the
+ * refused connection's own thread is stopped ({@link Source#stopRefused}) and, for
+ * {@link #IN_USE_COOL_DOWN_MS}, reads are answered {@code ui_in_use} without connecting. Only the
+ * requested display's windows are asked for.
  *
  * <p>Privacy: the tree's text goes only into the reply's {@code nodes} string. Logs and error
  * strings carry ids, counts, sizes and exception class names, never a text and never an
@@ -36,6 +38,8 @@ final class UiTree {
     static final long WALK_LIMIT_MS = 3000;
     /** A read that waited longer than this (lanternd's TREE_LIMIT) is answered busy unread. */
     static final long STALE_MS = 10_000;
+    /** For this long after an in-use answer, reads are answered {@code ui_in_use} without connecting. */
+    static final long IN_USE_COOL_DOWN_MS = 1000;
     /** Most nodes in one reply (lantern_proto::MAX_UI_NODES). */
     static final int MAX_UI_NODES = 2000;
     /** Most UTF-8 bytes of one text or desc (lantern_proto::MAX_UI_TEXT). */
@@ -56,7 +60,17 @@ final class UiTree {
         /** The windows on {@code display} only, in the system's order; empty when none. */
         List<Win> windows(int display) throws Exception;
 
-        void disconnect();
+        /**
+         * Detaches. True when a registration was really removed: always for an attached
+         * connection; after a failed connect only when the half-made one had been registered.
+         */
+        boolean disconnect();
+
+        /**
+         * After {@link InUseException}: stops the refused connection's own looper thread (the
+         * platform starts it before the system refuses), best effort. Nothing is registered.
+         */
+        void stopRefused() throws Exception;
     }
 
     /** Another tool (uiautomator, a UI test) holds the phone's one UiAutomation. */
@@ -125,6 +139,9 @@ final class UiTree {
     private boolean connected;
     private boolean closed;
     private ScheduledFuture<?> detach;
+    /** On exec only: when the last in-use answer from a real connect was given, if any. */
+    private boolean refusedOnce;
+    private long refusedAt;
 
     UiTree(Source source, Consumer<Msg> send, Clock clock, ScheduledExecutorService exec, Consumer<String> log) {
         this.source = source;
@@ -270,6 +287,23 @@ final class UiTree {
         log.accept("ui: detached");
     }
 
+    /**
+     * After a connect that failed other than in-use: "ui: detached" only when the half-made
+     * connection had really been registered and was removed (nothing was attached otherwise).
+     */
+    private void disconnectFailed() {
+        boolean removed;
+        try {
+            removed = source.disconnect();
+        } catch (Throwable e) {
+            log.accept("ui: disconnect failed (" + e.getClass().getName() + ")");
+            removed = false;
+        }
+        if (removed) {
+            log.accept("ui: detached");
+        }
+    }
+
     /** One read on exec, {@code busy} held. */
     private void read(Req r) {
         boolean wasConnected;
@@ -277,12 +311,28 @@ final class UiTree {
             wasConnected = connected;
         }
         if (!wasConnected) {
+            if (refusedOnce && clock.now() - refusedAt < IN_USE_COOL_DOWN_MS) {
+                // Refused moments ago: answer the same without connecting, so a polling agent
+                // makes at most one connect (and one platform thread) per second.
+                log.accept("ui: in use by another tool (refused less than " + IN_USE_COOL_DOWN_MS
+                    + " ms ago, not connecting)");
+                fail(r, "ui_in_use", "UI automation is in use by another tool");
+                return;
+            }
             try {
                 source.connect(CONNECT_FLAGS);
             } catch (InUseException e) {
                 // Android refused the registration ("already registered"): nothing of ours is
-                // registered, so there is nothing to disconnect.
+                // registered, so there is nothing to disconnect. The half-made connection's own
+                // looper thread is still running, though: stop it, best effort.
+                try {
+                    source.stopRefused();
+                } catch (Throwable t) {
+                    log.accept("ui: stopping the refused connection's thread failed (" + t.getClass().getName() + ")");
+                }
                 log.accept("ui: in use by another tool");
+                refusedOnce = true;
+                refusedAt = clock.now();
                 fail(r, "ui_in_use", "UI automation is in use by another tool");
                 return;
             } catch (Throwable e) {
@@ -290,7 +340,7 @@ final class UiTree {
                 // registers first, then waits for the bind and throws on its timeout): disconnect
                 // once, best effort, so the phone's one UiAutomation is never left taken. No retry.
                 log.accept("ui: connect failed (" + e.getClass().getName() + ")");
-                disconnect();
+                disconnectFailed();
                 fail(r, "ui_unavailable", "UI automation unavailable (" + e.getClass().getName() + ")");
                 return;
             }

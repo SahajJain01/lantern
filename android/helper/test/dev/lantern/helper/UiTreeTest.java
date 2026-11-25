@@ -150,9 +150,32 @@ public final class UiTreeTest {
                 if (connectFailOnce) {
                     connectFailure = null;
                 }
+                if (e instanceof UiTree.InUseException) {
+                    // The platform starts the half-made UiAutomation's own looper thread before the
+                    // system refuses it ("already registered").
+                    refusedThreadsStarted.incrementAndGet();
+                    refusedThreadsLive.incrementAndGet();
+                }
                 throw e;
             }
             connected = true;
+        }
+
+        /** Looper threads of refused (in-use) connections: started, and still running. */
+        final AtomicInteger refusedThreadsStarted = new AtomicInteger();
+        final AtomicInteger refusedThreadsLive = new AtomicInteger();
+        final AtomicInteger stopRefusedCalls = new AtomicInteger();
+        /** Thrown by stopRefused() (after counting it, nothing stopped), when set. */
+        volatile RuntimeException stopRefusedFailure;
+
+        @Override
+        public void stopRefused() {
+            stopRefusedCalls.incrementAndGet();
+            RuntimeException e = stopRefusedFailure;
+            if (e != null) {
+                throw e;
+            }
+            refusedThreadsLive.set(0);
         }
 
         @Override
@@ -174,14 +197,18 @@ public final class UiTreeTest {
         /** Thrown by disconnect() (after counting it), when set. */
         volatile RuntimeException disconnectFailure;
 
+        /** What disconnect() answers: whether a registration was really removed. */
+        volatile boolean disconnectRemoves = true;
+
         @Override
-        public void disconnect() {
+        public boolean disconnect() {
             disconnects.incrementAndGet();
             connected = false;
             RuntimeException e = disconnectFailure;
             if (e != null) {
                 throw e;
             }
+            return disconnectRemoves;
         }
 
         void childHook(int i) {
@@ -653,9 +680,93 @@ public final class UiTreeTest {
         eq(0, r.exec.pendingScheduled(), "no retry scheduled");
         check(r.logs.contains("ui: disconnect failed (java.lang.IllegalStateException)"), "class logged: " + r.logs);
         check(!r.allText().contains("5813") && !r.allText().contains("while connecting"), "no message anywhere");
+        check(!r.logs.contains("ui: detached"), "not unregistered, so no detach logged: " + r.logs);
         r.src.disconnectFailure = null;
         r.read(2, 5);
         eq(2, r.src.connects.size(), "the next request connects once more");
+    }
+
+    /** M3: after every in-use refusal the half-made connection's own looper thread is stopped. */
+    static void in_use_stops_the_refused_connections_thread() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.connectFailure = new UiTree.InUseException();
+        r.src.connectFailOnce = false;
+        for (int i = 0; i < 5; i++) {
+            r.exec.advanceTo(i * 1500L); // past the cool-down each time, so every read connects
+            eq("ui_in_use", r.read(i + 1, 5).str("code"), "in use");
+        }
+        eq(5, r.src.connects.size(), "five connects");
+        eq(5, r.src.refusedThreadsStarted.get(), "five refused connections made a thread");
+        eq(0, r.src.refusedThreadsLive.get(), "none left running");
+        eq(5, r.src.stopRefusedCalls.get(), "stopped once per refusal");
+        eq(0, r.src.disconnects.get(), "still nothing to disconnect");
+        check(!r.logs.contains("ui: detached"), "no detach logged: " + r.logs);
+        // Best effort: a failed stop is logged by class only and the answer is unchanged.
+        Rig f = new Rig();
+        f.src.put(5, twoNodes(f.src));
+        f.src.connectFailure = new UiTree.InUseException();
+        f.src.stopRefusedFailure = new IllegalStateException(SECRET);
+        Msg m = f.read(1, 5);
+        eq("ui_in_use", m.str("code"), "in use");
+        eq("UI automation is in use by another tool", m.str("error"), "error");
+        check(f.logs.contains("ui: stopping the refused connection's thread failed (java.lang.IllegalStateException)"),
+            "class logged: " + f.logs);
+        check(!f.allText().contains("5813"), "no message in a reply or log");
+        f.exec.advanceTo(1000);
+        eq(TWO_NODES_JSON, f.read(2, 5).str("nodes"), "the next read after 1 s reads");
+    }
+
+    /** For 1 s after an in-use answer, reads answer ui_in_use without connecting; then one connect. */
+    static void in_use_cool_down_answers_without_connecting() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.connectFailure = new UiTree.InUseException(); // once
+        r.exec.advanceTo(10_000);
+        eq("ui_in_use", r.read(1, 5).str("code"), "refused");
+        eq(1, r.src.connects.size(), "one connect");
+        r.exec.advanceTo(10_500);
+        Msg m = r.read(2, 5);
+        eq("ui_in_use", m.str("code"), "within 1 s: in use");
+        eq("UI automation is in use by another tool", m.str("error"), "error");
+        check(!m.fields().containsKey("nodes"), "no nodes");
+        r.exec.advanceTo(10_999);
+        eq("ui_in_use", r.read(3, 5).str("code"), "still within 1 s (not extended by the cool-down answers)");
+        eq(1, r.src.connects.size(), "no connect during the cool-down");
+        eq(1, r.src.stopRefusedCalls.get(), "nothing new to stop");
+        eq(0, r.exec.pendingScheduled(), "nothing scheduled");
+        check(r.logs.contains("ui: in use by another tool (refused less than 1000 ms ago, not connecting)"),
+            "logged: " + r.logs);
+        r.exec.advanceTo(11_000);
+        Msg ok = r.read(4, 5);
+        eq(2, r.src.connects.size(), "after 1 s it connects once");
+        eq(TWO_NODES_JSON, ok.str("nodes"), "and reads");
+        eq(UiTree.IN_USE_COOL_DOWN_MS, 1000L, "IN_USE_COOL_DOWN_MS");
+    }
+
+    /** W2-N1: after a failed connect, "ui: detached" only when a registration was really removed. */
+    static void detached_logged_only_when_a_failed_connect_was_unregistered() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, twoNodes(r.src));
+        r.src.connectFailure = new IllegalStateException(SECRET);
+        r.src.disconnectRemoves = false; // still CONNECTING: nothing was registered
+        eq("ui_unavailable", r.read(1, 5).str("code"), "code");
+        eq(1, r.src.disconnects.get(), "one disconnect attempt");
+        check(!r.logs.contains("ui: detached"), "nothing attached, nothing detached: " + r.logs);
+        Rig t = new Rig();
+        t.src.put(5, twoNodes(t.src));
+        t.src.connectFailure = new IllegalStateException(SECRET); // a bind timeout: registered, then removed
+        eq("ui_unavailable", t.read(1, 5).str("code"), "code");
+        check(t.logs.contains("ui: detached"), "the removed registration is logged: " + t.logs);
+        // An attached connection is always logged detached.
+        Rig a = new Rig();
+        a.src.put(5, twoNodes(a.src));
+        a.read(1, 5);
+        a.src.disconnectRemoves = false;
+        a.exec.advanceTo(5_000);
+        a.exec.idle();
+        eq(1, a.src.disconnects.get(), "idle detach");
+        check(a.logs.contains("ui: detached"), "attached then detached: " + a.logs);
     }
 
     static void busy_past_the_queue() throws Exception {
@@ -1009,6 +1120,9 @@ public final class UiTreeTest {
             {"connect_failure_is_unavailable_by_class", (Case) UiTreeTest::connect_failure_is_unavailable_by_class},
             {"failed_connect_disconnects_and_is_not_retried", (Case) UiTreeTest::failed_connect_disconnects_and_is_not_retried},
             {"disconnect_throwing_after_failed_connect_is_contained", (Case) UiTreeTest::disconnect_throwing_after_failed_connect_is_contained},
+            {"in_use_stops_the_refused_connections_thread", (Case) UiTreeTest::in_use_stops_the_refused_connections_thread},
+            {"in_use_cool_down_answers_without_connecting", (Case) UiTreeTest::in_use_cool_down_answers_without_connecting},
+            {"detached_logged_only_when_a_failed_connect_was_unregistered", (Case) UiTreeTest::detached_logged_only_when_a_failed_connect_was_unregistered},
             {"busy_past_the_queue", (Case) UiTreeTest::busy_past_the_queue},
             {"walk_caps_nodes_text_and_size", (Case) UiTreeTest::walk_caps_nodes_text_and_size},
             {"size_cap_counts_utf8_bytes", (Case) UiTreeTest::size_cap_counts_utf8_bytes},
