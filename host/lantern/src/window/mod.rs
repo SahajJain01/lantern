@@ -17,6 +17,7 @@ pub mod keymap;
 pub mod outcome;
 pub mod render;
 pub mod resolve;
+pub mod shot;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::AsRawFd;
@@ -46,6 +47,7 @@ use geometry::{display_request, rotation_request, ResizeRequests, ResizedKind};
 use input::{InputState, Typed};
 use outcome::{Exit, Notice, OpenState};
 use render::Renderer;
+use shot::ShotServer;
 
 pub const DEFAULT_LOGICAL: (u32, u32) = (1280, 800);
 /// After `close`, how long to wait for `closed` before exiting anyway.
@@ -62,7 +64,7 @@ enum UserEvent {
     Fatal(String),
 }
 
-type Slot = Arc<Mutex<Option<Nv12Frame>>>;
+type Slot = Arc<Mutex<Option<Arc<Nv12Frame>>>>;
 
 // ---------------------------------------------------------------------------------------------
 // Remembered window sizes: ~/.local/state/lantern/windows.json = {"<key>": {"w":..,"h":..}}
@@ -126,8 +128,9 @@ fn remember_size_in(path: &Path, key: &str, (w, h): (u32, u32)) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // Socket threads
 
-fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot) {
+fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot, shots: ShotServer) {
     let mut decoder: Option<Decoder> = None;
+    let mut route = Route::default();
     let mut decode_errors = 0u32;
     loop {
         let frame = match read_frame(&mut sock) {
@@ -158,6 +161,9 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot) {
                         }
                     }
                 }
+                let Some(c) = route.control(frame.stream, c, &shots) else {
+                    continue;
+                };
                 if proxy
                     .send_event(UserEvent::Control(frame.stream, c))
                     .is_err()
@@ -177,6 +183,8 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot) {
                 match d.push(&pkt) {
                     Ok(frames) => {
                         if let Some(last) = frames.into_iter().last() {
+                            let last = Arc::new(last);
+                            shots.frame(last.clone());
                             let was_empty = slot.lock().unwrap().replace(last).is_none();
                             if was_empty && proxy.send_event(UserEvent::FrameReady).is_err() {
                                 return;
@@ -195,6 +203,44 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot) {
         }
     }
     let _ = proxy.send_event(UserEvent::Disconnected);
+}
+
+/// Ends the reader thread: its blocked read returns end-of-stream. The reader holds the
+/// [`ShotServer`], whose clone of the writer's sender would otherwise keep the writer waiting
+/// after the window is gone.
+fn end_reader(sock: &UnixStream) {
+    let _ = sock.shutdown(std::net::Shutdown::Read);
+}
+
+/// The reader's view of its window: our stream is the one `opened` named.
+#[derive(Default)]
+struct Route {
+    win: Option<u32>,
+}
+
+impl Route {
+    /// What to do with a control from lanternd: `Some` goes on to the event loop; `None` was
+    /// consumed here. A `shot` for our own stream (after `opened`) goes to `shots`; one on
+    /// another stream or before `opened` is ignored. Neither reaches the event loop.
+    fn control(&mut self, stream: u32, c: Control, shots: &ShotServer) -> Option<Control> {
+        match c {
+            Control::Shot { id } => {
+                if self.win == Some(stream) {
+                    shots.request(stream, id);
+                } else {
+                    tracing::debug!(stream, id, win = ?self.win, "ignored shot (not our window, or before opened)");
+                }
+                None
+            }
+            Control::Opened { .. } => {
+                if self.win.is_none() {
+                    self.win = Some(stream);
+                }
+                Some(c)
+            }
+            c => Some(c),
+        }
+    }
 }
 
 fn writer(mut sock: UnixStream, rx: mpsc::Receiver<Frame>, done: mpsc::Sender<()>) {
@@ -275,6 +321,16 @@ fn parse_debug_steps(s: &str) -> Vec<DebugStep> {
     out
 }
 
+/// Logs a debug step: its kind, and for an input-method step its op and length, never its text.
+fn log_debug_step(step: &DebugStep) {
+    match step {
+        DebugStep::Ime(op, text) => {
+            tracing::info!(step = %"ime", ?op, len = text.len(), "debug input")
+        }
+        other => tracing::info!(step = ?other, "debug input"),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The window
 
@@ -304,7 +360,7 @@ struct App {
     input: InputState,
     /// A PC input method's preedit is showing (sent as `ime{compose}`, not yet committed).
     preedit: bool,
-    last_frame: Option<Nv12Frame>,
+    last_frame: Option<Arc<Nv12Frame>>,
     closing: Option<Instant>,
     disconnected: Option<Instant>,
     exit_code: i32,
@@ -638,7 +694,7 @@ impl App {
             self.exit(el, 0);
         } else if self.window.is_some() {
             tracing::warn!("daemon connection closed: phone disconnected");
-            let frame = render::message_frame(self.last_frame.as_ref(), "Phone disconnected");
+            let frame = render::message_frame(self.last_frame.as_deref(), "Phone disconnected");
             if let (Some(r), Some(w)) = (self.renderer.as_mut(), self.window.as_ref()) {
                 r.upload(&frame);
                 w.request_redraw();
@@ -666,7 +722,7 @@ impl App {
     }
 
     fn run_debug_step(&mut self, step: DebugStep) {
-        tracing::info!(?step, "debug input");
+        log_debug_step(&step);
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1036,11 +1092,15 @@ pub fn run(id: &identity::Identity) -> Result<i32> {
     let slot: Slot = Arc::default();
     let (tx, rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
+    // Kept to end the reader (and so the shot server's sender) when the window exits.
+    let reader_end = sock.try_clone()?;
     {
         let (rsock, proxy, slot) = (sock.try_clone()?, event_loop.create_proxy(), slot.clone());
+        // The shot server answers on our stream through the writer.
+        let shots = ShotServer::new(tx.clone());
         std::thread::Builder::new()
             .name("ipc-read".into())
-            .spawn(move || reader(rsock, proxy, slot))?;
+            .spawn(move || reader(rsock, proxy, slot, shots))?;
         std::thread::Builder::new()
             .name("ipc-write".into())
             .spawn(move || writer(sock, rx, done_tx))?;
@@ -1086,6 +1146,7 @@ pub fn run(id: &identity::Identity) -> Result<i32> {
     // Let the writer flush (e.g. our `close`), but never hang on a stuck daemon.
     let code = app.exit_code;
     drop(app);
+    end_reader(&reader_end);
     let _ = done_rx.recv_timeout(Duration::from_millis(500));
     Ok(code)
 }
@@ -1252,5 +1313,87 @@ mod tests {
             (sizes["com.a:10@20e9318"].w, sizes["com.a:10@20e9318"].h),
             (500, 400)
         );
+    }
+
+    const SECRET: &str = "zq7-agent-secret-5813";
+
+    /// The folded minor: an `Ime` debug step is logged with its kind and length, never its text.
+    #[test]
+    fn debug_step_log_has_no_text() {
+        crate::test_log::logs(|log| {
+            log_debug_step(&DebugStep::Ime(ImeOp::Commit, SECRET.into()));
+            log_debug_step(&DebugStep::Ime(ImeOp::Compose, SECRET.into()));
+            log_debug_step(&DebugStep::Tap(0.5, 0.25));
+            let text = log.text();
+            assert!(!text.contains(SECRET), "typed text in the log");
+            assert!(!text.contains("zq7"), "typed text in the log");
+            assert_eq!(log.count("INFO", "debug input"), 3);
+            let ime = text.lines().filter(|l| l.contains("step=ime")).count();
+            assert_eq!(ime, 2, "{text}");
+            assert_eq!(log.count("INFO", &format!("len={}", SECRET.len())), 2);
+            assert_eq!(log.count("INFO", "op=Commit"), 1);
+            assert_eq!(log.count("INFO", "Tap(0.5, 0.25)"), 1);
+        });
+    }
+
+    /// A `shot` is answered only on our own window's stream after `opened`, and never reaches
+    /// the event loop; one on another stream or before `opened` is ignored with a debug line.
+    #[test]
+    fn shot_is_answered_only_on_our_stream_after_opened() {
+        let (tx, rx) = mpsc::channel();
+        let shots = ShotServer::new(tx);
+        let mut route = Route::default();
+        let opened = Control::Opened {
+            display: 5,
+            task: 6,
+            codec: "h265".into(),
+            w: 1080,
+            h: 2400,
+            moved: false,
+            label: None,
+            work: false,
+        };
+        crate::test_log::logs(|log| {
+            assert_eq!(route.control(3, Control::Shot { id: 1 }, &shots), None);
+            assert_eq!(
+                route.control(3, opened.clone(), &shots),
+                Some(opened.clone())
+            );
+            assert_eq!(route.control(4, Control::Shot { id: 2 }, &shots), None);
+            assert_eq!(route.control(3, Control::Shot { id: 3 }, &shots), None);
+            // Other controls still go to the event loop.
+            assert_eq!(
+                route.control(3, Control::Resized { w: 1, h: 2 }, &shots),
+                Some(Control::Resized { w: 1, h: 2 })
+            );
+            assert_eq!(log.count("DEBUG", "ignored shot"), 2, "{}", log.text());
+        });
+        drop(shots);
+        let replies: Vec<Frame> = rx.iter().collect();
+        assert_eq!(replies.len(), 1, "one reply, for id 3 only");
+        assert_eq!(replies[0].stream, 3);
+        assert!(matches!(
+            Control::decode(&replies[0].payload).unwrap(),
+            Control::ShotResult { id: 3, .. }
+        ));
+    }
+
+    /// The window's exit shuts the socket's read side, which ends the reader (and with it the
+    /// shot server's writer sender), so the writer can finish without waiting out its timeout.
+    #[test]
+    fn shutdown_read_ends_a_blocked_reader() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let reading = a.try_clone().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reading = reading;
+            let _ = tx.send(
+                read_frame(&mut reading)
+                    .map(|f| f.is_none())
+                    .unwrap_or(true),
+            );
+        });
+        end_reader(&a);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 }
