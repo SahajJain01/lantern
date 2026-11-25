@@ -45,9 +45,15 @@ public final class CompanionLink implements Closeable {
     /** How long an accepted connection may take to send its hello. */
     static final long HELLO_TIMEOUT_MS = 2000;
 
-    /** Companion messages relayed to lanternd; every other {@code t} is logged and dropped. */
+    /**
+     * Companion messages relayed to lanternd (each checked and rebuilt); {@code notif_ready} is
+     * turned into {@code notif_state}. Every other {@code t} is logged and dropped.
+     */
     static final Set<String> RELAYED = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-        "app", "apps_end", "app_removed")));
+        "app", "apps_end", "app_removed", "notif", "notif_removed")));
+
+    /** Longest {@code notif.pkg} relayed (Android's package-name limit). */
+    static final int MAX_PKG = 255;
 
     /** Base64 length of a {@link Proto#MAX_ICON}-byte PNG (padded, no line breaks). */
     static final int MAX_ICON_B64 = (Proto.MAX_ICON + 2) / 3 * 4;
@@ -115,6 +121,12 @@ public final class CompanionLink implements Closeable {
     private final Consumer<Msg> toDaemon;
     private final Consumer<String> log;
     private final Object lock = new Object();
+    /**
+     * Orders the {@code notif_state}s this link sends lanternd: a lost link's "companion
+     * unavailable" and the current link's relayed {@code notif_ready}. Taken before {@link #lock},
+     * never by {@link #startNotifs} (it runs in the session-up hook, under the router's session lock).
+     */
+    private final Object stateLock = new Object();
     private final Set<Peer> pending = new HashSet<>();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "lantern-companion-timer");
@@ -130,6 +142,8 @@ public final class CompanionLink implements Closeable {
     private String prevIme;
     /** Set by {@link #startSync}: every linked companion (now or later) is told to {@code sync}. */
     private boolean syncWanted;
+    /** Set by {@link #startNotifs}: notifications are relayed, every linked companion gets {@code notif_sync}. */
+    private volatile boolean notifsWanted;
     private boolean started;
     private boolean closed;
 
@@ -172,6 +186,28 @@ public final class CompanionLink implements Closeable {
         if (p != null) {
             p.write(Msg.of("sync")); // outside the lock: a jammed companion blocks only this caller
         }
+    }
+
+    /**
+     * Tells the linked companion to start forwarding notifications ({@code notif_sync}), and every
+     * companion that links later too, right after its greeting. Called from the session-up hook,
+     * and only when the hello did not switch notifications off. Until then, {@code notif},
+     * {@code notif_removed} and {@code notif_ready} from the companion are dropped, so nothing of
+     * them reaches lanternd before the hello reply or in a session that doesn't want them.
+     * Returns whether a link was up as they started (the hook then says "companion unavailable"
+     * itself when not); from here on, the loss of the current link is told to lanternd as
+     * {@code notif_state unavailable} once per loss.
+     */
+    public boolean startNotifs() {
+        Peer p;
+        synchronized (lock) {
+            notifsWanted = true;
+            p = current;
+        }
+        if (p != null) {
+            p.write(Msg.of("notif_sync")); // outside the lock: a jammed companion blocks only this caller
+        }
+        return p != null;
     }
 
     /**
@@ -341,11 +377,12 @@ public final class CompanionLink implements Closeable {
             boolean greeted;
             // p's write lock (Proto.write locks the stream too) is held from before p becomes
             // current until its greeting is written, so no other message can precede the hello
-            // reply, ime_prev and sync. The link lock is never held while writing: a companion
-            // that stops reading must not block close(), alive() or connect().
+            // reply, ime_prev, sync and notif_sync. The link lock is never held while writing: a
+            // companion that stops reading must not block close(), alive() or connect().
             synchronized (p.out) {
                 Msg prev;
                 boolean sync;
+                boolean notifs;
                 synchronized (lock) {
                     if (closed || !pending.remove(p)) {
                         p.close(); // closed, or the hello timer already dropped it
@@ -353,6 +390,7 @@ public final class CompanionLink implements Closeable {
                     }
                     prev = prevIme != null ? imePrev() : null;
                     sync = syncWanted;
+                    notifs = notifsWanted;
                     old = current;
                     current = p;
                     lock.notifyAll();
@@ -363,6 +401,9 @@ public final class CompanionLink implements Closeable {
                 }
                 if (greeted && sync) {
                     greeted = p.write(Msg.of("sync"));
+                }
+                if (greeted && notifs) {
+                    greeted = p.write(Msg.of("notif_sync"));
                 }
             }
             if (old != null) {
@@ -376,10 +417,21 @@ public final class CompanionLink implements Closeable {
             readLoop(p);
         } finally {
             boolean lost;
-            synchronized (lock) {
-                lost = current == p;
-                if (lost) {
-                    current = null;
+            // Under stateLock: this loss's notif_state goes out before a newer link's notif_ready.
+            synchronized (stateLock) {
+                boolean tell;
+                synchronized (lock) {
+                    lost = current == p;
+                    if (lost) {
+                        current = null;
+                    }
+                    // Not on close(): that is the session ending, not a loss (current is null then).
+                    tell = lost && notifsWanted && !closed;
+                }
+                if (tell) {
+                    // Once per loss (only the current link's loss counts); a new link's
+                    // notif_ready says ready again (R12).
+                    relay(NotifRelay.sessionUpState(true, false), "notif_state");
                 }
             }
             p.close();
@@ -430,6 +482,17 @@ public final class CompanionLink implements Closeable {
      * Logs pkg/user/icon length only, never the icon.
      */
     private Msg relayable(Msg m) {
+        if (m.t.equals("notif")) {
+            return relayableNotif(m);
+        }
+        if (m.t.equals("notif_removed")) {
+            Object key = m.fields().get("key");
+            if (!(key instanceof String) || !Proto.validNotifKey((String) key)) {
+                log.accept("companion: malformed notif_removed dropped: key");
+                return null;
+            }
+            return Msg.of("notif_removed").put("key", key);
+        }
         try {
             switch (m.t) {
                 case "app": {
@@ -475,6 +538,78 @@ public final class CompanionLink implements Closeable {
         }
     }
 
+    /**
+     * {@code notif} rebuilt as exactly {@code key, pkg, user, title, text, when, [silent]}
+     * ({@code silent} only when true), or null when a field is malformed: a key that is not
+     * {@link Proto#validNotifKey}, a pkg that is empty, over {@value #MAX_PKG} chars or outside
+     * {@code [A-Za-z0-9_.]}, a user outside {@code 0..Integer.MAX_VALUE}, a title or text over its
+     * cap ({@link Proto#MAX_NOTIF_TITLE}, {@link Proto#MAX_NOTIF_TEXT} UTF-8 bytes), or
+     * {@code when < 0}. Fields are read by type check, never through {@link Msg#str}/{@link
+     * Msg#num}, whose errors quote the value; the log names the field only.
+     */
+    private Msg relayableNotif(Msg m) {
+        Map<String, Object> f = m.fields();
+        Object key = f.get("key");
+        Object pkg = f.get("pkg");
+        Object user = f.get("user");
+        Object title = f.get("title");
+        Object text = f.get("text");
+        Object when = f.get("when");
+        String bad = null;
+        if (!(key instanceof String) || !Proto.validNotifKey((String) key)) {
+            bad = "key";
+        } else if (!(pkg instanceof String) || !validPkg((String) pkg)) {
+            bad = "pkg";
+        } else if (!(user instanceof Long) || (Long) user < 0 || (Long) user > Integer.MAX_VALUE) {
+            bad = "user";
+        } else if (!(title instanceof String) || Router.utf8Length((String) title) > Proto.MAX_NOTIF_TITLE) {
+            bad = "title";
+        } else if (!(text instanceof String) || Router.utf8Length((String) text) > Proto.MAX_NOTIF_TEXT) {
+            bad = "text";
+        } else if (!(when instanceof Long) || (Long) when < 0) {
+            bad = "when";
+        }
+        if (bad != null) {
+            log.accept("companion: malformed notif dropped: " + bad);
+            return null;
+        }
+        Msg out = Msg.of("notif").put("key", key).put("pkg", pkg).put("user", user).put("title", title)
+            .put("text", text).put("when", when);
+        if (Boolean.TRUE.equals(f.get("silent"))) {
+            out.put("silent", Boolean.TRUE);
+        }
+        return out;
+    }
+
+    /** Non-empty, at most {@value #MAX_PKG} chars of {@code [A-Za-z0-9_.]}. */
+    static boolean validPkg(String pkg) {
+        if (pkg.isEmpty() || pkg.length() > MAX_PKG) {
+            return false;
+        }
+        for (int i = 0; i < pkg.length(); i++) {
+            char c = pkg.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * {@code notif_ready{ok, msg?}} as {@link NotifRelay#state}, or null (logged) when {@code ok}
+     * is not a boolean. A {@code msg} that is not a string counts as absent.
+     */
+    private Msg notifState(Msg m) {
+        Object ok = m.fields().get("ok");
+        if (!(ok instanceof Boolean)) {
+            log.accept("companion: malformed notif_ready dropped: ok");
+            return null;
+        }
+        Object msg = m.fields().get("msg");
+        log.accept("companion: notif_ready ok=" + ok);
+        return NotifRelay.state((Boolean) ok, msg instanceof String ? (String) msg : null);
+    }
+
     private static int user(Msg m) throws IOException {
         long u = m.num("user");
         if (u < 0 || u > Integer.MAX_VALUE) {
@@ -492,6 +627,15 @@ public final class CompanionLink implements Closeable {
                 return false;
             }
         });
+    }
+
+    /** Hands {@code out} to lanternd; a failure is logged by class only. */
+    private void relay(Msg out, String what) {
+        try {
+            toDaemon.accept(out);
+        } catch (RuntimeException e) {
+            log.accept("companion: relay of " + what + " failed: " + e.getClass().getName());
+        }
     }
 
     private void readLoop(Peer p) {
@@ -513,16 +657,33 @@ public final class CompanionLink implements Closeable {
                     log.accept("companion: undecodable message of " + f.payload.length + " bytes dropped");
                     continue;
                 }
-                if (RELAYED.contains(m.t)) {
+                boolean notifType = m.t.equals("notif") || m.t.equals("notif_removed") || m.t.equals("notif_ready");
+                if (notifType && !notifsWanted) {
+                    // Before notif_sync went out (session not up yet) or notifications off.
+                    log.accept("companion: " + m.t + " before notif_sync dropped");
+                    continue;
+                }
+                if (m.t.equals("notif_ready")) {
+                    Msg out = notifState(m);
+                    if (out == null) {
+                        continue;
+                    }
+                    // Ordered with a lost link's "companion unavailable" (serve's finally); only
+                    // the current link's state counts.
+                    synchronized (stateLock) {
+                        synchronized (lock) {
+                            if (current != p) {
+                                continue;
+                            }
+                        }
+                        relay(out, m.t);
+                    }
+                } else if (RELAYED.contains(m.t)) {
                     Msg out = relayable(m);
                     if (out == null) {
                         continue;
                     }
-                    try {
-                        toDaemon.accept(out);
-                    } catch (RuntimeException e) {
-                        log.accept("companion: relay of " + m.t + " failed: " + e);
-                    }
+                    relay(out, m.t);
                 } else {
                     log.accept("companion: unexpected " + m.t + " dropped"); // never log fields (clip text)
                 }

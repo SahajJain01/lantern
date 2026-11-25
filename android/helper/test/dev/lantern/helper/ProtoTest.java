@@ -170,6 +170,135 @@ public final class ProtoTest {
         check(!Files.exists(golden("control_unlock")), "never a golden for unlock (it carries the PIN)");
     }
 
+    private static final String K = "0123456789abcdef0123456789abcdef";
+
+    /** The helper's notif relay (Task 3) encodes exactly as the Rust side expects, raw UTF-8 text intact. */
+    static void goldenNotifMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_notif");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        String text = "Synthetic text \u2713 <b>&";
+        eq("{\"t\":\"notif\",\"key\":\"" + K + "\",\"pkg\":\"com.example.chat\",\"user\":0,\"title\":\"Synthetic title\","
+            + "\"text\":\"" + text + "\",\"when\":1794960000000}", new String(f.payload, StandardCharsets.UTF_8), "json");
+        check(new String(f.payload, StandardCharsets.UTF_8).contains("\u2713"), "raw UTF-8, no \\u escape");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("notif", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "notif is a known type");
+        eq(K, m.str("key"), "key");
+        eq("com.example.chat", m.str("pkg"), "pkg");
+        eq(0L, m.num("user"), "user");
+        check("Synthetic title".equals(m.str("title")), "title");
+        check(text.equals(m.str("text")), "text");
+        eq(1794960000000L, m.num("when"), "when");
+        check(!m.fields().containsKey("silent"), "silent absent (false)");
+        Msg built = Msg.of("notif").put("key", K).put("pkg", "com.example.chat").put("user", 0)
+            .put("title", "Synthetic title").put("text", text).put("when", 1794960000000L);
+        check(Arrays.equals(Files.readAllBytes(golden("control_notif")),
+            frameBytes(Proto.KIND_CONTROL, 0, new TestCodec().encode(built))), "frame bytes");
+    }
+
+    static void goldenNotifRemovedMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_notif_removed");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        eq("{\"t\":\"notif_removed\",\"key\":\"" + K + "\"}", new String(f.payload, StandardCharsets.UTF_8), "json");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("notif_removed", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "notif_removed is a known type");
+        eq(K, m.str("key"), "key");
+        check(Arrays.equals(Files.readAllBytes(golden("control_notif_removed")),
+            frameBytes(Proto.KIND_CONTROL, 0, new TestCodec().encode(Msg.of("notif_removed").put("key", K)))),
+            "frame bytes");
+    }
+
+    static void goldenNotifOpenMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_notif_open");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        eq("{\"t\":\"notif_open\",\"key\":\"" + K + "\",\"win\":3}", new String(f.payload, StandardCharsets.UTF_8), "json");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("notif_open", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "notif_open is a known type");
+        eq(K, m.str("key"), "key");
+        eq(3L, m.num("win"), "win");
+        check(Arrays.equals(Files.readAllBytes(golden("control_notif_open")),
+            frameBytes(Proto.KIND_CONTROL, 0, new TestCodec().encode(Msg.of("notif_open").put("key", K).put("win", 3)))),
+            "frame bytes");
+    }
+
+    static void goldenNotifStateMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_notif_state");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        eq("{\"t\":\"notif_state\",\"state\":\"unavailable\",\"msg\":\"notification access not granted\"}",
+            new String(f.payload, StandardCharsets.UTF_8), "json");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("notif_state", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "notif_state is a known type");
+        eq("unavailable", m.str("state"), "state");
+        eq("notification access not granted", m.str("msg"), "msg");
+        Msg built = Msg.of("notif_state").put("state", "unavailable").put("msg", "notification access not granted");
+        check(Arrays.equals(Files.readAllBytes(golden("control_notif_state")),
+            frameBytes(Proto.KIND_CONTROL, 0, new TestCodec().encode(built))), "frame bytes");
+    }
+
+    /** hello with notifications:false (switched off in Lantern's settings), read as a boolean. */
+    static void goldenHelloNotificationsOff() throws Exception {
+        Proto.Frame f = readOnly("control_hello_notifications_off");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        eq("{\"t\":\"hello\",\"version\":1,\"token\":\"t\",\"notifications\":false}",
+            new String(f.payload, StandardCharsets.UTF_8), "json");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("hello", m.t, "t");
+        eq(1L, m.num("version"), "version");
+        eq("t", m.str("token"), "token");
+        eq(Boolean.FALSE, m.fields().get("notifications"), "notifications");
+        check(!m.fields().containsKey("keyboard"), "keyboard absent (true)");
+        check(!m.fields().containsKey("screen_off"), "screen_off absent (true)");
+    }
+
+    /** blur is host-only (window -> lanternd): it decodes as JSON, but the helper never accepts it. */
+    static void goldenBlurIsHostOnly() throws Exception {
+        Proto.Frame f = readOnly("control_blur");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(1, f.stream, "stream");
+        eq("{\"t\":\"blur\"}", new String(f.payload, StandardCharsets.UTF_8), "json");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("blur", m.t, "t");
+        check(m.fields().isEmpty(), "no fields");
+        check(!Msg.TYPES.contains("blur"), "blur is never a helper type");
+        check(!Msg.LINK_TYPES.contains("blur"), "blur is never a link type");
+    }
+
+    /** The same cases as the Rust valid_notif_key_accepts_32_lower_hex_only. */
+    static void validNotifKeyMatchesRust() {
+        eq(32, Proto.NOTIF_KEY_LEN, "NOTIF_KEY_LEN");
+        eq(1 << 10, Proto.MAX_NOTIF_TITLE, "MAX_NOTIF_TITLE");
+        eq(1 << 12, Proto.MAX_NOTIF_TEXT, "MAX_NOTIF_TEXT");
+        check(Proto.validNotifKey(K), "K");
+        check(!Proto.validNotifKey(K.substring(0, 31)), "31 chars");
+        check(!Proto.validNotifKey(K + "0"), "33 chars");
+        check(!Proto.validNotifKey(K.toUpperCase(java.util.Locale.ROOT)), "uppercase");
+        check(!Proto.validNotifKey("g" + K.substring(1)), "g");
+        check(!Proto.validNotifKey(""), "empty");
+        check(!Proto.validNotifKey(null), "null");
+    }
+
+    static void linkTypesAddLinkOnly() {
+        for (String t : new String[] {"notif_sync", "notif_ready", "ime_prev", "sync"}) {
+            check(Msg.LINK_ONLY.contains(t), t + " is link-only");
+            check(Msg.LINK_TYPES.contains(t), t + " is a link type");
+            check(!Msg.TYPES.contains(t), t + " is never a daemon type");
+        }
+        eq(4, Msg.LINK_ONLY.size(), "exactly four link-only types");
+        check(Msg.LINK_TYPES.containsAll(Msg.TYPES), "link types include every v1 type");
+        eq(Msg.TYPES.size() + Msg.LINK_ONLY.size(), Msg.LINK_TYPES.size(), "TYPES + LINK_ONLY");
+        for (String t : new String[] {"notif", "notif_removed", "notif_open", "notif_state"}) {
+            check(Msg.TYPES.contains(t), t + " in Msg.TYPES");
+        }
+    }
+
     static void newTypesAndLimits() {
         for (String t : new String[] {"locked", "unlocked", "unlock", "unlock_result"}) {
             check(Msg.TYPES.contains(t), t + " in Msg.TYPES");
@@ -355,6 +484,14 @@ public final class ProtoTest {
             {"goldenLockedMatchesRust", (Case) ProtoTest::goldenLockedMatchesRust},
             {"goldenLockedSessionMatchesRust", (Case) ProtoTest::goldenLockedSessionMatchesRust},
             {"goldenUnlockResultMatchesRust", (Case) ProtoTest::goldenUnlockResultMatchesRust},
+            {"goldenNotifMatchesRust", (Case) ProtoTest::goldenNotifMatchesRust},
+            {"goldenNotifRemovedMatchesRust", (Case) ProtoTest::goldenNotifRemovedMatchesRust},
+            {"goldenNotifOpenMatchesRust", (Case) ProtoTest::goldenNotifOpenMatchesRust},
+            {"goldenNotifStateMatchesRust", (Case) ProtoTest::goldenNotifStateMatchesRust},
+            {"goldenHelloNotificationsOff", (Case) ProtoTest::goldenHelloNotificationsOff},
+            {"goldenBlurIsHostOnly", (Case) ProtoTest::goldenBlurIsHostOnly},
+            {"validNotifKeyMatchesRust", (Case) ProtoTest::validNotifKeyMatchesRust},
+            {"linkTypesAddLinkOnly", (Case) ProtoTest::linkTypesAddLinkOnly},
             {"newTypesAndLimits", (Case) ProtoTest::newTypesAndLimits},
             {"goldenInputPointerMatchesRust", (Case) ProtoTest::goldenInputPointerMatchesRust},
             {"goldenInputKeyMatchesRust", (Case) ProtoTest::goldenInputKeyMatchesRust},

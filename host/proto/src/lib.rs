@@ -21,6 +21,20 @@ pub const MAX_IME_TEXT: usize = 1 << 16;
 /// Largest icon PNG for `app.icon`, in bytes before base64 (1 MiB). A larger icon is sent as `""`.
 pub const MAX_ICON: usize = 1 << 20;
 
+/// Largest `notif.title`, in UTF-8 bytes (1 KiB).
+pub const MAX_NOTIF_TITLE: usize = 1 << 10;
+
+/// Largest `notif.text`, in UTF-8 bytes (4 KiB).
+pub const MAX_NOTIF_TEXT: usize = 1 << 12;
+
+/// Length of a notification key (`notif.key`), in lowercase hex characters.
+pub const NOTIF_KEY_LEN: usize = 32;
+
+/// Exactly NOTIF_KEY_LEN chars of [0-9a-f].
+pub fn valid_notif_key(key: &str) -> bool {
+    key.len() == NOTIF_KEY_LEN && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Bytes covered by `len` that are not payload: `u8 kind` + `u32 stream`.
 const HEADER_AFTER_LEN: u32 = 5;
 
@@ -196,6 +210,11 @@ pub enum Control {
         /// when true, so a v1 `hello` keeps its bytes; a missing field decodes as true.
         #[serde(default = "yes", skip_serializing_if = "is_true")]
         screen_off: bool,
+        /// Whether the session forwards the phone's notifications (lanternd's `notifications`
+        /// setting). Absent on the wire when true, so a v1 `hello` keeps its bytes; a missing
+        /// field decodes as true.
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        notifications: bool,
     },
     Open {
         pkg: String,
@@ -327,6 +346,82 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Helper -> daemon, stream 0: a phone notification was posted or updated. `key` is the
+    /// companion's opaque id ([`valid_notif_key`]); `title` (at most [`MAX_NOTIF_TITLE`] bytes)
+    /// and `text` (at most [`MAX_NOTIF_TEXT`] bytes) are never logged, and [`NotifText`]'s `Debug`
+    /// prints their size only. `when` is in ms since the epoch. `silent` (an alert-once update)
+    /// is absent when false.
+    Notif {
+        key: String,
+        pkg: String,
+        user: u32,
+        title: NotifText,
+        text: NotifText,
+        when: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        silent: bool,
+    },
+    /// Helper -> daemon, stream 0: the notification `key` is gone from the phone.
+    NotifRemoved {
+        key: String,
+    },
+    /// Daemon -> helper, stream 0: the PC clicked notification `key`; fire its intent on window
+    /// `win`'s display.
+    NotifOpen {
+        key: String,
+        win: u32,
+    },
+    /// Helper -> daemon, stream 0: whether the phone's notifications reach the PC.
+    NotifState {
+        state: CompanionState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        msg: Option<String>,
+    },
+    /// Host-only (window -> daemon, on the window's stream): the window lost the keyboard focus.
+    /// lanternd never forwards it to the helper.
+    Blur,
+}
+
+/// A notification title or text: the bare string on the wire; Debug prints `NotifText(<n> bytes)`,
+/// so a `{:?}` of any message that holds it (tracing's `?field`, assert messages) never shows the
+/// text. Read it only through [`NotifText::expose`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NotifText(String);
+
+impl NotifText {
+    pub fn new(s: String) -> Self {
+        NotifText(s)
+    }
+
+    /// The text. Never log the result.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Size in UTF-8 bytes.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for NotifText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NotifText({} bytes)", self.0.len())
+    }
+}
+
+/// A phone's notification state in `status_report.phones[].notifications` (the last
+/// `notif_state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifStatus {
+    pub state: CompanionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
 }
 
 /// A PIN on the wire (`unlock.pin`): serialized as the bare string, but its `Debug` prints
@@ -482,6 +577,9 @@ pub struct PhoneReport {
     pub off: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_at: Option<u64>,
+    /// Its notifications' state while live (the helper's last `notif_state`). Absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<NotifStatus>,
 }
 
 impl Control {
@@ -1017,12 +1115,14 @@ mod tests {
                 token: "abc".into(),
                 keyboard: true,
                 screen_off: true,
+                notifications: true,
             },
             Control::Hello {
                 version: 1,
                 token: "abc".into(),
                 keyboard: false,
                 screen_off: false,
+                notifications: true,
             },
             Control::Opened {
                 display: 12,
@@ -1082,6 +1182,7 @@ mod tests {
             token: "t".into(),
             keyboard,
             screen_off: true,
+            notifications: true,
         }
     }
 
@@ -1092,6 +1193,7 @@ mod tests {
             token: "t".into(),
             keyboard: true,
             screen_off: false,
+            notifications: true,
         };
         let s = serde_json::to_string(&on).unwrap();
         assert_eq!(
@@ -1138,6 +1240,7 @@ mod tests {
                 token: String::new(),
                 keyboard: true,
                 screen_off: true,
+                notifications: true,
             }
         );
     }
@@ -1401,6 +1504,7 @@ mod tests {
                 plugged: true,
                 off: false,
                 connected_at: Some(42),
+                notifications: None,
             }],
             ..r
         };
@@ -1424,6 +1528,7 @@ mod tests {
             plugged: true,
             off: false,
             connected_at: None,
+            notifications: None,
         };
         let json = r#"{"serial":"a","state":"waiting","plugged":true}"#;
         assert_eq!(serde_json::to_string(&p).unwrap(), json);
@@ -1584,6 +1689,191 @@ mod tests {
             format!("{:#?}", Control::Resized { w: 1, h: 2 }),
             "Resized {\n    w: 1,\n    h: 2,\n}"
         );
+    }
+
+    const K: &str = "0123456789abcdef0123456789abcdef";
+
+    fn notif(silent: bool) -> Control {
+        Control::Notif {
+            key: K.into(),
+            pkg: "com.example.chat".into(),
+            user: 0,
+            title: NotifText::new("Synthetic title".into()),
+            text: NotifText::new("Synthetic text body".into()),
+            when: 1_794_960_000_000,
+            silent,
+        }
+    }
+
+    /// Titles and texts must never reach a log through `{:?}` (tracing's `?field`, asserts).
+    #[test]
+    fn notif_text_debug_is_redacted() {
+        let c = notif(false);
+        for d in [
+            format!("{c:?}"),
+            format!("{c:#?}"),
+            format!("{:?}", Some(&c)),
+        ] {
+            assert!(!d.contains("Synthetic title"), "title leaked");
+            assert!(!d.contains("Synthetic text"), "text leaked");
+            assert!(d.contains("15 bytes"), "names the title's size");
+            assert!(d.contains("19 bytes"), "names the text's size");
+        }
+        let t = NotifText::new("Synthetic title".into());
+        assert_eq!(format!("{t:?}"), "NotifText(15 bytes)");
+        assert_eq!(t.expose(), "Synthetic title");
+        assert_eq!(t.len(), 15);
+        assert!(!t.is_empty());
+        assert!(NotifText::new(String::new()).is_empty());
+    }
+
+    #[test]
+    fn notif_silent_omitted_when_false() {
+        let s = String::from_utf8(notif(false).encode()).unwrap();
+        assert!(!s.contains("silent"), "{s}");
+        assert_eq!(
+            s,
+            r#"{"t":"notif","key":"0123456789abcdef0123456789abcdef","pkg":"com.example.chat","user":0,"title":"Synthetic title","text":"Synthetic text body","when":1794960000000}"#
+        );
+        assert_eq!(Control::decode(s.as_bytes()).unwrap(), notif(false));
+        let loud = String::from_utf8(notif(true).encode()).unwrap();
+        assert!(loud.ends_with(r#","silent":true}"#), "{loud}");
+        assert_eq!(Control::decode(loud.as_bytes()).unwrap(), notif(true));
+    }
+
+    #[test]
+    fn hello_notifications_omitted_when_true() {
+        let all_true = Control::Hello {
+            version: 1,
+            token: "t".into(),
+            keyboard: true,
+            screen_off: true,
+            notifications: true,
+        };
+        let v1 = r#"{"t":"hello","version":1,"token":"t"}"#;
+        assert_eq!(all_true.encode(), v1.as_bytes());
+        assert!(matches!(
+            Control::decode(v1.as_bytes()).unwrap(),
+            Control::Hello {
+                notifications: true,
+                ..
+            }
+        ));
+        let off = Control::Hello {
+            version: 1,
+            token: "t".into(),
+            keyboard: true,
+            screen_off: true,
+            notifications: false,
+        };
+        let s = String::from_utf8(off.encode()).unwrap();
+        assert_eq!(
+            s,
+            r#"{"t":"hello","version":1,"token":"t","notifications":false}"#
+        );
+        assert_eq!(Control::decode(s.as_bytes()).unwrap(), off);
+    }
+
+    #[test]
+    fn valid_notif_key_accepts_32_lower_hex_only() {
+        assert_eq!(NOTIF_KEY_LEN, 32);
+        assert!(valid_notif_key(K));
+        assert!(!valid_notif_key(&K[..31]));
+        assert!(!valid_notif_key(&format!("{K}0")));
+        assert!(!valid_notif_key(&K.to_uppercase()));
+        assert!(!valid_notif_key(&format!("g{}", &K[1..])));
+        assert!(!valid_notif_key(""));
+    }
+
+    #[test]
+    fn phone_report_without_notifications_is_unchanged() {
+        let p = PhoneReport {
+            serial: "a".into(),
+            name: None,
+            state: PhoneState::Ready,
+            plugged: true,
+            off: false,
+            connected_at: None,
+            notifications: None,
+        };
+        let json = r#"{"serial":"a","state":"ready","plugged":true}"#;
+        assert_eq!(serde_json::to_string(&p).unwrap(), json);
+        assert_eq!(serde_json::from_str::<PhoneReport>(json).unwrap(), p);
+        let with = PhoneReport {
+            notifications: Some(NotifStatus {
+                state: CompanionState::Unavailable,
+                msg: Some("notification access not granted".into()),
+            }),
+            ..p
+        };
+        let json = r#"{"serial":"a","state":"ready","plugged":true,"notifications":{"state":"unavailable","msg":"notification access not granted"}}"#;
+        assert_eq!(serde_json::to_string(&with).unwrap(), json);
+        assert_eq!(serde_json::from_str::<PhoneReport>(json).unwrap(), with);
+        let ready = NotifStatus {
+            state: CompanionState::Ready,
+            msg: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&ready).unwrap(),
+            r#"{"state":"ready"}"#
+        );
+    }
+
+    #[test]
+    fn blur_is_its_own_type() {
+        assert_eq!(Control::Blur.encode(), br#"{"t":"blur"}"#);
+        assert_eq!(Control::decode(br#"{"t":"blur"}"#).unwrap(), Control::Blur);
+    }
+
+    #[test]
+    fn notif_removed_open_state_shapes() {
+        let cases: Vec<(Control, String)> = vec![
+            (
+                Control::NotifRemoved { key: K.into() },
+                format!(r#"{{"t":"notif_removed","key":"{K}"}}"#),
+            ),
+            (
+                Control::NotifOpen {
+                    key: K.into(),
+                    win: 3,
+                },
+                format!(r#"{{"t":"notif_open","key":"{K}","win":3}}"#),
+            ),
+            (
+                Control::NotifState {
+                    state: CompanionState::Ready,
+                    msg: None,
+                },
+                r#"{"t":"notif_state","state":"ready"}"#.to_owned(),
+            ),
+            (
+                Control::NotifState {
+                    state: CompanionState::Unavailable,
+                    msg: Some("companion unavailable".into()),
+                },
+                r#"{"t":"notif_state","state":"unavailable","msg":"companion unavailable"}"#
+                    .to_owned(),
+            ),
+        ];
+        for (c, json) in cases {
+            assert_eq!(String::from_utf8(c.encode()).unwrap(), json);
+            assert_eq!(Control::decode(json.as_bytes()).unwrap(), c);
+        }
+    }
+
+    /// A bad notif frame's decode error names its size only, never its title or text.
+    #[test]
+    fn notif_decode_error_never_echoes_the_text() {
+        let bad = br#"{"t":"notif","key":"k","pkg":"p","user":"Synthetic secret","title":"Synthetic secret","text":"x","when":1}"#;
+        let error = Control::decode(bad).unwrap_err().to_string();
+        assert!(!error.contains("Synthetic"), "{error}");
+        assert!(error.contains(&format!("{} bytes", bad.len())), "{error}");
+    }
+
+    #[test]
+    fn notif_limits() {
+        assert_eq!(MAX_NOTIF_TITLE, 1024);
+        assert_eq!(MAX_NOTIF_TEXT, 4096);
     }
 
     #[test]

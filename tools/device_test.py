@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-37
-    python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33 (a person)
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41
+    python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33, 42 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
     python3 tools/device_test.py --state                             # print phone state
     python3 tools/device_test.py --manual --only 26                  # Plan 4b: Connect from a notice
     python3 tools/device_test.py --pair                              # Plan 4c: two phones (28-30)
     python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
+    python3 tools/device_test.py --only 39                           # explicit: undo + set up again
+    python3 tools/device_test.py --restore-permissions               # end of acceptance: undo grants
 
-Items (37; 24 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only with --pair,
-31 and 32 also with --manual):
+Items (42; 27 automatic, 8, 14, 21, 24-27, 33 and 42 only with --manual; 28-32 only with --pair,
+31 and 32 also with --manual; 39 only when named in --only):
      1 session_starts_on_plug              11 title_is_label
      2 open_settings_creates_one_display   12 ime_unicode_text
      3 second_open_focuses                 13 clipboard_both_ways
@@ -39,7 +41,57 @@ Items (37; 24 automatic, 8, 14, 21, 24-27 and 33 only with --manual; 28-32 only 
                                            35 adb_found_without_path (restarts lanternd, PATH=/usr/bin:/bin)
                                            36 poisoned_ime_original_heals (Lantern keyboard pre-enabled)
                                            37 keyboard_change_is_logged (another keyboard mid-session)
-A full automatic run prints `24/24 PASS` when everything passes.
+                                           38 notification_access_granted (setting off and on)
+                                           39 remove_takes_access_back (explicit, --only 39)
+                                           40 phone_notification_shows (real session bus)
+                                           41 notification_click_opens_its_app (real bus, test seam)
+                                           42 notification_real_click (manual, Sahaj clicks)
+A full automatic run prints `27/27 PASS` when everything passes.
+
+Plan 6 items: 38 checks the companion's notification access is granted (listed in
+`enabled_notification_listeners`, `notif_access` in the record, status `notifications` ready),
+then sets `notifications = false` (settings.toml saved and restored), disconnects and connects
+SERIAL and checks the access was taken back with every other app's listener left as it was. 39 is
+EXPLICIT (never in a default run; name it in --only): with SERIAL attached and served `ready`
+(else it refuses before touching anything) it stops lanternd, runs `lantern undo-setup --serial
+SERIAL` (which takes the access back, uninstalls the companion and removes SERIAL's menu
+entries), starts lanternd and connects SERIAL, which sets the phone up again.
+
+Items 40-42 (phone notifications; real session bus and desktop, they refuse --nested) post
+synthetic notifications (`Lantern test <marker>`, item 42 `Lantern test 42 <marker>`, marker
+`lantern-test-<pid>-<n>`) through the companion's shell-only TEST_NOTIFY, with its test screen
+enabled (once the companion is ready on the current link) and POST_NOTIFICATIONS granted for
+the item. The permission's original is recorded in the suite's state file
+($XDG_STATE_HOME/lantern-device-test/state.json); no item revokes it (a revoke kills the
+companion's process): `--restore-permissions` does, at the end of the acceptance run, only on
+attached phones lanternd will not start a session on by itself (disconnected in the tray, i.e.
+`lantern status` lists them `off`, or lanternd not running, which it judges from two facts that
+must both hold: lanternd's socket under /run/user/<uid> does not answer, and no lanternd process
+of this user exists), checked again right before each revoke; a corrupt state file or a
+failing `adb devices` touches nothing. Cleanup restores his settings first, then cancels each
+test notification, then disables the test screen, each step guarded; the suite's last cleanup
+cancels any test notification still posted (enabling the test screen again for it) and closes
+a window lanternd opened for a click. 40 checks the KDE
+notification (texts, hints, the Open action), replace, close, the focus rule and
+`notifications = false`; 41 restarts lanternd with LANTERN_TEST_NOTIF_ANY_SENDER=1 and clicks
+with `busctl emit ActionInvoked`; 42 has Sahaj click one popup and one from the history
+(refused on a locked desktop or with Do Not Disturb on). The
+test seams (the click seam, and the unplug grace of 0 that items 24-26 and 33 set) never outlive
+a run: a value found set is never treated as an original, the preflight removes a leftover one
+(and says so), and SIGTERM/SIGHUP unwind like Ctrl-C so every environment change is put back.
+A SIGTERM/SIGHUP that arrives while any cleanup block runs (an item's own cleanup, an
+environment or two-phone exit, the final cleanup) is held until the outermost running block has
+finished, then the run aborts (inside the final cleanup it is dropped). From the first one on,
+both signals are ignored and failing writes to stdout/stderr (a closed terminal, a dead `tee`)
+are swallowed, so every restore step runs exactly once. The final cleanup also removes any test
+seam still set and leaves lanternd running whenever it ran before the run.
+
+Privacy: every session-bus monitor of the suite reads `busctl monitor --json=short` and stores
+only Lantern's own notices (Notify app_name `Lantern`) or the run's synthetic notifications (by
+their marker), plus text-free messages (the id reply, CloseNotification, the signals, each with
+its exact signature); any other Notify is stored as its type and serial only, and every other
+message or non-JSON line is dropped before anything is written. Other apps' notification texts
+are never kept or written.
 
 Manual items never read stdin. Before any item runs, the suite prints every selected manual
 item's steps for Sahaj (he answers through chat, often minutes later, so he gets the whole
@@ -88,8 +140,8 @@ own steps, and so do items 25 and 26 and `two_phones` (--pair).
 Needs: lanternd installed as the systemd user unit (tools/build.py install), the phone
 (LANTERN_SERIAL, default 20e9318) authorized over USB, KWin's scripting D-Bus (qdbus6) and
 Klipper's D-Bus (items 13, 17, 21, 22). Opens only com.android.settings, org.lineageos.jelly and the
-companion's test screen (enabled only during items 10, 12, 13, 17, 21 and 22), each for a few
-seconds, and touches no other window. Items 13, 17, 21 and 22 save the PC clipboard's text and put it back
+companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29, 37 and 40-42), each
+for a few seconds, and touches no other window. Items 13, 17, 21 and 22 save the PC clipboard's text and put it back
 afterwards; items 17 and 18 also save ~/.config/lantern/settings.toml and restore it (or remove it
 if it was absent); item 18 restarts lanternd with the keyboard off and back on; item 19
 disconnects the phone in Lantern for ~15 s and connects it again; item 20 does the same through
@@ -98,8 +150,9 @@ sets `autoconnect = true` in settings.toml (restored afterwards), has Sahaj repl
 twice and restarts lanternd; item 25 sets `autoconnect = false` (restored), has Sahaj replug
 the phone once and connects it through its tray row; item 26 disconnects the
 phone, refuses an open of Settings and has Sahaj click Connect on the "Connect your <phone>"
-notification (real desktop only), then closes the Settings window it opened. Items 21, 22, 25
-and 26 log the session bus's Notify calls to the log dir and print only matched summaries.
+notification (real desktop only), then closes the Settings window it opened. Items 21, 22,
+25-27 and 32-34 log the session bus's Notify calls to the log dir and print only matched
+summaries; items 40-42 log only their own synthetic notifications (see Privacy above).
 Prints one PASS/FAIL line per item; exits 1 if any item failed.
 
 The window items (2-6, 11-13, 17, 22) need frames from the compositor, which a locked Plasma session
@@ -112,16 +165,20 @@ step there. The clipboard still goes through the real session (lanternd's clipbo
 Klipper).
 """
 import argparse
+import codecs
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -157,9 +214,21 @@ class Fail(Exception):
     pass
 
 
+class Abort(Fail):
+    """A Fail that ends a `wait_until` at once: an observed mistake the wait can never recover
+    from (he dismissed the notification instead of clicking it). A plain Fail inside a polled
+    predicate is a transient read (lanternd restarting, adb busy) and is polled again."""
+
+
 def check(cond, msg):
     if not cond:
         raise Fail(msg)
+
+
+def abort_if(cond, msg):
+    """Inside a polled predicate: ends the wait (and the item) at once when `cond` holds."""
+    if cond:
+        raise Abort(msg)
 
 
 def note(msg):
@@ -180,12 +249,15 @@ def adb(*args, timeout=20, serial=None):
 
 
 def wait_until(what, timeout, fn, interval=0.1):
-    """Polls fn until it returns a truthy value; returns (value, seconds)."""
+    """Polls fn until it returns a truthy value; returns (value, seconds). A Fail raised by fn
+    is retried until the timeout (it names the last one); an Abort ends the wait at once."""
     t0 = time.monotonic()
     last = None
     while True:
         try:
             last = fn()
+        except Abort:
+            raise
         except Fail as e:
             last = None
             err = e
@@ -372,6 +444,14 @@ def systemd_env():
     return env
 
 
+# Test-only switches of lanternd that the suite sets through `manager_env` and that must never
+# outlive a run: never a restore target, and removed by the preflight if a killed run left one.
+# The click seam (item 41) comes first (ANY_SENDER); items 24-26 and 33 set the unplug grace to 0,
+# which left behind would make a loose cable re-prompt (R19).
+TEST_SEAMS = ("LANTERN_TEST_NOTIF_ANY_SENDER",  # notifs::ANY_SENDER_ENV
+              "LANTERN_UNPLUG_GRACE_MS")
+
+
 class manager_env:
     """Changes the systemd user environment (`set` values, `unset` names) and restarts
     lanternd; on exit puts every changed name back as it was (or unsets it) and restarts
@@ -383,7 +463,9 @@ class manager_env:
 
     def __enter__(self):
         env = systemd_env()
-        self.saved = {k: env.get(k) for k in [*self.set, *self.unset]}
+        # A test seam found set is a leftover of a killed run, never his: its original is
+        # always "unset", so it can't become a restore target.
+        self.saved = {k: None if k in TEST_SEAMS else env.get(k) for k in [*self.set, *self.unset]}
         try:
             if self.set:
                 systemctl("set-environment", *(f"{k}={v}" for k, v in self.set.items()))
@@ -392,22 +474,24 @@ class manager_env:
             note(f"lanternd environment: set {self.set} unset {self.unset}")
             systemctl("restart", UNIT)
         except BaseException:
-            # A `with` never calls __exit__ when __enter__ raises: put everything back here.
-            self.__exit__(*sys.exc_info())
-            raise
+            with cleanup_block():
+                # A `with` never calls __exit__ when __enter__ raises: put everything back here.
+                self.__exit__(*sys.exc_info())
+                raise
         return self
 
     def __exit__(self, *exc):
-        steps = []
-        for k, v in self.saved.items():
-            if v is None:
-                steps.append((f"unset {k}", lambda k=k: systemctl("unset-environment", k)))
-            else:
-                steps.append((f"put back {k}", lambda k=k, v=v: systemctl("set-environment",
-                                                                         f"{k}={v}")))
-        steps.append(("restart lanternd", lambda: systemctl("restart", UNIT)))
-        cleanup(exc[0] is None, *steps)
-        return False
+        with cleanup_block():
+            steps = []
+            for k, v in self.saved.items():
+                if v is None:
+                    steps.append((f"unset {k}", lambda k=k: systemctl("unset-environment", k)))
+                else:
+                    steps.append((f"put back {k}", lambda k=k, v=v: systemctl("set-environment",
+                                                                             f"{k}={v}")))
+            steps.append(("restart lanternd", lambda: systemctl("restart", UNIT)))
+            cleanup(exc[0] is None, *steps)
+            return False
 
 
 def adb_without_path_problem(exists, home):
@@ -466,6 +550,56 @@ def other_phones():
         if len(parts) >= 2 and parts[1] == "device" and parts[0] != SERIAL:
             others.append(parts[0])
     return others
+
+
+NOTIF_LISTENER = "dev.lantern.companion/.Notifs"  # companion::LISTENER
+NOTIF_LISTENER_FULL = "dev.lantern.companion/dev.lantern.companion.Notifs"  # as the setting lists it
+
+
+def _listener_entries(text):
+    return [e.strip() for e in (text or "").strip().split(":")]
+
+
+def notif_listed(text):
+    """True if the `enabled_notification_listeners` value `text` holds the companion's listener
+    (either form); `null` and an empty value hold nothing."""
+    return any(e in (NOTIF_LISTENER, NOTIF_LISTENER_FULL) for e in _listener_entries(text))
+
+
+def without_listener(text):
+    """The `enabled_notification_listeners` value `text` with Lantern's entry (either form)
+    removed and every other entry kept, in order; `null` stays `null`."""
+    if (text or "").strip() == "null":
+        return "null"
+    return ":".join(e for e in _listener_entries(text)
+                    if e not in (NOTIF_LISTENER, NOTIF_LISTENER_FULL) and e)
+
+
+def same_list(a, b):
+    """Two `enabled_notification_listeners` values are the same list: byte-identical entries in
+    order, where an empty value equals `null` (S8: Android writes either for none)."""
+    def norm(text):
+        text = (text or "").strip()
+        return "" if text == "null" else text
+    return norm(a) == norm(b)
+
+
+def notif_listeners(serial=None):
+    """`serial`'s `enabled_notification_listeners` of user 0 (the user lanternd's `cmd
+    notification` calls target), as read now."""
+    return adb("shell", "settings", "--user", "0", "get", "secure",
+               "enabled_notification_listeners", serial=serial).strip()
+
+
+def undo_setup(serial):
+    """`lantern undo-setup --serial <serial>` (lanternd must be stopped): its exit code and
+    output."""
+    try:
+        r = subprocess.run([LANTERN, "undo-setup", "--serial", serial], capture_output=True,
+                           text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        raise Fail("lantern undo-setup: no answer within 180 s")
+    return r.returncode, r.stdout + r.stderr
 
 
 def only_this_phone(item):
@@ -556,90 +690,578 @@ def wait_back_on_adb(serial=None):
     note(f"phone back on adb after {secs:.1f} s")
 
 
-class NotifyMonitor:
-    """`busctl --user monitor org.freedesktop.Notifications` into LOG_DIR/notifications-<tag>.log
-    while open. `notifies()` lists every Notify call seen so far as (summary, actions); callers
-    print only the summaries they match."""
+# --- the session bus's notification traffic, filtered for privacy ---------------------------
+#
+# `busctl monitor --json=short` sees every app's notifications, one JSON object per message.
+# The suite stores (in memory and in LOG_DIR) only what a filter keeps: Lantern's own notices
+# or the run's synthetic notifications (by their marker), plus the text-free messages (the
+# Notify id reply, CloseNotification, the signals). Any other Notify is kept as its type and
+# serial only; every other message, and any line that is not JSON, is dropped as it is read.
 
-    def __init__(self, tag):
+NOTIFY_IFACE = "org.freedesktop.Notifications"
+NOTIFY_SIG = "susssasa{sv}i"
+# (type, member) of each text-free message the monitors keep, with its exact signature.
+TEXTLESS = {("signal", "NotificationClosed"): "uu", ("signal", "ActionInvoked"): "us",
+            ("signal", "ActivationToken"): "us", ("method_call", "CloseNotification"): "u"}
+
+
+def parse_monitor_line(line):
+    """One `busctl monitor --json=short` line as a dict, None when it is not a JSON object."""
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        return None
+    return msg if isinstance(msg, dict) else None
+
+
+def _payload(msg):
+    p = msg.get("payload")
+    return (p.get("type"), p.get("data")) if isinstance(p, dict) else (None, None)
+
+
+def textless(msg):
+    """A message that can carry no notification text: a NotificationClosed / ActionInvoked /
+    ActivationToken signal or a CloseNotification call of the notification interface, with its
+    exact signature, or a method_return whose body is one UINT32 (the Notify reply: the id)."""
+    kind, member = msg.get("type"), msg.get("member")
+    sig, data = _payload(msg)
+    if (kind, member) in TEXTLESS:
+        return msg.get("interface") == NOTIFY_IFACE and sig == TEXTLESS[(kind, member)]
+    if kind == "method_return":
+        return sig == "u" and isinstance(data, list) and len(data) == 1
+    return False
+
+
+def notify_args(msg):
+    """The arguments of a Notify call (app, replaces, icon, summary, body, actions, hints,
+    timeout), else None."""
+    if (msg.get("type"), msg.get("member"), msg.get("interface")) != (
+            "method_call", "Notify", NOTIFY_IFACE):
+        return None
+    sig, data = _payload(msg)
+    if sig != NOTIFY_SIG or not isinstance(data, list) or len(data) != 8:
+        return None
+    return data
+
+
+def keep_lantern(msg):
+    """NotifyMonitor's filter: Lantern's own notices (app_name `Lantern`) and text-free ones."""
+    args = notify_args(msg)
+    return textless(msg) or (args is not None and args[0] == "Lantern")
+
+
+def keep_marked(msg, marker):
+    """NotifyWatch's filter: the run's synthetic notifications (`marker` in the summary) and
+    text-free messages."""
+    args = notify_args(msg)
+    return textless(msg) or (args is not None and isinstance(args[3], str) and marker in args[3])
+
+
+def monitor_filter(msg, keep):
+    """What is stored of one parsed monitor message: the message when `keep` accepts it, a
+    Notify that it doesn't as its type and serial only, anything else nothing (None)."""
+    if keep(msg):
+        return msg
+    if msg.get("type") == "method_call" and msg.get("member") == "Notify":
+        return {"type": "method_call", "member": "Notify", "cookie": msg.get("cookie"),
+                "redacted": True}
+    return None
+
+
+def filter_monitor(lines, keep):
+    """(stored messages, number dropped) of `busctl monitor --json=short` output under `keep`."""
+    kept, dropped = [], 0
+    for line in lines:
+        msg = parse_monitor_line(line)
+        stored = monitor_filter(msg, keep) if msg is not None else None
+        if stored is None:
+            dropped += 1
+        else:
+            kept.append(stored)
+    return kept, dropped
+
+
+class BusWatch:
+    """`busctl --user monitor --json=short org.freedesktop.Notifications` read line by line in
+    a thread while open. Each line is filtered (`monitor_filter`) before it is stored, in memory
+    and in LOG_DIR/notifications-<tag>.log; nothing else is ever stored."""
+
+    def __init__(self, tag, keep):
         self.log = LOG_DIR / f"notifications-{tag}.log"
-        self.f = None
-        self.p = None
+        self.keep = keep
+        self.msgs = []
+        self.dropped = 0
+        self.lock = threading.Lock()
+        self.f = self.p = self.thread = None
 
     def __enter__(self):
         self.f = open(self.log, "w")
-        self.p = subprocess.Popen(["busctl", "--user", "monitor", "org.freedesktop.Notifications"],
-                                  stdout=self.f, stderr=subprocess.STDOUT)
+        self.p = subprocess.Popen(["busctl", "--user", "monitor", "--json=short",
+                                   "org.freedesktop.Notifications"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                  encoding="utf-8", errors="replace", bufsize=1)
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
         time.sleep(1)  # the monitor is subscribed
         return self
 
+    def _read(self):
+        for line in self.p.stdout:
+            self.take(line)
+
+    def take(self, line):
+        """Filters one raw monitor line; only what the filter stores reaches memory or the
+        log file."""
+        msg = parse_monitor_line(line)
+        stored = monitor_filter(msg, self.keep) if msg is not None else None
+        with self.lock:
+            if stored is None:
+                self.dropped += 1
+                return
+            self.msgs.append(stored)
+            if self.f:
+                self.f.write(json.dumps(stored, ensure_ascii=False) + "\n")
+                self.f.flush()
+
     def __exit__(self, *exc):
-        self.p.terminate()
-        try:
-            self.p.wait(5)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-        self.f.close()
-        return False
+        with cleanup_block():
+            self.p.terminate()
+            try:
+                self.p.wait(5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+            self.thread.join(5)
+            with self.lock:
+                self.f.close()
+                self.f = None
+            note(f"{self.log.name}: kept {len(self.msgs)} messages, dropped {self.dropped} "
+                 "(other apps' traffic)")
+            return False
+
+    def messages(self):
+        with self.lock:
+            return list(self.msgs)
 
     def notifies(self):
-        out = []
-        for block in self.log.read_text(errors="replace").split("\u2023"):
-            if "Member=Notify" not in block:
-                continue
-            strings = re.findall(r'STRING "((?:[^"\\]|\\.)*)";', block)
-            arr = re.search(r'ARRAY "s" \{(.*?)\};', block, re.S)
-            actions = re.findall(r'STRING "((?:[^"\\]|\\.)*)";', arr.group(1)) if arr else []
-            if len(strings) >= 4:
-                out.append((strings[2], actions))  # app, icon, summary, body, ...
-        return out
+        """Every kept Notify call so far as (summary, actions)."""
+        return [(c["summary"], c["actions"]) for c in self.calls() if c["member"] == "Notify"]
 
     def matching(self, summary, since=0):
         return [n for n in self.notifies()[since:] if n[0] == summary]
 
     def calls(self):
-        """`monitor_calls` of the log so far."""
-        return monitor_calls(self.log.read_text(errors="replace"))
+        """`monitor_calls` of the kept messages so far."""
+        return monitor_calls(self.messages())
+
+    def signals(self):
+        """`monitor_signals` of the kept messages so far."""
+        return monitor_signals(self.messages())
 
 
-_STRING = r'STRING "((?:[^"\\]|\\.)*)";'
+class NotifyMonitor(BusWatch):
+    """Lantern's own notices (Notify app_name `Lantern`) and the text-free messages, into
+    LOG_DIR/notifications-<tag>.log. Callers print only the summaries they match."""
+
+    def __init__(self, tag):
+        super().__init__(tag, keep_lantern)
 
 
-def monitor_calls(text):
-    """The Notify and CloseNotification calls in a `busctl monitor` log, in order: dicts with
-    `member`; a Notify has `summary`, `body`, `actions` and `id` (the server's reply, None until
-    its method_return is in the log); a CloseNotification has `id`."""
+class NotifyWatch(BusWatch):
+    """Phone notification items: the run's synthetic notifications (their summary carries
+    `marker`) and the text-free messages, into LOG_DIR/notifications-watch-<item>.log."""
+
+    def __init__(self, marker, item):
+        super().__init__(f"watch-{item}", lambda msg: keep_marked(msg, marker))
+
+
+def monitor_calls(msgs):
+    """The Notify and CloseNotification calls among stored monitor messages, in order: dicts
+    with `member`; a Notify has `app`, `icon`, `replaces`, `summary`, `body`, `actions`, `hints`
+    (its string hints) and `id` (the server's reply, None until its method_return is stored); a
+    CloseNotification has `id`. A Notify kept as type and serial only is not listed."""
     calls, pending = [], {}
-    for block in text.split("\u2023"):
-        # Header keys only from the header lines (before MESSAGE): a body string that reads
-        # `Cookie=…` or `Member=…` must never redirect a call.
-        header = []
-        for line in block.splitlines():
-            if line.lstrip().startswith("MESSAGE"):
-                break
-            header.append(line)
-        head = dict(re.findall(r"\b(Type|Cookie|ReplyCookie|Sender|Destination|Member)=(\S+)",
-                               "\n".join(header)))
-        kind, member = head.get("Type"), head.get("Member")
-        if kind == "method_call" and member == "Notify":
-            strings = re.findall(_STRING, block)
-            arr = re.search(r'ARRAY "s" \{(.*?)\};', block, re.S)
-            if len(strings) < 4:
-                continue
-            call = {"member": "Notify", "summary": strings[2], "body": strings[3],
-                    "actions": re.findall(_STRING, arr.group(1)) if arr else [], "id": None}
+    for msg in msgs:
+        args = notify_args(msg)
+        sig, data = _payload(msg)
+        if args is not None:
+            app, replaces, icon, summary, body, actions, hints, _ = args
+            call = {"member": "Notify", "app": app, "icon": icon, "replaces": replaces,
+                    "summary": summary, "body": body,
+                    "actions": [a for a in actions if isinstance(a, str)],
+                    "hints": {k: v.get("data") for k, v in (hints or {}).items()
+                              if isinstance(v, dict) and v.get("type") == "s"},
+                    "id": None}
             calls.append(call)
-            pending[(head.get("Sender"), head.get("Cookie"))] = call
-        elif kind == "method_call" and member == "CloseNotification":
-            m = re.search(r"UINT32 (\d+);", block)
-            if m:
-                calls.append({"member": "CloseNotification", "id": int(m.group(1))})
-        elif kind == "method_return":
-            call = pending.pop((head.get("Destination"), head.get("ReplyCookie")), None)
-            m = re.search(r"UINT32 (\d+);", block)
-            if call is not None and m:
-                call["id"] = int(m.group(1))
+            pending[(msg.get("sender"), msg.get("cookie"))] = call
+        elif msg.get("member") == "CloseNotification" and textless(msg):
+            calls.append({"member": "CloseNotification", "id": data[0]})
+        elif msg.get("type") == "method_return" and textless(msg):
+            call = pending.pop((msg.get("destination"), msg.get("reply_cookie")), None)
+            if call is not None:
+                call["id"] = data[0]
     return calls
+
+
+def monitor_signals(msgs):
+    """The NotificationClosed (`id`, `reason`) and ActionInvoked (`id`, `action`) signals among
+    stored monitor messages, in bus order."""
+    out = []
+    for msg in msgs:
+        if msg.get("type") != "signal" or not textless(msg):
+            continue
+        _, data = _payload(msg)
+        if msg["member"] == "NotificationClosed":
+            out.append({"member": "NotificationClosed", "id": data[0], "reason": data[1]})
+        elif msg["member"] == "ActionInvoked":
+            out.append({"member": "ActionInvoked", "id": data[0], "action": data[1]})
+    return out
+
+
+# --- synthetic phone notifications (items 40-42) -------------------------------------------
+
+POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
+ANY_SENDER = TEST_SEAMS[0]  # notifs::ANY_SENDER_ENV
+MARK_PREFIX = f"lantern-test-{os.getpid()}-"
+_MARKS = itertools.count(1)
+
+
+def new_marker():
+    """A fresh marker of this run (`lantern-test-<pid>-<n>`; the companion takes
+    `[A-Za-z0-9._-]{1,64}`)."""
+    return f"{MARK_PREFIX}{next(_MARKS)}"
+
+
+def synthetic(marker, item=None):
+    """(title, text) of a synthetic test notification: obviously not a real app's. Item 42's
+    titles read `Lantern test 42 <marker>`, so the steps printed up front can name them apart
+    from items 40 and 41's (`Lantern test <marker>`)."""
+    title = f"Lantern test {item} {marker}" if item is not None else f"Lantern test {marker}"
+    return title, f"Synthetic text {marker} ✓ <b>&"
+
+
+def markup_escaped(text):
+    """`text` as lanternd puts it in a notification body (`notices::escape_markup`)."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def test_notify_command(op, nid, title=None, text=None, marker=None):
+    """The phone-shell command line of the companion's shell-only TEST_NOTIFY broadcast, each
+    argument quoted (the text has `<`, `&` and spaces)."""
+    args = ["am", "broadcast", "--user", "0", "-n", f"{COMPANION}/.LinkReceiver",
+            "-a", f"{COMPANION}.TEST_NOTIFY", "--es", "op", op, "--es", "id", str(nid)]
+    if op == "post":
+        args += ["--es", "title", title, "--es", "text", text, "--es", "marker", marker]
+    return " ".join(shlex.quote(a) for a in args)
+
+
+# {serial: ids} of the suite's test notifications posted and not yet cancelled: the final
+# cleanup cancels whatever an item's own cleanup could not.
+POSTED = {}
+
+
+def test_notify(op, nid, title=None, text=None, marker=None, serial=None):
+    """Posts (only while the test screen is enabled) or cancels (always) test notification `nid`;
+    result 1 required. Tracked in POSTED (a post counts before it is sent, a cancel once it is
+    accepted)."""
+    ids = POSTED.setdefault(serial or SERIAL, set())
+    if op == "post":
+        ids.add(nid)
+    out = adb("shell", test_notify_command(op, nid, title, text, marker), serial=serial)
+    check("result=1" in out, f"TEST_NOTIFY {op} id={nid} refused: {out.strip()}")
+    if op == "cancel":
+        ids.discard(nid)
+    note(f"test notification {op} id={nid}")
+
+
+def final_notif_cleanup(ids, enable, cancel, disable):
+    """The suite's last cleanup of the test screen: test notifications still posted (`ids`,
+    e.g. a cancel refused after a new link reset the test screen) are cancelled with the test
+    screen enabled again, then the test screen is disabled, each step guarded. Returns the ids
+    it could not remove."""
+    left = sorted(ids)
+    if left:
+        try:
+            enable()
+        except Exception as e:
+            print(f"WARNING: could not enable the test screen to cancel {left}: {e}", flush=True)
+        else:
+            for i in list(left):
+                try:
+                    cancel(i)
+                    left.remove(i)
+                except Exception as e:
+                    print(f"WARNING: could not cancel test notification {i}: {e}", flush=True)
+    try:
+        disable()
+    except Exception as e:
+        print(f"WARNING: could not disable the companion's test screen: {e}", flush=True)
+    return left
+
+
+def proc_cmdlines():
+    """{pid: argv} of the processes /proc lets us read."""
+    procs = {}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                argv = (d / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            procs[int(d.name)] = [a.decode(errors="replace") for a in argv if a]
+    return procs
+
+
+def click_window_pids(procs, serial):
+    """The `lantern open --phone <serial> … <companion>` processes in `procs` ({pid: argv}):
+    the windows lanternd's opener started for a notification click (not in Window.every)."""
+    found = []
+    for pid, argv in sorted(procs.items()):
+        if (len(argv) >= 4 and Path(argv[0]).name == "lantern" and argv[1] == "open"
+                and argv[-1] == COMPANION and "--phone" in argv
+                and argv[argv.index("--phone") + 1:argv.index("--phone") + 2] == [serial]):
+            found.append(pid)
+    return found
+
+
+def close_click_windows():
+    """The suite's last cleanup after items 41-42: the companion window lanternd opened for a
+    click is closed through KWin, and any such `lantern open` still running is terminated."""
+    try:
+        if companion_windows(status()):
+            kwin_on(COMPANION, CLOSE, "lantern_close")
+            wait_until("the companion's window gone", 10,
+                       lambda: not companion_windows(status()), interval=0.3)
+    except Exception as e:
+        print(f"WARNING: could not close the companion's window through KWin: {e}", flush=True)
+    for pid in click_window_pids(proc_cmdlines(), SERIAL):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            print(f"stopped a click-opened companion window (pid {pid})", flush=True)
+        except OSError as e:
+            print(f"WARNING: could not stop pid {pid}: {e}", flush=True)
+
+
+def post_granted(dumpsys_text):
+    """Whether `dumpsys package` text grants POST_NOTIFICATIONS to user 0: True/False, None when
+    the package isn't there."""
+    if "Package [" not in dumpsys_text and "User 0:" not in dumpsys_text:
+        return None
+    user = None
+    for line in dumpsys_text.splitlines():
+        m = re.match(r"\s*User (\d+):", line)
+        if m:
+            user = m.group(1)
+        elif user == "0" and f"{POST_NOTIFICATIONS}: granted=" in line:
+            return f"{POST_NOTIFICATIONS}: granted=true" in line
+    return False
+
+
+def suite_state_file():
+    """The suite's own state (never lanternd's state dir): originals the run sheet's final
+    restore puts back."""
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "lantern-device-test" / "state.json"
+
+
+def record_original(state, serial, granted):
+    """`state` with `serial`'s original POST_NOTIFICATIONS grant, unless one is recorded: the
+    first item's read is the original, a later item's read is the suite's own grant."""
+    state = dict(state)
+    originals = dict(state.get("post_notifications", {}))
+    originals.setdefault(serial, granted)
+    state["post_notifications"] = originals
+    return state
+
+
+def post_permission(serial=None):
+    """Grants the companion POST_NOTIFICATIONS (its TEST_NOTIFY posts need it) and returns
+    whether it was granted before. The original is recorded in the suite's state file first.
+    No item revokes it (R8: a revoke kills the companion's process mid-session); the run
+    sheet's final restore does, where it was not granted before."""
+    serial = serial or SERIAL
+    granted = post_granted(adb("shell", "dumpsys", "package", COMPANION, serial=serial)) is True
+    path = suite_state_file()
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record_original(state, serial, granted), indent=1) + "\n")
+    if not granted:
+        adb("shell", "pm", "grant", "--user", "0", COMPANION, POST_NOTIFICATIONS, serial=serial)
+        now = post_granted(adb("shell", "dumpsys", "package", COMPANION, serial=serial))
+        check(now is True, f"{POST_NOTIFICATIONS} still not granted after pm grant")
+    note(f"{POST_NOTIFICATIONS}: " + ("granted already" if granted else
+                                      f"granted now (original recorded in {path})"))
+    return granted
+
+
+def notif_cleanup_steps(restore, windows, ids, cancel, screen_off):
+    """The phone notification items' cleanup, in order, each step guarded by `cleanup`: his
+    state first (`restore`), then the windows, then each test notification cancelled (only
+    possible while the test screen is enabled), then the test screen disabled."""
+    return [*restore, *windows,
+            *((f"cancel test notification {i}", lambda i=i: cancel(i)) for i in ids),
+            ("disable the test screen", screen_off)]
+
+
+def companion_windows(st, serial=None):
+    """`lantern status` windows of the companion on `serial` (default SERIAL)."""
+    serial = serial or SERIAL
+    return [w for w in st.get("windows", [])
+            if w.get("pkg") == COMPANION and w.get("phone", serial) == serial]
+
+
+def notif_markers(since, marker, serial=None):
+    """The `display` of each `LanternTest: notif=<marker> display=<d>` line since `since`."""
+    return [m.group(1) for _, line in logcat_since(since, ["LanternTest"], serial=serial)
+            if (m := re.fullmatch(rf"notif={re.escape(marker)} display=(\d+)", line))]
+
+
+def wait_notify(mon, summary, timeout, body_has=None):
+    """The first Notify titled `summary` (and, with `body_has`, whose body holds it) that has
+    its id, within `timeout`."""
+    def found():
+        return next((c for c in mon.calls() if c["member"] == "Notify"
+                     and c["summary"] == summary and c["id"] is not None
+                     and (body_has is None or body_has in c["body"])), None)
+    call, secs = wait_until(f"Notify {summary!r}", timeout, found, interval=0.2)
+    note(f"Notify id={call['id']} replaces={call['replaces']} within {secs:.1f} s")
+    return call
+
+
+def never_notified(mon, marker, when):
+    """No kept Notify so far carries `marker` (`when` says at which point it was checked)."""
+    got = [c for c in mon.calls() if c["member"] == "Notify" and marker in c["summary"]]
+    check(not got, f"a Notify for {marker} arrived ({when})")
+
+
+def assert_no_notify(mon, marker, quiet):
+    """No Notify carrying `marker` for `quiet` seconds."""
+    time.sleep(quiet)
+    never_notified(mon, marker, f"within {quiet} s")
+
+
+def wait_closed(mon, nid, timeout):
+    _, secs = wait_until(f"CloseNotification({nid})", timeout, lambda: [
+        c for c in mon.calls() if c["member"] == "CloseNotification" and c["id"] == nid],
+        interval=0.2)
+    note(f"CloseNotification({nid}) within {secs:.1f} s")
+
+
+def click_seen(signals, nid):
+    """How notification `nid`'s click stands in the bus-ordered `signals`: "clicked" once an
+    ActionInvoked for it is seen, "dismissed" when a NotificationClosed with reason 2 came
+    before any ActionInvoked (he closed it), else None. A close after the ActionInvoked is the
+    normal end of a click, whatever its reason."""
+    for x in signals:
+        if x["id"] != nid:
+            continue
+        if x["member"] == "ActionInvoked":
+            return "clicked"
+        if x["member"] == "NotificationClosed" and x["reason"] == 2:
+            return "dismissed"
+    return None
+
+
+def real_click_check(signals, nid, clicks, fired):
+    """Item 42 A's polled predicate: the displays `fired()` logged (`notif=<marker>`) once the
+    click was seen on the bus (ActionInvoked for `nid`), else None. Ends the item at once (Abort)
+    when he dismissed the notification before any click, or lanternd's journal (`clicks()`: (pkg,
+    token) pairs) shows a click for another package."""
+    seen = click_seen(signals, nid)
+    abort_if(seen == "dismissed", "the notification was dismissed (closed, reason 2) before "
+                                  "any click: click it, don't close it")
+    other = [c for c in clicks() if c[0] != COMPANION]
+    abort_if(other, f"a click for another package reached lanternd: {[c[0] for c in other]}")
+    if seen != "clicked":
+        return None
+    return fired() or None
+
+
+CLOSE_REASONS = {1: "expired", 2: "dismissed", 3: "closed by a call", 4: "undefined"}
+HISTORY_WAIT = 600  # s: item 42 B waits at most this long for its observation
+FIRE_GRACE = 30  # s: after a click seen on the bus, how long item 42 B waits for `notif=`
+
+
+def close_reasons(signals, nid):
+    """Notification `nid`'s NotificationClosed reasons, labelled, split at its first
+    ActionInvoked: (before the click, after it)."""
+    before, after, clicked = [], [], False
+    for x in signals:
+        if x["id"] != nid:
+            continue
+        if x["member"] == "ActionInvoked":
+            clicked = True
+        elif x["member"] == "NotificationClosed":
+            label = CLOSE_REASONS.get(x["reason"], f"reason {x['reason']}")
+            (after if clicked else before).append(label)
+    return before, after
+
+
+def history_observation(signals, nid, fired, since_click):
+    """Item 42 B's observation once it is known, else None: "fired" (its `notif=` logged),
+    "dismissed before any click", or "clicked, nothing fired within FIRE_GRACE s" (`since_click`:
+    seconds since its ActionInvoked was first seen, None before)."""
+    if fired:
+        return "fired"
+    seen = click_seen(signals, nid)
+    if seen == "dismissed":
+        return "dismissed before any click"
+    if seen == "clicked" and since_click is not None and since_click > FIRE_GRACE:
+        return f"clicked, nothing fired within {FIRE_GRACE} s"
+    return None
+
+
+def wait_active(app_id, timeout=10, interval=0.5):
+    """Waits (up to `timeout` s) until KWin's active window is `app_id`: a window activated with
+    a click's token can trail the click's `notif=` line."""
+    seen = []
+
+    def active():
+        out = kwin(ACTIVE, "lantern_active")
+        seen[:] = out
+        return out == [f"active={app_id}"] and app_id
+    try:
+        got, secs = wait_until(f"the active window {app_id}", timeout, active, interval=interval)
+    except Abort:
+        raise
+    except Fail as e:
+        raise Fail(f"{e}; the active window is {seen}") from None
+    note(f"active window {app_id} ({secs:.1f} s)")
+    return got
+
+
+def parse_inhibited(out):
+    """`busctl get-property … Inhibited` output: True/False, None when unreadable."""
+    m = re.match(r"\s*b (true|false)\s*$", out or "")
+    return (m.group(1) == "true") if m else None
+
+
+def do_not_disturb():
+    """Whether the notification server inhibits popups (Do Not Disturb): True/False, None when
+    the property can't be read (a server without it)."""
+    try:
+        return parse_inhibited(sh("busctl", "--user", "get-property", NOTIFY_IFACE,
+                                  "/org/freedesktop/Notifications", NOTIFY_IFACE, "Inhibited",
+                                  timeout=10, check_rc=False))
+    except (Fail, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def click_action(nid):
+    """The test seam's click (lanternd runs with LANTERN_TEST_NOTIF_ANY_SENDER=1): an
+    ActionInvoked(nid, "default") emitted from the suite's own connection."""
+    sh("busctl", "--user", "emit", "/org/freedesktop/Notifications",
+       "org.freedesktop.Notifications", "ActionInvoked", "us", "--", str(nid), "default")
+    note(f"ActionInvoked({nid}, default) emitted")
+
+
+def real_bus_only(item):
+    """Items 40-42 watch the real session bus and lanternd's notifications on the real desktop:
+    no `--nested` equivalent."""
+    check(not NESTED, f"item {item} needs the real session bus and desktop (lanternd shows phone "
+                      "notifications there): run it without --nested")
 
 
 def tray_name():
@@ -890,8 +1512,9 @@ def baseline(serial=None):
         try:
             stopped = read_baseline(serial)
         finally:
-            if stopped:
-                systemctl("start", UNIT)
+            with cleanup_block():
+                if stopped:
+                    systemctl("start", UNIT)
         if stopped:
             wait_daemon(15)
             if serial == SERIAL:
@@ -1094,16 +1717,18 @@ def reselect_lantern_ime(base_ime):
 def cleanup(ok, *steps):
     """Runs every (what, fn) cleanup step even if an earlier one fails. If the item itself
     failed (`ok` false) the step errors are only noted, so they never mask its real failure;
-    otherwise the first one is raised."""
-    errors = []
-    for what, fn in steps:
-        try:
-            fn()
-        except Exception as e:
-            errors.append(f"{what}: {type(e).__name__}: {e}")
-            note(f"cleanup failed: {errors[-1]}")
-    if ok and errors:
-        raise Fail("cleanup: " + "; ".join(errors))
+    otherwise the first one is raised. Returns the step errors (empty when all ran)."""
+    with cleanup_block():
+        errors = []
+        for what, fn in steps:
+            try:
+                fn()
+            except Exception as e:
+                errors.append(f"{what}: {type(e).__name__}: {e}")
+                note(f"cleanup failed: {errors[-1]}")
+        if ok and errors:
+            raise Fail("cleanup: " + "; ".join(errors))
+        return errors
 
 
 def session_panel():
@@ -1158,7 +1783,8 @@ def write_record_flags(serial, saved):
                 os.fsync(f.fileno())
             os.replace(tmp, path)
         finally:
-            tmp.unlink(missing_ok=True)
+            with cleanup_block():
+                tmp.unlink(missing_ok=True)
     note(f"{path.name}: put back {', '.join(f'{k}={v!r}' for k, v in saved.items())}")
 
 
@@ -1238,57 +1864,59 @@ class two_phones:
                                          lambda s=s: device_locked(s) is False, interval=0.5)
                     note(f"{name} unlocked after {secs:.1f} s")
         except BaseException:
-            # A `with` never calls __exit__ when __enter__ raises: put everything back here.
-            self.__exit__(*sys.exc_info())
-            raise
+            with cleanup_block():
+                # A `with` never calls __exit__ when __enter__ raises: put everything back here.
+                self.__exit__(*sys.exc_info())
+                raise
         return self
 
     def __exit__(self, *exc):
-        def restore_clipboard():
-            if self.clipboard is not None:
-                klipper("setClipboardContents", self.clipboard)
-                note("restored the PC clipboard text")
+        with cleanup_block():
+            def restore_clipboard():
+                if self.clipboard is not None:
+                    klipper("setClipboardContents", self.clipboard)
+                    note("restored the PC clipboard text")
 
-        def restore_settings():
-            if self.settings is None:
-                return
-            path, saved = settings_file(), self.settings[1]
-            if saved is None:
-                path.unlink(missing_ok=True)
-                note(f"removed {path} (it was absent)")
-            else:
-                path.write_bytes(saved)
-                note(f"restored {path}")
-
-        def wait_released():
-            for s in self.phones:
-                if s in BASELINES:
-                    st, secs = wait_phone(f"{s} released and restored", 20,
-                                          lambda p, s=s: restored(p, s), s)
+            def restore_settings():
+                if self.settings is None:
+                    return
+                path, saved = settings_file(), self.settings[1]
+                if saved is None:
+                    path.unlink(missing_ok=True)
+                    note(f"removed {path} (it was absent)")
                 else:
-                    st, secs = wait_phone(f"{s} released", 20, released, s)
-                note(f"{s} released after {secs:.1f} s (panel {st['panel']}, "
-                     f"{st['wakefulness']})" + asleep_note(st))
+                    path.write_bytes(saved)
+                    note(f"restored {path}")
 
-        def restore_records():
-            for s, saved in self.records.items():
-                write_record_flags(s, saved)
+            def wait_released():
+                for s in self.phones:
+                    if s in BASELINES:
+                        st, secs = wait_phone(f"{s} released and restored", 20,
+                                              lambda p, s=s: restored(p, s), s)
+                    else:
+                        st, secs = wait_phone(f"{s} released", 20, released, s)
+                    note(f"{s} released after {secs:.1f} s (panel {st['panel']}, "
+                         f"{st['wakefulness']})" + asleep_note(st))
 
-        def restore_env():
-            if self.entered:
-                self.env.__exit__(*exc)
-            else:
-                # The environment was never changed (or manager_env put it back itself), but
-                # lanternd was stopped above: start it so it serves SERIAL as before.
-                systemctl("start", UNIT)
+            def restore_records():
+                for s, saved in self.records.items():
+                    write_record_flags(s, saved)
 
-        def wait_back():
-            wait_daemon(15)
-            wait_ready(20)
-        cleanup(exc[0] is None, *pair_cleanup_steps(
-            restore_clipboard, restore_settings, lambda: systemctl("stop", UNIT),
-            wait_released, restore_records, restore_env, wait_back))
-        return False
+            def restore_env():
+                if self.entered:
+                    self.env.__exit__(*exc)
+                else:
+                    # The environment was never changed (or manager_env put it back itself), but
+                    # lanternd was stopped above: start it so it serves SERIAL as before.
+                    systemctl("start", UNIT)
+
+            def wait_back():
+                wait_daemon(15)
+                wait_ready(20)
+            cleanup(exc[0] is None, *pair_cleanup_steps(
+                restore_clipboard, restore_settings, lambda: systemctl("stop", UNIT),
+                wait_released, restore_records, restore_env, wait_back))
+            return False
 
 
 # --- KWin scripting ------------------------------------------------------------------------
@@ -1339,8 +1967,9 @@ class Nested:
                 "qdbus6", "org.kde.KWin", "/Scripting", check_rc=False, env=self.env),
                 interval=0.2)
         except BaseException:
-            self.stop()  # a half-started bus or KWin never outlives a failed start
-            raise
+            with cleanup_block():
+                self.stop()  # a half-started bus or KWin never outlives a failed start
+                raise
 
     def output(self):
         return self.log.read_text(errors="replace")
@@ -1422,8 +2051,9 @@ def kwin(js, name):
     try:
         out, _ = wait_until(f"kwin script {name} output", 3, printed)
     finally:
-        sh("qdbus6", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", name,
-           check_rc=False, env=env)
+        with cleanup_block():
+            sh("qdbus6", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", name,
+               check_rc=False, env=env)
     return out
 
 
@@ -1458,6 +2088,15 @@ CLOSE = FIND + """
 for (const w of wins) { w.closeWindow(); print(TAG + " closed " + w.resourceClass); }
 """
 
+MINIMIZE = FIND + """
+for (const w of wins) { w.minimized = true; print(TAG + " minimized " + w.resourceClass); }
+"""
+
+ACTIVE = """
+const w = workspace.activeWindow || workspace.activeClient;
+print(TAG + " active=" + (w ? w.resourceClass : ""));
+"""
+
 
 def kwin_on(pkg, js, name, serial=None, **subst):
     """Runs `js` on the windows of `pkg` on `serial` (default SERIAL): CLASS is its app_id
@@ -1481,7 +2120,8 @@ class Suite:
         try:
             read_baseline(SERIAL)
         finally:
-            systemctl("start", UNIT)
+            with cleanup_block():
+                systemctl("start", UNIT)
         adb("wait-for-device", timeout=60)
         st, secs = wait_ready(10)
         note(f"ready {secs:.1f} s after wait-for-device: {json.dumps(st)}")
@@ -1597,7 +2237,8 @@ class Suite:
             note(f"opened {w.find('opened')[0][1]}")
             code = w.wait_exit(15)
         finally:
-            w.kill()
+            with cleanup_block():
+                w.kill()
         steps = [l for l in w.lines() if ": debug input" in l]
         closed = w.find("closed")
         note(f"debug input steps sent: {len(steps)}; closed {closed[-1][1] if closed else '-'}; "
@@ -1619,7 +2260,8 @@ class Suite:
             active = systemctl("is-active", UNIT, check_rc=False).strip()
             note(f"{UNIT} after kill: {active}; starting it again")
         finally:
-            systemctl("start", UNIT)
+            with cleanup_block():
+                systemctl("start", UNIT)
         st, secs = wait_ready(15)
         note(f"ready again after {secs:.1f} s")
 
@@ -1644,8 +2286,9 @@ class Suite:
             st, secs = wait_until("new session armed without the old forward", 15, recovered,
                                   interval=0.2)
         finally:
-            if systemctl("is-active", UNIT, check_rc=False).strip() != "active":
-                systemctl("start", UNIT)
+            with cleanup_block():
+                if systemctl("is-active", UNIT, check_rc=False).strip() != "active":
+                    systemctl("start", UNIT)
         note(f"before: forwards={old_fwd} helper_pids={sorted(old_pids)}")
         note(f"after {secs:.1f} s: {st}")
         note(f"restored state observed between the sessions: {'yes' if seen_restored else 'no'}")
@@ -1716,11 +2359,12 @@ class Suite:
                   "no stay-awake restore logged")
             ok = True
         finally:
-            # The phone back first (a failure mid-yank may find it still unplugged), then the
-            # settings file, then a session with Sahaj's own settings.
-            cleanup(ok, ("the phone back on adb", wait_back_on_adb),
-                    ("restore settings.toml", restore_file),
-                    ("restart lanternd with the saved settings", restart_ready))
+            with cleanup_block():
+                # The phone back first (a failure mid-yank may find it still unplugged), then the
+                # settings file, then a session with Sahaj's own settings.
+                cleanup(ok, ("the phone back on adb", wait_back_on_adb),
+                        ("restore settings.toml", restore_file),
+                        ("restart lanternd with the saved settings", restart_ready))
 
     # --- Plan 2 ----------------------------------------------------------------------------
 
@@ -1764,7 +2408,8 @@ class Suite:
                                  lambda: comp() is None, interval=0.1)
             note(f"TEST_ACTIVITY off: {path.name} removed after {secs:.1f} s")
         finally:
-            test_activity(False)
+            with cleanup_block():
+                test_activity(False)
 
     def title_is_label(self):
         w = Window(SETTINGS, "settings-title")
@@ -1790,7 +2435,8 @@ class Suite:
             check(key in keys, f"{sizes} has no key {key!r}: {sorted(keys)}")
             note(f"windows.json[{key!r}] = {keys[key]}")
         finally:
-            w.kill()
+            with cleanup_block():
+                w.kill()
         wait_until("lantern display gone", 5, lambda: not lantern_displays())
 
     def _test_window(self, tag, steps, timeout):
@@ -1805,7 +2451,8 @@ class Suite:
             note(f"opened {w.find('opened')[0][1]}")
             code = w.wait_exit(timeout)
         finally:
-            w.kill()
+            with cleanup_block():
+                w.kill()
         closed = w.find("closed")
         note(f"window exit={code}, closed {closed[-1][1] if closed else '-'}")
         check(code == 0, f"window exit {code}")
@@ -1831,7 +2478,8 @@ class Suite:
             check(not leaked, f"typed text in the companion/helper log: {leaked}")
             ok = True
         finally:
-            cleanup(ok, ("disable the test screen", lambda: test_activity(False)))
+            with cleanup_block():
+                cleanup(ok, ("disable the test screen", lambda: test_activity(False)))
 
     def clipboard_both_ways(self):
         saved = klipper("getClipboardContents")
@@ -1863,7 +2511,8 @@ class Suite:
                 got_at = time.time()
                 code = w.wait_exit(15)
             finally:
-                w.kill()
+                with cleanup_block():
+                    w.kill()
             check(code == 0, f"window exit {code}")
             ctrl_c = [datetime.fromisoformat(l.split()[0].replace("Z", "+00:00")).timestamp()
                       for l in w.lines() if "debug input" in l and "Key(KeyC, true)" in l]
@@ -1881,13 +2530,14 @@ class Suite:
                   "phone copy not sent exactly once")
             ok = True
         finally:
-            # The user's clipboard first: disabling the test screen fails exactly when the phone
-            # dropped, and the suite's own finally disables it again anyway.
-            def restore():
-                klipper("setClipboardContents", saved)
-                note("restored the PC clipboard text")
-            cleanup(ok, ("restore the PC clipboard", restore),
-                    ("disable the test screen", lambda: test_activity(False)))
+            with cleanup_block():
+                # The user's clipboard first: disabling the test screen fails exactly when the phone
+                # dropped, and the suite's own finally disables it again anyway.
+                def restore():
+                    klipper("setClipboardContents", saved)
+                    note("restored the PC clipboard text")
+                cleanup(ok, ("restore the PC clipboard", restore),
+                        ("disable the test screen", lambda: test_activity(False)))
 
     def usb_yank_restores_keyboard(self):
         """Unplug: the phone's own cleanup puts the keyboard back. lanternd is stopped once it
@@ -1922,13 +2572,14 @@ class Suite:
             check(ph["stay_on"] == base["stay_on"], f"stay_on {ph['stay_on']}")
             ok = True
         finally:
-            # The phone back first, then lanternd serving it again.
-            def start_ready():
-                if systemctl("is-active", UNIT, check_rc=False).strip() != "active":
-                    systemctl("start", UNIT)
-                wait_ready(15)
-            cleanup(ok, ("the phone back on adb", wait_back_on_adb),
-                    ("lanternd ready", start_ready))
+            with cleanup_block():
+                # The phone back first, then lanternd serving it again.
+                def start_ready():
+                    if systemctl("is-active", UNIT, check_rc=False).strip() != "active":
+                        systemctl("start", UNIT)
+                    wait_ready(15)
+                cleanup(ok, ("the phone back on adb", wait_back_on_adb),
+                        ("lanternd ready", start_ready))
 
     # --- Plan 3 ----------------------------------------------------------------------------
 
@@ -1966,7 +2617,8 @@ class Suite:
                   f"Exec={settings.get('Exec')!r} lacks --phone {SERIAL}")
             ok = True
         finally:
-            cleanup(ok, ("remove the planted entry", lambda: other.unlink(missing_ok=True)))
+            with cleanup_block():
+                cleanup(ok, ("remove the planted entry", lambda: other.unlink(missing_ok=True)))
 
     def not_on_this_phone_notice(self):
         """After this phone's full sync, opening an app only another phone has is refused
@@ -2010,8 +2662,10 @@ class Suite:
             note(f"{mine.name}: name={name!r}")
             ok = True
         finally:
-            cleanup(ok, ("remove the planted entry", lambda: entry.unlink(missing_ok=True)),
-                    ("remove the planted device record", lambda: record.unlink(missing_ok=True)))
+            with cleanup_block():
+                cleanup(ok, ("remove the planted entry", lambda: entry.unlink(missing_ok=True)),
+                        ("remove the planted device record",
+                         lambda: record.unlink(missing_ok=True)))
 
     def keyboard_setting_off(self):
         """`lantern_keyboard = false` gives a stay-awake-only session at the next connection:
@@ -2072,10 +2726,11 @@ class Suite:
             note(f"default_input_method {ime} {secs:.1f} s after ready")
             ok = True
         finally:
-            # The settings file first, then 5. the phone's settings with lanternd stopped.
-            cleanup(ok, ("restore settings.toml", restore_file),
-                    ("phone settings are the originals with lanternd stopped",
-                     lambda: self._keyboard_originals_after_stop(base)))
+            with cleanup_block():
+                # The settings file first, then 5. the phone's settings with lanternd stopped.
+                cleanup(ok, ("restore settings.toml", restore_file),
+                        ("phone settings are the originals with lanternd stopped",
+                         lambda: self._keyboard_originals_after_stop(base)))
 
     def _keyboard_originals_after_stop(self, base):
         """Stops lanternd as item 7 does (`systemctl kill`, wait for the phone to be released),
@@ -2101,8 +2756,9 @@ class Suite:
             check(not wrong, "not the originals with lanternd stopped: " +
                   ", ".join(f"{key}={got} (want {want})" for _, key, got, want in wrong))
         finally:
-            if systemctl("is-active", UNIT, check_rc=False).strip() != "active":
-                systemctl("start", UNIT)
+            with cleanup_block():
+                if systemctl("is-active", UNIT, check_rc=False).strip() != "active":
+                    systemctl("start", UNIT)
         _, secs = wait_ready(15)
         note(f"ready again after {secs:.1f} s")
 
@@ -2136,7 +2792,8 @@ class Suite:
                 wait_until("test screen opened", 15, lambda: w.find("opened"))
                 code = w.wait_exit(15)
             finally:
-                w.kill()
+                with cleanup_block():
+                    w.kill()
             check(code == 0, f"window exit {code}")
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
@@ -2152,22 +2809,23 @@ class Suite:
             note(f"helper: {helper}")
             ok = True
         finally:
-            # The settings file first (so sync is back on), then the user's clipboard text,
-            # then the test screen; each guarded on its own.
-            def restore_file():
-                if saved_file is None:
-                    path.unlink(missing_ok=True)
-                    note(f"removed {path} (it was absent)")
-                else:
-                    path.write_bytes(saved_file)
-                    note(f"restored {path}")
+            with cleanup_block():
+                # The settings file first (so sync is back on), then the user's clipboard text,
+                # then the test screen; each guarded on its own.
+                def restore_file():
+                    if saved_file is None:
+                        path.unlink(missing_ok=True)
+                        note(f"removed {path} (it was absent)")
+                    else:
+                        path.write_bytes(saved_file)
+                        note(f"restored {path}")
 
-            def restore_clipboard():
-                klipper("setClipboardContents", saved)
-                note("restored the PC clipboard text")
-            cleanup(ok, ("restore settings.toml", restore_file),
-                    ("restore the PC clipboard", restore_clipboard),
-                    ("disable the test screen", lambda: test_activity(False)))
+                def restore_clipboard():
+                    klipper("setClipboardContents", saved)
+                    note("restored the PC clipboard text")
+                cleanup(ok, ("restore settings.toml", restore_file),
+                        ("restore the PC clipboard", restore_clipboard),
+                        ("disable the test screen", lambda: test_activity(False)))
 
 
     def disconnect_and_connect(self):
@@ -2206,10 +2864,11 @@ class Suite:
             check(device_record().get("off") is not True,
                   f"record still off after connect: {device_record()}")
         finally:
-            # 4. Leave lanternd ready, whatever failed.
-            if not connected:
-                cleanup(False, ("lantern connect", lambda: lantern_connect_when_up()),
-                        ("lanternd ready", lambda: wait_ready(15)))
+            with cleanup_block():
+                # 4. Leave lanternd ready, whatever failed.
+                if not connected:
+                    cleanup(False, ("lantern connect", lambda: lantern_connect_when_up()),
+                            ("lanternd ready", lambda: wait_ready(15)))
 
 
     def tray_menu(self):
@@ -2263,9 +2922,10 @@ class Suite:
             connected = True
             note(f"ready {secs:.1f} s after the tray's second click")
         finally:
-            if not connected:
-                cleanup(False, ("lantern connect", lambda: lantern_connect_when_up()),
-                        ("lanternd ready", lambda: wait_ready(15)))
+            with cleanup_block():
+                if not connected:
+                    cleanup(False, ("lantern connect", lambda: lantern_connect_when_up()),
+                            ("lanternd ready", lambda: wait_ready(15)))
         shot = LOG_DIR / "tray.png"
         r = subprocess.run(["spectacle", "-b", "-n", "-o", str(shot)], capture_output=True,
                            text=True, timeout=30)
@@ -2300,16 +2960,14 @@ class Suite:
             _, secs = wait_until("deviceLocked=1", 15, lambda: locked() is True, interval=0.3)
             note(f"phone locked {secs:.1f} s after KEYCODE_SLEEP")
 
-        # Notify calls on the real session bus. Only matched summaries are ever printed.
-        mon_log = LOG_DIR / "notifications.log"
-        mon_f = open(mon_log, "w")
-        monitor = subprocess.Popen(["busctl", "--user", "monitor", "org.freedesktop.Notifications"],
-                                   stdout=mon_f, stderr=subprocess.STDOUT)
+        # Lantern's Notify calls on the real session bus (NotifyMonitor keeps no other app's).
+        # Only matched summaries are ever printed.
+        monitor = NotifyMonitor("21").__enter__()
 
         def summaries():
-            text = mon_log.read_text(errors="replace")
-            return re.findall(r'STRING "((?:Unlock your|That PIN didn\'t unlock|Couldn\'t unlock) '
-                              r'[^"]*)";', text)
+            return [c["summary"] for c in monitor.calls() if c["member"] == "Notify"
+                    and re.match(r"(Unlock your|That PIN didn't unlock|Couldn't unlock) ",
+                                 c["summary"])]
 
         def notified(prefix, before):
             got = [x for x in summaries()[before:] if x.startswith(prefix)]
@@ -2321,7 +2979,6 @@ class Suite:
         tag = f"lantern-unlock-{os.getpid()}{int(time.time()) % 100000}"
         ok = False
         try:
-            time.sleep(1)  # the monitor is subscribed
             # 1. Right PIN.
             lock()
             before = len(summaries())
@@ -2379,20 +3036,15 @@ class Suite:
             note("unlocked through 'Try again'")
             ok = True
         finally:
-            def restore():
-                klipper("setClipboardContents", saved)
-                note("restored the PC clipboard text")
+            with cleanup_block():
+                def restore():
+                    klipper("setClipboardContents", saved)
+                    note("restored the PC clipboard text")
 
-            def stop_monitor():
-                monitor.terminate()
-                try:
-                    monitor.wait(5)
-                except subprocess.TimeoutExpired:
-                    monitor.kill()
-                mon_f.close()
-            cleanup(ok, ("restore the PC clipboard", restore),
-                    ("stop the notification monitor", stop_monitor),
-                    ("disable the test screen", lambda: test_activity(False)))
+                cleanup(ok, ("restore the PC clipboard", restore),
+                        ("stop the notification monitor",
+                         lambda: monitor.__exit__(None, None, None)),
+                        ("disable the test screen", lambda: test_activity(False)))
 
     def swipe_phone_never_prompts(self):
         """A phone without a PIN (the Xiaomi: swipe or no lock screen) never gets the unlock
@@ -2410,13 +3062,10 @@ class Suite:
         check(st.get("serial") == SERIAL, f"lanternd serves {st.get('serial')}, not {SERIAL}")
         since = phone_now()
         journal_since = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        # Notify calls on the real session bus. Only matched summaries are ever printed.
-        mon_log = LOG_DIR / "notifications-22.log"
-        mon_f = open(mon_log, "w")
-        monitor = subprocess.Popen(["busctl", "--user", "monitor", "org.freedesktop.Notifications"],
-                                   stdout=mon_f, stderr=subprocess.STDOUT)
+        # Lantern's Notify calls on the real session bus (NotifyMonitor keeps no other app's).
+        # Only matched summaries are ever printed.
+        monitor = NotifyMonitor("22").__enter__()
         try:
-            time.sleep(1)  # the monitor is subscribed
             # 1. Session-up (Plan 4c): a fresh session reads the lock at once; a swipe phone
             # never reads as locked, so nothing asks for a PIN in the 10 s after ready.
             restarted = phone_now()
@@ -2427,28 +3076,25 @@ class Suite:
             at_up = [m for _, m in logcat_since(restarted, ["lantern"])
                      if m.startswith("lock: phone locked")]
             check(not at_up, f"helper lock lines at session-up on a swipe phone: {at_up}")
-            at_up_notes = re.findall(r'STRING "(Unlock [^"]*)";', mon_log.read_text(errors="replace"))
+            at_up_notes = [c["summary"] for c in monitor.calls()
+                           if c["member"] == "Notify" and c["summary"].startswith("Unlock ")]
             check(not at_up_notes, f"unlock notifications at session-up: {at_up_notes}")
             note("session-up: no lock line, no Unlock notification for 10 s after ready")
             # 2. Copy on the PC and on the phone (item 13's path; it restores the clipboard).
             self.clipboard_both_ways()
             time.sleep(5)
         finally:
-            monitor.terminate()
-            try:
-                monitor.wait(5)
-            except subprocess.TimeoutExpired:
-                monitor.kill()
-            mon_f.close()
+            with cleanup_block():
+                monitor.__exit__(None, None, None)
         # 3. Nothing saw a lock.
         locked_lines = [m for _, m in logcat_since(since, ["lantern"]) if m.startswith("lock:")]
         check(not locked_lines, f"helper lock lines on a swipe phone: {locked_lines}")
         journal = [l for l in sh("journalctl", "--user", "-u", UNIT, "--since", journal_since,
                                  "--no-pager").splitlines() if "phone locked" in l]
         check(not journal, f"lanternd logged a lock: {journal}")
-        unlock_notes = re.findall(r'STRING "((?:Unlock your|That PIN didn\'t unlock|'
-                                  r'Couldn\'t unlock) [^"]*)";',
-                                  mon_log.read_text(errors="replace"))
+        unlock_notes = [c["summary"] for c in monitor.calls() if c["member"] == "Notify"
+                        and re.match(r"(Unlock your|That PIN didn't unlock|Couldn't unlock) ",
+                                     c["summary"])]
         check(not unlock_notes, f"unlock notifications on a swipe phone: {unlock_notes}")
         note("no lock line, no 'phone locked', no Unlock notification")
         # 4. lanternd's view: the tray (its bus name is taken now, after any restart).
@@ -2555,8 +3201,9 @@ class Suite:
             note(f"{foreign.name} unchanged")
             ok = True
         finally:
-            # 8.
-            cleanup(ok, ("remove the planted file", lambda: foreign.unlink(missing_ok=True)))
+            with cleanup_block():
+                # 8.
+                cleanup(ok, ("remove the planted file", lambda: foreign.unlink(missing_ok=True)))
 
 
     def autoconnect_on_remembers_off(self):
@@ -2628,18 +3275,19 @@ class Suite:
             note(f"ready again {secs:.1f} s after the replug")
             ok = True
         finally:
-            # 7. The file, then the environment (restarts lanternd); lanternd left ready. A
-            # failure in 3-5 may have left the phone off: connect it again once the restarted
-            # lanternd answers (wait_ready alone passes through LANTERN_SERIAL, which ignores
-            # the off flag).
-            steps = [("restore settings.toml", restore_file)]
-            if entered:
-                steps.append(("restore lanternd's environment",
-                              lambda: env.__exit__(None if ok else Fail, None, None)))
-            if not ok:
-                steps.append(("lantern connect", lambda: lantern_connect_when_up()))
-            steps.append(("lanternd ready", lambda: wait_ready(20)))
-            cleanup(ok, *steps)
+            with cleanup_block():
+                # 7. The file, then the environment (restarts lanternd); lanternd left ready. A
+                # failure in 3-5 may have left the phone off: connect it again once the restarted
+                # lanternd answers (wait_ready alone passes through LANTERN_SERIAL, which ignores
+                # the off flag).
+                steps = [("restore settings.toml", restore_file)]
+                if entered:
+                    steps.append(("restore lanternd's environment",
+                                  lambda: env.__exit__(None if ok else Fail, None, None)))
+                if not ok:
+                    steps.append(("lantern connect", lambda: lantern_connect_when_up()))
+                steps.append(("lanternd ready", lambda: wait_ready(20)))
+                cleanup(ok, *steps)
 
 
     def autoconnect_off_asks_on_plug(self):
@@ -2702,15 +3350,16 @@ class Suite:
                 note(f"ready {secs:.1f} s after the tray click")
                 ok = True
             finally:
-                # 4. The file, then the environment (restarts lanternd); lanternd left ready.
-                steps = [("restore settings.toml", restore_file)]
-                if entered:
-                    steps.append(("restore lanternd's environment",
-                                  lambda: env.__exit__(None if ok else Fail, None, None)))
-                if not ok:
-                    steps.append(("lantern connect", lambda: lantern_connect_when_up()))
-                steps.append(("lanternd ready", lambda: wait_ready(20)))
-                cleanup(ok, *steps)
+                with cleanup_block():
+                    # 4. The file, then the environment (restarts lanternd); lanternd left ready.
+                    steps = [("restore settings.toml", restore_file)]
+                    if entered:
+                        steps.append(("restore lanternd's environment",
+                                      lambda: env.__exit__(None if ok else Fail, None, None)))
+                    if not ok:
+                        steps.append(("lantern connect", lambda: lantern_connect_when_up()))
+                    steps.append(("lanternd ready", lambda: wait_ready(20)))
+                    cleanup(ok, *steps)
 
     def connect_from_entry_opens_app(self):
         """Manual (Sahaj clicks Connect; real desktop, not --nested: lanternd opens the window
@@ -2793,15 +3442,16 @@ class Suite:
                 note("Settings closed through KWin")
                 ok = True
             finally:
-                steps = [("close Settings", close_settings),
-                         ("restore settings.toml", restore_file)]
-                if entered:
-                    steps.append(("restore lanternd's environment",
-                                  lambda: env.__exit__(None if ok else Fail, None, None)))
-                if not ok:
-                    steps.append(("lantern connect", lambda: lantern_connect_when_up()))
-                steps.append(("lanternd ready", lambda: wait_ready(20)))
-                cleanup(ok, *steps)
+                with cleanup_block():
+                    steps = [("close Settings", close_settings),
+                             ("restore settings.toml", restore_file)]
+                    if entered:
+                        steps.append(("restore lanternd's environment",
+                                      lambda: env.__exit__(None if ok else Fail, None, None)))
+                    if not ok:
+                        steps.append(("lantern connect", lambda: lantern_connect_when_up()))
+                    steps.append(("lanternd ready", lambda: wait_ready(20)))
+                    cleanup(ok, *steps)
 
 
     def unlock_prompt_at_connect(self):
@@ -2884,9 +3534,10 @@ class Suite:
             note("5 minutes: unlocked, same helper, panel Off")
             ok = True
         finally:
-            # 7. Back as before.
-            cleanup(ok, ("restore settings.toml", restore_file),
-                    ("restart lanternd", restart_ready))
+            with cleanup_block():
+                # 7. Back as before.
+                cleanup(ok, ("restore settings.toml", restore_file),
+                        ("restart lanternd", restart_ready))
 
     # --- two phones live at once (--pair; S = SERIAL, O = OTHER) -----------------------------
 
@@ -2959,8 +3610,9 @@ class Suite:
                     check(w.p.poll() is not None, f"{phone}'s window still runs")
                 ok = True
             finally:
-                cleanup(ok, ("close both Settings windows",
-                             lambda: self._close_pair_settings(windows)))
+                with cleanup_block():
+                    cleanup(ok, ("close both Settings windows",
+                                 lambda: self._close_pair_settings(windows)))
 
     def clipboard_fans_out(self):
         """Item 29 (both phones unlocked): a PC copy reaches both phones; a copy on one phone
@@ -3012,18 +3664,21 @@ class Suite:
                         note(f"{src}: no echo of its copy for 5 s")
                         code = w.wait_exit(15)
                     finally:
-                        w.kill()
+                        with cleanup_block():
+                            w.kill()
                     check(code == 0, f"test screen window on {src} exited {code}")
                 ok = True
             finally:
-                # The user's clipboard first; disabling a test screen fails exactly when that
-                # phone dropped.
-                def restore():
-                    klipper("setClipboardContents", saved)
-                    note("restored the PC clipboard text")
-                cleanup(ok, ("restore the PC clipboard", restore),
-                        (f"disable {SERIAL}'s test screen", lambda: test_activity(False, SERIAL)),
-                        (f"disable {OTHER}'s test screen", lambda: test_activity(False, OTHER)))
+                with cleanup_block():
+                    # The user's clipboard first; disabling a test screen fails exactly when that
+                    # phone dropped.
+                    def restore():
+                        klipper("setClipboardContents", saved)
+                        note("restored the PC clipboard text")
+                    cleanup(ok, ("restore the PC clipboard", restore),
+                            (f"disable {SERIAL}'s test screen",
+                             lambda: test_activity(False, SERIAL)),
+                            (f"disable {OTHER}'s test screen", lambda: test_activity(False, OTHER)))
 
     def _other_unchanged(self, pids, window, since):
         """O's helper pids are `pids`, its Settings window runs and lanternd lists it, and the
@@ -3079,9 +3734,10 @@ class Suite:
                 note(f"{SERIAL} ready {secs:.1f} s after Connect")
                 ok = True
             finally:
-                cleanup(ok, ("close O's Settings window",
-                             lambda: self._close_pair_settings(windows)),
-                        (f"lantern connect {SERIAL}", lambda: lantern_cmd("connect", SERIAL)))
+                with cleanup_block():
+                    cleanup(ok, ("close O's Settings window",
+                                 lambda: self._close_pair_settings(windows)),
+                            (f"lantern connect {SERIAL}", lambda: lantern_cmd("connect", SERIAL)))
 
     def unplug_one_keeps_other(self):
         """Item 31 (--pair --manual): Sahaj pulls S's cable for at least 15 s; O's session and
@@ -3128,8 +3784,9 @@ class Suite:
                 self._other_unchanged(o_pids, windows[0][1], since)
                 ok = True
             finally:
-                cleanup(ok, ("close O's Settings window",
-                             lambda: self._close_pair_settings(windows)))
+                with cleanup_block():
+                    cleanup(ok, ("close O's Settings window",
+                                 lambda: self._close_pair_settings(windows)))
 
 
     def lock_one_keeps_other(self):
@@ -3219,12 +3876,14 @@ class Suite:
                     note(f"{OTHER}: {o_want!r} {secs:.1f} s after the unlock result")
                 ok = True
             finally:
-                # 6. The user's clipboard first.
-                def restore():
-                    klipper("setClipboardContents", saved)
-                    note("restored the PC clipboard text")
-                cleanup(ok, ("restore the PC clipboard", restore),
-                        ("close S's Settings window", lambda: self._close_pair_settings(windows)))
+                with cleanup_block():
+                    # 6. The user's clipboard first.
+                    def restore():
+                        klipper("setClipboardContents", saved)
+                        note("restored the PC clipboard text")
+                    cleanup(ok, ("restore the PC clipboard", restore),
+                            ("close S's Settings window",
+                             lambda: self._close_pair_settings(windows)))
 
     def replug_keeps_requested_app(self):
         """Item 33 (manual; real desktop: lanternd opens the window there). Autoconnect off,
@@ -3322,15 +3981,16 @@ class Suite:
                 note("Settings closed through KWin")
                 ok = True
             finally:
-                steps = [("close Settings", close_settings),
-                         ("restore settings.toml", restore_file)]
-                if entered:
-                    steps.append(("restore lanternd's environment",
-                                  lambda: env.__exit__(None if ok else Fail, None, None)))
-                if not ok:
-                    steps.append(("lantern connect", lambda: lantern_connect_when_up()))
-                steps.append(("lanternd ready", lambda: wait_ready(20)))
-                cleanup(ok, *steps)
+                with cleanup_block():
+                    steps = [("close Settings", close_settings),
+                             ("restore settings.toml", restore_file)]
+                    if entered:
+                        steps.append(("restore lanternd's environment",
+                                      lambda: env.__exit__(None if ok else Fail, None, None)))
+                    if not ok:
+                        steps.append(("lantern connect", lambda: lantern_connect_when_up()))
+                    steps.append(("lanternd ready", lambda: wait_ready(20)))
+                    cleanup(ok, *steps)
 
     def notices_close_on_quit(self):
         """Item 34 (automatic, single phone): with the phone disconnected in Lantern, `lantern
@@ -3368,9 +4028,10 @@ class Suite:
                      "restart began")
             ok = True
         finally:
-            # 5. Connected again, lanternd ready.
-            cleanup(ok, ("lantern connect", lambda: lantern_connect_when_up()),
-                    ("lanternd ready", lambda: wait_ready(20)))
+            with cleanup_block():
+                # 5. Connected again, lanternd ready.
+                cleanup(ok, ("lantern connect", lambda: lantern_connect_when_up()),
+                        ("lanternd ready", lambda: wait_ready(20)))
 
     def adb_found_without_path(self):
         """Item 35 (automatic, SERIAL): lanternd started with the early boot PATH (no
@@ -3431,18 +4092,19 @@ class Suite:
             note(f"restored {secs:.1f} s after disconnect: imes={st['imes']} ime={st['ime']}")
             ok = True
         finally:
-            def heal():
-                st = phone_state()
-                if st["journal"] or st["helper_pids"]:
-                    return  # a session owns the keyboard; its restore applies
-                if LANTERN_IME in enabled_components(st["imes"]):
-                    adb("shell", "ime", "disable", LANTERN_IME)
-                    raise Fail(f"the Lantern keyboard was still enabled with no session "
-                               f"({st['imes']}); disabled it")
-            # 7. No leftover, then connected again.
-            cleanup(ok, ("no Lantern keyboard left enabled", heal),
-                    ("lantern connect", lambda: lantern_connect_when_up()),
-                    ("lanternd ready", lambda: wait_ready(20)))
+            with cleanup_block():
+                def heal():
+                    st = phone_state()
+                    if st["journal"] or st["helper_pids"]:
+                        return  # a session owns the keyboard; its restore applies
+                    if LANTERN_IME in enabled_components(st["imes"]):
+                        adb("shell", "ime", "disable", LANTERN_IME)
+                        raise Fail(f"the Lantern keyboard was still enabled with no session "
+                                   f"({st['imes']}); disabled it")
+                # 7. No leftover, then connected again.
+                cleanup(ok, ("no Lantern keyboard left enabled", heal),
+                        ("lantern connect", lambda: lantern_connect_when_up()),
+                        ("lanternd ready", lambda: wait_ready(20)))
 
     def keyboard_change_is_logged(self):
         """Item 37 (automatic, SERIAL): another keyboard selected mid-session is logged by the
@@ -3468,14 +4130,435 @@ class Suite:
             note(f"helper: {want!r} within {secs:.1f} s")
             ok = True
         finally:
-            # 5. The Lantern keyboard first, only while a session owns it (so the end-of-session
-            #    restore applies), then the window, the test screen and lanternd ready.
-            cleanup(ok, ("select the Lantern keyboard",
-                         lambda: reselect_lantern_ime(base["ime"])),
-                    ("close the window", lambda: w and w.kill()),
-                    ("disable the test screen", lambda: test_activity(False)),
-                    ("lanternd ready", lambda: wait_ready(15)))
+            with cleanup_block():
+                # 5. The Lantern keyboard first, only while a session owns it (so the end-of-session
+                #    restore applies), then the window, the test screen and lanternd ready.
+                cleanup(ok, ("select the Lantern keyboard",
+                             lambda: reselect_lantern_ime(base["ime"])),
+                        ("close the window", lambda: w and w.kill()),
+                        ("disable the test screen", lambda: test_activity(False)),
+                        ("lanternd ready", lambda: wait_ready(15)))
 
+    def notification_access_granted(self):
+        """Item 38 (automatic, SERIAL): with `notifications` on, the companion's listener is
+        granted (listed, recorded `notif_access`, status `notifications` ready). With it off,
+        the next connection takes the access back: the list loses exactly Lantern's entry, the
+        other apps' entries byte-identical and in order, the record says false and status says
+        why. Cleanup puts settings.toml back and reconnects, which grants it again; each of its
+        steps is guarded, Connect runs whatever happened before it (his per-phone choice), and
+        the item fails naming anything that could not be put back."""
+        # The phone's own values first, before anything is disconnected (a later read could
+        # take a broken restore as the baseline).
+        baseline()
+        # 1. Granted.
+        wait_ready(15)
+        before = notif_listeners()
+        check(notif_listed(before), "the companion's listener is not in "
+                                    "enabled_notification_listeners")
+        others = without_listener(before)
+        check(device_record().get("notif_access") is True,
+              f"record notif_access {device_record().get('notif_access')!r}, want true")
+        notifs, secs = wait_until("status notifications ready", 10, lambda: (
+            n := phone_status().get("notifications") or {}).get("state") == "ready" and n)
+        note(f"granted; status notifications ready within {secs:.1f} s; "
+             f"{len(_listener_entries(before))} listeners")
+        path = settings_file()
+        saved_file = path.read_bytes() if path.exists() else None
+        note(f"{path}: " + (f"saved ({len(saved_file)} bytes)" if saved_file is not None
+                            else "absent"))
+
+        def restore_file():
+            if saved_file is None:
+                path.unlink(missing_ok=True)
+                note(f"removed {path} (it was absent)")
+            else:
+                path.write_bytes(saved_file)
+                note(f"restored {path}")
+
+        def disconnect():
+            lantern_cmd("disconnect", SERIAL)
+            wait_until("phone restored after disconnect", 20,
+                       lambda: restored(phone_state()), interval=0.2)
+
+        def connect():
+            lantern_cmd("connect", SERIAL)
+            wait_ready(30)
+
+        def granted_again():
+            wait_until("listener granted again", 15, lambda: notif_listed(notif_listeners()),
+                       interval=0.5)
+
+        def recorded_again():
+            got = device_record().get("notif_access")
+            check(got is True, f"record notif_access {got!r} after the reconnect, want true")
+
+        def others_kept():
+            now = without_listener(notif_listeners())
+            check(same_list(now, others), "the other apps' listeners differ from the start "
+                  f"(count {len(_listener_entries(now))}, want "
+                  f"{len(_listener_entries(others))})")
+
+        ok = False
+        try:
+            # 2. Off, then a new connection.
+            edit_settings(saved_file, "notifications", "false")
+            time.sleep(3)  # lanternd's settings poll (2 s) sees it before the next start
+            disconnect()
+            connect()
+            # 3. Taken back: exactly Lantern's entry gone.
+            after = notif_listeners()
+            check(not notif_listed(after), "the companion's listener is still listed with "
+                                           "notifications off")
+            check(same_list(after, others),
+                  "the other apps' listeners changed (count "
+                  f"{len(_listener_entries(after))}, want "
+                  f"{len(_listener_entries(others))})")
+            check(device_record().get("notif_access") is False,
+                  f"record notif_access {device_record().get('notif_access')!r}, want false")
+            want = {"state": "unavailable", "msg": "notifications off in Lantern settings"}
+            st, _ = wait_until("status notifications off", 10,
+                               lambda: (n := phone_status().get("notifications")) == want and n)
+            note(f"taken back; status {json.dumps(st)}")
+            ok = True
+        finally:
+            with cleanup_block():
+                # 4. The file first, then a new connection, which grants it again. Connect is its
+                # own step, so it runs even when the disconnect or its wait failed.
+                errors = cleanup(ok, ("restore settings.toml", restore_file),
+                                 ("settings poll", lambda: time.sleep(3)),
+                                 ("disconnect", disconnect),
+                                 (f"{SERIAL} connected", lambda: (
+                                     lantern_connect_when_up(SERIAL), wait_ready(30))),
+                                 ("notification access granted again", granted_again),
+                                 ("record notif_access true again", recorded_again),
+                                 ("other apps' listeners as at the start", others_kept))
+                failed = sys.exc_info()[1]
+                if errors and failed is not None:
+                    raise Fail(f"{failed}; and not restored: {'; '.join(errors)}")
+
+    def remove_takes_access_back(self):
+        """Item 39 (automatic, EXPLICIT: only with `--only 39`): undo-setup takes the
+        notification access back before it uninstalls the companion, and leaves every other
+        listener as it was; connecting again sets the phone up and grants it again. Refuses
+        before any change unless SERIAL is attached and, once lanternd has settled after the
+        run's setup restart, served `ready`; and again right before undo-setup, unless SERIAL is
+        still attached: undo-setup with the phone absent would still remove its menu entries and
+        switch its record off."""
+        # 0. Guard, before anything is changed.
+        state = adb_state()
+        check(state == "device", f"{SERIAL} is {state or 'not attached'} in adb devices; "
+                                 "item 39 needs it attached (nothing was changed)")
+        try:
+            settle(SERIAL)
+        except Fail as e:
+            raise Fail(f"{e}; item 39 needs {SERIAL} served ready (nothing was changed)")
+        served = phone_status().get("state")
+        check(served == "ready", f"lanternd serves {SERIAL} as {served!r}, not ready; item 39 "
+                                 "needs it ready (nothing was changed)")
+        # 1. Granted now.
+        before = notif_listeners()
+        check(notif_listed(before), "the companion's listener is not granted before the undo")
+        ok = False
+        try:
+            # 2. Undo with lanternd stopped; the phone checked again right before it.
+            systemctl("stop", UNIT)
+            state = adb_state()
+            check(state == "device", f"{SERIAL} is {state or 'not attached'} in adb devices "
+                                     "after lanternd stopped; undo-setup not run")
+            rc, out = undo_setup(SERIAL)
+            for line in out.splitlines():
+                note(f"undo-setup: {line}")
+            check(rc == 0, f"lantern undo-setup exited {rc}")
+            check("notifications: access removed" in out.splitlines(),
+                  "undo-setup did not say 'notifications: access removed'")
+            check("companion: uninstalled" in out.splitlines(),
+                  "undo-setup did not say 'companion: uninstalled'")
+            after = notif_listeners()
+            check(same_list(after, without_listener(before)),
+                  "undo-setup changed other listeners (count "
+                  f"{len(_listener_entries(after))}, want "
+                  f"{len(_listener_entries(without_listener(before)))})")
+            # 3. Set up again: lanternd started, SERIAL connected (undo switched it off).
+            systemctl("start", UNIT)
+            note(f"lantern connect {SERIAL}: {lantern_connect_when_up(SERIAL)}")
+            _, secs = wait_ready(90)
+            note(f"ready {secs:.1f} s after connect (companion reinstalled)")
+            wait_until("listener granted again", 15, lambda: notif_listed(notif_listeners()),
+                       interval=0.5)
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, ("lanternd running", lambda: systemctl("is-active", UNIT,
+                                                                     check_rc=False).strip()
+                             == "active" or systemctl("start", UNIT)),
+                        (f"{SERIAL} connected", lambda: lantern_connect_when_up(SERIAL)),
+                        ("lanternd ready", lambda: wait_ready(90)))
+
+
+    # --- Plan 6: phone notifications -------------------------------------------------------
+
+    def _notif_setup(self, companion_timeout=30, interval=0.3):
+        """The companion ready on the current link (every new link resets the test screen, and
+        it comes up after the session's `ready`), then the test screen enabled and
+        POST_NOTIFICATIONS granted (original recorded), then the companion's menu entry (the
+        notification's desktop-entry) waited for, and the test screen checked still enabled."""
+        _, secs = wait_until("companion ready on the current link", companion_timeout,
+                             lambda: (s := status()).get("serial") == SERIAL
+                             and s.get("companion") == "ready", interval=interval)
+        note(f"companion ready ({secs:.1f} s)")
+        test_activity(True)
+        post_permission()
+        _, secs = wait_until(f"menu entry for {COMPANION}", 60,
+                             lambda: entry_for(SERIAL, COMPANION), interval=1)
+        note(f"{COMPANION} has its menu entry ({secs:.1f} s)")
+        check(test_activity_listed(), "the test screen was disabled again after it was enabled "
+                                      "(a new companion link resets it); run the item again")
+
+    def phone_notification_shows(self):
+        """Item 40 (automatic, real session bus, SERIAL): a synthetic notification posted on the
+        phone shows as a KDE notification (summary = its title, body = its text escaped, hints
+        desktop-entry and x-kde-origin-name, one action `default`/Open), an update replaces the
+        same id, a cancel on the phone closes it, it is held back while its app's window has the
+        focus, and `notifications = false` closes what is shown and shows nothing more. The
+        monitor keeps only the run's marked blocks and text-free ones."""
+        real_bus_only(40)
+        wait_ready(15)
+        path = settings_file()
+        saved_file = path.read_bytes() if path.exists() else None
+        note(f"{path}: " + (f"saved ({len(saved_file)} bytes)" if saved_file is not None
+                            else "absent"))
+        w = None
+        ok = False
+
+        def restore_file():
+            if saved_file is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(saved_file)
+            note(f"settings.toml as before ({'absent' if saved_file is None else 'restored'})")
+
+        try:
+            self._notif_setup()
+            app_id, name = app_id_of(COMPANION), device_name()
+            with NotifyWatch(MARK_PREFIX, "40") as mon:
+                # 2. Shown with the app's identity.
+                m1 = new_marker()
+                title, text = synthetic(m1)
+                test_notify("post", 1, title, text, m1)
+                n1 = wait_notify(mon, title, 10)
+                check(n1["body"] == markup_escaped(text), "the body is not the escaped text")
+                check(n1["hints"].get("desktop-entry") == app_id,
+                      f"desktop-entry {n1['hints'].get('desktop-entry')!r}, want {app_id!r}")
+                check(n1["hints"].get("x-kde-origin-name") == name,
+                      f"x-kde-origin-name {n1['hints'].get('x-kde-origin-name')!r}, want {name!r}")
+                check(n1["actions"] == ["default", "Open"], f"actions {n1['actions']}")
+                # 3. An update replaces the same id.
+                m1b = new_marker()
+                test_notify("post", 1, title, synthetic(m1b)[1], m1b)
+                upd = wait_notify(mon, title, 10, body_has=m1b)
+                check(upd["replaces"] == n1["id"] and upd["id"] == n1["id"],
+                      f"the update replaced {upd['replaces']} as {upd['id']}, want {n1['id']}")
+                # 4. Cancelled on the phone: closed here.
+                test_notify("cancel", 1)
+                wait_closed(mon, n1["id"], 5)
+                # 5. Its window has the focus: held back; closed: shown again.
+                w = Window(COMPANION, "notif-focus", debug_input="focus")
+                wait_until("the companion's window open", 15,
+                           lambda: companion_windows(status()), interval=0.3)
+                time.sleep(1)  # the window's `focus` debug step has run
+                m2 = new_marker()
+                test_notify("post", 2, *synthetic(m2), m2)
+                assert_no_notify(mon, m2, 5)
+                note("held back while its window has the focus")
+                w.kill()
+                wait_until("the companion's window gone", 15,
+                           lambda: not companion_windows(status()), interval=0.3)
+                m3 = new_marker()
+                title3, text3 = synthetic(m3)
+                test_notify("post", 3, title3, text3, m3)
+                n3 = wait_notify(mon, title3, 10)
+                # id 3 went the same path after id 2: id 2 was held back, not just slow.
+                never_notified(mon, m2, "by the time id 3 was shown")
+                # 6. Switched off: what is shown closes, nothing more shows.
+                edit_settings(saved_file, "notifications", "false")
+                wait_closed(mon, n3["id"], 5)
+                m4 = new_marker()
+                test_notify("post", 4, *synthetic(m4), m4)
+                assert_no_notify(mon, m4, 5)
+                never_notified(mon, m4, "at the end of the item")
+                note("notifications off: closed and none shown")
+            ok = True
+        finally:
+            with cleanup_block():
+                # 7. His settings first, then the window, the cancels (the test screen must still be
+                # enabled for them), then the test screen. The permission stays granted.
+                cleanup(ok, *notif_cleanup_steps(
+                    restore=[("restore settings.toml", restore_file)],
+                    windows=[("close the window", lambda: w and w.kill())],
+                    ids=[1, 2, 3, 4], cancel=lambda i: test_notify("cancel", i),
+                    screen_off=lambda: test_activity(False)))
+
+    def notification_click_opens_its_app(self):
+        """Item 41 (automatic, real session bus, test seam): lanternd runs with
+        LANTERN_TEST_NOTIF_ANY_SENDER=1, so the suite clicks with `busctl emit ActionInvoked`.
+        With no window open, a click opens the companion's window on SERIAL and fires the
+        notification's own intent there (TestActivity logs `notif=<marker> display=<d>` with d a
+        Lantern display, not 0); the companion cancels it and the KDE notification closes. A
+        second click with that window open (minimized, so it holds no focus) fires on the same
+        display and opens no second window."""
+        real_bus_only(41)
+        ok = False
+        try:
+            with manager_env(set={ANY_SENDER: "1"}):
+                wait_ready(30)
+                # Every new link resets the test screen: enable it only after the restart.
+                try:
+                    self._notif_setup()
+                    with NotifyWatch(MARK_PREFIX, "41") as mon:
+                        check(not companion_windows(status()), "a companion window is open")
+                        # 2. No window: click.
+                        since = phone_now()
+                        m1 = new_marker()
+                        title1, text1 = synthetic(m1)
+                        test_notify("post", 5, title1, text1, m1)
+                        n1 = wait_notify(mon, title1, 10)
+                        click_action(n1["id"])
+                        # 3. The window opens and the intent fires on its display.
+                        wait_until("the companion's window open", 15,
+                                   lambda: companion_windows(status()), interval=0.3)
+                        ds, secs = wait_until(f"notif={m1} in logcat", 15,
+                                              lambda: notif_markers(since, m1), interval=0.5)
+                        d = ds[0]
+                        note(f"notif={m1} display={d} {secs:.1f} s after the click")
+                        check(d != "0" and d in display_ids(),
+                              f"the intent fired on display {d}, not a Lantern display")
+                        wait_closed(mon, n1["id"], 5)
+                        # 4. The window open but minimized (no focus): same display, one window.
+                        kwin_on(COMPANION, MINIMIZE, "lantern_minimize")
+                        m2 = new_marker()
+                        title2, text2 = synthetic(m2)
+                        test_notify("post", 6, title2, text2, m2)
+                        n2 = wait_notify(mon, title2, 10)
+                        click_action(n2["id"])
+                        ds2, _ = wait_until(f"notif={m2} in logcat", 15,
+                                            lambda: notif_markers(since, m2), interval=0.5)
+                        d2 = ds2[0]
+                        check(d2 == d, f"the second click fired on display {d2}, not {d}")
+                        wins = companion_windows(status())
+                        check(len(wins) == 1, f"{len(wins)} companion windows, want 1")
+                        note(f"second click: display {d2}, still one window")
+                    ok = True
+                finally:
+                    with cleanup_block():
+                        # 5. The window, the cancels (test screen still enabled), the test screen.
+                        def close_window():
+                            if companion_windows(status()):
+                                kwin_on(COMPANION, CLOSE, "lantern_close")
+                                wait_until("the companion's window gone", 15,
+                                           lambda: not companion_windows(status()), interval=0.3)
+                        cleanup(ok, *notif_cleanup_steps(
+                            restore=[], windows=[("close the window", close_window)], ids=[5, 6],
+                            cancel=lambda i: test_notify("cancel", i),
+                            screen_off=lambda: test_activity(False)))
+        finally:
+            with cleanup_block():
+                # manager_env's exit put the environment back and restarted lanternd.
+                cleanup(ok, ("lanternd ready", lambda: wait_ready(30)))
+
+    def notification_real_click(self):
+        """Item 42 (manual, real desktop): Sahaj clicks a real KDE notification. A: its click
+        reaches lanternd (journal `phone notification clicked … token=<bool>`), fires on the
+        phone (`notif=<MA>`) and leaves the companion's window active. B: its popup expires into
+        the history and is clicked there; the `NotificationClosed` reasons before the click and
+        whether `notif=<MB>` arrives are printed as observations, not asserted. Refused up front
+        on a locked desktop or with Do Not Disturb on (no popup would show)."""
+        real_bus_only(42)
+        check(MANUAL_RUN, "item 42 needs Sahaj to click: run it with --manual")
+        check(not desktop_locked(), "item 42: the Plasma session is locked, so no notification "
+                                    "popup shows; unlock it first")
+        dnd = do_not_disturb()
+        check(dnd is not True, "item 42: Do Not Disturb is on, so no notification popup shows; "
+                               "switch it off first")
+        if dnd is None:
+            note("Do Not Disturb: unreadable, not checked")
+        wait_ready(15)
+        ok = False
+        try:
+            self._notif_setup()
+            with NotifyWatch(MARK_PREFIX, "42") as mon:
+                since = phone_now()
+                journal_since = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                def clicks():
+                    out = []
+                    for line in sh("journalctl", "--user", "-u", UNIT, "--since", journal_since,
+                                   "--no-pager", "-o", "cat").splitlines():
+                        line = ANSI.sub("", line)
+                        if "phone notification clicked" in line:
+                            pkg = re.search(r'pkg="?([\w.]+)"?', line)
+                            token = re.search(r"token=(true|false)", line)
+                            out.append((pkg.group(1) if pkg else "?",
+                                        token.group(1) if token else "?"))
+                    return out
+
+                # A: clicked at once.
+                ma = new_marker()
+                title_a, text_a = synthetic(ma, item=42)
+                test_notify("post", 7, title_a, text_a, ma)
+                na = wait_notify(mon, title_a, 10)
+                ask(f"Click the notification '{title_a}' now, once: in its popup or, if the popup "
+                    f"has gone, in the notification history (bell in the tray). Leave the earlier "
+                    f"'Lantern test …' ones alone (waiting up to {MANUAL_WAIT} s).")
+                ds, secs = wait_until(
+                    f"the click on '{title_a}' and notif={ma} in logcat", MANUAL_WAIT,
+                    lambda: real_click_check(mon.signals(), na["id"], clicks,
+                                             lambda: notif_markers(since, ma)), interval=1)
+                d = ds[0]
+                note(f"A clicked and fired on display {d} {secs:.1f} s after it was shown")
+                before, after = close_reasons(mon.signals(), na["id"])
+                note(f"A's close reasons: before the click {before}, after it {after} (recorded)")
+                wait_active(app_id_of(COMPANION))
+                mine = [c for c in clicks() if c[0] == COMPANION]
+                check(mine, "no 'phone notification clicked' line in lanternd's journal")
+                note(f"journal: click carried a token: {mine[-1][1]}")
+                # A's click focused its window, which would hold B back (the focus rule).
+                kwin_on(COMPANION, CLOSE, "lantern_close")
+                wait_until("the companion's window gone", 30,
+                           lambda: not companion_windows(status()), interval=0.3)
+                # B: from the history, observed only.
+                mb = new_marker()
+                title_b, text_b = synthetic(mb, item=42)
+                test_notify("post", 8, title_b, text_b, mb)
+                nb = wait_notify(mon, title_b, 10)
+                ask(f"Let '{title_b}' close by itself, then click it in the notification "
+                    f"history (bell in the tray) (waiting up to {HISTORY_WAIT} s).")
+                clicked_at = []
+
+                def b_observed():
+                    signals = mon.signals()
+                    if click_seen(signals, nb["id"]) == "clicked" and not clicked_at:
+                        clicked_at.append(time.monotonic())
+                    return history_observation(
+                        signals, nb["id"], fired=bool(notif_markers(since, mb)),
+                        since_click=time.monotonic() - clicked_at[0] if clicked_at else None)
+                try:
+                    seen, secs = wait_until(f"an observation of '{title_b}'", HISTORY_WAIT,
+                                            b_observed, interval=1)
+                    note(f"observation: B {seen} ({secs:.1f} s)")
+                except Fail:
+                    note(f"observation: B neither clicked nor dismissed within {HISTORY_WAIT} s")
+                before, after = close_reasons(mon.signals(), nb["id"])
+                note(f"observation: B's close reasons before the click {before}, after it {after}")
+            ok = True
+        finally:
+            with cleanup_block():
+                def close_window():
+                    if companion_windows(status()):
+                        kwin_on(COMPANION, CLOSE, "lantern_close")
+                cleanup(ok, *notif_cleanup_steps(
+                    restore=[], windows=[("close the window", close_window)], ids=[7, 8],
+                    cancel=lambda i: test_notify("cancel", i),
+                    screen_off=lambda: test_activity(False)))
 
 ITEMS = [
     "session_starts_on_plug",
@@ -3515,13 +4598,21 @@ ITEMS = [
     "adb_found_without_path",
     "poisoned_ime_original_heals",
     "keyboard_change_is_logged",
+    "notification_access_granted",
+    "remove_takes_access_back",
+    "phone_notification_shows",
+    "notification_click_opens_its_app",
+    "notification_real_click",
 ]
-# Need a person: pull the cable (8, 14, 24, 25, 31, 33), type the phone's PIN (21, 27, 32) or
-# click Connect (26, 33).
+# Run only when named in --only: they undo something the default run must not (39 removes and
+# re-sets up SERIAL).
+EXPLICIT = {"remove_takes_access_back"}
+# Need a person: pull the cable (8, 14, 24, 25, 31, 33), type the phone's PIN (21, 27, 32),
+# click Connect (26, 33) or click a phone notification (42).
 MANUAL = {"usb_yank", "usb_yank_restores_keyboard", "unlock_prompt",
           "autoconnect_on_remembers_off", "autoconnect_off_asks_on_plug",
           "connect_from_entry_opens_app", "unlock_prompt_at_connect", "unplug_one_keeps_other",
-          "lock_one_keeps_other", "replug_keeps_requested_app"}
+          "lock_one_keeps_other", "replug_keeps_requested_app", "notification_real_click"}
 # Run only with --pair (inside `two_phones`); a --pair run selects only these.
 PAIR = {"two_phones_live", "clipboard_fans_out", "one_phone_failure_isolated",
         "unplug_one_keeps_other", "lock_one_keeps_other"}
@@ -3576,7 +4667,28 @@ STEPS = {
         "When 'Connect your Xiaomi 11T Pro' shows, plug the phone in.",
         "On 'Xiaomi 11T Pro is plugged in', click Connect.",
     ],
+    "notification_real_click": [
+        "Leave every 'Lantern test …' popup of items 40 and 41 alone: they close by themselves "
+        "(a click there makes those items fail).",
+        "Only when item 42 prints '>>> Click the notification 'Lantern test 42 …' now', click "
+        "that one notification once: in its popup or, if the popup has gone, in the "
+        "notification history (bell in the tray).",
+        "When it prints '>>> Let 'Lantern test 42 …' close by itself', wait until that popup "
+        "has gone, then open the notification history (bell in the tray) and click it there.",
+    ],
 }
+
+
+def default_items(manual, pair):
+    """The items a run without --only selects: no EXPLICIT item, manual items only with
+    `manual`, and the PAIR items exactly when `pair`."""
+    return [i for i in ITEMS if (manual or i not in MANUAL) and i not in EXPLICIT
+            and (i in PAIR) == pair]
+
+
+def chosen_items(only):
+    """The items `--only` names (by number or name), in item order."""
+    return [i for n, i in enumerate(ITEMS, 1) if i in only or str(n) in only]
 
 
 def manual_plan(items):
@@ -3605,12 +4717,428 @@ def desktop_locked():
     return False
 
 
+def permission_plan(originals, attached, safe):
+    """--restore-permissions: per recorded phone (in order) what to do: "revoke" (not granted
+    before), "clear" (granted before: leave it, drop the entry), "refuse" (lanternd may start a
+    session on it by itself: touch nothing), "absent" (not attached: leave the entry). `safe`:
+    the attached phones `revoke_allowed` passed."""
+    plan = []
+    for serial, granted in originals.items():
+        if serial not in attached:
+            plan.append((serial, "absent"))
+        elif serial not in safe:
+            plan.append((serial, "refuse"))
+        else:
+            plan.append((serial, "clear" if granted else "revoke"))
+    return plan
+
+
+NOT_RUNNING = "lanternd not running"
+# `phones[].state` (proto PhoneState::Off) of a phone that is plugged in and switched off in
+# Lantern: what the tray's Disconnect leaves (daemon `Command::Disconnect` sets `off`, and only
+# his Connect clears it).
+DISCONNECTED_STATE = "off"
+
+
+NOT_LISTED = "not listed"
+PROC = Path("/proc")
+
+
+def real_runtime_dir():
+    """The user's own runtime directory, from the uid (a shell may carry another agent's
+    scratch XDG_RUNTIME_DIR, under which lanternd's socket never answers)."""
+    return Path(f"/run/user/{os.getuid()}")
+
+
+def lanternd_pids(proc=None):
+    """This user's lanternd processes in `proc` (default PROC), sorted: as lanternd.service
+    starts it (`ExecStart=%h/.local/bin/lantern daemon`), argv[0] named `lantern` and argv[1]
+    `daemon`, real uid ours. A process that exits meanwhile is skipped; raises OSError when
+    `proc` can't be listed or a process's files can't be read otherwise."""
+    uid, found = os.getuid(), []
+    for d in (proc or PROC).iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            status_text = (d / "status").read_text(errors="replace")
+            m = re.search(r"(?m)^Uid:\s+(\d+)", status_text)
+            if not m or int(m.group(1)) != uid:
+                continue
+            argv = [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0")
+                    if a]
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it exited meanwhile
+        if len(argv) >= 2 and Path(argv[0]).name == "lantern" and argv[1] == "daemon":
+            found.append(int(d.name))
+    return sorted(found)
+
+
+def daemon_phone_state(serial):
+    """What lanternd reports of `serial` for --restore-permissions: the phone's
+    `phones[].state`, NOT_LISTED, NOT_RUNNING, or "unreadable (<why>)". `lantern status` is
+    asked through the socket under the user's real runtime directory (`real_runtime_dir`), and
+    /proc is read for this user's lanternd (`lanternd_pids`). NOT_RUNNING only when both say so
+    (the socket does not answer and no such process runs); when they disagree, or either can't
+    be read, the result is "unreadable (<why>)", which refuses."""
+    rt = real_runtime_dir()
+    try:
+        r = subprocess.run([LANTERN, "status"], capture_output=True, text=True, timeout=10,
+                           env=dict(os.environ, XDG_RUNTIME_DIR=str(rt)))
+    except OSError as e:
+        return f"unreadable ({e})"
+    except subprocess.TimeoutExpired:
+        return "unreadable (no answer within 10 s)"
+    try:
+        pids = lanternd_pids()
+    except OSError as e:
+        return f"unreadable (cannot read {PROC} for a lanternd process: {e})"
+    if r.returncode != 0:
+        if "lanternd is not running" in r.stderr:
+            if pids:
+                return (f"unreadable (its socket under {rt} does not answer, but lanternd runs: "
+                        f"pid {', '.join(map(str, pids))})")
+            return NOT_RUNNING
+        return f"unreadable (lantern status -> {r.returncode})"
+    if not pids:
+        return (f"unreadable (lanternd answers under {rt}, but no lanternd process of this user "
+                "was found)")
+    try:
+        st = json.loads(r.stdout)
+    except ValueError:
+        return "unreadable (not JSON)"
+    # lanternd leaves out an empty `phones` list: then it lists no phone.
+    if not isinstance(st, dict) or not isinstance(st.get("phones", []), list):
+        return "unreadable (no phones list)"
+    for phone in st.get("phones", []):
+        if isinstance(phone, dict) and phone.get("serial") == serial:
+            return str(phone.get("state"))
+    return NOT_LISTED
+
+
+def refusal(view):
+    """Why --restore-permissions refuses a phone lanternd reports as `view`, and what to do."""
+    if view == NOT_LISTED:
+        return ("lanternd is running and does not list this phone (it serves other phones "
+                "only), so it can't be disconnected there; stop lanternd (`systemctl --user stop "
+                "lanternd`) and run this again.")
+    if view.startswith("unreadable"):
+        return (f"cannot tell whether lanternd may start a session on it: {view} (a revoke kills "
+                "the companion).")
+    return (f"lanternd reports it {view} (a revoke kills the companion); disconnect it in the "
+            "tray first.")
+
+
+def revoke_allowed(view):
+    """A revoke kills the companion's process: allowed only while lanternd will not start a
+    session on the phone without his action (`view` from `daemon_phone_state`): lanternd does
+    not answer on its socket, or lists the phone as disconnected (`off`). Any other state,
+    unknown or unreadable, refuses."""
+    return view in (NOT_RUNNING, DISCONNECTED_STATE)
+
+
+def read_suite_state(path):
+    """(state, None) from the suite's state file at `path` ({} when there is none), or (None,
+    why) when it can't be used: unreadable, not JSON, not a JSON object, or its
+    `post_notifications` is not an object of true/false."""
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return {}, None
+    except OSError as e:
+        return None, f"unreadable ({e.strerror or e})"
+    try:
+        state = json.loads(text)
+    except ValueError as e:
+        return None, f"not JSON ({e})"
+    if not isinstance(state, dict):
+        return None, "not a JSON object"
+    originals = state.get("post_notifications", {})
+    if not isinstance(originals, dict):
+        return None, "post_notifications is not a JSON object"
+    bad = [s for s, g in originals.items() if not isinstance(g, bool)]
+    if bad:
+        return None, f"post_notifications: {', '.join(bad)} not true/false"
+    return state, None
+
+
+def restore_permissions():
+    """--restore-permissions (the run sheet's final restore): puts back POST_NOTIFICATIONS as
+    the suite's state file recorded it before the first grant. A revoke kills the companion's
+    process, so it is made on an attached phone only while lanternd will not start a session
+    there without his action (`revoke_allowed`), checked again right before the revoke (a phone
+    whose state changed meanwhile is skipped); there it revokes only where the permission was
+    not granted before, then clears the phone's entry. Any other phone is refused, nothing
+    touched. A state file it can't use, or a failing `adb devices`: one line, nothing touched.
+    Returns 0 when every entry was done."""
+    path = suite_state_file()
+    print(f"suite state file: {path}", flush=True)
+    state, why = read_suite_state(path)
+    if state is None:
+        print(f"cannot use the suite state file: {why}; nothing touched", flush=True)
+        return 1
+    originals = dict(state.get("post_notifications", {}))
+    print(f"POST_NOTIFICATIONS originals recorded: {len(originals)}" + "".join(
+        f"\n  {s}: {'granted' if g else 'not granted'} before the suite" for s, g in
+        originals.items()), flush=True)
+    try:
+        attached = {s for s in originals if adb_state(s) == "device"}
+    except (Fail, OSError, subprocess.TimeoutExpired) as e:  # failing, missing, hung
+        print(f"adb devices failed: {' '.join(str(e).split())}; nothing touched", flush=True)
+        return 1
+    views = {s: daemon_phone_state(s) for s in originals if s in attached}
+    safe = {s for s, v in views.items() if revoke_allowed(v)}
+    rc, changed = 0, False
+    for serial, action in permission_plan(originals, attached, safe):
+        if action == "absent":
+            print(f"{serial}: not attached; entry kept", flush=True)
+            rc = 1
+            continue
+        if action == "refuse":
+            print(f"{serial}: REFUSED: {refusal(views[serial])} Nothing touched.", flush=True)
+            rc = 1
+            continue
+        if action == "revoke":
+            now = daemon_phone_state(serial)
+            if not revoke_allowed(now):
+                print(f"{serial}: SKIPPED: lanternd now reports it {now}; nothing touched, "
+                      "entry kept", flush=True)
+                rc = 1
+                continue
+            try:
+                adb("shell", "pm", "revoke", "--user", "0", COMPANION, POST_NOTIFICATIONS,
+                    serial=serial)
+            except Exception as e:
+                print(f"{serial}: revoke failed: {e}; entry kept", flush=True)
+                rc = 1
+                continue
+            print(f"{serial}: {POST_NOTIFICATIONS} revoked (not granted before)", flush=True)
+        else:
+            print(f"{serial}: granted before; left granted", flush=True)
+        del originals[serial]
+        changed = True
+    if changed:
+        state["post_notifications"] = originals
+        path.write_text(json.dumps(state, indent=1) + "\n")
+        print(f"entries left: {len(originals)}", flush=True)
+    return rc
+
+
+def manual_numbers():
+    """The MANUAL items' numbers as ranges, e.g. `8, 14, 24-27`."""
+    nums = sorted(ITEMS.index(i) + 1 for i in MANUAL)
+    out, start = [], None
+    for k, n in enumerate(nums):
+        if start is None:
+            start = n
+        if k + 1 == len(nums) or nums[k + 1] != n + 1:
+            out.append(str(start) if start == n else f"{start}-{n}")
+            start = None
+    return ", ".join(out)
+
+
+LOCKED_WARNING = ("WARNING: the Plasma session is locked; windows get no frames, so the window "
+                  "items (4-6, 12, 13, 17, 22, 28-32) cannot pass, and items 40-42 get no "
+                  "notification popups (42 refuses). Unlock it or use --nested (40-42 refuse "
+                  "--nested).")
+
+
+class _Quiet:
+    """stdout or stderr once the cleanup has begun: a write or flush that fails (a closed
+    terminal, a dead `tee`) is swallowed, so no print can stop a restore step."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text):
+        try:
+            return self._stream.write(text)
+        except (OSError, ValueError):
+            return len(text)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+# Cleanup blocks running now (`cleanup_block`), and the SIGTERM/SIGHUP that arrived while one
+# ran (held until the outermost one has finished). Touched only by `cleanup_block` and the
+# handler `install_signal_handlers` installs.
+CLEANUP_DEPTH = 0
+HELD_SIGNAL = None
+
+
+class cleanup_block:
+    """Every cleanup block (an item's `finally`, `cleanup()`, every `__exit__`, an `except
+    BaseException` that puts things back, the final cleanup) runs inside this. A SIGTERM or
+    SIGHUP that arrives meanwhile is held (the handler records it and returns) and acted on
+    when the outermost running block has finished, as if it had arrived then: the run
+    aborts (KeyboardInterrupt) and the final cleanup runs. `final=True` (the final cleanup):
+    a held signal is dropped. SIGINT is not held."""
+
+    def __init__(self, final=False):
+        self.final = final
+
+    def __enter__(self):
+        global CLEANUP_DEPTH
+        CLEANUP_DEPTH += 1
+        return self
+
+    def __exit__(self, *exc):
+        global CLEANUP_DEPTH, HELD_SIGNAL
+        CLEANUP_DEPTH -= 1
+        if CLEANUP_DEPTH == 0 and HELD_SIGNAL is not None:
+            signum, HELD_SIGNAL = HELD_SIGNAL, None
+            if not self.final:
+                raise KeyboardInterrupt(f"signal {signum}")
+        return False
+
+
+def enter_cleanup():
+    """Entering the cleanup (from an exception, the normal end or the signal handler): for the
+    rest of the process SIGTERM and SIGHUP are ignored (a second one can neither interrupt a
+    running cleanup nor start another) and failing writes to stdout and stderr are swallowed.
+    SIGINT keeps its behaviour."""
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if not isinstance(stream, _Quiet):
+            setattr(sys, name, _Quiet(stream))
+
+
+def install_signal_handlers():
+    """SIGTERM and SIGHUP (a killed run, a closed terminal) unwind like Ctrl-C: every `finally`
+    runs, so the systemd user environment (LANTERN_SERIAL, a test seam) is put back. The first
+    one enters the cleanup (`enter_cleanup`). While a cleanup block runs it is held
+    (`cleanup_block`) and acted on when the outermost block has finished; otherwise it unwinds
+    at once."""
+    def unwind(signum, frame):
+        global HELD_SIGNAL
+        enter_cleanup()
+        if CLEANUP_DEPTH > 0:
+            if HELD_SIGNAL is None:
+                HELD_SIGNAL = signum
+            return
+        raise KeyboardInterrupt(f"signal {signum}")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, unwind)
+
+
+def final_cleanup(items, previous, running=False):
+    """The suite's final cleanup (main's `finally`), entered from an exception, the normal end
+    or a signal (`enter_cleanup` first: no failing print and no second SIGTERM/SIGHUP can stop
+    it; a signal held meanwhile is dropped). `items` are the run's items, `previous`
+    LANTERN_SERIAL's value before the run, `running` whether lanternd was active then: it ends
+    active again whenever it was (also with LANTERN_SERIAL already pinned to SERIAL), and with
+    no test seam left in the systemd user environment."""
+    with cleanup_block(final=True):
+        enter_cleanup()
+        # Whatever happened (including Ctrl-C), no `lantern open` process outlives the suite, the
+        # nested session is stopped and the test screen is disabled; each step is guarded so a
+        # failing one never skips the next.
+        for w in Window.every:
+            try:
+                w.kill()
+            except Exception as e:
+                print(f"WARNING: could not stop a {w.pkg} window: {e}", flush=True)
+        if NESTED:
+            try:
+                NESTED.stop()
+            except Exception as e:
+                print(f"WARNING: nested KWin stop failed: {e}", flush=True)
+                shutil.rmtree(NESTED.home, ignore_errors=True)
+        if not NESTED and {"notification_click_opens_its_app",
+                           "notification_real_click"} & set(items):
+            try:
+                close_click_windows()
+            except Exception as e:
+                print(f"WARNING: could not close the click-opened windows: {e}", flush=True)
+        if {"catalogue_tracks_phone", "ime_unicode_text", "clipboard_both_ways",
+            "clipboard_setting_off", "unlock_prompt", "swipe_phone_never_prompts",
+            "phone_notification_shows", "notification_click_opens_its_app",
+            "notification_real_click"} & set(items):
+            # The test screen is never left enabled; the suite's own test notifications are
+            # cancelled first (only possible while it is enabled).
+            left = final_notif_cleanup(POSTED.get(SERIAL, set()),
+                                       enable=lambda: test_activity(True),
+                                       cancel=lambda i: test_notify("cancel", i),
+                                       disable=lambda: test_activity(False))
+            if left:
+                print(f"WARNING: test notification(s) {left} could not be removed from "
+                      f"{SERIAL}'s notification shade", flush=True)
+        if "clipboard_fans_out" in items and OTHER:
+            for phone in (SERIAL, OTHER):
+                try:  # item 29 opens both phones' test screens
+                    test_activity(False, phone)
+                except Exception as e:
+                    print(f"WARNING: could not disable {phone}'s test screen: {e}", flush=True)
+        # No test seam outlives the run, whichever block that should have removed it was cut.
+        seams = []
+        try:
+            seams = [k for k in TEST_SEAMS if k in systemd_env()]
+            if seams:
+                print(f"WARNING: removing {', '.join(seams)} from the systemd user environment "
+                      "(a cleanup that should have removed it did not finish)", flush=True)
+                systemctl("unset-environment", *seams)
+        except Exception as e:
+            print(f"WARNING: could not check or remove the test seams: {e}", flush=True)
+        if previous != SERIAL:
+            # lanternd's environment as it was before the run, each step guarded.
+            try:
+                if previous is None:
+                    systemctl("unset-environment", "LANTERN_SERIAL")
+                else:
+                    systemctl("set-environment", f"LANTERN_SERIAL={previous}")
+            except Exception as e:
+                print(f"WARNING: could not put back LANTERN_SERIAL: {e}", flush=True)
+        if previous != SERIAL or seams:
+            try:
+                systemctl("restart", UNIT)
+            except Exception as e:
+                print(f"WARNING: could not restart {UNIT}: {e}", flush=True)
+        elif running:
+            # LANTERN_SERIAL was already pinned to SERIAL: nothing to put back, but a cut block
+            # (a stopped lanternd in two_phones' exit) must not leave it stopped.
+            try:
+                if systemctl("is-active", UNIT, check_rc=False).strip() != "active":
+                    systemctl("start", UNIT)
+            except Exception as e:
+                print(f"WARNING: could not start {UNIT}: {e}", flush=True)
+
+
+def preflight():
+    """lanternd serves only SERIAL for the run, and no test seam a killed run left is active:
+    removes any (with a WARNING), sets LANTERN_SERIAL, restarts lanternd when either changed.
+    Returns LANTERN_SERIAL's previous value, which the run puts back at the end."""
+    env = systemd_env()
+    previous = env.get("LANTERN_SERIAL")
+    leftovers = [k for k in TEST_SEAMS if k in env]
+    if leftovers:
+        print(f"WARNING: removing {', '.join(leftovers)} from the systemd user environment "
+              "(left by an earlier run that was killed)", flush=True)
+        systemctl("unset-environment", *leftovers)
+    if previous != SERIAL:
+        systemctl("set-environment", f"LANTERN_SERIAL={SERIAL}")
+    if leftovers or previous != SERIAL:
+        systemctl("restart", UNIT)
+    return previous
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manual", action="store_true",
-                    help="also run items 8, 14, 21, 24-27, 31-33 (USB unplug/replug, "
-                         "typing the PIN, clicking Connect; prompts)")
+                    help=f"also run items {manual_numbers()} (31-32 with --pair; USB "
+                         "unplug/replug, typing the PIN, clicking Connect or a notification)")
+    ap.add_argument("--restore-permissions", action="store_true",
+                    help="revoke the companion's POST_NOTIFICATIONS where the suite granted it "
+                         "(phones attached and disconnected in the tray, or lanternd not "
+                         "running), then exit")
     ap.add_argument("--state", action="store_true", help="print phone state + status and exit")
     ap.add_argument("--only", nargs="*", help="run only these items (numbers or names)")
     ap.add_argument("--nested", action="store_true",
@@ -3626,6 +5154,8 @@ def main():
     global KILL_SIGNAL, NESTED, MANUAL_RUN, OTHER
     KILL_SIGNAL = args.signal
     MANUAL_RUN = args.manual
+    if args.restore_permissions:
+        return restore_permissions()
     if args.state:
         try:
             st = status()
@@ -3634,14 +5164,14 @@ def main():
         print(json.dumps({"status": st, "phone": phone_state()}, indent=1))
         return 0
     suite = Suite()
-    items = [i for i in ITEMS if (args.manual or i not in MANUAL) and (i in PAIR) == args.pair]
+    items = default_items(args.manual, args.pair)
     if args.only:
         unknown = [o for o in args.only if o not in ITEMS
                    and not (o.isdigit() and 1 <= int(o) <= len(ITEMS))]
         if unknown:
             ap.error(f"unknown items {unknown}; items: " +
                      ", ".join(f"{n} {i}" for n, i in enumerate(ITEMS, 1)))
-        chosen = [i for n, i in enumerate(ITEMS, 1) if i in args.only or str(n) in args.only]
+        chosen = chosen_items(args.only)
         dropped = [i for i in chosen if (i in PAIR) != args.pair]
         if dropped:
             ap.error(f"--only {', '.join(dropped)}: " +
@@ -3663,17 +5193,16 @@ def main():
         for line in plan:
             print(f"  {line}", flush=True)
     if not args.nested and desktop_locked():
-        print("WARNING: the Plasma session is locked; windows get no frames, so the window items "
-              "(4-6, 12, 13, 17, 22, 28-32) cannot pass. Unlock it or use --nested.", flush=True)
+        print(LOCKED_WARNING, flush=True)
     results = []
     # Preflight: lanternd serves only this phone for the run (other phones plugged in are
     # ignored); the previous value is put back at the end.
+    install_signal_handlers()
     previous = systemd_env().get("LANTERN_SERIAL")
+    running = systemctl("is-active", UNIT, check_rc=False).strip() == "active"
     try:
         # Inside the try: a failed set or restart is still put back by the `finally`.
-        if previous != SERIAL:
-            systemctl("set-environment", f"LANTERN_SERIAL={SERIAL}")
-            systemctl("restart", UNIT)
+        previous = preflight()
         print(f"lanternd LANTERN_SERIAL={SERIAL} for this run", flush=True)
         if args.nested:
             NESTED = Nested()
@@ -3702,48 +5231,18 @@ def main():
                     note(f"could not close Settings through KWin: {e}")
                 suite.settings.kill()
     finally:
-        # Whatever happened (including Ctrl-C), no `lantern open` process outlives the suite, the
-        # nested session is stopped and the test screen is disabled; each step is guarded so a
-        # failing one never skips the next.
-        for w in Window.every:
-            try:
-                w.kill()
-            except Exception as e:
-                print(f"WARNING: could not stop a {w.pkg} window: {e}", flush=True)
-        if NESTED:
-            try:
-                NESTED.stop()
-            except Exception as e:
-                print(f"WARNING: nested KWin stop failed: {e}", flush=True)
-                shutil.rmtree(NESTED.home, ignore_errors=True)
-        if {"catalogue_tracks_phone", "ime_unicode_text", "clipboard_both_ways",
-            "clipboard_setting_off", "unlock_prompt", "swipe_phone_never_prompts"} & set(items):
-            try:  # the test screen is never left enabled
-                test_activity(False)
-            except Exception as e:
-                print(f"WARNING: could not disable the companion's test screen: {e}", flush=True)
-        if "clipboard_fans_out" in items and OTHER:
-            for phone in (SERIAL, OTHER):
-                try:  # item 29 opens both phones' test screens
-                    test_activity(False, phone)
-                except Exception as e:
-                    print(f"WARNING: could not disable {phone}'s test screen: {e}", flush=True)
-        if previous != SERIAL:
-            # lanternd's environment as it was before the run, each step guarded.
-            try:
-                if previous is None:
-                    systemctl("unset-environment", "LANTERN_SERIAL")
-                else:
-                    systemctl("set-environment", f"LANTERN_SERIAL={previous}")
-            except Exception as e:
-                print(f"WARNING: could not put back LANTERN_SERIAL: {e}", flush=True)
-            try:
-                systemctl("restart", UNIT)
-            except Exception as e:
-                print(f"WARNING: could not restart {UNIT}: {e}", flush=True)
+        # final=True: a signal held from here on is dropped (the final cleanup is the last
+        # restore), so a passing run keeps its summary and exit code.
+        with cleanup_block(final=True):
+            final_cleanup(items, previous, running)
+
     if not args.manual and not args.only:
         for name in sorted(MANUAL - (set(ITEMS) - PAIR if args.pair else PAIR), key=ITEMS.index):
             print(f"SKIP {ITEMS.index(name) + 1} {name} (needs a person: run with --manual)")
+    if not args.only and not args.pair:
+        for name in sorted(EXPLICIT, key=ITEMS.index):
+            print(f"SKIP {ITEMS.index(name) + 1} {name} (explicit: run with --only "
+                  f"{ITEMS.index(name) + 1})")
     print(f"{sum(results)}/{len(results)} PASS", flush=True)
     return 0 if all(results) else 1
 

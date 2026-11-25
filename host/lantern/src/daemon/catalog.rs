@@ -944,6 +944,15 @@ impl Catalog {
         phones_with(&self.dirs, pkg, user)
     }
 
+    /// The menu entry (app_id, without `.desktop`) of `pkg` for `user` on phone `serial`, when
+    /// that phone has one ([`Self::phones`] lists it).
+    pub fn app_id_for(&self, serial: &str, pkg: &str, user: u32) -> Option<String> {
+        self.phones(pkg, user)
+            .iter()
+            .any(|s| s == serial)
+            .then(|| self.naming.app_id(pkg, user, serial))
+    }
+
     /// `serial`'s open sync window; `None` (logged) when it has none.
     fn window(&mut self, serial: &str, what: &str) -> Option<&mut PhoneSync> {
         let window = self.phones.get_mut(serial);
@@ -3345,5 +3354,27 @@ mod tests {
         assert_eq!(stems(&dirs), names);
         assert_eq!(snapshot(&dirs), after);
         assert!(!stems(&dirs).iter().any(|n| n.contains("-pB")));
+    }
+    /// Task 6: a phone notification's `desktop-entry` is the app's entry on that phone only.
+    #[test]
+    fn app_id_for_names_the_entry_of_that_phone_only() {
+        let (_t, dirs) = tmp();
+        set_primary(&dirs, "A");
+        let mut cat = named(dirs.clone());
+        full_sync(&mut cat, "A", &[("com.x", 0), ("com.w", 10)]);
+        full_sync(&mut cat, "B", &[("com.x", 0)]);
+        assert_eq!(
+            cat.app_id_for("A", "com.x", 0).as_deref(),
+            Some("lantern.com.x")
+        );
+        let b = format!("lantern.com.x-p{}", crate::naming::tag("B"));
+        assert_eq!(cat.app_id_for("B", "com.x", 0), Some(b));
+        assert_eq!(
+            cat.app_id_for("A", "com.w", 10).as_deref(),
+            Some("lantern.com.w-u10")
+        );
+        assert_eq!(cat.app_id_for("B", "com.w", 10), None, "not on B");
+        assert_eq!(cat.app_id_for("A", "com.w", 0), None, "other user");
+        assert_eq!(cat.app_id_for("A", "com.none", 0), None, "no entry");
     }
 }

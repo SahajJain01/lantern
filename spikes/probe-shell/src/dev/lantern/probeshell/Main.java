@@ -27,7 +27,9 @@ public class Main {
             }
         } else if(a[0].equals("vd") && a.length>1 && a[1].equals("create")){
             try(VdBench v=vd(o)){
-                v.launch(o.getOrDefault("pkg","dev.lantern.probe"));
+                // pkg=none (S8): an empty display, so no probe activity is visible anywhere.
+                String pkg=o.getOrDefault("pkg","dev.lantern.probe");
+                if(!pkg.equals("none"))v.launch(pkg);
                 if(o.containsKey("record"))v.drain(Long.parseLong(o.getOrDefault("duration_ms","8000")),o.get("record"));
                 else {
                     // Drain on a worker while stdin commands drive focus/IME; EOF owns teardown.

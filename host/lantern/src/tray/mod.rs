@@ -342,6 +342,7 @@ pub(crate) fn perform(shared: &Arc<Shared>, action: Action) {
         Action::ToggleKeyboard => toggle(shared, Key::LanternKeyboard),
         Action::ToggleAutoconnect => toggle(shared, Key::Autoconnect),
         Action::ToggleScreenOff => toggle(shared, Key::ScreenOff),
+        Action::ToggleNotifications => toggle(shared, Key::Notifications),
         Action::ToggleLogin => {
             let shared = shared.clone();
             tokio::spawn(async move { toggle_login(&shared).await });
@@ -363,13 +364,15 @@ pub(crate) fn perform(shared: &Arc<Shared>, action: Action) {
     }
 }
 
-/// Flips a setting in the file (off the async workers). An error is shown as a notification.
+/// Flips a setting in the file (off the async workers), in one read-modify-write under the
+/// settings lock ([`SettingsHandle::toggle`]), so two quick clicks can't lose a flip. An error
+/// is shown as a notification.
+///
+/// [`SettingsHandle::toggle`]: crate::settings::SettingsHandle::toggle
 fn toggle(shared: &Shared, key: Key) {
     let settings = shared.settings.clone();
     tokio::task::spawn_blocking(move || {
-        let current = settings.get();
-        let value = !key.get(&current);
-        if let Err(error) = settings.set(key, value) {
+        if let Err(error) = settings.toggle(key) {
             let error = format!("{error:#}");
             tracing::warn!(key = key.name(), error, "tray: could not save the setting");
             crate::notify::send("Lantern couldn't save its settings", &error, None);

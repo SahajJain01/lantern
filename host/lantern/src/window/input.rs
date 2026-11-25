@@ -199,10 +199,12 @@ impl InputState {
             out.push(pointer(PointerAction::Cancel, xy, 0));
         }
         // Keys held at blur (Alt of an Alt+Tab, or anything else) never get their up here:
-        // release them now, with no modifiers, so the phone keeps no stuck key or META state.
+        // release them now, last pressed first, with no modifiers, so the phone keeps no stuck
+        // key or META state.
         out.extend(
             self.keys_down
                 .drain(..)
+                .rev()
                 .map(|(_, keycode, _)| InputEvent::Key {
                     action: KeyAction::Up,
                     keycode,
@@ -409,13 +411,13 @@ mod tests {
                 },
                 InputEvent::Key {
                     action: KeyAction::Up,
-                    keycode: 57,
+                    keycode: 29,
                     meta: 0,
                     repeat: 0
                 },
                 InputEvent::Key {
                     action: KeyAction::Up,
-                    keycode: 29,
+                    keycode: 57,
                     meta: 0,
                     repeat: 0
                 },
@@ -424,6 +426,37 @@ mod tests {
         // Already released: a late real up is not sent twice, and nothing is left to release.
         assert_eq!(s.key(KeyCode::KeyA, ElementState::Released, false), None);
         assert_eq!(s.focus_lost(R), vec![]);
+    }
+
+    /// Folded minor: held keys are released in reverse press order (Ctrl+Shift+A releases A,
+    /// then Shift, then Ctrl), as a real keyboard would.
+    #[test]
+    fn focus_lost_releases_in_reverse_press_order() {
+        let mut s = InputState {
+            mods: ModifiersState::CONTROL,
+            ..Default::default()
+        };
+        s.key(KeyCode::ControlLeft, ElementState::Pressed, false)
+            .unwrap();
+        s.mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        s.key(KeyCode::ShiftLeft, ElementState::Pressed, false)
+            .unwrap();
+        s.key(KeyCode::KeyA, ElementState::Pressed, false).unwrap();
+        let ups: Vec<u32> = s
+            .focus_lost(R)
+            .into_iter()
+            .map(|ev| match ev {
+                InputEvent::Key {
+                    action: KeyAction::Up,
+                    keycode,
+                    meta: 0,
+                    repeat: 0,
+                } => keycode,
+                other => panic!("not a plain key up: {other:?}"),
+            })
+            .collect();
+        // KEYCODE_A, KEYCODE_SHIFT_LEFT, KEYCODE_CTRL_LEFT.
+        assert_eq!(ups, [29, 59, 113]);
     }
 
     #[test]

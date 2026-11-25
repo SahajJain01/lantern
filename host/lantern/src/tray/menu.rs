@@ -26,6 +26,7 @@ pub enum Action {
     ToggleKeyboard,
     ToggleAutoconnect,
     ToggleScreenOff,
+    ToggleNotifications,
     ToggleLogin,
     OpenSettings,
     /// Asks before removing Lantern from that phone (kdialog), then undoes its setup.
@@ -276,6 +277,12 @@ pub fn items(
         action: Action::ToggleClipboard,
     });
     rows.push(Item::Check {
+        id: 17,
+        text: "Show phone notifications".to_owned(),
+        on: settings.notifications,
+        action: Action::ToggleNotifications,
+    });
+    rows.push(Item::Check {
         id: 6,
         text: "Type with the Lantern keyboard (from the next connection)".to_owned(),
         on: settings.lantern_keyboard,
@@ -462,6 +469,12 @@ mod tests {
         let mut rows = vec![
             Item::Separator { id: 4 },
             check(5, "Sync clipboard", true, Action::ToggleClipboard),
+            check(
+                17,
+                "Show phone notifications",
+                true,
+                Action::ToggleNotifications,
+            ),
             check(
                 6,
                 "Type with the Lantern keyboard (from the next connection)",
@@ -900,6 +913,7 @@ mod tests {
         }
         let ready = rows(&one(PhoneState::Ready));
         assert_eq!(action(&ready, 5), Some(Action::ToggleClipboard));
+        assert_eq!(action(&ready, 17), Some(Action::ToggleNotifications));
         assert_eq!(action(&ready, 6), Some(Action::ToggleKeyboard));
         assert_eq!(action(&ready, 14), Some(Action::ToggleAutoconnect));
         assert_eq!(action(&ready, 16), Some(Action::ToggleScreenOff));
@@ -969,16 +983,17 @@ mod tests {
             lantern_keyboard: false,
             autoconnect: true,
             screen_off: true,
+            notifications: false,
         };
         let got = items(&v, &settings, None, true, &mut Slots::default());
         let ids: Vec<i32> = got.iter().map(Item::id).collect();
         // Row 12 right after the phone rows; row 7 hidden without a login state.
-        assert_eq!(ids, [100, 101, 12, 4, 5, 6, 16, 14, 8, 9, 10, 11]);
+        assert_eq!(ids, [100, 101, 12, 4, 5, 17, 6, 16, 14, 8, 9, 10, 11]);
         assert_eq!(
             got[2],
             label(12, "Settings file has an error; using defaults")
         );
-        for (index, id) in [(4, 5), (5, 6)] {
+        for (index, id) in [(4, 5), (5, 17), (6, 6)] {
             assert!(
                 matches!(&got[index], Item::Check { id: i, on: false, .. } if *i == id),
                 "{:?}",
@@ -986,7 +1001,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            &got[6],
+            &got[7],
             Item::Check {
                 id: 16,
                 on: true,
@@ -994,7 +1009,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &got[7],
+            &got[8],
             Item::Check {
                 id: 14,
                 on: true,

@@ -388,3 +388,19 @@ async fn status_top_level_is_the_latest_ready_phone() {
         (SessionState::Paused, Some("A"))
     );
 }
+
+/// The run loop's access note is kept per phone, and a later start's note replaces it.
+#[tokio::test]
+async fn access_notes_are_kept_per_phone() {
+    let (mut hub, _a, _b) = two();
+    hub.set_access_note("A", Some("notification access not confirmed".to_owned()));
+    hub.set_access_note("B", None);
+    assert_eq!(
+        hub.access_note("A"),
+        Some("notification access not confirmed")
+    );
+    assert_eq!(hub.access_note("B"), None);
+    assert_eq!(hub.access_note("C"), None);
+    hub.set_access_note("A", None);
+    assert_eq!(hub.access_note("A"), None);
+}

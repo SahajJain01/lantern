@@ -7,7 +7,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{emit_action, wait_for, Bus, Call};
+use common::{emit_action, emit_closed, emit_token, wait_for, Bus, Call};
 use lantern::connect::{self, Health};
 use lantern::daemon::control::{Command, ConnectEvent};
 use tokio::sync::mpsc;
@@ -66,6 +66,11 @@ impl Rig {
         self.calls()
             .into_iter()
             .filter(|c| matches!(c, Call::Notify { .. }))
+            .inspect(|c| {
+                if let Call::Notify { app_name, .. } = c {
+                    assert_eq!(app_name, "Lantern", "Lantern's own notices");
+                }
+            })
             .collect()
     }
 
@@ -108,6 +113,19 @@ impl Rig {
             self.calls().contains(&Call::Close(id)).then_some(())
         })
         .await;
+    }
+
+    /// The notification server restarts (a new unique name, ids from 1 again); the rig reads
+    /// the new server's calls from now on.
+    async fn restart_server(&mut self) {
+        let old = self.server.take().expect("a server");
+        self.calls = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.server = Some(
+            self.bus
+                .restart_notes(old, self.calls.clone(), answers)
+                .await,
+        );
     }
 }
 
@@ -175,12 +193,14 @@ async fn plugged_in_notice_and_connect_click_sends_command() {
         rig.notify(1).await,
         Call::Notify {
             id: 1,
+            app_name: "Lantern".into(),
             replaces: 0,
             icon: "smartphone".into(),
             summary: "Pixel is plugged in".into(),
             body: PLUGGED_BODY.into(),
             actions: vec!["connect".into(), "Connect".into()],
             urgency: Some(1),
+            hints: Default::default(),
         }
     );
     // Another action or another id does nothing.
@@ -602,4 +622,148 @@ async fn notices_close_when_events_end() {
     let mut want = vec![a, b, c];
     want.sort();
     assert_eq!(closes, want, "{:?}", rig.calls());
+}
+
+/// Sends a click for a second phone "sync" and waits for its command: signals arrive in order on
+/// one stream, so every signal emitted before it has been handled once its command is here.
+async fn sync_signals(rig: &mut Rig, n: usize) {
+    rig.send(plugged("sync", "Sync")).await;
+    let id = rig.notify_id(n).await;
+    rig.click(id, "connect").await;
+    assert_eq!(
+        rig.next_command().await,
+        Command::Connect {
+            serial: "sync".into(),
+            open: None
+        }
+    );
+}
+
+/// R10(2): a "Connect your …" offer he dismissed (`NotificationClosed` reason 2) is gone, with
+/// its app: the next plug-in shows the plain notice, and its Connect opens nothing.
+#[tokio::test]
+async fn dismissed_offer_drops_its_app() {
+    let mut rig = Rig::start(true).await;
+    rig.send(refused("dev", "Pixel")).await;
+    let offer = rig.notify_id(1).await;
+    emit_closed(rig.server.as_ref().unwrap(), offer, 2).await;
+    sync_signals(&mut rig, 2).await;
+    rig.send(plugged("dev", "Pixel")).await;
+    let id = match rig.notify(3).await {
+        Call::Notify {
+            id,
+            replaces,
+            summary,
+            body,
+            ..
+        } => {
+            assert_eq!(replaces, 0, "the dismissed offer is not replaced");
+            assert_eq!((summary, body), connect::plugged_notice("Pixel"));
+            id
+        }
+        _ => unreachable!(),
+    };
+    rig.click(id, "connect").await;
+    assert_eq!(
+        rig.next_command().await,
+        Command::Connect {
+            serial: "dev".into(),
+            open: None
+        }
+    );
+}
+
+/// An offer Plasma moved to its history (reason 1, expired) is still his: a replug keeps its app.
+#[tokio::test]
+async fn expired_offer_keeps_its_app() {
+    let mut rig = Rig::start(true).await;
+    rig.send(refused("dev", "Pixel")).await;
+    let offer = rig.notify_id(1).await;
+    emit_closed(rig.server.as_ref().unwrap(), offer, 1).await;
+    sync_signals(&mut rig, 2).await;
+    rig.send(plugged("dev", "Pixel")).await;
+    let id = match rig.notify(3).await {
+        Call::Notify {
+            id,
+            replaces,
+            summary,
+            body,
+            ..
+        } => {
+            assert_eq!(replaces, offer);
+            assert_eq!(
+                (summary, body),
+                connect::plugged_with_app_notice("Pixel", "Xray")
+            );
+            id
+        }
+        _ => unreachable!(),
+    };
+    rig.click(id, "connect").await;
+    assert_eq!(
+        rig.next_command().await,
+        Command::Connect {
+            serial: "dev".into(),
+            open: Some(("com.x".into(), 0))
+        }
+    );
+}
+
+/// `ActivationToken(id, "connect")` has the same body shape as `ActionInvoked`, but is no click.
+#[tokio::test]
+async fn activation_token_is_not_an_action() {
+    let mut rig = Rig::start(true).await;
+    rig.send(plugged("dev", "Pixel")).await;
+    let id = rig.notify_id(1).await;
+    emit_token(rig.server.as_ref().unwrap(), id, "connect").await;
+    rig.assert_no_command().await;
+    // The notice still has its Connect.
+    rig.click(id, "connect").await;
+    assert_eq!(
+        rig.next_command().await,
+        Command::Connect {
+            serial: "dev".into(),
+            open: None
+        }
+    );
+}
+
+/// Review Important 1 (the same rule as the phone notifications): after a notification
+/// server restart, a notice id from the old server is never used with the new one. The
+/// first notice after it is new, a click on it is that phone's, and the other phone's
+/// pre-restart notice closes nothing on the new server.
+#[tokio::test]
+async fn server_restart_forgets_the_old_notices() {
+    let mut rig = Rig::start(true).await;
+    rig.send(plugged("a", "Pixel")).await;
+    rig.notify(1).await;
+    rig.send(plugged("b", "Other")).await;
+    rig.notify(2).await;
+    rig.restart_server().await;
+    rig.send(plugged("b", "Other")).await;
+    let id = match rig.notify(1).await {
+        Call::Notify { id, replaces, .. } => {
+            assert_eq!(replaces, 0, "a pre-restart id as replaces_id");
+            id
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(id, 1, "the new server numbers from 1 again");
+    rig.send(gone("a")).await;
+    // Sync point: events are handled in order.
+    rig.send(plugged("c", "Third")).await;
+    rig.notify(2).await;
+    assert!(
+        !rig.calls().iter().any(|c| matches!(c, Call::Close(_))),
+        "a pre-restart id reached the new server: {:?}",
+        rig.calls()
+    );
+    rig.click(id, "connect").await;
+    assert_eq!(
+        rig.next_command().await,
+        Command::Connect {
+            serial: "b".into(),
+            open: None
+        }
+    );
 }

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{emit_action, wait_for, Bus, Call};
+use common::{emit_action, emit_token, wait_for, Bus, Call};
 use lantern::daemon::control::{PhoneView, View};
 use lantern::unlock::{self, LockEvent, Pin, Prompt};
 use lantern_proto::{CompanionState, LockReason, PhoneState};
@@ -124,6 +124,11 @@ impl Rig {
         self.calls()
             .into_iter()
             .filter(|c| matches!(c, Call::Notify { .. }))
+            .inspect(|c| {
+                if let Call::Notify { app_name, .. } = c {
+                    assert_eq!(app_name, "Lantern", "Lantern's own notices");
+                }
+            })
             .collect()
     }
 
@@ -161,6 +166,19 @@ impl Rig {
         self.assert_no_pin_within(Duration::from_millis(500)).await;
     }
 
+    /// The notification server restarts (a new unique name, ids from 1 again); the rig reads
+    /// the new server's calls from now on.
+    async fn restart_server(&mut self) {
+        let old = self.server.take().expect("a server");
+        self.calls = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.server = Some(
+            self.bus
+                .restart_notes(old, self.calls.clone(), answers)
+                .await,
+        );
+    }
+
     async fn assert_no_pin_within(&mut self, within: Duration) {
         if let Ok(pin) = tokio::time::timeout(within, self.pins.recv()).await {
             panic!("unexpected PIN handed on: {pin:?}");
@@ -195,12 +213,14 @@ async fn one_notice_per_locked_stretch() {
         rig.notifies(),
         [Call::Notify {
             id: 1,
+            app_name: "Lantern".into(),
             replaces: 0,
             icon: "smartphone".into(),
             summary: "Unlock your Test Phone".into(),
             body: "Lantern can't paste or open apps while Test Phone is locked.".into(),
             actions: vec!["unlock".into(), "Enter PIN…".into()],
             urgency: Some(1),
+            hints: Default::default(),
         }]
     );
     // A new stretch after the unlock gets its own notice.
@@ -235,12 +255,14 @@ async fn session_lock_prompts_at_once() {
         rig.notifies(),
         [Call::Notify {
             id: 1,
+            app_name: "Lantern".into(),
             replaces: 0,
             icon: "smartphone".into(),
             summary: "Unlock your Pixel".into(),
             body: "Lantern can't paste or open apps while Pixel is locked.".into(),
             actions: vec!["unlock".into(), "Enter PIN…".into()],
             urgency: Some(1),
+            hints: Default::default(),
         }]
     );
 }
@@ -1017,4 +1039,66 @@ fn open_pin_dialog_does_not_hold_shutdown() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Review Important 1 (the same rule as the phone notifications): after a notification
+/// server restart, an unlock notice id from the old server is never used with the new one.
+/// The first notice after it is new, a click on it prompts for its own phone, and the other
+/// phone's pre-restart notice closes nothing on the new server.
+#[tokio::test]
+async fn server_restart_forgets_the_old_notices() {
+    let mut rig = Rig::start_view(two_view(), echo_prompt("1234")).await;
+    rig.send(locked("a")).await;
+    rig.notify_id(1).await;
+    rig.send(locked("b")).await;
+    rig.notify_id(2).await;
+    rig.restart_server().await;
+    rig.send(LockEvent::Result {
+        serial: "b".into(),
+        ok: false,
+        reason: None,
+    })
+    .await;
+    let id = rig.notify_id(1).await;
+    match &rig.notifies()[0] {
+        Call::Notify { replaces, .. } => {
+            assert_eq!(*replaces, 0, "a pre-restart id as replaces_id")
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(id, 1, "the new server numbers from 1 again");
+    rig.send(unlocked("a")).await;
+    // Sync point: events are handled in order.
+    rig.send(LockEvent::Result {
+        serial: "b".into(),
+        ok: false,
+        reason: None,
+    })
+    .await;
+    rig.notify_id(2).await;
+    assert!(
+        !rig.calls().iter().any(|c| matches!(c, Call::Close(_))),
+        "a pre-restart id reached the new server: {:?}",
+        rig.calls()
+    );
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_tagged_pin().await.0, "b");
+}
+
+/// Review minor #7: Plasma's `ActivationToken(id, token)` has `ActionInvoked`'s body shape; it
+/// is never a click, even with the token text "unlock".
+#[tokio::test]
+async fn activation_token_is_not_an_action() {
+    let mut rig = Rig::start(true, echo_prompt("1234")).await;
+    rig.send(LockEvent::Locked {
+        serial: "s1".into(),
+        reason: LockReason::Clipboard,
+    })
+    .await;
+    let id = rig.notify_id(1).await;
+    emit_token(rig.server.as_ref().unwrap(), id, "unlock").await;
+    rig.assert_no_pin().await;
+    // The notice still works.
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1234"));
 }

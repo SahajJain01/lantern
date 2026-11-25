@@ -3,6 +3,7 @@ package dev.lantern.helper;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -13,6 +14,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Host-JVM tests for {@link Router} over a real loopback TCP socket, with fake displays, injector and
@@ -137,6 +139,8 @@ public final class RouterTest {
         volatile Boolean keyboardAtStart;
         /** {@link Router#screenOffWanted()} as the session starter saw it; null before it ran. */
         volatile Boolean screenOffAtStart;
+        /** {@link Router#notificationsWanted()} as the session starter saw it; null before it ran. */
+        volatile Boolean notificationsAtStart;
 
         Rig() throws IOException {
             this(r -> { });
@@ -183,6 +187,7 @@ public final class RouterTest {
                 () -> {
                     keyboardAtStart = self[0].keyboardWanted();
                     screenOffAtStart = self[0].screenOffWanted();
+                    notificationsAtStart = self[0].notificationsWanted();
                     event("session start");
                     return () -> event("session close");
                 },
@@ -1002,6 +1007,230 @@ public final class RouterTest {
         }
     }
 
+    /** hello.notifications: absent means true, false is read before the starter, a non-boolean names the field. */
+    static void helloNotificationsParsed() throws Exception {
+        try (Rig r = new Rig()) {
+            r.hello();
+            eq(Boolean.TRUE, r.notificationsAtStart, "absent notifications means true");
+        }
+        try (Rig r = new Rig()) {
+            r.send(0, "{\"t\":\"hello\",\"version\":1,\"token\":\"" + TOKEN + "\",\"notifications\":false}");
+            eq("hello", r.control(0).t, "hello reply");
+            eq(Boolean.FALSE, r.notificationsAtStart, "the starter sees notifications=false");
+            eq(Boolean.TRUE, r.keyboardAtStart, "keyboard still defaults to true");
+        }
+        try (Rig r = new Rig()) {
+            r.send(0, "{\"t\":\"hello\",\"version\":1,\"token\":\"" + TOKEN + "\",\"notifications\":\"no\"}");
+            Msg m = r.control(0);
+            eq("error", m.t, "reply to notifications=\"no\"");
+            check(m.str("msg").startsWith("hello.notifications: want boolean, got "), "msg names the field: " + m.str("msg"));
+            r.awaitExit(2000);
+            check(!r.events.contains("session start"), "session must not start: " + r.events);
+        }
+    }
+
+    static final String KEY = "0123456789abcdef0123456789abcdef";
+
+    /** Extras that record each notif_open as "display key". */
+    static Router.Extras notifRecording(List<String> got) {
+        return new Router.Extras() {
+            @Override
+            public void ime(int display, String op, String text) {
+            }
+
+            @Override
+            public void clip(String text) {
+            }
+
+            @Override
+            public void notifOpen(int display, String key) {
+                got.add(display + " " + key);
+            }
+        };
+    }
+
+    static void notifOpenGoesToItsWindowsDisplay() throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(notifRecording(got)))) {
+            r.hello();
+            r.open(32);
+            r.send(0, "{\"t\":\"notif_open\",\"key\":\"" + KEY + "\",\"win\":32}");
+            Rig.await("notif_open reaches extras", 2000, () -> got.size() == 1);
+            eq("42 " + KEY, got.get(0), "display of win 32 and the key");
+            synchronized (r.logs) {
+                check(r.logs.contains("router: notif_open win=32 display=42"), "logged: " + r.logs);
+            }
+            r.open(33); // the session goes on
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
+    /** R12: displayOpen answers whether an open (not closing) window shows on a display. */
+    static void displayOpenFollowsTheWindows() throws Exception {
+        Router[] self = {null};
+        try (Rig r = new Rig(rt -> self[0] = rt)) {
+            r.hello();
+            check(!self[0].displayOpen(42), "no window yet");
+            r.open(32);
+            check(self[0].displayOpen(42), "win 32's display");
+            check(!self[0].displayOpen(43), "another display");
+            r.send(32, "{\"t\":\"close\"}");
+            eq("closed", r.control(32).t, "closed");
+            check(!self[0].displayOpen(42), "closed window's display");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
+    /** {@code win}'s own closing flag (reflection: closeWindow removes a closing window within microseconds). */
+    static AtomicBoolean closingFlag(Router router, int win) throws ReflectiveOperationException {
+        Field windows = Router.class.getDeclaredField("windows");
+        windows.setAccessible(true);
+        Object wn = ((Map<?, ?>) windows.get(router)).get(win);
+        check(wn != null, "win " + win + " is open");
+        Field closing = wn.getClass().getDeclaredField("closing");
+        closing.setAccessible(true);
+        return (AtomicBoolean) closing.get(wn);
+    }
+
+    /** R12 (m3): a window that is still closing (closing set, not yet removed) has no open display. */
+    static void displayOpenSkipsAClosingWindow() throws Exception {
+        Router[] self = {null};
+        try (Rig r = new Rig(rt -> self[0] = rt)) {
+            r.hello();
+            r.open(32);
+            check(self[0].displayOpen(42), "win 32's display");
+            AtomicBoolean closing = closingFlag(self[0], 32);
+            closing.set(true);
+            check(!self[0].displayOpen(42), "a closing window's display");
+            closing.set(false);
+            check(self[0].displayOpen(42), "the flag alone decided it");
+            r.send(32, "{\"t\":\"close\"}");
+            eq("closed", r.control(32).t, "closed");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
+    /** An unknown, closed or closing window is ignored: no error frame, and the session goes on. */
+    static void notifOpenForUnknownWindowIgnored() throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(notifRecording(got)))) {
+            r.hello();
+            r.send(0, "{\"t\":\"notif_open\",\"key\":\"" + KEY + "\",\"win\":7}"); // never opened
+            r.open(1);
+            r.send(1, "{\"t\":\"close\"}");
+            eq("closed", r.control(1).t, "closed");
+            r.send(0, "{\"t\":\"notif_open\",\"key\":\"" + KEY + "\",\"win\":1}"); // already closed
+            // A later open still works: the next frame is its opened, not an error.
+            r.open(2);
+            Thread.sleep(100);
+            check(got.isEmpty(), "nothing reached extras: " + got.size());
+            synchronized (r.logs) {
+                check(r.logs.contains("router: notif_open for unknown or closing win=7, ignored"), "logged: " + r.logs);
+                check(r.logs.contains("router: notif_open for unknown or closing win=1, ignored"), "logged: " + r.logs);
+            }
+            check(r.thread.isAlive(), "still serving");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
+    /** A throwing handler is logged by class and never ends the session. */
+    static void notifOpenHandlerThrowIsLoggedByClass() throws Exception {
+        try (Rig r = new Rig(rt -> rt.setExtras(new Router.Extras() {
+            @Override
+            public void ime(int display, String op, String text) {
+            }
+
+            @Override
+            public void clip(String text) {
+            }
+
+            @Override
+            public void notifOpen(int display, String key) {
+                throw new IllegalStateException("Synthetic title " + key);
+            }
+        }))) {
+            r.hello();
+            r.open(3);
+            r.send(0, "{\"t\":\"notif_open\",\"key\":\"" + KEY + "\",\"win\":3}");
+            r.open(4); // still serving
+            synchronized (r.logs) {
+                check(r.logs.contains("router: notif_open handler failed: java.lang.IllegalStateException"), "logged: " + r.logs);
+                for (String l : r.logs) {
+                    check(!l.contains("Synthetic"), "a handler's message reached the log: " + l);
+                }
+            }
+        }
+    }
+
+    static void notifOpenBadKeyIsProtocolErrorWithoutValue() throws Exception {
+        String bad = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+        String[] frames = {
+            "{\"t\":\"notif_open\",\"key\":\"" + bad + "\",\"win\":1}",
+            "{\"t\":\"notif_open\",\"key\":\"" + KEY.toUpperCase() + "\",\"win\":1}",
+            "{\"t\":\"notif_open\",\"key\":\"" + KEY + "0\",\"win\":1}",
+            "{\"t\":\"notif_open\",\"key\":12,\"win\":1}",
+            "{\"t\":\"notif_open\",\"win\":1}",
+        };
+        for (String frame : frames) {
+            List<String> got = Collections.synchronizedList(new ArrayList<>());
+            try (Rig r = new Rig(rt -> rt.setExtras(notifRecording(got)))) {
+                r.hello();
+                r.open(1);
+                r.send(0, frame);
+                Msg e = r.control(0);
+                eq("error", e.t, "error");
+                eq("bad notif_open", e.str("msg"), "msg");
+                check(!e.str("msg").contains("ZZZ") && !e.str("msg").contains("0123"), "no key in the error");
+                r.awaitExit(2000);
+                check(got.isEmpty(), "nothing reached extras");
+                synchronized (r.logs) {
+                    for (String l : r.logs) {
+                        check(!l.contains("ZZZ") && !l.contains("0123456789ABCDEF"), "log carries the key: " + l);
+                    }
+                }
+            }
+        }
+        // A good key with a win out of range is a protocol error too (range()).
+        try (Rig r = new Rig()) {
+            r.hello();
+            r.send(0, "{\"t\":\"notif_open\",\"key\":\"" + KEY + "\",\"win\":0}");
+            Msg e = r.control(0);
+            eq("error", e.t, "win 0");
+            check(e.str("msg").contains("notif_open.win"), "names win: " + e.str("msg"));
+            r.awaitExit(2000);
+        }
+    }
+
+    static void notifOpenOnWindowStreamIsProtocolError() throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(notifRecording(got)))) {
+            r.hello();
+            r.open(1);
+            r.send(1, "{\"t\":\"notif_open\",\"key\":\"" + KEY + "\",\"win\":1}");
+            Msg e = r.control(0);
+            eq("error", e.t, "notif_open is stream-0 only");
+            check(!e.str("msg").contains(KEY), "no key in the error");
+            r.awaitExit(2000);
+            check(got.isEmpty(), "nothing reached extras");
+        }
+    }
+
+    /** The default Extras ignore notif_open: the session goes on. */
+    static void notifOpenDefaultExtrasIgnore() throws Exception {
+        try (Rig r = new Rig()) {
+            r.hello();
+            r.open(1);
+            r.send(0, "{\"t\":\"notif_open\",\"key\":\"" + KEY + "\",\"win\":1}");
+            r.open(2);
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -1058,6 +1287,15 @@ public final class RouterTest {
             {"openFailureSendsErrorAndClosed", (Case) RouterTest::openFailureSendsErrorAndClosed},
             {"unknownControlTypeIsAnError", (Case) RouterTest::unknownControlTypeIsAnError},
             {"blockedWriterDoesNotHangTeardown", (Case) RouterTest::blockedWriterDoesNotHangTeardown},
+            {"helloNotificationsParsed", (Case) RouterTest::helloNotificationsParsed},
+            {"notifOpenGoesToItsWindowsDisplay", (Case) RouterTest::notifOpenGoesToItsWindowsDisplay},
+            {"notifOpenForUnknownWindowIgnored", (Case) RouterTest::notifOpenForUnknownWindowIgnored},
+            {"displayOpenFollowsTheWindows", (Case) RouterTest::displayOpenFollowsTheWindows},
+            {"displayOpenSkipsAClosingWindow", (Case) RouterTest::displayOpenSkipsAClosingWindow},
+            {"notifOpenHandlerThrowIsLoggedByClass", (Case) RouterTest::notifOpenHandlerThrowIsLoggedByClass},
+            {"notifOpenBadKeyIsProtocolErrorWithoutValue", (Case) RouterTest::notifOpenBadKeyIsProtocolErrorWithoutValue},
+            {"notifOpenOnWindowStreamIsProtocolError", (Case) RouterTest::notifOpenOnWindowStreamIsProtocolError},
+            {"notifOpenDefaultExtrasIgnore", (Case) RouterTest::notifOpenDefaultExtrasIgnore},
         };
         int failed = 0;
         for (Object[] c : cases) {

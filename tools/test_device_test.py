@@ -107,6 +107,61 @@ class patched:
         return False
 
 
+@contextlib.contextmanager
+def suite_process():
+    """What the suite's cleanup changes in the process (SIGTERM/SIGHUP handlers, sys.stdout,
+    sys.stderr) is put back after the block, whatever the block did."""
+    import signal
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+    out, err = sys.stdout, sys.stderr
+    held = {k: getattr(dt, k, None) for k in ("CLEANUP_DEPTH", "HELD_SIGNAL")}
+    try:
+        yield
+    finally:
+        sys.stdout, sys.stderr = out, err
+        for s, h in saved.items():
+            signal.signal(s, h)
+        for k, v in held.items():  # the module's counter and slot as they were
+            setattr(dt, k, v)
+
+
+class BrokenStream(io.StringIO):
+    """A stdout/stderr whose reader is gone (a closed terminal, a dead `tee`): every write
+    and flush raises BrokenPipeError while `closed_pipe` is set."""
+
+    def __init__(self, closed=True):
+        super().__init__()
+        self.closed_pipe = closed
+        self.failures = 0
+
+    def write(self, s):
+        if self.closed_pipe:
+            self.failures += 1
+            raise BrokenPipeError(32, "Broken pipe")
+        return super().write(s)
+
+    def flush(self):
+        if self.closed_pipe:
+            self.failures += 1
+            raise BrokenPipeError(32, "Broken pipe")
+
+
+def fake_proc(procs):
+    """A scratch /proc: {pid: (uid, argv)}; a pid whose value is None is a process that exited
+    between the listing and the read (its directory is empty)."""
+    root = Path(tempfile.mkdtemp(prefix="proc-", dir=SCRATCH))
+    (root / "self").mkdir()
+    for pid, entry in procs.items():
+        d = root / str(pid)
+        d.mkdir()
+        if entry is None:
+            continue
+        uid, argv = entry
+        (d / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+    return root
+
+
 def released_state(**over):
     st = {"panel": "Off", "wakefulness": "Asleep", "displays": ["0"], "forwards": [],
           "helper_pids": []}
@@ -252,54 +307,26 @@ class DeviceTestSelfTests(unittest.TestCase):
                           "On 'Xiaomi 11T Pro is plugged in', click Connect."])
 
     def test_monitor_calls_pairs_notify_with_its_reply(self):
-        log = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=12  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  UniqueName=:1.55
-  MESSAGE "susssasa{sv}i" {
-          STRING "Lantern";
-          UINT32 0;
-          STRING "smartphone";
-          STRING "Connect your Xiaomi 11T Pro";
-          STRING "Settings is on your Xiaomi 11T Pro. Connect it to open Settings here.";
-          ARRAY "s" {
-                  STRING "connect";
-                  STRING "Connect";
-          };
-          ARRAY "{sv}" {
-          };
-          INT32 -1;
-  };
+        def notify(cookie, sender, app, summary, body, actions):
+            return {"type": "method_call", "cookie": cookie, "sender": sender,
+                    "destination": "org.freedesktop.Notifications",
+                    "path": "/org/freedesktop/Notifications",
+                    "interface": "org.freedesktop.Notifications", "member": "Notify",
+                    "payload": {"type": "susssasa{sv}i",
+                                "data": [app, 0, "", summary, body, actions, {}, -1]}}
 
-\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=7  Timestamp="x"
-  Sender=:1.80  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  MESSAGE "susssasa{sv}i" {
-          STRING "other";
-          UINT32 0;
-          STRING "";
-          STRING "Someone else";
-          STRING "";
-          ARRAY "s" {
-          };
-  };
-
-\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=40  ReplyCookie=7  Timestamp="x"
-  Sender=:1.20  Destination=:1.80
-  MESSAGE "u" {
-          UINT32 99;
-  };
-
-\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=41  ReplyCookie=12  Timestamp="x"
-  Sender=:1.20  Destination=:1.55
-  MESSAGE "u" {
-          UINT32 17;
-  };
-
-\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=13  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=CloseNotification
-  MESSAGE "u" {
-          UINT32 17;
-  };
-"""
+        def reply(cookie, reply_cookie, dest, nid):
+            return {"type": "method_return", "cookie": cookie, "reply_cookie": reply_cookie,
+                    "sender": ":1.20", "destination": dest, "payload": {"type": "u", "data": [nid]}}
+        log = [notify(12, ":1.55", "Lantern", "Connect your Xiaomi 11T Pro",
+                      "Settings is on your Xiaomi 11T Pro. Connect it to open Settings here.",
+                      ["connect", "Connect"]),
+               notify(7, ":1.80", "other", "Someone else", "", []),
+               reply(40, 7, ":1.80", 99),
+               reply(41, 12, ":1.55", 17),
+               {"type": "method_call", "cookie": 13, "sender": ":1.55",
+                "interface": "org.freedesktop.Notifications", "member": "CloseNotification",
+                "payload": {"type": "u", "data": [17]}}]
         calls = dt.monitor_calls(log)
         self.assertEqual([c["member"] for c in calls], ["Notify", "Notify", "CloseNotification"])
         self.assertEqual(calls[0]["summary"], "Connect your Xiaomi 11T Pro")
@@ -310,33 +337,17 @@ class DeviceTestSelfTests(unittest.TestCase):
         self.assertEqual(calls[1]["id"], 99)
         self.assertEqual(calls[2]["id"], 17)
         # A Notify whose reply isn't in the log yet has no id.
-        cut = log[:log.index("Cookie=41")]
-        self.assertIsNone(dt.monitor_calls(cut)[0]["id"])
+        self.assertIsNone(dt.monitor_calls(log[:3])[0]["id"])
 
     def test_monitor_calls_reads_header_keys_from_header_lines_only(self):
         """R10 (3): a body string that looks like header keys never redirects a call."""
-        log = """\u2023 Type=method_call  Endian=l  Flags=0  Version=1 Cookie=12  Timestamp="x"
-  Sender=:1.55  Destination=org.freedesktop.Notifications  Path=/org/freedesktop/Notifications  Interface=org.freedesktop.Notifications  Member=Notify
-  UniqueName=:1.55
-  MESSAGE "susssasa{sv}i" {
-          STRING "Lantern";
-          UINT32 0;
-          STRING "smartphone";
-          STRING "A Cookie=99 Sender=:1.9 is plugged in";
-          STRING "Type=method_return Member=CloseNotification ReplyCookie=3";
-          ARRAY "s" {
-          };
-          ARRAY "{sv}" {
-          };
-          INT32 -1;
-  };
-
-\u2023 Type=method_return  Endian=l  Flags=1  Version=1 Cookie=41  ReplyCookie=12  Timestamp="x"
-  Sender=:1.20  Destination=:1.55
-  MESSAGE "u" {
-          UINT32 17;
-  };
-"""
+        log = [{"type": "method_call", "cookie": 12, "sender": ":1.55",
+                "interface": "org.freedesktop.Notifications", "member": "Notify",
+                "payload": {"type": "susssasa{sv}i", "data": [
+                    "Lantern", 0, "smartphone", "A Cookie=99 Sender=:1.9 is plugged in",
+                    "Type=method_return Member=CloseNotification ReplyCookie=3", [], {}, -1]}},
+               {"type": "method_return", "cookie": 41, "reply_cookie": 12, "sender": ":1.20",
+                "destination": ":1.55", "payload": {"type": "u", "data": [17]}}]
         calls = dt.monitor_calls(log)
         self.assertEqual([c["member"] for c in calls], ["Notify"])
         self.assertEqual(calls[0]["summary"], "A Cookie=99 Sender=:1.9 is plugged in")
@@ -633,9 +644,9 @@ class KeyboardItemsTests(unittest.TestCase):
 
     ID = "dev.lantern.companion/.LanternIme"
 
-    def test_items_36_and_37_are_last_and_automatic(self):
-        self.assertEqual(dt.ITEMS[35:], ["poisoned_ime_original_heals", "keyboard_change_is_logged"])
-        for name in dt.ITEMS[35:]:
+    def test_items_36_and_37_are_automatic(self):
+        self.assertEqual(dt.ITEMS[35:37], ["poisoned_ime_original_heals", "keyboard_change_is_logged"])
+        for name in dt.ITEMS[35:37]:
             self.assertNotIn(name, dt.MANUAL)
             self.assertNotIn(name, dt.PAIR)
             self.assertTrue(callable(getattr(dt.Suite, name, None)), name)
@@ -710,6 +721,1801 @@ class KeyboardItemsTests(unittest.TestCase):
         session = base + ":" + self.ID
         self.assertNotEqual(dt.lantern_first(base), session)
         self.assertEqual(sorted(dt.lantern_first(base).split(":")), sorted(session.split(":")))
+
+
+class NotificationAccessItemsTests(unittest.TestCase):
+    """Items 38 and 39's pure helpers and guards (no adb, systemctl or lantern)."""
+
+    FULL = "dev.lantern.companion/dev.lantern.companion.Notifs"
+    SHORT = "dev.lantern.companion/.Notifs"
+
+    def test_items_38_and_39(self):
+        self.assertEqual(dt.ITEMS[37:39], ["notification_access_granted",
+                                           "remove_takes_access_back"])
+        for name in dt.ITEMS[37:39]:
+            self.assertNotIn(name, dt.MANUAL)
+            self.assertNotIn(name, dt.PAIR)
+            self.assertTrue(callable(getattr(dt.Suite, name, None)), name)
+        self.assertNotIn("notification_access_granted", dt.EXPLICIT)
+        self.assertIn("remove_takes_access_back", dt.EXPLICIT)
+        doc = dt.__doc__ or ""
+        self.assertIn("38 notification_access_granted", doc)
+        self.assertIn("39 remove_takes_access_back", doc)
+
+    def test_without_listener(self):
+        other = "a/b.C"
+        self.assertEqual(dt.without_listener(f"{other}:{self.FULL}:c/d.E"), f"{other}:c/d.E")
+        self.assertEqual(dt.without_listener(f"{self.SHORT}:{other}"), other)
+        self.assertEqual(dt.without_listener(f"c/d.E:{other}:{self.FULL}"), f"c/d.E:{other}")
+        self.assertEqual(dt.without_listener(self.FULL), "")
+        self.assertEqual(dt.without_listener("null"), "null")
+        self.assertEqual(dt.without_listener(f"{other}:{self.SHORT}X"), f"{other}:{self.SHORT}X")
+        self.assertTrue(dt.notif_listed(f"{other}:{self.FULL}"))
+        self.assertTrue(dt.notif_listed(f" {self.SHORT} \n"))
+        self.assertFalse(dt.notif_listed("null"))
+        self.assertFalse(dt.notif_listed(f"{self.SHORT}X"))
+
+    def test_same_list(self):
+        self.assertTrue(dt.same_list("", "null"))
+        self.assertTrue(dt.same_list("null", ""))
+        self.assertTrue(dt.same_list("a/b.C:c/d.E", "a/b.C:c/d.E\n"))
+        self.assertFalse(dt.same_list("a/b.C:c/d.E", "c/d.E:a/b.C"), "the order counts")
+        self.assertFalse(dt.same_list("a/b.C", ""))
+
+    def test_explicit_items_not_in_default_run(self):
+        for manual in (False, True):
+            self.assertNotIn("remove_takes_access_back", dt.default_items(manual, False))
+            self.assertIn("notification_access_granted", dt.default_items(manual, False))
+        self.assertEqual(dt.chosen_items(["39"]), ["remove_takes_access_back"])
+        self.assertEqual(dt.chosen_items(["remove_takes_access_back", "38"]),
+                         ["notification_access_granted", "remove_takes_access_back"])
+
+    def test_item_39_refuses_without_the_phone(self):
+        calls = []
+
+        def record(name):
+            def fn(*args, **kwargs):
+                calls.append((name, args))
+                raise AssertionError(f"item 39 went on to {name}{args}")
+            return fn
+        guards = dict(systemctl=record("systemctl"), lantern_cmd=record("lantern_cmd"),
+                      undo_setup=record("undo_setup"), adb=record("adb"),
+                      notif_listeners=record("notif_listeners"),
+                      lantern_connect_when_up=record("lantern_connect_when_up"))
+        with patched(dt, adb_state=lambda serial=None: "offline",
+                     phone_status=lambda serial=None: {"state": "ready"}, **guards), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(dt.Fail) as cm:
+                dt.Suite().remove_takes_access_back()
+        self.assertIn("offline", str(cm.exception))
+        self.assertEqual(calls, [])
+        # Attached but not served ready: refused as well.
+        with patched(dt, adb_state=lambda serial=None: "device",
+                     settle=lambda serial=None, timeout=45: {},
+                     phone_status=lambda serial=None: {"state": "off"}, **guards), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(dt.Fail):
+                dt.Suite().remove_takes_access_back()
+        self.assertEqual(calls, [])
+
+
+class NotificationAccessItemFlowTests(unittest.TestCase):
+    """Items 38 and 39 driven end to end against fakes: every door to adb, systemctl, lantern
+    and the clock is replaced, and the module stays sealed (A1-A4, A7)."""
+
+    OTHER = "a/b.C"
+    FULL = "dev.lantern.companion/dev.lantern.companion.Notifs"
+
+    def setUp(self):
+        self.calls = []
+        self.granted = True
+        self.listed_others = self.OTHER
+        self.restores = True
+        self.connect_fails = False
+        settings = dt.settings_file()
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text("screen_off = false\n")
+        self.settings = settings
+
+    def tearDown(self):
+        self.settings.unlink(missing_ok=True)
+
+    # --- fakes ---------------------------------------------------------------------------
+    def listeners(self, serial=None):
+        self.calls.append("read listeners")
+        return f"{self.listed_others}:{self.FULL}" if self.granted else self.listed_others
+
+    def connect(self):
+        self.calls.append("connect")
+        if self.connect_fails:
+            raise dt.Fail("lantern connect -> 1: synthetic")
+        self.granted = "notifications = false" not in self.settings.read_text()
+        return "{}"
+
+    def lantern_cmd(self, cmd, serial=None):
+        if cmd == "connect":
+            return self.connect()
+        self.calls.append(cmd)
+        return "{}"
+
+    def wait_until(self, what, timeout, fn, interval=0.1):
+        value = fn()
+        if not value:
+            raise dt.Fail(f"{what}: not within {timeout} s")
+        return value, 0.0
+
+    def phone_status(self, serial=None):
+        if self.granted:
+            return {"state": "ready", "notifications": {"state": "ready"}}
+        return {"state": "ready", "notifications": {
+            "state": "unavailable", "msg": "notifications off in Lantern settings"}}
+
+    def run_38(self, **over):
+        fakes = dict(
+            baseline=lambda serial=None: self.calls.append("baseline") or {},
+            wait_ready=lambda timeout=10: self.calls.append("wait_ready") or ({}, 0.0),
+            notif_listeners=self.listeners,
+            device_record=lambda serial=None: {"notif_access": self.granted},
+            phone_status=self.phone_status,
+            phone_state=lambda serial=None: {},
+            restored=lambda st, serial=None: self.restores,
+            lantern_cmd=self.lantern_cmd,
+            lantern_connect_when_up=lambda serial=None: self.connect(),
+            wait_until=self.wait_until,
+            time=types.SimpleNamespace(sleep=lambda s: None, monotonic=lambda: 0.0))
+        fakes.update(over)
+        with patched(dt, **fakes), contextlib.redirect_stdout(io.StringIO()):
+            dt.Suite().notification_access_granted()
+
+    # --- item 38 -------------------------------------------------------------------------
+    def test_item_38_reads_the_baseline_before_it_disconnects(self):
+        self.run_38()
+        self.assertLess(self.calls.index("baseline"), self.calls.index("disconnect"))
+        self.assertEqual(self.settings.read_text(), "screen_off = false\n")
+        self.assertTrue(self.granted)
+
+    def test_item_38_cleanup_connects_even_when_the_restore_wait_failed(self):
+        self.restores = False
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_38()
+        msg = str(cm.exception)
+        # The body failed waiting; cleanup still restored the file and ran Connect.
+        self.assertIn("phone restored", msg)
+        self.assertEqual(self.settings.read_text(), "screen_off = false\n")
+        last_disconnect = len(self.calls) - 1 - self.calls[::-1].index("disconnect")
+        self.assertIn("connect", self.calls[last_disconnect:])
+        self.assertTrue(self.granted, "his choice and the grant are back")
+        self.assertIn("not restored", msg)
+
+    def test_item_38_names_what_could_not_be_restored(self):
+        def failing_connect(serial=None):
+            self.calls.append("connect")
+            raise dt.Fail("lantern connect -> 1: synthetic")
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_38(lantern_connect_when_up=failing_connect)
+        msg = str(cm.exception)
+        self.assertIn(f"{dt.SERIAL} connected", msg)
+        self.assertIn("synthetic", msg)
+        # Every later restore step still ran.
+        self.assertEqual(self.settings.read_text(), "screen_off = false\n")
+
+    def test_item_38_checks_the_other_listeners_after_cleanup(self):
+        def connect_changing_others(serial=None):
+            self.connect()
+            if self.granted:
+                self.listed_others = "x/y.Z"  # another app's entry changed by the re-grant
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_38(lantern_connect_when_up=connect_changing_others)
+        self.assertIn("other apps' listeners", str(cm.exception))
+
+    def test_item_38_checks_the_record_after_cleanup(self):
+        connects = []
+
+        def counting_connect(serial=None):
+            connects.append(1)
+            return self.connect()
+        # The record never says granted again after cleanup's reconnect.
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_38(lantern_connect_when_up=counting_connect,
+                        device_record=lambda serial=None: {
+                            "notif_access": self.granted and not connects})
+        self.assertIn("notif_access", str(cm.exception))
+
+    # --- item 39 -------------------------------------------------------------------------
+    def run_39(self, adb_states, status_states, **over):
+        adb_states, status_states = list(adb_states), list(status_states)
+
+        def adb_state(serial=None):
+            self.calls.append("adb_state")
+            return adb_states.pop(0) if len(adb_states) > 1 else adb_states[0]
+
+        def phone_status(serial=None):
+            self.calls.append("phone_status")
+            return {"state": status_states[0]}
+
+        def settle(serial=None, timeout=45):
+            self.calls.append("settle")
+            if len(status_states) > 1:
+                status_states.pop(0)
+            return {}
+
+        def systemctl(*args, check_rc=True):
+            self.calls.append("systemctl " + " ".join(args))
+            return "active\n" if args[0] == "is-active" else ""
+
+        def undo(serial):
+            self.calls.append("undo_setup")
+            return 0, "notifications: access removed\ncompanion: uninstalled\n"
+        fakes = dict(adb_state=adb_state, phone_status=phone_status, settle=settle,
+                     systemctl=systemctl, undo_setup=undo, notif_listeners=self.listeners,
+                     lantern_connect_when_up=lambda serial=None: self.calls.append("connect"),
+                     wait_ready=lambda timeout=10: self.calls.append("wait_ready") or ({}, 0),
+                     wait_until=self.wait_until, lantern_cmd=self.lantern_cmd)
+        fakes.update(over)
+        with patched(dt, **fakes), contextlib.redirect_stdout(io.StringIO()):
+            dt.Suite().remove_takes_access_back()
+
+    def test_item_39_waits_for_ready_after_the_setup_restart(self):
+        # Right after the preflight's restart the phone is still starting; settled, it is ready.
+        listeners = iter([f"{self.OTHER}:{self.FULL}", self.OTHER, f"{self.OTHER}:{self.FULL}"])
+        self.run_39(["device"], ["starting", "ready"],
+                    notif_listeners=lambda serial=None: next(listeners))
+        self.assertLess(self.calls.index("settle"), self.calls.index("phone_status"))
+        self.assertIn("undo_setup", self.calls)
+
+    def test_item_39_refuses_while_not_ready_after_settling(self):
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_39(["device"], ["retrying"])
+        self.assertIn("nothing was changed", str(cm.exception))
+        self.assertFalse([c for c in self.calls if c.startswith("systemctl")
+                          or c in ("undo_setup", "read listeners")], self.calls)
+
+    def test_item_39_rechecks_the_phone_right_before_undo(self):
+        # Attached at the guard, gone once lanternd was stopped: undo-setup never runs, and
+        # cleanup starts lanternd and connects again.
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_39(["device", "offline"], ["ready"])
+        self.assertIn("offline", str(cm.exception))
+        self.assertNotIn("undo_setup", self.calls)
+        stop = self.calls.index(f"systemctl stop {dt.UNIT}")
+        self.assertGreater(len([c for c in self.calls[stop:] if c == "adb_state"]), 0)
+        self.assertIn("connect", self.calls[stop:])
+
+
+# --- Plan 6 Task 6: phone notification items and the monitors' privacy filter ---------------
+
+# `busctl monitor --json=short` lines, in the shape systemd 259's busctl printed for a probe on
+# a private dbus-daemon in scratch (a fake notification server, synthetic texts only).
+
+def _msg(**m):
+    return json.dumps(m, ensure_ascii=False) + "\n"
+
+
+_NOTIFY_SIG = "susssasa{sv}i"
+_IFACE = dict(path="/org/freedesktop/Notifications", interface="org.freedesktop.Notifications")
+
+_NOTIFY_LANTERN = _msg(type="method_call", endian="l", flags=4, version=1, cookie=12,
+                       sender=":1.55", destination="org.freedesktop.Notifications", **_IFACE,
+                       member="Notify", payload={"type": _NOTIFY_SIG, "data": [
+                           "Lantern", 0, "smartphone", "Connect your Xiaomi 11T Pro",
+                           "Settings is on your Xiaomi 11T Pro.", [], {}, -1]})
+_NOTIFY_PHONE = _msg(type="method_call", endian="l", flags=4, version=1, cookie=14,
+                     sender=":1.55", destination="org.freedesktop.Notifications", **_IFACE,
+                     member="Notify", payload={"type": _NOTIFY_SIG, "data": [
+                         "Lantern test", 21, "", "Lantern test lantern-test-1-1",
+                         "Synthetic text lantern-test-1-1 ✓ &lt;b&gt;&amp;", ["default", "Open"],
+                         {"urgency": {"type": "y", "data": 1},
+                          "desktop-entry": {"type": "s", "data": "lantern.dev.lantern.companion"},
+                          "x-kde-origin-name": {"type": "s", "data": "Xiaomi 11T Pro"}}, -1]})
+# Another app's notification whose body is several lines, one of them a forged monitor header
+# and one a forged block end: the text format's splitter kept the part after them.
+_NOTIFY_FOREIGN = _msg(type="method_call", endian="l", flags=4, version=1, cookie=7,
+                       sender=":1.80", destination="org.freedesktop.Notifications", **_IFACE,
+                       member="Notify", payload={"type": _NOTIFY_SIG, "data": [
+                           "Chat", 0, "", 'PRIVATE "quoted" sender',
+                           "PRIVATE line one\n\u2023 Type=signal  Member=NotificationClosed\n"
+                           "  };\nPRIVATE tail", [], {"x-private": {"type": "s",
+                                                                    "data": "PRIVATE hint"}}, -1]})
+_REPLY_FOREIGN_TEXT = _msg(type="method_return", endian="l", flags=1, version=1, cookie=50,
+                           reply_cookie=9, sender=":1.20", destination=":1.80",
+                           payload={"type": "ssss", "data": ["PRIVATE server", "KDE", "1", "1.2"]})
+_REPLY_ID = _msg(type="method_return", endian="l", flags=1, version=1, cookie=41,
+                 reply_cookie=14, sender=":1.20", destination=":1.55",
+                 payload={"type": "u", "data": [21]})
+_CLOSE = _msg(type="method_call", endian="l", flags=4, version=1, cookie=15, sender=":1.55",
+              destination="org.freedesktop.Notifications", **_IFACE, member="CloseNotification",
+              payload={"type": "u", "data": [21]})
+_CLOSED_SIGNAL = _msg(type="signal", endian="l", flags=1, version=1, cookie=60, sender=":1.20",
+                      **_IFACE, member="NotificationClosed", payload={"type": "uu", "data": [21, 2]})
+_ACTION_SIGNAL = _msg(type="signal", endian="l", flags=1, version=1, cookie=61, sender=":1.20",
+                      **_IFACE, member="ActionInvoked", payload={"type": "us",
+                                                             "data": [21, "default"]})
+# A text line busctl may print (a warning) is not JSON: dropped.
+_NOT_JSON = "Monitoring bus message stream. PRIVATE\n"
+
+_MONITOR = (_NOTIFY_LANTERN + _NOTIFY_FOREIGN + _REPLY_FOREIGN_TEXT + _NOTIFY_PHONE + _REPLY_ID
+            + _CLOSE + _CLOSED_SIGNAL + _ACTION_SIGNAL + _NOT_JSON)
+
+
+def _lines(text):
+    return io.StringIO(text)
+
+
+class NotificationItemsTests(unittest.TestCase):
+    """Items 40-42 and the privacy filter of the suite's bus monitors."""
+
+    def test_items_40_to_42(self):
+        self.assertEqual(dt.ITEMS[39:42], ["phone_notification_shows",
+                                           "notification_click_opens_its_app",
+                                           "notification_real_click"])
+        self.assertEqual(dt.MANUAL & set(dt.ITEMS[39:42]), {"notification_real_click"})
+        self.assertFalse(set(dt.ITEMS[39:42]) & (dt.PAIR | dt.EXPLICIT))
+
+    def test_watch_keeps_only_marked_blocks(self):
+        kept, dropped = dt.filter_monitor(_lines(_MONITOR),
+                                          lambda m: dt.keep_marked(m, "lantern-test-1-"))
+        text = json.dumps(kept, ensure_ascii=False)
+        self.assertNotIn("PRIVATE", text)
+        self.assertIn("Lantern test lantern-test-1-1", text)
+        self.assertNotIn("Connect your", text, "Lantern's own notices carry no marker")
+        # The marked Notify, the id reply, the close, the signals; the foreign Notify and
+        # Lantern's own notice as type and serial only; the foreign text reply and the non-JSON
+        # line dropped.
+        full = [m for m in kept if not m.get("redacted")]
+        self.assertEqual(len(full), 5, full)
+        self.assertEqual(sorted(m["cookie"] for m in kept if m.get("redacted")), [7, 12])
+        for m in kept:
+            if m.get("redacted"):
+                self.assertEqual(set(m), {"type", "member", "cookie", "redacted"})
+        self.assertEqual(dropped, 2)
+        calls = dt.monitor_calls(kept)
+        self.assertEqual([(c["member"], c["id"]) for c in calls],
+                         [("Notify", 21), ("CloseNotification", 21)])
+        self.assertEqual(dt.monitor_signals(kept),
+                         [{"member": "NotificationClosed", "id": 21, "reason": 2},
+                          {"member": "ActionInvoked", "id": 21, "action": "default"}])
+
+    def test_notify_monitor_drops_foreign_notifies(self):
+        kept, dropped = dt.filter_monitor(_lines(_MONITOR), dt.keep_lantern)
+        text = json.dumps(kept, ensure_ascii=False)
+        self.assertNotIn("PRIVATE", text)
+        self.assertNotIn("Synthetic", text, "a phone notification's app_name isn't Lantern")
+        self.assertIn("Connect your Xiaomi 11T Pro", text)
+        self.assertEqual(dropped, 2)
+        self.assertEqual([c["summary"] for c in dt.monitor_calls(kept) if c["member"] == "Notify"],
+                         ["Connect your Xiaomi 11T Pro"])
+
+    def test_textless_blocks(self):
+        for line in (_REPLY_ID, _CLOSE, _CLOSED_SIGNAL, _ACTION_SIGNAL):
+            self.assertTrue(dt.textless(json.loads(line)), line)
+        for line in (_NOTIFY_LANTERN, _NOTIFY_FOREIGN, _REPLY_FOREIGN_TEXT, _NOTIFY_PHONE):
+            self.assertFalse(dt.textless(json.loads(line)), line)
+        # Exact signatures only: a reply or a signal carrying a string too is not text-free.
+        reply = json.loads(_REPLY_ID)
+        self.assertFalse(dt.textless(dict(reply, payload={"type": "us", "data": [1, "x"]})))
+        closed = json.loads(_CLOSED_SIGNAL)
+        self.assertFalse(dt.textless(dict(closed, payload={"type": "uus", "data": [1, 2, "x"]})))
+        self.assertFalse(dt.textless(dict(closed, interface="org.example.Other")))
+
+    def test_forged_header_in_a_body_keeps_nothing_of_it(self):
+        """B6: another app's multi-line body carrying a forged monitor header and block end:
+        nothing of its text is kept, by either filter, in memory or in the log file."""
+        for keep in (dt.keep_lantern, lambda m: dt.keep_marked(m, "lantern-test-1-")):
+            watch, f = self.watch(keep)
+            for line in _lines(_NOTIFY_FOREIGN + _REPLY_FOREIGN_TEXT):
+                watch.take(line)
+            stored = json.dumps(watch.msgs) + f.getvalue()
+            self.assertNotIn("PRIVATE", stored)
+            self.assertNotIn("NotificationClosed", stored)
+            self.assertEqual(watch.msgs, [{"type": "method_call", "member": "Notify",
+                                           "cookie": 7, "redacted": True}])
+
+    def watch(self, keep):
+        import threading
+        watch = dt.BusWatch.__new__(dt.BusWatch)
+        watch.keep, watch.msgs, watch.dropped = keep, [], 0
+        watch.f = io.StringIO()
+        watch.lock = threading.Lock()
+        return watch, watch.f
+
+    def test_monitor_writes_only_filtered_messages(self):
+        """B6: `take` filters before anything reaches the log file."""
+        watch, f = self.watch(dt.keep_lantern)
+        for line in _lines(_MONITOR):
+            watch.take(line)
+        written = f.getvalue()
+        self.assertNotIn("PRIVATE", written)
+        self.assertNotIn("Synthetic", written)
+        self.assertIn("Connect your Xiaomi 11T Pro", written)
+        self.assertEqual([json.loads(l) for l in written.splitlines()], watch.msgs)
+        self.assertEqual(watch.dropped, 2)
+
+    def test_monitor_reads_json(self):
+        """B5: the monitors run `busctl monitor --json=short`; no text parser is left."""
+        text = (HERE / "device_test.py").read_text()
+        self.assertIn('"busctl", "--user", "monitor", "--json=short"', text)
+        self.assertFalse(hasattr(dt, "monitor_blocks"))
+        self.assertFalse(hasattr(dt, "unbus"))
+
+    def test_monitor_calls_reads_hints(self):
+        msgs = [json.loads(l) for l in (_NOTIFY_PHONE, _REPLY_ID)]
+        (call,) = [c for c in dt.monitor_calls(msgs) if c["member"] == "Notify"]
+        self.assertEqual(call["app"], "Lantern test")
+        self.assertEqual(call["icon"], "")
+        self.assertEqual(call["replaces"], 21)
+        self.assertEqual(call["id"], 21)
+        self.assertEqual(call["actions"], ["default", "Open"])
+        self.assertEqual(call["hints"], {"desktop-entry": "lantern.dev.lantern.companion",
+                                         "x-kde-origin-name": "Xiaomi 11T Pro"})
+        self.assertEqual(call["body"], "Synthetic text lantern-test-1-1 ✓ &lt;b&gt;&amp;")
+        (lantern,) = dt.monitor_calls([json.loads(_NOTIFY_LANTERN)])
+        self.assertEqual((lantern["app"], lantern["hints"]), ("Lantern", {}))
+        # A reply to another sender's call with the same cookie is not this call's id.
+        other = dict(json.loads(_REPLY_ID), destination=":1.99")
+        (call,) = [c for c in dt.monitor_calls([json.loads(_NOTIFY_PHONE), other])]
+        self.assertIsNone(call["id"])
+
+    def test_synthetic_texts(self):
+        title, text = dt.synthetic("lantern-test-9-3")
+        self.assertEqual(title, "Lantern test lantern-test-9-3")
+        self.assertEqual(text, "Synthetic text lantern-test-9-3 ✓ <b>&")
+        self.assertEqual(dt.markup_escaped(text), "Synthetic text lantern-test-9-3 ✓ &lt;b&gt;&amp;")
+        a, b = dt.new_marker(), dt.new_marker()
+        self.assertNotEqual(a, b)
+        for m in (a, b):
+            self.assertTrue(m.startswith(dt.MARK_PREFIX), m)
+            self.assertRegex(m, r"^[A-Za-z0-9._-]{1,64}$")
+
+    def test_test_notify_command_is_quoted_for_the_phone_shell(self):
+        import shlex
+        title, text = dt.synthetic("lantern-test-9-3")
+        cmd = dt.test_notify_command("post", 5, title, text, "lantern-test-9-3")
+        self.assertEqual(shlex.split(cmd), [
+            "am", "broadcast", "--user", "0", "-n", "dev.lantern.companion/.LinkReceiver",
+            "-a", "dev.lantern.companion.TEST_NOTIFY", "--es", "op", "post", "--es", "id", "5",
+            "--es", "title", title, "--es", "text", text, "--es", "marker", "lantern-test-9-3"])
+        self.assertEqual(shlex.split(dt.test_notify_command("cancel", 6))[-6:],
+                         ["--es", "op", "cancel", "--es", "id", "6"])
+
+    def test_post_granted_reads_user_0(self):
+        dump = """Packages:
+  Package [dev.lantern.companion] (abc):
+    User 0: ceDataInode=1 installed=true
+      runtime permissions:
+        android.permission.POST_NOTIFICATIONS: granted=true, flags=[ USER_SET ]
+    User 10: ceDataInode=2 installed=true
+      runtime permissions:
+        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ ]
+"""
+        self.assertIs(dt.post_granted(dump), True)
+        self.assertIs(dt.post_granted(dump.replace("granted=true", "granted=false")), False)
+        self.assertIs(dt.post_granted("Packages:\n  Package [dev.lantern.companion] (abc):\n"
+                                      "    User 0: installed=true\n"), False)
+        self.assertIsNone(dt.post_granted("Unable to find package: dev.lantern.companion\n"))
+
+    def test_post_permission_original_recorded_once(self):
+        state = dt.record_original({}, "20e9318", False)
+        self.assertEqual(state, {"post_notifications": {"20e9318": False}})
+        # A later item (granted by the first) never overwrites the original.
+        state = dt.record_original(state, "20e9318", True)
+        self.assertEqual(state["post_notifications"]["20e9318"], False)
+        state = dt.record_original(state, "ZD222LMDFV", True)
+        self.assertEqual(state["post_notifications"], {"20e9318": False, "ZD222LMDFV": True})
+        path = dt.suite_state_file()
+        self.assertTrue(str(path).startswith(SCRATCH), path)
+        self.assertNotIn("/lantern/", str(path), "never in lanternd's own state dir")
+
+    def test_post_permission_never_revokes(self):
+        """R8: no item revokes POST_NOTIFICATIONS (a revoke kills the companion's process); only
+        the --restore-permissions command does."""
+        import inspect
+        text = (HERE / "device_test.py").read_text()
+        self.assertEqual(text.count('"pm", "revoke"'), 1)
+        self.assertIn('"pm", "revoke"', inspect.getsource(dt.restore_permissions))
+        suite_text = text[text.index("\nclass Suite:"):text.index("\nITEMS = [")]
+        self.assertNotIn("restore_permissions", suite_text)
+        self.assertNotIn("revoke", suite_text)
+        calls = []
+        dumps = iter(["User 0:\n  android.permission.POST_NOTIFICATIONS: granted=false\n",
+                      "User 0:\n  android.permission.POST_NOTIFICATIONS: granted=true\n"])
+
+        def adb(*args, serial=None, **kw):
+            calls.append(args)
+            return next(dumps) if args[:2] == ("shell", "dumpsys") else ""
+        with patched(dt, adb=adb):
+            self.assertIs(dt.post_permission("20e9318"), False)
+        self.assertIn(("shell", "pm", "grant", "--user", "0", dt.COMPANION,
+                       dt.POST_NOTIFICATIONS), calls)
+        recorded = json.loads(dt.suite_state_file().read_text())
+        self.assertEqual(recorded["post_notifications"]["20e9318"], False)
+
+    def test_post_permission_records_before_it_grants(self):
+        """B6: the original is on disk before `pm grant` runs."""
+        serial = "selftest-b6"
+        at_grant = []
+        dumps = iter(["User 0:\n  android.permission.POST_NOTIFICATIONS: granted=false\n",
+                      "User 0:\n  android.permission.POST_NOTIFICATIONS: granted=true\n"])
+
+        def adb(*args, serial=None, **kw):
+            if "grant" in args:
+                try:
+                    state = json.loads(dt.suite_state_file().read_text())
+                except (OSError, ValueError):
+                    state = {}
+                at_grant.append(state.get("post_notifications", {}).get(serial))
+            return next(dumps) if args[:2] == ("shell", "dumpsys") else ""
+        with patched(dt, adb=adb), contextlib.redirect_stdout(io.StringIO()):
+            dt.post_permission(serial)
+        self.assertEqual(at_grant, [False])
+
+    def test_item_42_steps_and_no_stdin(self):
+        """B4: item 42's steps name its own notifications ('Lantern test 42 …'), tell him to
+        leave items 40 and 41's popups alone, and where to find one whose popup has gone."""
+        steps = dt.STEPS["notification_real_click"]
+        text = " ".join(steps)
+        self.assertIn("Lantern test 42", text)
+        self.assertIn("40 and 41", text)
+        self.assertIn("alone", text)
+        self.assertIn("bell", text)
+        self.assertIn("history", text)
+        for step in steps[1:]:  # every step that asks for a click names item 42's own title
+            self.assertIn("'Lantern test 42 …'", step)
+        self.assertNotIn("titled 'Lantern test …' pops up, click it", text,
+                         "a title items 40 and 41 use too")
+        plan = dt.manual_plan(["notification_real_click"])
+        self.assertEqual(plan[0], "[42] notification_real_click:")
+        self.assertEqual(len(plan), 1 + len(steps))
+        self.assertNotIn("input(", (HERE / "device_test.py").read_text())
+
+    def test_item_42_titles_have_their_own_prefix(self):
+        """B4: only item 42's synthetic titles start with 'Lantern test 42 '."""
+        m = "lantern-test-9-3"
+        title, text = dt.synthetic(m, item=42)
+        self.assertEqual(title, f"Lantern test 42 {m}")
+        self.assertIn(m, text)
+        self.assertFalse(dt.synthetic(m)[0].startswith("Lantern test 42 "))
+        self.assertTrue(dt.keep_marked(json.loads(_NOTIFY_PHONE.replace(
+            "Lantern test lantern-test-1-1", "Lantern test 42 lantern-test-1-1")),
+            "lantern-test-1-"))
+
+    def test_notification_items_need_the_real_bus(self):
+        suite = dt.Suite.__new__(dt.Suite)
+        for n, name in ((40, "phone_notification_shows"), (41, "notification_click_opens_its_app"),
+                        (42, "notification_real_click")):
+            with patched(dt, NESTED=object(), MANUAL_RUN=True):
+                with self.assertRaises(dt.Fail) as refused:
+                    getattr(suite, name)()
+            msg = str(refused.exception)
+            self.assertIn(f"item {n}", msg)
+            self.assertIn("--nested", msg)
+            self.assertIn("real session bus", msg)
+
+    def test_item_42_needs_manual(self):
+        suite = dt.Suite.__new__(dt.Suite)
+        with patched(dt, NESTED=None, MANUAL_RUN=False):
+            with self.assertRaises(dt.Fail) as refused:
+                suite.notification_real_click()
+        self.assertIn("--manual", str(refused.exception))
+
+    def test_cleanup_cancels_before_the_test_screen_goes(self):
+        """Binding (5): his state first, each step guarded, cancels before the test screen."""
+        order = []
+        steps = dt.notif_cleanup_steps(
+            restore=[("restore settings.toml", lambda: order.append("settings"))],
+            windows=[("close the window", lambda: (_ for _ in ()).throw(RuntimeError("x")))],
+            ids=[1, 2],
+            cancel=lambda i: order.append(f"cancel {i}"),
+            screen_off=lambda: order.append("screen off"))
+        self.assertEqual([what for what, _ in steps][0], "restore settings.toml")
+        errors = dt.cleanup(False, *steps)
+        self.assertEqual(order, ["settings", "cancel 1", "cancel 2", "screen off"])
+        self.assertEqual(len(errors), 1)
+
+    def test_old_monitors_use_the_filter(self):
+        """Items 21 and 22 log through NotifyMonitor; no raw monitor Popen is left."""
+        text = (HERE / "device_test.py").read_text()
+        self.assertEqual(text.count('"busctl", "--user", "monitor"'), 1, "one monitor: BusWatch")
+        self.assertNotIn("monitor.text()", text)
+        self.assertTrue(issubclass(dt.NotifyMonitor, dt.BusWatch))
+        self.assertTrue(issubclass(dt.NotifyWatch, dt.BusWatch))
+
+
+# --- Task 6 fix round 1, group 1: B1-B4 -----------------------------------------------------
+
+def _sig(member, nid, reason=None, action="default"):
+    return ({"member": member, "id": nid, "reason": reason} if member == "NotificationClosed"
+            else {"member": member, "id": nid, "action": action})
+
+
+class FailFastTests(unittest.TestCase):
+    """B1: a polled check that must end the item at once does, and item 42 A's verdict."""
+
+    def test_wait_until_ends_at_once_on_abort(self):
+        import time as _t
+        t0 = _t.monotonic()
+        with self.assertRaises(dt.Abort) as cm:
+            dt.wait_until("x", 30, lambda: dt.abort_if(True, "stop now"), interval=0.01)
+        self.assertLess(_t.monotonic() - t0, 2)
+        self.assertIn("stop now", str(cm.exception))
+        self.assertTrue(issubclass(dt.Abort, dt.Fail), "an item failing on it is a FAIL")
+
+    def test_wait_until_still_retries_a_transient_fail(self):
+        seq = iter([dt.Fail("not up yet"), "ok"])
+
+        def poll():
+            v = next(seq)
+            if isinstance(v, Exception):
+                raise v
+            return v
+        self.assertEqual(dt.wait_until("x", 5, poll, interval=0.01)[0], "ok")
+
+    def run_a(self, signals, clicks=(), fired=()):
+        return dt.real_click_check(signals, 21, lambda: list(clicks), lambda: list(fired))
+
+    def test_a_passes_on_action_then_close_then_marker(self):
+        sig = [_sig("ActionInvoked", 21), _sig("NotificationClosed", 21, 2)]
+        self.assertEqual(self.run_a(sig, [(dt.COMPANION, "true")], ["7"]), ["7"])
+
+    def test_a_close_after_the_click_is_never_a_failure(self):
+        for reason in (1, 2, 3, 4):
+            sig = [_sig("ActionInvoked", 21), _sig("NotificationClosed", 21, reason)]
+            self.assertIsNone(self.run_a(sig), reason)  # marker not yet: keep waiting
+
+    def test_a_needs_the_click_and_the_marker(self):
+        self.assertIsNone(self.run_a([], fired=["7"]), "no ActionInvoked seen")
+        self.assertIsNone(self.run_a([_sig("ActionInvoked", 21)]), "no marker yet")
+        # Another notification's signals don't count.
+        self.assertIsNone(self.run_a([_sig("ActionInvoked", 22)], fired=["7"]))
+
+    def test_a_dismissed_before_any_click_fails_at_once(self):
+        with self.assertRaises(dt.Abort) as cm:
+            self.run_a([_sig("NotificationClosed", 21, 2), _sig("ActionInvoked", 21)],
+                       fired=["7"])
+        self.assertIn("dismissed", str(cm.exception))
+        # Another id's dismissal, or an expiry, is not this one dismissed.
+        self.assertIsNone(self.run_a([_sig("NotificationClosed", 22, 2)]))
+        self.assertIsNone(self.run_a([_sig("NotificationClosed", 21, 1)]))
+
+    def test_a_click_for_another_package_fails_at_once(self):
+        with self.assertRaises(dt.Abort) as cm:
+            self.run_a([_sig("ActionInvoked", 21)], clicks=[("org.example.other", "true")])
+        self.assertIn("another package", str(cm.exception))
+
+    def test_a_dismissal_ends_the_wait_at_once(self):
+        import time as _t
+        t0 = _t.monotonic()
+        with self.assertRaises(dt.Abort):
+            dt.wait_until("A", 30, lambda: self.run_a([_sig("NotificationClosed", 21, 2)]),
+                          interval=0.01)
+        self.assertLess(_t.monotonic() - t0, 2)
+
+
+class NotifSetupTests(unittest.TestCase):
+    """B2: the test screen is enabled only once the companion is ready on the current link,
+    and is checked again after the menu entry wait."""
+
+    def run_setup(self, statuses, listed):
+        calls = []
+        sts = iter(statuses)
+
+        def status():
+            st = next(sts)
+            calls.append(("status", st.get("companion")))
+            return st
+        with patched(dt, status=status,
+                     test_activity=lambda on, serial=None: calls.append(("screen", on)),
+                     post_permission=lambda serial=None: calls.append(("grant",)),
+                     entry_for=lambda *a, **k: ("p", {}),
+                     test_activity_listed=lambda serial=None: calls.append(("listed",)) or listed):
+            dt.Suite.__new__(dt.Suite)._notif_setup(companion_timeout=5, interval=0.01)
+        return calls
+
+    def test_screen_enabled_only_after_the_companion_is_ready(self):
+        s = dt.SERIAL
+        calls = self.run_setup([{"serial": s, "state": "ready"},
+                                {"serial": s, "state": "ready", "companion": "linking"},
+                                {"serial": s, "state": "ready", "companion": "ready"}], True)
+        first_screen = calls.index(("screen", True))
+        self.assertEqual(calls[first_screen - 1], ("status", "ready"))
+        self.assertEqual(calls[-1], ("listed",), "re-checked after the entry wait")
+
+    def test_screen_reset_by_a_new_link_fails(self):
+        s = dt.SERIAL
+        with self.assertRaises(dt.Fail) as cm:
+            self.run_setup([{"serial": s, "state": "ready", "companion": "ready"}], False)
+        self.assertIn("test screen", str(cm.exception))
+
+
+class SeamTests(unittest.TestCase):
+    """B3: the click seam never outlives a run."""
+
+    def env_calls(self, env, **kw):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl):
+            with dt.manager_env(**kw):
+                pass
+        return calls
+
+    def test_a_leftover_seam_is_never_restored(self):
+        calls = self.env_calls({dt.ANY_SENDER: "1"}, set={dt.ANY_SENDER: "1"})
+        exit_calls = calls[calls.index(("restart", dt.UNIT)) + 1:]
+        self.assertIn(("unset-environment", dt.ANY_SENDER), exit_calls)
+        self.assertFalse([c for c in exit_calls if c[0] == "set-environment"], exit_calls)
+
+    def test_other_variables_found_set_are_put_back(self):
+        calls = self.env_calls({"PATH": "/x"}, set={"PATH": "/usr/bin:/bin"})
+        self.assertEqual(calls[-2:], [("set-environment", "PATH=/x"), ("restart", dt.UNIT)])
+
+    def test_preflight_removes_a_leftover_seam(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        out = io.StringIO()
+        env = {"LANTERN_SERIAL": dt.SERIAL, dt.ANY_SENDER: "1"}
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl), \
+                contextlib.redirect_stdout(out):
+            previous = dt.preflight()
+        self.assertEqual(previous, dt.SERIAL)
+        self.assertEqual(calls, [("unset-environment", dt.ANY_SENDER), ("restart", dt.UNIT)])
+        self.assertIn(dt.ANY_SENDER, out.getvalue())
+        self.assertIn("WARNING", out.getvalue())
+
+    def test_preflight_without_a_seam(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        with patched(dt, systemd_env=lambda: {}, systemctl=systemctl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(dt.preflight())
+        self.assertEqual(calls, [("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"),
+                                 ("restart", dt.UNIT)])
+        calls.clear()
+        with patched(dt, systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL}, systemctl=systemctl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.preflight()
+        self.assertEqual(calls, [])
+
+    # R19: the unplug grace items 24-26 and 33 set to 0 is a test seam too.
+    GRACE = "LANTERN_UNPLUG_GRACE_MS"
+
+    def test_unplug_grace_is_a_test_seam(self):
+        self.assertIn(self.GRACE, dt.TEST_SEAMS)
+        self.assertEqual(dt.ANY_SENDER, "LANTERN_TEST_NOTIF_ANY_SENDER")
+
+    def test_a_leftover_unplug_grace_is_never_restored(self):
+        calls = self.env_calls({self.GRACE: "0", "LANTERN_SERIAL": dt.SERIAL},
+                               set={self.GRACE: "0"}, unset=["LANTERN_SERIAL"])
+        exit_calls = calls[calls.index(("restart", dt.UNIT)) + 1:]
+        self.assertIn(("unset-environment", self.GRACE), exit_calls)
+        self.assertIn(("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"), exit_calls)
+        self.assertFalse([c for c in exit_calls if c[0] == "set-environment"
+                          and c[1].startswith(self.GRACE + "=")], exit_calls)
+
+    def test_preflight_removes_a_leftover_unplug_grace(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        out = io.StringIO()
+        env = {"LANTERN_SERIAL": dt.SERIAL, self.GRACE: "0"}
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl), \
+                contextlib.redirect_stdout(out):
+            previous = dt.preflight()
+        self.assertEqual(previous, dt.SERIAL)
+        self.assertEqual(calls, [("unset-environment", self.GRACE), ("restart", dt.UNIT)])
+        self.assertIn(self.GRACE, out.getvalue())
+        self.assertIn("WARNING", out.getvalue())
+
+    def test_preflight_removes_both_leftover_seams_with_one_restart(self):
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        env = {dt.ANY_SENDER: "1", self.GRACE: "0"}
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(dt.preflight())
+        self.assertEqual(calls[0][0], "unset-environment")
+        self.assertEqual(sorted(calls[0][1:]), sorted([dt.ANY_SENDER, self.GRACE]))
+        self.assertEqual(calls[1:], [("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"),
+                                     ("restart", dt.UNIT)])
+
+    def test_sigterm_and_sighup_unwind_like_an_exception(self):
+        import signal
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with suite_process():
+                dt.install_signal_handlers()
+                unwound = []
+                with self.assertRaises(KeyboardInterrupt):
+                    try:
+                        os.kill(os.getpid(), sig)
+                        import time as _t
+                        _t.sleep(5)
+                    finally:
+                        unwound.append(sig)
+                self.assertEqual(unwound, [sig])
+                # Fix round 2 (N2): the first one entered the cleanup; both are ignored now.
+                self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+                self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
+
+# --- Task 6 fix round 1, group 2: B7-B13 ----------------------------------------------------
+
+class RealClickRidersTests(unittest.TestCase):
+    """Item 42's waits and refusals (B7-B9), item 40's hold-back (B10)."""
+
+    def test_wait_active_polls_up_to_ten_seconds(self):
+        """B7: the app's window becoming active a moment after `notif=` is fine."""
+        seq = iter([["active=org.kde.dolphin"], ["active=lantern.x"]])
+        with patched(dt, kwin=lambda js, name: next(seq)):
+            self.assertEqual(dt.wait_active("lantern.x", interval=0.01), "lantern.x")
+        with patched(dt, kwin=lambda js, name: ["active=org.kde.dolphin"]):
+            with self.assertRaises(dt.Fail) as cm:
+                dt.wait_active("lantern.x", timeout=0.05, interval=0.01)
+        self.assertIn("org.kde.dolphin", str(cm.exception))
+        import inspect
+        self.assertEqual(inspect.signature(dt.wait_active).parameters["timeout"].default, 10)
+
+    def test_close_reasons_are_labelled(self):
+        """B8: 1 expired, 2 dismissed, 3 closed by a call, 4 undefined; split at the click."""
+        sig = [_sig("NotificationClosed", 21, 1), _sig("NotificationClosed", 22, 2),
+               _sig("ActionInvoked", 21), _sig("NotificationClosed", 21, 2),
+               _sig("NotificationClosed", 21, 3), _sig("NotificationClosed", 21, 4),
+               _sig("NotificationClosed", 21, 9)]
+        self.assertEqual(dt.close_reasons(sig, 21),
+                         (["expired"], ["dismissed", "closed by a call", "undefined", "reason 9"]))
+        self.assertEqual(dt.close_reasons([_sig("NotificationClosed", 21, 1)], 21),
+                         (["expired"], []))
+
+    def test_history_observation_ends_as_soon_as_known(self):
+        """B8: fired, dismissed before a click, or clicked with nothing fired for 30 s."""
+        obs = dt.history_observation
+        self.assertEqual(obs([], 21, fired=True, since_click=None), "fired")
+        self.assertEqual(obs([_sig("NotificationClosed", 21, 2)], 21, False, None),
+                         "dismissed before any click")
+        self.assertIsNone(obs([_sig("NotificationClosed", 21, 1)], 21, False, None))
+        self.assertIsNone(obs([_sig("ActionInvoked", 21)], 21, False, 5))
+        self.assertEqual(obs([_sig("ActionInvoked", 21)], 21, False, 31),
+                         "clicked, nothing fired within 30 s")
+        self.assertEqual(dt.HISTORY_WAIT, 600)
+
+    def test_item_42_refuses_a_locked_desktop_or_do_not_disturb(self):
+        """B9: refused up front, before anything changes on the phone."""
+        suite = dt.Suite.__new__(dt.Suite)
+        touched = []
+        for locked, dnd, want in ((True, False, "locked"), (False, True, "Do Not Disturb")):
+            with patched(dt, NESTED=None, MANUAL_RUN=True, desktop_locked=lambda: locked,
+                         do_not_disturb=lambda: dnd,
+                         wait_ready=lambda *a: touched.append("wait_ready"),
+                         test_activity=lambda *a, **k: touched.append("screen")):
+                with self.assertRaises(dt.Fail) as cm:
+                    suite.notification_real_click()
+            self.assertIn(want, str(cm.exception))
+        self.assertEqual(touched, [])
+
+    def test_do_not_disturb_reads_inhibited(self):
+        self.assertIs(dt.parse_inhibited("b true\n"), True)
+        self.assertIs(dt.parse_inhibited("b false\n"), False)
+        self.assertIsNone(dt.parse_inhibited(""))
+        self.assertIsNone(dt.parse_inhibited("Unknown property"))
+
+    def test_locked_desktop_warning_lists_40_to_42(self):
+        self.assertIn("40-42", dt.LOCKED_WARNING)
+
+    def test_never_notified_checks_every_kept_notify(self):
+        """B10: the hold-back check is made again once a later notification has arrived."""
+        class Mon:
+            def __init__(self, calls):
+                self._calls = calls
+
+            def calls(self):
+                return self._calls
+        late = Mon([{"member": "Notify", "summary": "Lantern test m-2"}])
+        with self.assertRaises(dt.Fail):
+            dt.never_notified(late, "m-2", "after id 3 arrived")
+        dt.never_notified(Mon([{"member": "Notify", "summary": "Lantern test m-3"}]), "m-2", "x")
+
+
+class CleanupRidersTests(unittest.TestCase):
+    """B11-B13."""
+
+    def setUp(self):
+        dt.POSTED.clear()
+
+    def test_posted_ids_are_tracked(self):
+        out = iter(["Broadcast completed: result=1", "Broadcast completed: result=1",
+                    "Broadcast completed: result=0"])
+        with patched(dt, adb=lambda *a, **k: next(out)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.test_notify("post", 5, "t", "x", "m")
+            self.assertEqual(dt.POSTED[dt.SERIAL], {5})
+            dt.test_notify("cancel", 5)
+            self.assertEqual(dt.POSTED[dt.SERIAL], set())
+            dt.POSTED[dt.SERIAL].add(6)
+            with self.assertRaises(dt.Fail):
+                dt.test_notify("cancel", 6)  # refused: still listed
+        self.assertEqual(dt.POSTED[dt.SERIAL], {6})
+
+    def test_final_cleanup_cancels_before_the_screen_goes(self):
+        """B11: leftovers cancelled with the screen enabled, then it is disabled; what could
+        not be removed is reported."""
+        order = []
+
+        def cancel(i):
+            order.append(f"cancel {i}")
+            if i == 6:
+                raise dt.Fail("refused")
+        left = dt.final_notif_cleanup({5, 6}, enable=lambda: order.append("screen on"),
+                                      cancel=cancel, disable=lambda: order.append("screen off"))
+        self.assertEqual(order, ["screen on", "cancel 5", "cancel 6", "screen off"])
+        self.assertEqual(left, [6])
+        order.clear()
+        self.assertEqual(dt.final_notif_cleanup(set(), lambda: order.append("on"), cancel,
+                                                lambda: order.append("off")), [])
+        self.assertEqual(order, ["off"], "nothing left: only the screen disabled")
+        order.clear()
+
+        def no_screen():
+            raise dt.Fail("phone gone")
+        self.assertEqual(dt.final_notif_cleanup({5}, no_screen, cancel,
+                                                lambda: order.append("off")), [5])
+        self.assertEqual(order, ["off"])
+
+    def test_restore_permissions_plan(self):
+        """B12: revoke only where it was not granted before, only attached and only where
+        lanternd won't start a session by itself (N3: `safe`)."""
+        plan = dt.permission_plan({"A": False, "B": True, "C": False, "D": False},
+                                  attached={"A", "B", "C"}, safe={"A", "B"})
+        self.assertEqual(plan, [("A", "revoke"), ("B", "clear"), ("C", "refuse"), ("D", "absent")])
+
+    def run_restore(self, state, attached, views, raw=None):
+        """--restore-permissions with fakes: `views` {serial: what lanternd reports of it,
+        or a list of answers, one per read}; returns (rc, adb calls, output, file after)."""
+        calls = []
+        path = dt.suite_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw if raw is not None else json.dumps(state))
+        answers = {s: list(v) if isinstance(v, list) else v for s, v in views.items()}
+
+        def view(serial):
+            calls.append((serial, "status"))
+            v = answers[serial]
+            return v.pop(0) if isinstance(v, list) else v
+
+        def adb(*args, serial=None, **kw):
+            calls.append((serial, args))
+            return ""
+        out = io.StringIO()
+        with patched(dt, adb=adb, adb_state=lambda s=None: "device" if s in attached else None,
+                     daemon_phone_state=view), contextlib.redirect_stdout(out):
+            rc = dt.restore_permissions()
+        return rc, calls, out.getvalue(), path.read_text()
+
+    REVOKE = ("shell", "pm", "revoke", "--user", "0", "dev.lantern.companion",
+              "android.permission.POST_NOTIFICATIONS")
+
+    def test_restore_permissions_command(self):
+        rc, calls, out, after = self.run_restore(
+            {"post_notifications": {"A": False, "B": True, "C": False}, "other": 1},
+            attached={"A", "B", "C"}, views={"A": "off", "B": "off", "C": "ready"})
+        self.assertEqual([c for c in calls if c[1] != "status"], [("A", self.REVOKE)])
+        self.assertEqual(json.loads(after), {"post_notifications": {"C": False}, "other": 1})
+        self.assertIn(str(dt.suite_state_file()), out)
+        self.assertIn("C: REFUSED", out)
+        self.assertIn("ready", out)
+        self.assertEqual(rc, 1, "a refused phone is not done")
+        rc, calls, out, after = self.run_restore({}, attached=set(), views={})
+        self.assertEqual((rc, calls), (0, []))
+        self.assertIn(str(dt.suite_state_file()), out)
+
+    def test_each_item_has_its_own_watch_log(self):
+        names = {dt.NotifyWatch(dt.MARK_PREFIX, str(n)).log.name for n in (40, 41, 42)}
+        self.assertEqual(len(names), 3)
+
+    def test_click_window_pids(self):
+        procs = {
+            101: [dt.LANTERN, "open", "--phone", "S1", "--", dt.COMPANION],
+            102: [dt.LANTERN, "open", "--phone", "S1", "--", "com.android.settings"],
+            103: [dt.LANTERN, "daemon"],
+            104: ["/usr/bin/vim", "open", dt.COMPANION],
+            105: ["/home/x/.local/bin/lantern", "open", "--phone", "S1", "--user", "10", "--",
+                  dt.COMPANION],
+        }
+        self.assertEqual(dt.click_window_pids(procs, "S1"), [101, 105])
+        self.assertEqual(dt.click_window_pids(procs, "S2"), [])
+
+    def test_manual_help_lists_the_current_items(self):
+        self.assertEqual(dt.manual_numbers(), "8, 14, 21, 24-27, 31-33, 42")
+
+
+# --- Task 6 fix round 2: N1-N5 -------------------------------------------------------------
+
+class FinalCleanupTests(unittest.TestCase):
+    """N1, N2: once the suite changed anything of his, every restore step of the final cleanup
+    runs exactly once, whatever happens to its output and whichever signal arrives meanwhile."""
+
+    ITEM = "notification_click_opens_its_app"  # 41: click windows and the test screen
+
+    def setUp(self):
+        dt.POSTED.clear()
+
+    def fakes(self, steps, on_step=None, env=None):
+        """`patched` arguments faking every outside effect of the final cleanup: each records
+        its step, prints a line as the real ones do, then calls `on_step(step)`."""
+        import re as _re
+
+        def step(name):
+            steps.append(name)
+            print(f"step {name}", flush=True)
+            if on_step:
+                on_step(name)
+
+        def systemctl(*args, check_rc=True):
+            step(args)
+            return ""
+
+        def adb(*args, serial=None, **kw):
+            text = " ".join(args)
+            if "TEST_ACTIVITY" in text:
+                step("screen on" if "true" in args else "screen off")
+            elif "TEST_NOTIFY" in text:
+                step(f"cancel {_re.search(r'--es id (\d+)', text).group(1)}")
+            return "Broadcast completed: result=1"
+        return dict(systemctl=systemctl, adb=adb, NESTED=None,
+                    close_click_windows=lambda: step("close click windows"),
+                    systemd_env=lambda: dict(env or {}))
+
+    def window(self, steps):
+        class W:
+            pkg = "com.example.synthetic"
+
+            def kill(self):
+                steps.append("kill window")
+                print("step kill window", flush=True)
+        return W()
+
+    FINAL = ["kill window", "close click windows", "screen on", "cancel 5", "screen off",
+             ("unset-environment", "LANTERN_SERIAL"), ("restart", dt.UNIT)]
+
+    def test_every_print_failing_skips_no_step(self):
+        steps = []
+        out, err = BrokenStream(), BrokenStream()
+        dt.POSTED[dt.SERIAL] = {5}
+        with suite_process():
+            sys.stdout, sys.stderr = out, err
+            with patched(dt, **self.fakes(steps)), patched(dt.Window, every=[self.window(steps)]):
+                dt.final_cleanup([self.ITEM], None)
+        self.assertEqual(steps, self.FINAL)
+        self.assertGreater(out.failures, 0, "every step printed, and every print failed")
+        self.assertEqual(dt.POSTED[dt.SERIAL], set())
+
+    def test_a_signal_during_the_cleanup_skips_nothing_and_repeats_nothing(self):
+        import signal
+
+        def on_step(name):
+            if name == "screen on":
+                os.kill(os.getpid(), signal.SIGTERM)
+            if name == ("unset-environment", "LANTERN_SERIAL"):
+                os.kill(os.getpid(), signal.SIGHUP)
+        steps = []
+        dt.POSTED[dt.SERIAL] = {5}
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with patched(dt, **self.fakes(steps, on_step)), \
+                    patched(dt.Window, every=[self.window(steps)]):
+                try:
+                    dt.final_cleanup([self.ITEM], None)
+                except KeyboardInterrupt:
+                    self.fail(f"a signal interrupted the cleanup after {steps}")
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        self.assertEqual(steps, self.FINAL)
+
+    def test_a_signal_with_stdout_gone_restores_his_environment(self):
+        """The handler path of `main` (fakes only): SIGHUP arrives in an item after the
+        terminal closed; the test screen is cleaned up, LANTERN_SERIAL put back, lanternd
+        restarted."""
+        import signal
+        import time as _t
+        steps = []
+        out, err = BrokenStream(closed=False), BrokenStream(closed=False)
+
+        class FakeSuite:
+            settings = None
+
+        def item(suite):
+            dt.POSTED.setdefault(dt.SERIAL, set()).add(7)
+            out.closed_pipe = err.closed_pipe = True  # the terminal is gone
+            os.kill(os.getpid(), signal.SIGHUP)
+            _t.sleep(5)
+        setattr(FakeSuite, self.ITEM, item)
+        env = {k: v for k, v in os.environ.items() if k != "LANTERN_TEST_NESTED"}
+        with suite_process(), mock.patch.object(sys, "argv", ["device_test.py", "--only", "41"]), \
+                mock.patch.dict(os.environ, env, clear=True):
+            sys.stdout, sys.stderr = out, err
+            with patched(dt, Suite=FakeSuite, desktop_locked=lambda: False, MANUAL_RUN=False,
+                         KILL_SIGNAL=dt.KILL_SIGNAL, OTHER=dt.OTHER,
+                         **self.fakes(steps, env={"LANTERN_SERIAL": "HIS-PHONE"})), \
+                    patched(dt.Window, every=[]):
+                with self.assertRaises(KeyboardInterrupt):
+                    dt.main()
+        self.assertEqual(steps, [
+            ("is-active", dt.UNIT),  # R2-1: whether lanternd ran before the run
+            ("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"), ("restart", dt.UNIT),
+            "close click windows", "screen on", "cancel 7", "screen off",
+            ("set-environment", "LANTERN_SERIAL=HIS-PHONE"), ("restart", dt.UNIT)])
+        self.assertGreater(out.failures, 0)
+
+    def test_a_second_signal_during_the_unwind_skips_no_restore_step(self):
+        import signal
+        import time as _t
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            if args[0] == "unset-environment":
+                os.kill(os.getpid(), signal.SIGTERM)  # a second one, while the unset runs
+            return ""
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with patched(dt, systemd_env=lambda: {}, systemctl=systemctl):
+                with self.assertRaises(KeyboardInterrupt):
+                    with dt.manager_env(set={dt.ANY_SENDER: "1"}):
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        _t.sleep(5)
+        exit_calls = calls[calls.index(("restart", dt.UNIT)) + 1:]
+        self.assertEqual(exit_calls, [("unset-environment", dt.ANY_SENDER), ("restart", dt.UNIT)])
+
+
+class RestorePermissionsTests(unittest.TestCase):
+    """N3, N4: --restore-permissions revokes only where lanternd can't start a session by
+    itself, checked again right before each revoke; a bad state file or adb is one line."""
+
+    run_restore = CleanupRidersTests.run_restore
+    REVOKE = CleanupRidersTests.REVOKE
+
+    def status_run(self, rc=0, out="", err="", exc=None, procs=None):
+        def run(args, **kw):
+            self.assertEqual(list(args[1:]), ["status"])
+            if exc:
+                raise exc
+            return subprocess.CompletedProcess(args, rc, out, err)
+        if procs is None:  # lanternd's process runs exactly while it answers
+            procs = {} if rc else {4242: (os.getuid(), [dt.LANTERN, "daemon"])}
+        with patched(dt.subprocess, run=run), patched(dt, PROC=fake_proc(procs)):
+            return dt.daemon_phone_state("S1")
+
+    @staticmethod
+    def report(state):
+        return json.dumps({"state": "idle", "phones": [{"serial": "S0", "state": "off"},
+                                                       {"serial": "S1", "state": state}]})
+
+    def test_daemon_phone_state_reads_lantern_status(self):
+        for state in ("off", "ready", "starting", "waiting", "retrying", "reconnecting",
+                      "undoing", "unplugged"):
+            self.assertEqual(self.status_run(out=self.report(state)), state)
+        down = self.status_run(rc=1, err="Error: lanternd is not running (cannot connect to "
+                                         "/run/user/1000/lantern.sock)\n\nCaused by:\n  gone\n")
+        self.assertEqual(down, dt.NOT_RUNNING)
+        self.assertEqual(self.status_run(out=json.dumps({"phones": [{"serial": "S0",
+                                                                     "state": "off"}]})),
+                         "not listed")
+        # R2-4: lanternd omits an empty `phones` list: it lists no phone.
+        self.assertEqual(self.status_run(out=json.dumps({"state": "idle"})), "not listed")
+        for kw in (dict(rc=1, err="Error: lanternd: something else"), dict(out="not json"),
+                   dict(out="[1]"), dict(out=json.dumps({"phones": {}})),
+                   dict(exc=subprocess.TimeoutExpired(["lantern"], 10)),
+                   dict(exc=OSError(2, "No such file"))):
+            self.assertTrue(self.status_run(**kw).startswith("unreadable"), kw)
+
+    def test_only_off_or_no_lanternd_allows_a_revoke(self):
+        self.assertTrue(dt.revoke_allowed("off"))
+        self.assertTrue(dt.revoke_allowed(dt.NOT_RUNNING))
+        for v in ("ready", "starting", "waiting", "retrying", "reconnecting", "undoing",
+                  "unplugged", "not listed", "unreadable (not JSON)", "", None):
+            self.assertFalse(dt.revoke_allowed(v), v)
+
+    def test_restore_permissions_revokes_only_where_no_session_can_start(self):
+        views = {"P01": "off", "P02": dt.NOT_RUNNING, "P03": "ready", "P04": "starting",
+                 "P05": "waiting", "P06": "retrying", "P07": "reconnecting", "P08": "undoing",
+                 "P09": "unplugged", "P10": "not listed", "P11": "unreadable (not JSON)"}
+        rc, calls, out, after = self.run_restore(
+            {"post_notifications": {s: False for s in views}}, attached=set(views), views=views)
+        self.assertEqual([c[0] for c in calls if c[1] == self.REVOKE], ["P01", "P02"])
+        self.assertEqual(json.loads(after)["post_notifications"],
+                         {s: False for s in views if s not in ("P01", "P02")})
+        for s in list(views)[2:]:
+            self.assertIn(f"{s}: REFUSED", out)
+            self.assertEqual(calls.count((s, "status")), 1)
+        self.assertIn("disconnect it in the tray first", out)
+        self.assertEqual(rc, 1)
+
+    def test_the_check_is_made_again_right_before_each_revoke(self):
+        rc, calls, out, after = self.run_restore(
+            {"post_notifications": {"A": False, "B": False}}, attached={"A", "B"},
+            views={"A": ["off", "off"], "B": [dt.NOT_RUNNING, dt.NOT_RUNNING]})
+        self.assertEqual(calls, [("A", "status"), ("B", "status"),
+                                 ("A", "status"), ("A", self.REVOKE),
+                                 ("B", "status"), ("B", self.REVOKE)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(after)["post_notifications"], {})
+
+    def test_a_phone_whose_state_changed_in_between_is_skipped(self):
+        rc, calls, out, after = self.run_restore(
+            {"post_notifications": {"A": False, "B": False}}, attached={"A", "B"},
+            views={"A": ["off", "starting"], "B": [dt.NOT_RUNNING, "waiting"]})
+        self.assertFalse([c for c in calls if c[1] == self.REVOKE])
+        self.assertEqual(json.loads(after), {"post_notifications": {"A": False, "B": False}})
+        self.assertIn("A: SKIPPED", out)
+        self.assertIn("starting", out)
+        self.assertIn("B: SKIPPED", out)
+        self.assertIn("waiting", out)
+        self.assertEqual(rc, 1)
+
+    def test_a_corrupt_state_file_touches_nothing(self):
+        path = dt.suite_state_file()
+        for raw, why in (("{not json", "not JSON"), ("[1, 2]", "not a JSON object"),
+                         ('{"post_notifications": [1]}', "post_notifications"),
+                         ('{"post_notifications": {"A": "yes"}}', "post_notifications")):
+            rc, calls, out, after = self.run_restore(None, attached={"A"}, views={"A": "off"},
+                                                     raw=raw)
+            self.assertEqual((rc, calls, after), (1, [], raw), raw)
+            self.assertIn(str(path), out)
+            self.assertIn(why, out)
+            self.assertNotIn("recorded: 0", out)
+        out = io.StringIO()
+        with patched(dt, suite_state_file=lambda: Path(SCRATCH)), contextlib.redirect_stdout(out):
+            self.assertEqual(dt.restore_permissions(), 1)
+        self.assertIn("unreadable", out.getvalue())
+        out = io.StringIO()
+        with patched(dt, suite_state_file=lambda: Path(SCRATCH) / "missing" / "state.json"), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(dt.restore_permissions(), 0, "no file: nothing to restore")
+        self.assertIn("recorded: 0", out.getvalue())
+
+    def test_a_failing_adb_devices_is_one_line(self):
+        def failing(serial=None):
+            raise dt.Fail("adb devices -> 1: error: could not install\n*smartsocket* listener")
+        raw = json.dumps({"post_notifications": {"A": False}})
+        path = dt.suite_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw)
+        out = io.StringIO()
+        with patched(dt, adb_state=failing, adb=_no_subprocess,
+                     daemon_phone_state=_no_subprocess), contextlib.redirect_stdout(out):
+            rc = dt.restore_permissions()
+        lines = out.getvalue().splitlines()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(lines), 4, lines)  # path, count, A's original, the error
+        self.assertIn("adb devices failed", lines[-1])
+        self.assertIn("smartsocket", lines[-1])
+        self.assertEqual(path.read_text(), raw)
+
+
+class MarkerOutsideTheSummaryTests(unittest.TestCase):
+    """N5: another app's Notify carrying the run's marker in its body or its hints is reduced
+    to type and serial."""
+
+    def notify(self, cookie, body, hints):
+        return _msg(type="method_call", endian="l", flags=4, version=1, cookie=cookie,
+                    sender=":1.80", destination="org.freedesktop.Notifications", **_IFACE,
+                    member="Notify", payload={"type": _NOTIFY_SIG, "data": [
+                        "Chat", 0, "", "PRIVATE subject", body, [], hints, -1]})
+
+    def test_marker_in_another_apps_body_or_hints_keeps_nothing(self):
+        import threading
+        body = self.notify(70, "PRIVATE text lantern-test-1-1 PRIVATE", {})
+        hint = self.notify(71, "PRIVATE text", {"x-ref": {"type": "s", "data": "lantern-test-1-1"}})
+        for line, cookie in ((body, 70), (hint, 71)):
+            redacted = [{"type": "method_call", "member": "Notify", "cookie": cookie,
+                         "redacted": True}]
+            keep = lambda m: dt.keep_marked(m, "lantern-test-1-")  # noqa: E731
+            kept, _ = dt.filter_monitor(_lines(line), keep)
+            self.assertEqual(kept, redacted)
+            watch = dt.BusWatch.__new__(dt.BusWatch)
+            watch.keep, watch.msgs, watch.dropped = keep, [], 0
+            watch.f, watch.lock = io.StringIO(), threading.Lock()
+            watch.take(line)
+            self.assertEqual(watch.msgs, redacted)
+            self.assertNotIn("PRIVATE", watch.f.getvalue())
+            self.assertNotIn("lantern-test-1-1", watch.f.getvalue())
+
+
+# --- Task 6 fix round 3: R2-1 to R2-4 -------------------------------------------------------
+
+def _try_bodies(tree):
+    """(kind, line, statements) of every cleanup block in device_test.py's syntax tree: each
+    `finally:` body, each `except BaseException:` body, each `__exit__` method body (after its
+    docstring) and the bodies of `cleanup` and `final_cleanup`. `cleanup_block`'s own
+    `__exit__` is the mechanism itself and is left out."""
+    import ast
+    out = []
+    mechanism = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "cleanup_block":
+            mechanism.update(id(f) for f in node.body)
+    for node in ast.walk(tree):
+        if id(node) in mechanism:
+            continue
+        if isinstance(node, ast.Try) and node.finalbody:
+            out.append(("finally", node.finalbody[0].lineno, node.finalbody))
+        if isinstance(node, ast.Try):
+            for h in node.handlers:
+                if isinstance(h.type, ast.Name) and h.type.id == "BaseException":
+                    out.append(("except BaseException", h.lineno, h.body))
+        if isinstance(node, ast.FunctionDef) and node.name in ("__exit__", "cleanup",
+                                                                "final_cleanup"):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(getattr(body[0], "value", None), ast.Constant)):
+                body = body[1:]
+            out.append((node.name, node.lineno, body))
+    return out
+
+
+class HeldSignalTests(unittest.TestCase):
+    """R2-1: a SIGTERM or SIGHUP never interrupts a cleanup block part-way; it is held until the
+    outermost running block has finished, then the run aborts and the final cleanup runs."""
+
+    def test_every_cleanup_block_uses_the_context_manager(self):
+        import ast
+        tree = ast.parse((HERE / "device_test.py").read_text())
+        blocks = _try_bodies(tree)
+        self.assertGreater(len(blocks), 40)
+        left_out = []
+        for kind, line, body in blocks:
+            ok = (len(body) == 1 and isinstance(body[0], ast.With)
+                  and isinstance(body[0].items[0].context_expr, ast.Call)
+                  and getattr(body[0].items[0].context_expr.func, "id", None)
+                  == "cleanup_block")
+            if not ok:
+                left_out.append(f"{kind} at line {line}")
+        self.assertEqual(left_out, [], "cleanup blocks not wholly inside `with cleanup_block()`")
+
+    def test_nested_blocks_deliver_once_at_the_outermost_exit(self):
+        import signal
+        order = []
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with self.assertRaises(KeyboardInterrupt):
+                try:
+                    with dt.cleanup_block():
+                        with dt.cleanup_block():
+                            os.kill(os.getpid(), signal.SIGTERM)
+                            order.append("inner went on")
+                            os.kill(os.getpid(), signal.SIGHUP)  # a second one: dropped
+                            order.append("inner end")
+                        order.append("outer went on")
+                    order.append("after the outer block")
+                except KeyboardInterrupt:
+                    order.append("abort")
+                    raise
+            self.assertEqual(dt.CLEANUP_DEPTH, 0)
+            self.assertIsNone(dt.HELD_SIGNAL)
+        self.assertEqual(order, ["inner went on", "inner end", "outer went on", "abort"])
+
+    def test_outside_a_cleanup_block_a_signal_still_unwinds_at_once(self):
+        import signal
+        import time as _t
+        order = []
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with self.assertRaises(KeyboardInterrupt):
+                os.kill(os.getpid(), signal.SIGTERM)
+                _t.sleep(5)
+                order.append("went on")
+        self.assertEqual(order, [])
+
+    def test_a_signal_during_an_items_own_cleanup(self):
+        """`cleanup()` (every item's own cleanup) runs its later steps, then aborts."""
+        import signal
+        ran = []
+
+        def first():
+            ran.append("first")
+            os.kill(os.getpid(), signal.SIGTERM)
+            ran.append("first done")
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with self.assertRaises(KeyboardInterrupt):
+                dt.cleanup(True, ("first", first), ("second", lambda: ran.append("second")))
+        self.assertEqual(ran, ["first", "first done", "second"])
+
+    def test_a_signal_in_a_bare_finally_lets_it_finish(self):
+        """baseline()'s finally starts lanternd again: a SIGTERM there lets the start finish,
+        then aborts before anything after the block."""
+        import signal
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            if args[0] == "start":
+                os.kill(os.getpid(), signal.SIGTERM)
+                calls.append("start done")
+            return ""
+        saved = dict(dt.BASELINES)
+        dt.BASELINES.clear()
+        try:
+            with suite_process():
+                sys.stdout = io.StringIO()
+                dt.install_signal_handlers()
+                with patched(dt, systemctl=systemctl, read_baseline=lambda serial: True,
+                             wait_daemon=lambda timeout=10: calls.append("wait daemon")):
+                    with self.assertRaises(KeyboardInterrupt):
+                        dt.baseline("S9")
+        finally:
+            dt.BASELINES.clear()
+            dt.BASELINES.update(saved)
+        self.assertEqual(calls, [("start", dt.UNIT), "start done"])
+
+    def test_a_sighup_during_manager_envs_exit_restores_and_restarts_first(self):
+        import signal
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            if args[0] == "unset-environment":
+                os.kill(os.getpid(), signal.SIGHUP)
+                calls.append("unset done")
+            return ""
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with patched(dt, systemd_env=lambda: {}, systemctl=systemctl):
+                with self.assertRaises(KeyboardInterrupt):
+                    try:
+                        with dt.manager_env(set={dt.ANY_SENDER: "1"}):
+                            calls.append("body")
+                    except KeyboardInterrupt:
+                        calls.append("abort")
+                        raise
+        exit_calls = calls[calls.index("body") + 1:]
+        self.assertEqual(exit_calls, [("unset-environment", dt.ANY_SENDER), "unset done",
+                                      ("restart", dt.UNIT), "abort"])
+
+    def test_a_sigterm_during_the_two_phone_wait_still_puts_both_flags_back(self):
+        """Through `main --pair --only 28` (fakes only): SIGTERM while `two_phones`' cleanup waits
+        for the first phone's release. Both phones are still waited for, both records' flags
+        put back, the environment restored and lanternd awaited; then the run aborts and the
+        final cleanup runs once."""
+        import signal
+        steps = []
+        env = {"LANTERN_SERIAL": "HIS-PHONE"}
+
+        def systemctl(*args, check_rc=True):
+            steps.append(args)
+            return ""
+
+        def wait_phone(what, timeout, want, serial=None):
+            steps.append(f"released {serial}")
+            if serial == dt.SERIAL:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return released_state(), 0.0
+
+        class FakeSuite:
+            settings = None
+
+            def two_phones_live(suite):
+                pair = dt.two_phones()
+                pair.entered = True
+                pair.env = dt.manager_env(unset=["LANTERN_SERIAL"])
+                pair.env.saved = {"LANTERN_SERIAL": dt.SERIAL}
+                pair.records = {dt.SERIAL: {"off": dt.ABSENT, "live": True},
+                                "O1": {"off": True, "live": dt.ABSENT}}
+                pair.__exit__(None, None, None)
+                steps.append("item went on")
+        finals = []
+        real_final = dt.final_cleanup
+
+        def final_cleanup(*a, **k):
+            finals.append(a)
+            return real_final(*a, **k)
+        environ = {k: v for k, v in os.environ.items() if k != "LANTERN_TEST_NESTED"}
+        with suite_process(), mock.patch.object(
+                sys, "argv", ["device_test.py", "--pair", "--only", "28"]), \
+                mock.patch.dict(os.environ, environ, clear=True):
+            sys.stdout = io.StringIO()
+            with patched(dt, Suite=FakeSuite, desktop_locked=lambda: False, MANUAL_RUN=False,
+                         KILL_SIGNAL=dt.KILL_SIGNAL, OTHER="O1", NESTED=None,
+                         systemctl=systemctl, systemd_env=lambda: dict(env),
+                         wait_phone=wait_phone,
+                         write_record_flags=lambda s, saved: steps.append(f"records {s}"),
+                         wait_daemon=lambda timeout=10: steps.append("wait daemon"),
+                         wait_ready=lambda timeout=10: steps.append("wait ready"),
+                         final_cleanup=final_cleanup), patched(dt.Window, every=[]):
+                with self.assertRaises(KeyboardInterrupt):
+                    dt.main()
+        item = steps[steps.index(("stop", dt.UNIT)):]
+        self.assertEqual(item, [
+            ("stop", dt.UNIT), f"released {dt.SERIAL}", "released O1",
+            f"records {dt.SERIAL}", "records O1",
+            ("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"), ("restart", dt.UNIT),
+            "wait daemon", "wait ready",
+            # the abort: the final cleanup, once
+            ("set-environment", "LANTERN_SERIAL=HIS-PHONE"), ("restart", dt.UNIT)])
+        self.assertEqual(len(finals), 1)
+
+
+class PinnedSerialTests(unittest.TestCase):
+    """R2-1 (also binding): the final cleanup ends with lanternd running whenever it ran when
+    the run started, also with LANTERN_SERIAL already pinned to the test phone, and with no test
+    seam left in the systemd user environment."""
+
+    def run_main(self, item, active=True):
+        """`main --only 41`-style run with a stateful fake systemd: LANTERN_SERIAL pinned to
+        SERIAL before the run. Returns (calls, env, active) after the run."""
+        state = {"active": active}
+        env = {"LANTERN_SERIAL": dt.SERIAL}
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            if args[0] == "is-active":
+                return "active\n" if state["active"] else "inactive\n"
+            if args[0] in ("start", "restart"):
+                state["active"] = True
+            elif args[0] == "stop":
+                state["active"] = False
+            elif args[0] == "set-environment":
+                for kv in args[1:]:
+                    k, v = kv.split("=", 1)
+                    env[k] = v
+            elif args[0] == "unset-environment":
+                for k in args[1:]:
+                    env.pop(k, None)
+            return ""
+
+        class FakeSuite:
+            settings = None
+        setattr(FakeSuite, "session_starts_on_plug", lambda suite: item(systemctl, env))
+        environ = {k: v for k, v in os.environ.items() if k != "LANTERN_TEST_NESTED"}
+        with suite_process(), mock.patch.object(
+                sys, "argv", ["device_test.py", "--only", "session_starts_on_plug"]), \
+                mock.patch.dict(os.environ, environ, clear=True):
+            sys.stdout = io.StringIO()
+            with patched(dt, Suite=FakeSuite, desktop_locked=lambda: False, MANUAL_RUN=False,
+                         KILL_SIGNAL=dt.KILL_SIGNAL, OTHER=dt.OTHER, NESTED=None,
+                         systemctl=systemctl, systemd_env=lambda: dict(env)), \
+                    patched(dt.Window, every=[]):
+                try:
+                    dt.main()
+                except KeyboardInterrupt:
+                    pass
+        return calls, env, state["active"]
+
+    def test_pinned_and_a_cut_pair_exit_left_lanternd_stopped(self):
+        def item(systemctl, env):
+            systemctl("stop", dt.UNIT)  # two_phones' exit, cut right after its stop (Ctrl-C)
+            raise KeyboardInterrupt
+        calls, env, active = self.run_main(item)
+        self.assertTrue(active, calls)
+        self.assertEqual(env, {"LANTERN_SERIAL": dt.SERIAL})
+        self.assertNotIn(("set-environment", f"LANTERN_SERIAL={dt.SERIAL}"), calls)
+
+    def test_pinned_and_a_cut_manager_env_left_a_seam(self):
+        def item(systemctl, env):
+            systemctl("set-environment", f"{dt.ANY_SENDER}=1")  # manager_env, its exit cut
+            systemctl("restart", dt.UNIT)
+            raise KeyboardInterrupt
+        calls, env, active = self.run_main(item)
+        self.assertTrue(active)
+        self.assertEqual(env, {"LANTERN_SERIAL": dt.SERIAL})
+        # the seam is gone and lanternd restarted without it
+        last_unset = max(i for i, c in enumerate(calls) if c == ("unset-environment",
+                                                                  dt.ANY_SENDER))
+        self.assertIn(("restart", dt.UNIT), calls[last_unset:])
+
+    def test_not_running_before_the_run_is_not_started(self):
+        def item(systemctl, env):
+            systemctl("stop", dt.UNIT)
+        calls, env, active = self.run_main(item, active=False)
+        self.assertFalse(active, calls)
+
+    def test_final_cleanup_pinned(self):
+        """final_cleanup alone: pinned, lanternd stopped, a seam left: seam unset, restarted."""
+        calls = []
+        env = {"LANTERN_SERIAL": dt.SERIAL, dt.ANY_SENDER: "1", "PATH": "/x"}
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return "inactive\n" if args[0] == "is-active" else ""
+        with suite_process():
+            sys.stdout = io.StringIO()
+            with patched(dt, systemctl=systemctl, systemd_env=lambda: dict(env), NESTED=None), \
+                    patched(dt.Window, every=[]):
+                dt.final_cleanup([], dt.SERIAL, running=True)
+        self.assertEqual(calls, [("unset-environment", dt.ANY_SENDER), ("restart", dt.UNIT)])
+        calls.clear()
+        env.pop(dt.ANY_SENDER)
+        with suite_process():
+            sys.stdout = io.StringIO()
+            with patched(dt, systemctl=systemctl, systemd_env=lambda: dict(env), NESTED=None), \
+                    patched(dt.Window, every=[]):
+                dt.final_cleanup([], dt.SERIAL, running=True)
+                self.assertEqual(calls, [("is-active", dt.UNIT), ("start", dt.UNIT)])
+                calls.clear()
+                dt.final_cleanup([], dt.SERIAL, running=False)
+        self.assertEqual(calls, [])
+
+    def test_a_signal_held_just_before_the_final_cleanup_is_dropped(self):
+        """R3-1, through `main`: a SIGTERM that arrives inside main's final cleanup block (here
+        just before `final_cleanup` begins) is dropped there. A passing run keeps its summary
+        line and exits 0, and the final cleanup ran once."""
+        import signal
+        finals = []
+        real_final = dt.final_cleanup
+
+        def final_cleanup(*a, **k):
+            self.assertGreater(dt.CLEANUP_DEPTH, 0, "main runs it inside a cleanup block")
+            os.kill(os.getpid(), signal.SIGTERM)  # held: a cleanup block is running
+            finals.append(a)
+            return real_final(*a, **k)
+
+        class FakeSuite:
+            settings = None
+
+            def session_starts_on_plug(suite):
+                pass
+        out = io.StringIO()
+        environ = {k: v for k, v in os.environ.items() if k != "LANTERN_TEST_NESTED"}
+        with suite_process(), mock.patch.object(
+                sys, "argv", ["device_test.py", "--only", "session_starts_on_plug"]), \
+                mock.patch.dict(os.environ, environ, clear=True):
+            sys.stdout = out
+            with patched(dt, Suite=FakeSuite, desktop_locked=lambda: False, MANUAL_RUN=False,
+                         KILL_SIGNAL=dt.KILL_SIGNAL, OTHER=dt.OTHER, NESTED=None,
+                         systemctl=lambda *a, check_rc=True: "active\n" if a[0] == "is-active"
+                         else "", systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL},
+                         final_cleanup=final_cleanup), patched(dt.Window, every=[]):
+                rc = dt.main()
+            self.assertIsNone(dt.HELD_SIGNAL)
+            self.assertEqual(dt.CLEANUP_DEPTH, 0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(finals), 1)
+        self.assertIn("1/1 PASS", out.getvalue())
+
+
+class RestorePermissionsRound3Tests(unittest.TestCase):
+    """R2-2, R2-3, R2-4."""
+
+    run_restore = CleanupRidersTests.run_restore
+    REVOKE = CleanupRidersTests.REVOKE
+
+    def failing_adb(self, exc):
+        def adb_state(serial=None):
+            raise exc
+        raw = json.dumps({"post_notifications": {"A": False}})
+        path = dt.suite_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw)
+        out = io.StringIO()
+        with patched(dt, adb_state=adb_state, adb=_no_subprocess,
+                     daemon_phone_state=_no_subprocess), contextlib.redirect_stdout(out):
+            rc = dt.restore_permissions()
+        lines = out.getvalue().splitlines()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("adb devices failed", lines[-1])
+        self.assertIn("nothing touched", lines[-1])
+        self.assertEqual(path.read_text(), raw)
+        return lines[-1]
+
+    def test_adb_missing_is_one_line(self):
+        line = self.failing_adb(FileNotFoundError(2, "No such file or directory", "adb"))
+        self.assertIn("No such file", line)
+
+    def test_adb_timing_out_is_one_line(self):
+        line = self.failing_adb(subprocess.TimeoutExpired(["adb", "devices"], 10))
+        self.assertIn("timed out", line)
+
+    def test_lanternd_pids_reads_this_users_daemon(self):
+        me, other = os.getuid(), os.getuid() + 1
+        proc = fake_proc({
+            10: (me, ["/home/x/.local/bin/lantern", "daemon"]),
+            11: (other, ["/home/y/.local/bin/lantern", "daemon"]),
+            12: (me, [dt.LANTERN, "status"]),
+            13: (me, [dt.LANTERN, "open", "--phone", "S1", "--", "com.x"]),
+            14: (me, ["/usr/bin/vim", "daemon"]),
+            15: None,  # exited meanwhile
+            16: (me, []),  # a kernel thread / zombie
+        })
+        self.assertEqual(dt.lanternd_pids(proc), [10])
+        with self.assertRaises(OSError):
+            dt.lanternd_pids(Path(SCRATCH) / "no-such-proc")
+
+    def daemon_view(self, answers_on_real_dir, procs, runtime="scratch"):
+        """daemon_phone_state with `lantern status` answering (phone S1 off) only when it is
+        given the user's real runtime directory (when `answers_on_real_dir`), a scratch
+        XDG_RUNTIME_DIR exported in the shell, and `procs` as /proc."""
+        seen = []
+        real = f"/run/user/{os.getuid()}"
+
+        def run(args, **kw):
+            seen.append((kw.get("env") or {}).get("XDG_RUNTIME_DIR"))
+            if answers_on_real_dir and seen[-1] == real:
+                return subprocess.CompletedProcess(args, 0, json.dumps(
+                    {"phones": [{"serial": "S1", "state": "off"}]}), "")
+            return subprocess.CompletedProcess(
+                args, 1, "", "Error: lanternd is not running (cannot connect)")
+        scratch_rt = os.path.join(SCRATCH, "runtime")
+        with patched(dt.subprocess, run=run), patched(dt, PROC=fake_proc(procs)), \
+                mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": scratch_rt}):
+            view = dt.daemon_phone_state("S1")
+        self.assertEqual(seen, [real], "the socket is looked up under /run/user/<uid>")
+        return view
+
+    LIVE = {77: (os.getuid(), ["/home/x/.local/bin/lantern", "daemon"])}
+
+    def test_a_scratch_runtime_dir_with_a_live_daemon_is_refused(self):
+        # The real socket answers (the scratch one would not): its state decides.
+        self.assertEqual(self.daemon_view(True, self.LIVE), "off")
+        # The socket is silent but a lanternd process runs: refused, saying why.
+        view = self.daemon_view(False, self.LIVE)
+        self.assertFalse(dt.revoke_allowed(view), view)
+        self.assertIn("77", view)
+
+    def test_socket_silent_and_no_process_is_not_running(self):
+        self.assertEqual(self.daemon_view(False, {}), dt.NOT_RUNNING)
+
+    def test_an_answer_with_no_process_or_an_unreadable_proc_is_refused(self):
+        view = self.daemon_view(True, {})
+        self.assertFalse(dt.revoke_allowed(view), view)
+
+        def run(args, **kw):
+            return subprocess.CompletedProcess(args, 1, "", "Error: lanternd is not running")
+        with patched(dt.subprocess, run=run), patched(dt, PROC=Path(SCRATCH) / "no-proc"):
+            view = dt.daemon_phone_state("S1")
+        self.assertFalse(dt.revoke_allowed(view), view)
+        self.assertTrue(view.startswith("unreadable"), view)
+
+    def test_the_command_refuses_with_a_scratch_runtime_dir_and_a_live_daemon(self):
+        """End to end through restore_permissions (real daemon_phone_state)."""
+        raw = json.dumps({"post_notifications": {"S1": False}})
+        path = dt.suite_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw)
+        revokes = []
+
+        def run(args, **kw):
+            return subprocess.CompletedProcess(args, 1, "", "Error: lanternd is not running")
+        out = io.StringIO()
+        with patched(dt.subprocess, run=run), patched(
+                dt, PROC=fake_proc(self.LIVE), adb_state=lambda s=None: "device",
+                adb=lambda *a, **k: revokes.append(a)), \
+                mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": os.path.join(SCRATCH, "rt")}), \
+                contextlib.redirect_stdout(out):
+            rc = dt.restore_permissions()
+        self.assertEqual((rc, revokes, path.read_text()), (1, [], raw))
+        self.assertIn("S1: REFUSED", out.getvalue())
+        self.assertIn("77", out.getvalue())
+
+    def test_a_phone_lanternd_does_not_list_is_told_plainly(self):
+        rc, calls, out, after = self.run_restore(
+            {"post_notifications": {"P1": False, "P2": False}}, attached={"P1", "P2"},
+            views={"P1": "not listed", "P2": "ready"})
+        p1 = [l for l in out.splitlines() if l.startswith("P1:")]
+        p2 = [l for l in out.splitlines() if l.startswith("P2:")]
+        self.assertEqual(len(p1), 1, out)
+        self.assertIn("REFUSED", p1[0])
+        self.assertIn("does not list", p1[0])
+        self.assertNotIn("tray", p1[0])
+        self.assertIn("systemctl --user stop lanternd", p1[0])
+        self.assertIn("disconnect it in the tray first", p2[0])
+        self.assertFalse([c for c in calls if c[1] == self.REVOKE])
 
 
 if __name__ == "__main__":

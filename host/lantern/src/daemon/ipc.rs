@@ -16,7 +16,7 @@
 //! The helper side is never blocked by a client: each client has a bounded outbound queue, and a
 //! client that overflows it is dropped exactly as if it had disconnected (close = quit).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -25,8 +25,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
 use lantern_proto::{
-    read_frame_async, write_frame_async, CompanionState, Control, DaemonCmd, Frame, InputEvent,
-    Kind, PhoneState, SessionState, StatusReport, WindowInfo, MAX_CLIP, MAX_IME_TEXT,
+    read_frame_async, valid_notif_key, write_frame_async, CompanionState, Control, DaemonCmd,
+    Frame, InputEvent, Kind, NotifStatus, NotifText, PhoneState, SessionState, StatusReport,
+    WindowInfo, MAX_CLIP, MAX_IME_TEXT, MAX_NOTIF_TEXT, MAX_NOTIF_TITLE,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::error::TrySendError;
@@ -38,6 +39,7 @@ use super::catalog::{AppEntry, Catalog};
 use super::control::{Command, View};
 use super::registry::{Claim, Registry};
 use crate::clipboard::{ClipFan, ClipHandle, PcOffer};
+use crate::notifs::{NotifClick, NotifEvent, Shown};
 use crate::settings::Settings;
 use crate::unlock::{LockEvent, Pin};
 
@@ -64,6 +66,40 @@ pub const CONNECT_OFFERED: &str = "phone not connected; Lantern offered to conne
 pub const PHONE_LOCKED: &str = "phone locked";
 /// How long an open the lock blocked waits for the unlock before it is forgotten.
 pub const REOPEN_WITHIN: Duration = Duration::from_secs(120);
+/// Longest package name a `notif` may carry.
+pub const MAX_NOTIF_PKG: usize = 255;
+/// How long a phone notification click waits for its app's window to open.
+pub const CLICK_WAIT: Duration = Duration::from_secs(10);
+/// Why a click was dropped: its phone's session is not the one the notification came from.
+pub const CLICK_SESSION_GONE: &str = "session ended or replaced";
+/// A phone's notification state msg in status while `notifications` is off in the settings
+/// (the helper's own text for a hello with notifications off).
+pub const NOTIFS_OFF: &str = "notifications off in Lantern settings";
+
+/// What [`Hub::notif_click`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickOutcome {
+    /// The app's window was open: it got the focus and the helper `notif_open`.
+    Sent {
+        win: u32,
+    },
+    /// No window: the caller opens the app (`lantern open` with the token); `notif_open` goes
+    /// when its window's `opened` arrives within [`CLICK_WAIT`].
+    Open,
+    /// The window is still opening: `notif_open` goes at its `opened`.
+    Waiting,
+    Dropped(&'static str),
+}
+
+/// A click waiting for its app's window to open on its phone.
+struct WaitingClick {
+    serial: String,
+    session: u64,
+    key: String,
+    pkg: String,
+    user: u32,
+    since: Instant,
+}
 
 pub fn socket_path_in(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("lantern").join("daemon.sock")
@@ -331,6 +367,20 @@ struct Link {
     companion: Option<(CompanionState, Option<String>)>,
     /// The phone's PIN lock is in the way (`locked` .. `unlocked`).
     locked: bool,
+    /// The hub's number for this session (from 1, never reused in a run).
+    session: u64,
+    /// The helper's last `notif_state` and its `msg`.
+    notif: Option<(CompanionState, Option<String>)>,
+}
+
+/// Whether `pkg` can be an Android package name: 1..=[`MAX_NOTIF_PKG`] chars of
+/// `[A-Za-z0-9_.]`.
+fn valid_pkg(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.len() <= MAX_NOTIF_PKG
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
 /// The `t` (message type) of a control payload, for logs that must not dump the payload.
@@ -407,6 +457,24 @@ pub struct Hub {
     connect_health: Option<crate::connect::Health>,
     /// Opens refused with [`CONNECT_OFFERED`] not yet taken by the run loop: (serial, pkg, user).
     refused: Vec<(String, String, u32)>,
+    /// Each phone's note from its last start's notification access step, reported in place of
+    /// an `unavailable` `notif_state`'s msg.
+    access_notes: HashMap<String, Option<String>>,
+    /// The last session number handed out by [`Self::session_up`].
+    sessions: u64,
+    /// Where phone notifications go (the notifications task), if anywhere. Never waited on.
+    notif_events: Option<mpsc::Sender<NotifEvent>>,
+    /// Notification events dropped on a full channel in the current stretch (warned once).
+    notif_dropped: u64,
+    /// Session ends the full channel couldn't take, per phone the newest session number (an
+    /// end closes that phone's notifications of every session up to it): handed over again
+    /// before the next event, or as soon as the channel has room ([`Self::ended_room`]).
+    ended: BTreeMap<String, u64>,
+    /// The window that has the keyboard focus: set by its `focus`, cleared by its own `blur`
+    /// or its release. A phone notification of its app (same phone and user) isn't shown.
+    focused: Option<u32>,
+    /// Clicks waiting for their window's `opened`, oldest first.
+    clicks: Vec<WaitingClick>,
 }
 
 impl Hub {
@@ -439,7 +507,173 @@ impl Hub {
             connect_prompt: false,
             connect_health: None,
             refused: Vec::new(),
+            access_notes: HashMap::new(),
+            sessions: 0,
+            notif_events: None,
+            notif_dropped: 0,
+            ended: BTreeMap::new(),
+            focused: None,
+            clicks: Vec::new(),
         }
+    }
+
+    /// Phone notifications (`notif`, `notif_removed`, a session's end) go to `events` as
+    /// [`NotifEvent`]s, handed over with `try_send`: a full channel drops one (counted), never
+    /// blocks the hub.
+    pub fn set_notif_events(&mut self, events: mpsc::Sender<NotifEvent>) {
+        self.notif_events = Some(events);
+    }
+
+    /// Hands `event` to the notifications task without waiting. A full channel drops it: one
+    /// warning per stretch, and the count when the stretch ends.
+    fn notif_event(&mut self, event: NotifEvent) {
+        self.flush_ended();
+        let Some(events) = &self.notif_events else {
+            return;
+        };
+        // A kept session end still waiting goes first: an event may not overtake it (the end
+        // of a ready stretch would otherwise close what the next ready showed).
+        let sent = if self.ended.is_empty() {
+            events.try_send(event)
+        } else {
+            Err(TrySendError::Full(event))
+        };
+        match sent {
+            Ok(()) => {
+                if self.notif_dropped > 0 {
+                    tracing::info!(
+                        dropped = self.notif_dropped,
+                        "notifications task caught up; phone notification events were dropped"
+                    );
+                    self.notif_dropped = 0;
+                }
+            }
+            Err(TrySendError::Full(_)) => {
+                if self.notif_dropped == 0 {
+                    tracing::warn!(
+                        "notifications task is behind; dropping phone notification events"
+                    );
+                }
+                self.notif_dropped += 1;
+            }
+            Err(TrySendError::Closed(_)) => {
+                tracing::debug!("notifications task gone; phone notification event dropped");
+            }
+        }
+    }
+
+    /// Phone `serial`'s session `session` ended: the notifications task closes what it showed.
+    /// Never dropped on a full channel: kept (newest per phone) until there is room.
+    fn session_ended(&mut self, serial: &str, session: u64) {
+        self.flush_ended();
+        let full = match &self.notif_events {
+            None => return,
+            // Others still wait for room: this one waits with them.
+            Some(_) if !self.ended.is_empty() => true,
+            Some(events) => match events.try_send(NotifEvent::SessionEnded {
+                serial: serial.to_owned(),
+                session,
+            }) {
+                Ok(()) => false,
+                Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Closed(_)) => {
+                    tracing::debug!(serial, "notifications task gone; session end dropped");
+                    false
+                }
+            },
+        };
+        if full {
+            self.keep_ended(serial, session);
+        }
+    }
+
+    fn keep_ended(&mut self, serial: &str, session: u64) {
+        let newest = self.ended.entry(serial.to_owned()).or_insert(session);
+        *newest = (*newest).max(session);
+        tracing::info!(
+            serial,
+            session,
+            "notifications task is behind; this session's end is handed over when it has room"
+        );
+    }
+
+    /// Hands kept session ends over while the channel takes them.
+    fn flush_ended(&mut self) {
+        let Some(events) = &self.notif_events else {
+            self.ended.clear();
+            return;
+        };
+        while let Some((serial, session)) = self.ended.pop_first() {
+            let event = NotifEvent::SessionEnded {
+                serial: serial.clone(),
+                session,
+            };
+            match events.try_send(event) {
+                Ok(()) => tracing::debug!(serial, session, "session end handed over late"),
+                Err(TrySendError::Full(_)) => {
+                    self.ended.insert(serial, session);
+                    return;
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.ended.clear();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// While a session end waits for room: the notifications sender, for the run loop to
+    /// `reserve` on (it holds no borrow of the hub). `None` when nothing waits.
+    pub fn ended_room(&self) -> Option<mpsc::Sender<NotifEvent>> {
+        if self.ended.is_empty() {
+            return None;
+        }
+        // A closed channel never has room: nothing waits on it.
+        self.notif_events
+            .clone()
+            .filter(|events| !events.is_closed())
+    }
+
+    /// The channel has room (`permit`, reserved on [`Self::ended_room`]): the oldest-named
+    /// kept session end goes out, then any others that fit.
+    pub fn deliver_ended(&mut self, permit: mpsc::Permit<'_, NotifEvent>) {
+        if let Some((serial, session)) = self.ended.pop_first() {
+            tracing::debug!(serial, session, "session end handed over late");
+            permit.send(NotifEvent::SessionEnded { serial, session });
+        }
+        self.flush_ended();
+    }
+
+    /// Phone `serial`'s notification state for `lantern status`: `unavailable` with
+    /// [`NOTIFS_OFF`] while the setting is off, else the helper's last `notif_state`. While it
+    /// is `unavailable`, lanternd's access note (why access is missing) replaces its msg until
+    /// the session's first `ready` (which clears the note); `ready` ignores the note. `None`
+    /// without a live link or before the first `notif_state`.
+    pub fn notifications(&self, serial: &str) -> Option<(CompanionState, Option<String>)> {
+        let link = self.link(serial)?;
+        let off = self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| !settings.borrow().notifications);
+        if off {
+            return Some((CompanionState::Unavailable, Some(NOTIFS_OFF.to_owned())));
+        }
+        let (state, msg) = link.notif.clone()?;
+        match (state, self.access_note(serial)) {
+            (CompanionState::Unavailable, Some(note)) => Some((state, Some(note.to_owned()))),
+            _ => Some((state, msg)),
+        }
+    }
+
+    /// Phone `serial`'s note from its last session start's notification access step
+    /// (`None`: nothing in the way), set right after [`Self::session_up`].
+    pub fn set_access_note(&mut self, serial: &str, note: Option<String>) {
+        self.access_notes.insert(serial.to_owned(), note);
+    }
+
+    /// The note [`Self::set_access_note`] stored for `serial`.
+    pub fn access_note(&self, serial: &str) -> Option<&str> {
+        self.access_notes.get(serial)?.as_deref()
     }
 
     /// The connect prompt runs: an open naming a phone that isn't connected (but is plugged in
@@ -495,8 +729,14 @@ impl Hub {
 
     /// Phone `serial`'s session is up: its link (helper queue, helper SHA-256), a fresh
     /// catalogue sync window and clipboard memory. It becomes the default phone. A link
-    /// already up for `serial` is taken down first.
-    pub fn session_up(&mut self, serial: &str, helper: mpsc::Sender<Frame>, helper_sha: &str) {
+    /// already up for `serial` is taken down first. Returns the session's number (from 1,
+    /// never reused in this run): phone notifications and their clicks carry it.
+    pub fn session_up(
+        &mut self,
+        serial: &str,
+        helper: mpsc::Sender<Frame>,
+        helper_sha: &str,
+    ) -> u64 {
         if self.link(serial).is_some() {
             tracing::warn!(
                 serial,
@@ -510,12 +750,21 @@ impl Hub {
             sha: helper_sha.to_owned(),
             companion: None,
             locked: false,
+            session: self.sessions + 1,
+            notif: None,
         });
+        self.sessions += 1;
         if let Some(catalog) = self.catalog.as_mut() {
             catalog.start_session(serial);
         }
         self.clip.add(serial);
-        tracing::debug!(serial, live = self.links.len(), "hub: session up");
+        tracing::debug!(
+            serial,
+            session = self.sessions,
+            live = self.links.len(),
+            "hub: session up"
+        );
+        self.sessions
     }
 
     /// Phone `serial`'s session ended: its window clients are closed (they exit) and their ids
@@ -543,6 +792,9 @@ impl Hub {
             catalog.end_session(serial);
         }
         self.clip.remove(serial);
+        self.drop_clicks(|c| c.serial == serial, "its session ended");
+        // Its notifications on the desktop close, even if the channel is full right now.
+        self.session_ended(serial, link.session);
         // The stretch ends with the session.
         if link.locked {
             self.lock_event(LockEvent::Unlocked {
@@ -794,6 +1046,269 @@ impl Hub {
         out.set(self.clip.from_phone(serial, text));
     }
 
+    /// A `notif` from phone `serial`'s helper: checked, held back while its app's window on
+    /// that phone has the focus, else handed to the notifications task with the phone's name,
+    /// the app's name and its menu entry on that phone. Only key, package, user and sizes are
+    /// logged; an invalid one is dropped and the session goes on.
+    #[allow(clippy::too_many_arguments)]
+    fn on_notif(
+        &mut self,
+        serial: &str,
+        key: String,
+        pkg: String,
+        user: u32,
+        title: NotifText,
+        text: NotifText,
+        silent: bool,
+    ) {
+        let (title_len, text_len) = (title.len(), text.len());
+        let why = if !valid_notif_key(&key) {
+            Some("invalid key")
+        } else if !valid_pkg(&pkg) {
+            Some("invalid package")
+        } else if !limits::USER.contains(&user) {
+            Some("user out of range")
+        } else if title_len > MAX_NOTIF_TITLE {
+            Some("title too long")
+        } else if text_len > MAX_NOTIF_TEXT {
+            Some("text too long")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::debug!(
+                serial,
+                key_len = key.len(),
+                pkg_len = pkg.len(),
+                pkg = if valid_pkg(&pkg) { pkg.as_str() } else { "?" },
+                user,
+                title_len,
+                text_len,
+                why,
+                "phone notification dropped"
+            );
+            return;
+        }
+        if self.focused_on(serial, &pkg, user) {
+            tracing::debug!(
+                serial,
+                key,
+                pkg,
+                user,
+                "phone notification of the focused window; not shown"
+            );
+            return;
+        }
+        let Some(session) = self.link(serial).map(|link| link.session) else {
+            return;
+        };
+        tracing::debug!(
+            serial,
+            key,
+            pkg,
+            user,
+            title_len,
+            text_len,
+            silent,
+            "phone notification"
+        );
+        let phone = self
+            .view
+            .phone(serial)
+            .map_or_else(|| serial.to_owned(), |p| p.display_name().to_owned());
+        let app = self.app_name(&pkg, user);
+        let desktop_entry = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.app_id_for(serial, &pkg, user));
+        self.notif_event(NotifEvent::Show(Box::new(Shown {
+            serial: serial.to_owned(),
+            session,
+            key,
+            pkg,
+            user,
+            title,
+            text,
+            silent,
+            phone,
+            app,
+            desktop_entry,
+        })));
+    }
+
+    /// A click on a phone notification, from the notifications task. It acts only on the phone
+    /// the notification came from, and only while that phone's link still has the session
+    /// number it was shown under. Its app's window there (if open) gets the focus with the
+    /// click's activation token and the helper `notif_open{key, win}`; otherwise the click
+    /// waits up to [`CLICK_WAIT`] for that window's `opened` ([`ClickOutcome::Open`]: the
+    /// caller opens it). Nothing here connects a phone or changes a per-phone choice. The token
+    /// is never logged.
+    pub async fn notif_click(&mut self, click: NotifClick) -> Result<ClickOutcome, HelperWedged> {
+        self.prune_clicks();
+        let NotifClick {
+            serial,
+            session,
+            key,
+            pkg,
+            user,
+            token,
+        } = click;
+        let helper = self
+            .link(&serial)
+            .filter(|link| link.session == session)
+            .map(|link| link.helper.clone());
+        let Some(helper) = helper.filter(|_| valid_notif_key(&key)) else {
+            // The caller logs the drop.
+            tracing::debug!(
+                serial,
+                session,
+                pkg,
+                user,
+                "phone notification click dropped: {CLICK_SESSION_GONE}"
+            );
+            return Ok(ClickOutcome::Dropped(CLICK_SESSION_GONE));
+        };
+        let win = self
+            .info
+            .values()
+            .find(|w| w.phone.as_deref() == Some(serial.as_str()) && w.pkg == pkg && w.user == user)
+            .map(|w| w.id);
+        if let Some(win) = win {
+            // Its window gets the focus (and with it the activation token) whether or not it
+            // has opened yet.
+            if let Some(&(owner, _)) = self.windows.get(&win) {
+                self.send_to_client(
+                    owner,
+                    control(
+                        win,
+                        Control::Focus {
+                            activation_token: token.clone(),
+                        },
+                    ),
+                )
+                .await?;
+            }
+        }
+        let outcome = match win.filter(|win| self.windows.contains_key(win)) {
+            Some(win) if self.opened.contains(&win) => {
+                tracing::info!(
+                    serial,
+                    session,
+                    key,
+                    pkg,
+                    user,
+                    win,
+                    "phone notification click: notif_open"
+                );
+                to_helper(
+                    &serial,
+                    &helper,
+                    control(0, Control::NotifOpen { key, win }),
+                )
+                .await?;
+                return Ok(ClickOutcome::Sent { win });
+            }
+            Some(_) => ClickOutcome::Waiting,
+            None => ClickOutcome::Open,
+        };
+        tracing::info!(
+            serial,
+            session,
+            key,
+            pkg,
+            user,
+            open = outcome == ClickOutcome::Open,
+            "phone notification click: waiting for its window"
+        );
+        self.clicks.push(WaitingClick {
+            serial,
+            session,
+            key,
+            pkg,
+            user,
+            since: Instant::now(),
+        });
+        Ok(outcome)
+    }
+
+    /// Forgets waiting clicks older than [`CLICK_WAIT`].
+    fn prune_clicks(&mut self) {
+        self.drop_clicks(
+            |c| c.since.elapsed() >= CLICK_WAIT,
+            "its window did not open in time",
+        );
+    }
+
+    /// Forgets the waiting clicks `which` selects, one info line each.
+    fn drop_clicks(&mut self, which: impl Fn(&WaitingClick) -> bool, why: &str) {
+        self.clicks.retain(|c| {
+            let drop = which(c);
+            if drop {
+                tracing::info!(
+                    serial = c.serial,
+                    session = c.session,
+                    pkg = c.pkg,
+                    user = c.user,
+                    "phone notification click dropped: {why}"
+                );
+            }
+            !drop
+        });
+    }
+
+    /// Window `win` on phone `serial` got `opened`: the clicks waiting for its app on that
+    /// phone get `notif_open` now, if that phone's link still has their session number.
+    async fn opened_clicks(&mut self, serial: &str, win: u32) -> Result<(), HelperWedged> {
+        self.prune_clicks();
+        let Some((pkg, user)) = self.info.get(&win).map(|w| (w.pkg.clone(), w.user)) else {
+            return Ok(());
+        };
+        let Some((session, helper)) = self
+            .link(serial)
+            .map(|link| (link.session, link.helper.clone()))
+        else {
+            return Ok(());
+        };
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.clicks)
+            .into_iter()
+            .partition(|c| c.serial == serial && c.pkg == pkg && c.user == user);
+        self.clicks = rest;
+        for c in mine {
+            if c.session != session {
+                tracing::info!(
+                    serial,
+                    pkg,
+                    user,
+                    "phone notification click dropped: {CLICK_SESSION_GONE}"
+                );
+                continue;
+            }
+            tracing::info!(
+                serial,
+                session,
+                key = c.key,
+                pkg,
+                user,
+                win,
+                "phone notification click: notif_open"
+            );
+            to_helper(
+                serial,
+                &helper,
+                control(0, Control::NotifOpen { key: c.key, win }),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the focused window is `pkg` for `user` on phone `serial`.
+    fn focused_on(&self, serial: &str, pkg: &str, user: u32) -> bool {
+        self.focused
+            .and_then(|win| self.info.get(&win))
+            .is_some_and(|w| w.phone.as_deref() == Some(serial) && w.pkg == pkg && w.user == user)
+    }
+
     /// Keeps `catalog` in step with the helper's catalogue messages.
     pub fn set_catalog(&mut self, catalog: Catalog) {
         self.catalog = Some(catalog);
@@ -895,7 +1410,11 @@ impl Hub {
                     .as_deref()
                     .and_then(|dir| super::companion::read_record(dir, &phone.serial))
                     .and_then(|record| record.connected_at);
-                phone.report(connected_at)
+                let mut report = phone.report(connected_at);
+                report.notifications = self
+                    .notifications(&phone.serial)
+                    .map(|(state, msg)| NotifStatus { state, msg });
+                report
             })
             .collect();
         StatusReport {
@@ -916,6 +1435,9 @@ impl Hub {
 
     /// Forgets window `win` (registry and status).
     fn release(&mut self, win: u32) {
+        if self.focused == Some(win) {
+            self.focused = None;
+        }
         self.opened.remove(&win);
         self.windows.remove(&win);
         self.info.remove(&win);
@@ -1058,6 +1580,22 @@ impl Hub {
             return self.on_open(cid, frame).await;
         };
         let (stream, kind) = (frame.stream, frame.kind);
+        // The focus rule: `focus` (forwarded below) marks this window focused; `blur` is
+        // host-only and ends here. Only this window's own blur clears it: another window's
+        // `focus` may have arrived before this late blur.
+        if stream == win && kind == Kind::Control {
+            match Control::decode(&frame.payload) {
+                Ok(Control::Blur) => {
+                    if self.focused == Some(win) {
+                        self.focused = None;
+                    }
+                    tracing::debug!(cid, win, "window lost the focus");
+                    return Ok(());
+                }
+                Ok(Control::Focus { .. }) => self.focused = Some(win),
+                _ => {}
+            }
+        }
         match (stream == win)
             .then(|| client_frame_for_helper(frame))
             .flatten()
@@ -1340,6 +1878,60 @@ impl Hub {
                     self.on_catalogue(serial, c);
                 }
                 Ok(Control::Clip { text }) => self.on_phone_clip(serial, text),
+                Ok(Control::Notif {
+                    key,
+                    pkg,
+                    user,
+                    title,
+                    text,
+                    when: _,
+                    silent,
+                }) => self.on_notif(serial, key, pkg, user, title, text, silent),
+                Ok(Control::NotifRemoved { key }) => {
+                    if valid_notif_key(&key) {
+                        tracing::debug!(serial, key, "phone notification removed");
+                        self.notif_event(NotifEvent::Removed {
+                            serial: serial.to_owned(),
+                            key,
+                        });
+                    } else {
+                        tracing::debug!(
+                            serial,
+                            len = key.len(),
+                            "notif_removed with an invalid key; dropped"
+                        );
+                    }
+                }
+                Ok(Control::NotifState { state, msg }) => {
+                    tracing::info!(
+                        serial,
+                        ?state,
+                        msg = msg.as_deref().unwrap_or(""),
+                        "phone notifications"
+                    );
+                    let Some(link) = self.link_mut(serial) else {
+                        return Ok(());
+                    };
+                    let was_ready = matches!(link.notif, Some((CompanionState::Ready, _)));
+                    let session = link.session;
+                    link.notif = Some((state, msg));
+                    if state == CompanionState::Ready {
+                        // The start's access note no longer says why: a later `unavailable`
+                        // shows the helper's own reason.
+                        self.access_notes.remove(serial);
+                    }
+                    if was_ready && state == CompanionState::Unavailable {
+                        // The companion can no longer remove or open what this session showed
+                        // (its key table is gone): close them by the session-end path, without
+                        // ending the session. Shown after the next ready, they are unaffected.
+                        tracing::info!(
+                            serial,
+                            session,
+                            "phone notifications stopped: closing them"
+                        );
+                        self.session_ended(serial, session);
+                    }
+                }
                 // Only the start of a stretch goes on: a burst of `locked` must not fill the
                 // prompt's queue and crowd out the `unlocked`/`unlock_result` behind it.
                 Ok(Control::Locked { reason }) => {
@@ -1408,7 +2000,37 @@ impl Hub {
         let decoded = (frame.kind == Kind::Control)
             .then(|| Control::decode(&frame.payload).ok())
             .flatten();
+        // Stream-0 only: never to a window (the type and size are logged, never the frame).
+        if matches!(
+            decoded,
+            Some(
+                Control::Notif { .. }
+                    | Control::NotifRemoved { .. }
+                    | Control::NotifState { .. }
+                    | Control::NotifOpen { .. }
+            )
+        ) {
+            tracing::debug!(
+                serial,
+                stream = win,
+                t = control_type(&frame.payload),
+                len = frame.payload.len(),
+                "notification frame on a window stream; dropped"
+            );
+            return Ok(());
+        }
         let mut frame = frame;
+        if matches!(decoded, Some(Control::Error { .. })) && !self.opened.contains(&win) {
+            if let Some(info) = self.info.get(&win) {
+                let (pkg, user) = (info.pkg.clone(), info.user);
+                self.drop_clicks(
+                    |c| c.serial == serial && c.pkg == pkg && c.user == user,
+                    "its window failed to open",
+                );
+            }
+        }
+        let first_open =
+            matches!(decoded, Some(Control::Opened { .. })) && !self.opened.contains(&win);
         match &decoded {
             Some(Control::Opened { .. }) => {
                 self.opened.insert(win);
@@ -1445,13 +2067,21 @@ impl Hub {
             self.reply_and_finish(cid, frame);
             return Ok(());
         }
-        self.send_to_client(cid, frame).await
+        self.send_to_client(cid, frame).await?;
+        if first_open {
+            self.opened_clicks(serial, win).await?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 #[path = "ipc_phones_tests.rs"]
 mod phones_tests;
+
+#[cfg(test)]
+#[path = "ipc_notif_tests.rs"]
+mod notif_tests;
 
 #[cfg(test)]
 mod tests {

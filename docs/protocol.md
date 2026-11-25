@@ -35,7 +35,7 @@ JSON objects tagged by `"t"` (snake_case). Example:
 
 | `t` | fields |
 |---|---|
-| `hello` | `version: u32`, `token: string`, optional `keyboard: bool`, optional `screen_off: bool` (each absent = true; lanternd → helper only) |
+| `hello` | `version: u32`, `token: string`, optional `keyboard: bool`, optional `screen_off: bool`, optional `notifications: bool` (each absent = true; lanternd → helper only) |
 | `open` | `pkg: string`, `user: u32` (Android user/profile id, `0..=i32::MAX`), `w: u32`, `h: u32`, `dpi: u32`, optional `activation_token: string`, optional `phone: string` (window → daemon only) |
 | `opened` | `display: i32`, `task: i32`, `codec: string`, `w: u32`, `h: u32`, optional `moved: bool` (absent = false), optional `label: string` (the app's launcher label), optional `work: bool` (absent = false; the app runs in a work profile) |
 | `resize` | `w: u32`, `h: u32`, `dpi: u32` |
@@ -55,6 +55,11 @@ JSON objects tagged by `"t"` (snake_case). Example:
 | `unlocked` | none. Helper → daemon, stream 0 |
 | `unlock` | `pin: string` (4–16 ASCII digits). Daemon → helper, stream 0. Never logged, no golden vector |
 | `unlock_result` | `ok: bool`, optional `reason: string` (values under "Lock rules"). Helper → daemon, stream 0 |
+| `notif` | `key: string` (32 lowercase hex), `pkg: string`, `user: u32`, `title: string`, `text: string`, `when: u64` (ms since the epoch), optional `silent: bool` (absent = false). Helper → daemon, stream 0. Title and text never logged |
+| `notif_removed` | `key: string`. Helper → daemon, stream 0 |
+| `notif_open` | `key: string`, `win: u32` (the window whose display the notification's intent opens on). Daemon → helper, stream 0 |
+| `notif_state` | `state`: one of `"ready"`, `"unavailable"`; optional `msg: string`. Helper → daemon, stream 0 |
+| `blur` | none. Host-only: window → daemon on the window's stream `N`; lanternd never forwards it |
 
 ## Session rules (phone helper)
 
@@ -120,7 +125,12 @@ v1. Plan 4b adds nothing on the helper side: only the host-only optional `open.p
 `daemon.serial` and `status_report.phones`, each omitted when absent, so every existing message
 keeps its bytes (the golden vectors are unchanged). Plan 4c adds only the `locked.reason` value
 `"session"` (see "Lock rules"); every existing golden vector keeps its bytes, and
-`control_locked_session.bin` is the one new vector.
+`control_locked_session.bin` is the one new vector. Plan 6 adds the stream-0 types `notif`,
+`notif_removed`, `notif_open` and `notif_state`, the optional `hello.notifications` (omitted when
+true), the host-only `blur` and the optional host-only `status_report.phones[].notifications`, all
+within v1 (see "Notifications"). Every existing golden vector keeps its bytes; the six new ones
+are `control_notif`, `control_notif_removed`, `control_notif_open`, `control_notif_state`,
+`control_hello_notifications_off` and `control_blur`.
 
 ## Text, clipboard, catalogue rules
 
@@ -258,6 +268,52 @@ A work profile's own `deviceLocked` line is ignored.
   when done. No golden vector holds an `unlock`. `locked`, `unlocked` and `unlock_result` from
   lanternd, and `unlock` on a window stream, are protocol errors.
 
+## Notifications
+
+A connected phone's notifications reach the PC as `notif`/`notif_removed`, and a click on the PC
+comes back as `notif_open`.
+
+- Stream 0 only: `notif`, `notif_removed` and `notif_state` go helper → lanternd, `notif_open`
+  lanternd → helper.
+- `hello.notifications:false` (lanternd's `notifications` setting off, read when the hello is
+  built, so a switch during a long start counts) means the session forwards no notification; `true` is omitted, so that `hello` keeps its v1 bytes and an absent field
+  means on. The session then reports
+  `notif_state{state:"unavailable", msg:"notifications off in Lantern settings"}`.
+- `notif_state` says whether the phone's notifications reach the PC: `"ready"`, or
+  `"unavailable"` with a `msg` (`"notifications off in Lantern settings"`, `"companion
+  unavailable"`, `"notification access not granted"`). It never fails or delays a session.
+  lanternd shows the last one in `status_report.phones[].notifications` (`{state, msg?}`, absent
+  when unknown). The helper sends `"companion unavailable"` at session up when no companion
+  link is up at that moment (also one lost between the connect wait and the session-up hook).
+  Once notifications have started, each loss of the current companion link sends
+  `notif_state{state:"unavailable", msg:"companion unavailable"}` once, and the next link's
+  `notif_ready` makes it `"ready"` again.
+- When a phone's `notif_state` goes from `"ready"` to `"unavailable"` within a session, the
+  phone can no longer remove or open what it forwarded: lanternd closes that phone's
+  notifications of the session the way a session end does, without ending the session.
+  Notifications shown after the next `"ready"` are unaffected; a second `"unavailable"` does
+  nothing more.
+- `key` is an opaque id the companion makes per Android notification: exactly
+  `NOTIF_KEY_LEN = 32` characters of `[0-9a-f]` (`lantern_proto::valid_notif_key`,
+  `Proto.validNotifKey`). No tag or package is in it.
+- Caps, in UTF-8 bytes of the JSON string value (before escaping), the same constants on both
+  sides: `title` at most `MAX_NOTIF_TITLE = 1 << 10` (1 KiB), `text` at most
+  `MAX_NOTIF_TEXT = 1 << 12` (4 KiB). The companion cuts longer ones on a character boundary;
+  the helper and lanternd enforce the same caps.
+- `when` is the notification's post time in ms since the epoch. `silent:true` marks an update
+  that must not alert again (alert-once); it is omitted when false.
+- `notif_open{key, win}`: open notification `key` on window `win`'s display. The phone fires only
+  the intent the notification itself holds; nothing in the message chooses an intent, package or
+  component.
+- `blur` is host-only: a window sends it to lanternd on its own stream when it loses the
+  keyboard focus (it sends `focus` when it gains it). lanternd never forwards it, and it is not a
+  helper type.
+- Titles and texts are never logged, on either side: no log line, journal, logcat, error message,
+  panic or `Debug` output holds them, only sizes and counts (with `key`, `pkg`, `user`). The Rust
+  `Control::Notif` holds them as `NotifText`, whose `Debug` prints `NotifText(<n> bytes)`. A
+  decode error of a frame that may carry them is reported by size only (`Control::decode`; the
+  Java side never logs a parser's message for them).
+
 ## Companion link (helper ↔ companion)
 
 The helper talks to the companion app (`dev.lantern.companion`, shipped inside `lantern` with the
@@ -300,6 +356,18 @@ true|false`, which enables its `TestActivity` or returns it to disabled. The she
 it is disabled outside tests. On every new link the companion returns it to disabled if it was
 left enabled (a test run killed before its cleanup); no device test spans a relink.
 
+A second test-only command posts synthetic notifications for the device suite (items 40-42), so
+no test depends on, fires or cancels anything of a real app: `am broadcast --user 0 -n
+dev.lantern.companion/.LinkReceiver -a dev.lantern.companion.TEST_NOTIFY --es op post|cancel --es
+id <1-6 digits> [--es title T --es text X --es marker M]` (result 1 = done, 2 = malformed or
+refused). `post` works only while `TestActivity` is enabled; `cancel` always works, so a killed
+run's leftover test notification can be cancelled with the test screen off. `post` needs the
+companion's `POST_NOTIFICATIONS` (declared in its manifest, granted only by the suite) and
+posts on the channel `lantern-test`; its click opens `TestActivity` with the extra `notif=M`, which logs
+`notif=<M> display=<d>` (tag `LanternTest`). `M` is `[A-Za-z0-9._-]{1,64}`; the suite uses
+`lantern-test-<pid>-<n>` and titles that start with `Lantern test`. The companion logs the
+op and id, never the title or text.
+
 Messages on the link:
 
 | direction | `t` | fields |
@@ -308,8 +376,12 @@ Messages on the link:
 | helper → companion | `ime` | `op`, `text`, as above (the helper forwards a window's `ime`), plus the link-only `display: u32`, the Android display of the window it was typed in |
 | helper → companion | `ime_prev` | `id: string`: the keyboard to restore if the link is lost (the session journal's original `default_input_method`, or `""`) |
 | helper → companion | `sync` | none: send the full app catalogue now |
+| helper → companion | `notif_sync` | none: start forwarding notifications on this link (only when `hello.notifications` is not false) |
+| companion → helper | `notif`, `notif_removed` | as above; the helper checks and rebuilds them, then relays them to lanternd on stream 0 |
+| companion → helper | `notif_ready` | `ok: bool`, optional `msg: string`: whether the companion's notification listener is connected; the helper turns it into `notif_state` |
 
-`ime_prev` and `sync` are link-only: they never travel between the helper and lanternd. So is
+`ime_prev`, `sync`, `notif_sync` and `notif_ready` are link-only (`Msg.LINK_ONLY`): they never
+travel between the helper and lanternd. So is
 `ime.display`: lanternd's `ime` (v1) has no `display`; the helper adds it, from the window's
 stream, only on the link. The
 helper sends `ime_prev` once the session's journal exists, and again to a newly linked companion.
@@ -392,6 +464,48 @@ Keyboard on the link:
 - The watchdog switches only `default_input_method` (the companion has no settings permission):
   after a reboot mid-session, `enabled_input_methods` keeps the Lantern entry and the journal
   stays on the phone until the next session, which restores both from it as usual.
+
+Notifications on the link:
+
+- The companion's `Notifs` is a `NotificationListenerService` (bound only by the system,
+  user 0). lanternd grants and revokes its access over adb (see "Notification access" under
+  "Connect rules"). It forwards nothing until the helper sends `notif_sync` on the current link,
+  and only notifications posted or updated after that (nothing already in the shade). It answers
+  `notif_ready{ok}` (with `msg` when not connected) on each `notif_sync`, and sends
+  `notif_ready{ok:true}` again when the listener connects later. A listener that disconnects
+  mid-session clears the companion's key table (texts and intents with it) and sends
+  `notif_ready{ok:false, msg:"notification access not granted"}` on the synced link; the
+  reconnect's `notif_ready{ok:true}` makes it ready again (Android replays nothing posted during
+  the gap). The helper turns `notif_ready` into
+  `notif_state`, and itself reports `notif_state` unavailable ("companion unavailable") once per
+  loss of the current companion link while notifications are wanted; a `notif_ready` from a link
+  that is no longer current is dropped.
+- Filter (true = skip, spike S8): ongoing, `FLAG_GROUP_SUMMARY`, a progress bar, importance set
+  and below default, suspended, not matching the interruption filter (Do Not Disturb),
+  `FLAG_LOCAL_ONLY`, a user id below 0 (system notifications), and the companion's own, except
+  channel `lantern-test` while `TestActivity` is enabled. A work-profile app's notification
+  carries its user (`user: 10`).
+- Each forwarded notification gets its opaque `key` (the first 16 bytes of SHA-256 of a
+  per-process random salt and Android's key, as hex). The companion keeps key → the live
+  `StatusBarNotification`, at most 256 per link, oldest dropped first; a key dropped at the cap
+  also gets its `notif_removed`, so the PC closes it too. When the current link goes down, the
+  whole table (keys, texts, intents) is dropped at once. Title and text are cut to the caps on a
+  character boundary. An alert-once update goes as `silent:true`.
+- The click: on `notif_open{key, win}` the helper starts the companion's trampoline activity
+  `dev.lantern.companion/.NotifOpen` on window `win`'s display with the string extra `key` (and
+  nothing else). Right before the start (on its own thread, after any queue wait) it checks
+  again that notifications are wanted, a companion is linked and that display still belongs to an
+  open window; otherwise it starts nothing (`notif: notif_open ignored: …`). `NotifOpen`
+  (DUMP-only, `Theme.NoDisplay`, no history or recents entry) checks that the launching uid is
+  the shell's (or root's), that it runs on a display other than 0 (never the phone's own
+  screen: there it fires and cancels nothing), that a synced link exists and that it holds `key`; it then sends the
+  notification's own `contentIntent` with `setLaunchDisplayId(<its display>)` and the
+  background-start mode allowed, cancels the notification on the phone (so `notif_removed` flows
+  back) and finishes. A notification
+  without a content intent is only cancelled; a key it doesn't hold does nothing. The helper
+  treats a malformed key from lanternd as a protocol error (lanternd checks keys before
+  sending); a well-formed key the companion no longer holds is ignored. The send gives no
+  usable result, so nothing is retried: the app's window is already open.
 
 Catalogue on the link:
 
@@ -569,6 +683,16 @@ Host-only; the helper never sees these, and the daemon never forwards them.
   offline while connected; within the unplug grace) or `"undoing"` (Lantern is undoing its
   setup). `"starting"`, `"ready"`, `"retrying"` and `"reconnecting"` count as live; several
   phones can be live at once.
+  Optional `notifications` on each phone (Plan 6): `{state: "ready"|"unavailable", msg?:
+  string}`, the phone's last `notif_state` from its live link, omitted without a live link or
+  before the first one. While the `notifications` setting is off it is
+  `{state:"unavailable", msg:"notifications off in Lantern settings"}` for every phone with a
+  live link (also before its first `notif_state`), whatever the helper said last. While it is
+  `unavailable`, lanternd's own note from that connection's access step (`notification access
+  not granted: <first line>`, `notification access not confirmed`, `companion unavailable`)
+  replaces the helper's `msg` until the
+  connection's first `ready`; after that the helper's own `msg` stands. lanternd fills it from its
+  hub when it answers `status`; the published view the tray reads has no such field.
 - `status` after a window's `open` (on any stream) is a protocol error for that client, like any
   other unexpected control type.
 
@@ -691,7 +815,102 @@ phone, replaced by id):
 | "Plug in your <phone>" | `connect` for a phone that isn't plugged in | none |
 
 Without a session bus there is no prompt: rule 6 then only waits (use the tray or `lantern
-connect`), and refused opens get the window's own notices.
+connect`), and refused opens get the window's own notices. A notice he dismisses
+(`NotificationClosed` reason 2) is forgotten with any app it offered, so a later replug's notice
+doesn't name that app.
+
+**Notification access (Plan 6).** Next to the companion install, before every session start,
+lanternd reads the phone's `enabled_notification_listeners` (user 0) once and lets the
+`notifications` setting decide (read at this step, after the install, so a switch during a long
+install counts):
+
+| setting | companion | listener listed | record `notif_access` | step |
+|---|---|---|---|---|
+| on | missing | any | any | nothing (status: `companion unavailable`) |
+| on | installed | no | any | grant: record true, `cmd notification allow_listener dev.lantern.companion/.Notifs 0`, read back; the record stays true only when the read-back lists the listener, else it goes back to false |
+| on | installed | yes | false | adopt: record true (nothing on the phone) |
+| on | installed | yes | true | nothing |
+| on | installed | unreadable | any | nothing (status: `notification access not confirmed`) |
+| off | any | yes | any | revoke: `disallow_listener`, read back, then record false |
+| off | any | unreadable | true | revoke |
+| off | any | no | true | forget: record false |
+| off | any | no or unreadable | false | nothing |
+
+- The record never decides whether a grant is tried: access removed in the phone's own settings
+  comes back at the next connection, with the notice below shown again. The tray row "Show phone
+  notifications" is the off switch. The record is written before a grant and lets Remove revoke
+  without a read.
+- Read-back: every 250 ms for up to 3 s. The whole step is bounded by 5 s and never fails or
+  holds up the session.
+- A grant keeps `notif_access` true only once the read-back lists the listener. Every other way
+  out of a grant writes the record back to false (under the record lock, so his `off`/`live`
+  choice in the same record is kept): a refused command (status `notification access not
+  granted: <first line>`), an adb error, a read-back that doesn't confirm, the 5 s limit (status
+  `notification access not confirmed` for these three), and a session start dropped part-way
+  through the grant (the phone going offline, Disconnect, Remove / undo-setup, lanternd stopping
+  or quitting). If the grant landed
+  after all, the next connection finds the phone listed with the record false, adopts it and
+  shows the notice below; if not, it grants again. The
+  one gap: a lanternd crash between the record write and the read-back leaves the record true
+  unconfirmed; the next connection still makes the phone match the setting, only the notice
+  can be missed.
+- The 5 s limit cutting a read or a revoke leaves the record as it is (the next connection reads
+  the phone again).
+- A confirmed grant or an adopt on a phone that was already set up shows "Lantern now shows your
+  <phone>'s notifications here" (body: the tray row to switch it off). A first setup says it in
+  "Lantern set up your phone" instead.
+- Access changes go only through `cmd notification allow_listener|disallow_listener`; Lantern
+  never writes the setting. `undo-setup` and the tray's Remove run `disallow_listener` (and read
+  back) before the uninstall when the record says granted, the list holds the listener, or the
+  list can't be read (`notifications: access removed`, `notifications: not granted` or
+  `notifications: FAILED: …`).
+
+**Phone notifications on the PC (Plan 6).** A notifications task with its own session-bus
+connection (every call with a 5 s timeout, its own health probe every 3 s while the server
+doesn't answer) shows what the hub hands it:
+
+- The hub checks each `notif` (key, package, user, caps; an invalid one is dropped and the
+  session goes on) and numbers each phone's `session_up` (1, 2, … for the run). A `notif` for the
+  app whose Lantern window on that phone has the keyboard focus is not shown: the window sends
+  `focus` on gaining focus and `blur` on losing it, and only that window's own `blur` (or its
+  end) clears the focus.
+- Shown with `Notify`: summary = the title (the app's label when the title is blank, plain
+  text), body = the text escaped for markup, one action `default` labelled "Open", hint
+  `x-kde-origin-name` = the phone's name. With a menu entry on that phone: `app_name` = the app's
+  label, icon `""`, hint `desktop-entry` = its app id; without one: `app_name` = the phone's name,
+  icon `smartphone`. Every U+0000 in a string becomes U+FFFD (the bus drops a connection that
+  sends NUL).
+- One table per phone, key → KDE id, at most 256 (the oldest is closed and dropped). A known key
+  replaces its id; `notif_removed` closes and forgets it. `NotificationClosed` reason 2
+  (dismissed) or 3 (closed by a call) forgets the key; 1 (expired) and 4 keep it, so a click from
+  Plasma's history and a later removal on the phone still work. A close the server sent before
+  its reply to a later re-show of the same id (an update racing a dismissal; ordered by the
+  server's message serial numbers) is about the old popup and keeps the key.
+- Rate limit per (phone, package, user): a burst of 5, then one every 2 s; every non-silent
+  `Notify` counts. A `silent` update only replaces a tracked key and never counts; otherwise it
+  is dropped. Each over-limit stretch logs one line with the count.
+- A session's end closes its phone's notifications of that session and earlier ones (never a
+  later session's), also when the hand-over channel was full. A `notif_state` from `ready` to
+  `unavailable` closes the current session's the same way, and no later event overtakes it. The setting switched off closes
+  every one at once and drops new ones. lanternd stopping closes them within 3 s.
+- Shown only while the notification server answers. An id belongs to the server instance that
+  gave it: when another unique bus name answers `Notify`, every id and token is forgotten
+  without a close, and the next one is sent as new.
+- A click (`ActionInvoked(id, "default")` from the server that answered, with the
+  `ActivationToken` it sent, kept 30 s) goes to the run loop with the phone, its session number
+  and the key. If that phone's link has another session number, it is dropped. If the app's
+  window on that phone is open, it gets `focus{activation_token}` and the helper `notif_open{key,
+  win}` at once; otherwise lanternd runs `lantern open --phone S [--user N] -- <pkg>` with
+  `XDG_ACTIVATION_TOKEN` in that child's environment only and sends `notif_open` when the
+  window's `opened` arrives within 10 s, else drops the click. Nothing here connects a phone.
+- Test seam: with `LANTERN_TEST_NOTIF_ANY_SENDER=1` in lanternd's environment (logged once as a
+  warning), `ActionInvoked` and `ActivationToken` are accepted from any sender, so the device
+  suite can click with `busctl emit`. Unset, only the server that answered `Notify` counts. The
+  suite never leaves it set (its preflight removes a leftover one).
+- Journal lines carry serial, key, package, user, ids and counts only: `phone notification
+  shown`, `phone notification removed`, `phone notification clicked … token=<bool>`, `phone
+  notification click: notif_open`, `phone notifications from <pkg> over the rate limit: <n>
+  dropped`, `the notification server restarted: earlier phone notifications forgotten`.
 
 ### Exit statuses (`lantern`)
 

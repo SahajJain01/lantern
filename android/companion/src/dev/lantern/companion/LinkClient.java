@@ -12,9 +12,6 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -25,16 +22,10 @@ import java.util.function.Consumer;
  */
 public final class LinkClient {
     /** Link-only types: they travel between the helper and the companion, never to lanternd. */
-    static final Set<String> LINK_ONLY = Collections.unmodifiableSet(new HashSet<>(Arrays.asList("ime_prev", "sync")));
+    static final Set<String> LINK_ONLY = Msg.LINK_ONLY;
 
     /** Every {@code t} the companion accepts from the helper's codec. */
-    static final Set<String> LINK_TYPES;
-
-    static {
-        Set<String> s = new HashSet<>(Msg.TYPES);
-        s.addAll(LINK_ONLY);
-        LINK_TYPES = Collections.unmodifiableSet(s);
-    }
+    static final Set<String> LINK_TYPES = Msg.LINK_TYPES;
 
     /** What the helper sends over the link. Called on the link thread. */
     public interface Handler {
@@ -49,6 +40,9 @@ public final class LinkClient {
 
         /** {@code sync}: send the full app catalogue (the helper's daemon session is up). */
         void sync();
+
+        /** {@code notif_sync}: start forwarding notifications on this link ({@link Notifs}). */
+        void notifSync();
     }
 
     private final DataInputStream in;
@@ -106,7 +100,10 @@ public final class LinkClient {
         }
     }
 
-    /** Reads until EOF, handing {@code ime_prev}, {@code ime} and {@code sync} to {@code h}; anything else is dropped. */
+    /**
+     * Reads until EOF, handing {@code ime_prev}, {@code ime}, {@code sync} and {@code notif_sync}
+     * to {@code h}; anything else is dropped.
+     */
     public void run(Handler h) throws IOException {
         while (true) {
             Proto.Frame f = Proto.read(in);
@@ -136,6 +133,9 @@ public final class LinkClient {
                         break;
                     case "sync":
                         h.sync();
+                        break;
+                    case "notif_sync":
+                        h.notifSync();
                         break;
                     default:
                         log.accept("link: unexpected " + m.t + " dropped");

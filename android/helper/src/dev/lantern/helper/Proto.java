@@ -29,6 +29,12 @@ public final class Proto {
     public static final int MAX_IME_TEXT = 1 << 16;
     /** Largest icon PNG for {@code app.icon}, before base64 (1 MiB); larger is sent as "". */
     public static final int MAX_ICON = 1 << 20;
+    /** Largest {@code notif.title}, in UTF-8 bytes (1 KiB). Mirrors {@code lantern_proto::MAX_NOTIF_TITLE}. */
+    public static final int MAX_NOTIF_TITLE = 1 << 10;
+    /** Largest {@code notif.text}, in UTF-8 bytes (4 KiB). Mirrors {@code lantern_proto::MAX_NOTIF_TEXT}. */
+    public static final int MAX_NOTIF_TEXT = 1 << 12;
+    /** Length of a {@code notif.key}, in lowercase hex characters. */
+    public static final int NOTIF_KEY_LEN = 32;
     private static final int HEADER_AFTER_LEN = 5;
 
     public static final int INPUT_POINTER = 1;
@@ -104,6 +110,20 @@ public final class Proto {
             out.write(payload);
             out.flush();
         }
+    }
+
+    /** Exactly {@link #NOTIF_KEY_LEN} chars of {@code [0-9a-f]} ({@code null}: false). Mirrors {@code valid_notif_key}. */
+    public static boolean validNotifKey(String k) {
+        if (k == null || k.length() != NOTIF_KEY_LEN) {
+            return false;
+        }
+        for (int i = 0; i < k.length(); i++) {
+            char c = k.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void checkKind(int kind) throws IOException {

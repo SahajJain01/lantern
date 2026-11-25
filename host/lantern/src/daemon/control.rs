@@ -62,6 +62,7 @@ impl PhoneView {
             plugged: self.plugged,
             off: self.off,
             connected_at,
+            notifications: None,
         }
     }
 }
@@ -107,8 +108,9 @@ pub enum ConnectEvent {
     Gone { serial: String },
 }
 
-/// Opens an app on a phone once its session is ready: `(serial, pkg, user)`.
-pub type Opener = Arc<dyn Fn(&str, &str, u32) + Send + Sync>;
+/// Opens an app on a phone: `(serial, pkg, user, activation token)`. The token (a phone
+/// notification click's) goes to the new window as `XDG_ACTIVATION_TOKEN`; never logged.
+pub type Opener = Arc<dyn Fn(&str, &str, u32, Option<&str>) + Send + Sync>;
 
 /// Removes Lantern from the phone with this serial: `(all steps ok, output lines joined with
 /// newlines)`.
@@ -206,6 +208,7 @@ mod tests {
                 plugged: true,
                 off: true,
                 connected_at: Some(7),
+                notifications: None,
             }
         );
     }

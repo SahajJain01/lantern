@@ -342,6 +342,20 @@ impl App {
         }
     }
 
+    /// The window lost keyboard focus: its held keys and buttons are released on the phone,
+    /// then lanternd gets `blur` (it shows this app's phone notifications again).
+    fn blurred(&mut self, rect: geometry::Rect) {
+        let releases = self.input.focus_lost(rect);
+        let Some(win) = self.state.win() else { return };
+        if self.closing.is_some() || self.disconnected.is_some() {
+            return;
+        }
+        tracing::debug!(win, "focus lost");
+        for frame in focus_lost_frames(win, releases) {
+            self.send(frame);
+        }
+    }
+
     /// The window got keyboard focus: the phone focuses its task (and so its display, which
     /// the phone's keyboard then serves).
     fn focused(&self) {
@@ -783,11 +797,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.scale = scale_factor,
             WindowEvent::Focused(true) => self.focused(),
-            WindowEvent::Focused(false) => {
-                for ev in self.input.focus_lost(rect) {
-                    self.send_input(Some(ev));
-                }
-            }
+            WindowEvent::Focused(false) => self.blurred(rect),
             WindowEvent::RedrawRequested => {
                 let Some(r) = self.renderer.as_mut() else {
                     return;
@@ -1080,9 +1090,49 @@ pub fn run(id: &identity::Identity) -> Result<i32> {
     Ok(code)
 }
 
+/// What a window sends on losing the keyboard focus: `releases` (see
+/// [`input::InputState::focus_lost`]) as input on stream `win`, then `blur` on the same stream,
+/// so lanternd knows no Lantern window of this app has the focus (it never forwards it).
+fn focus_lost_frames(win: u32, releases: Vec<InputEvent>) -> Vec<Frame> {
+    releases
+        .into_iter()
+        .map(|ev| Frame {
+            kind: Kind::Input,
+            stream: win,
+            payload: ev.encode(),
+        })
+        .chain(std::iter::once(Frame {
+            kind: Kind::Control,
+            stream: win,
+            payload: Control::Blur.encode(),
+        }))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Binding (1), window side: a lost focus sends the key releases first, then `blur` on the
+    /// window's own stream (lanternd consumes it).
+    #[test]
+    fn focus_lost_sends_releases_then_blur() {
+        let up = InputEvent::Key {
+            action: lantern_proto::KeyAction::Up,
+            keycode: 29,
+            meta: 0,
+            repeat: 0,
+        };
+        let frames = focus_lost_frames(7, vec![up]);
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].kind, frames[0].stream), (Kind::Input, 7));
+        assert_eq!(InputEvent::decode(&frames[0].payload).unwrap(), up);
+        assert_eq!((frames[1].kind, frames[1].stream), (Kind::Control, 7));
+        assert_eq!(Control::decode(&frames[1].payload).unwrap(), Control::Blur);
+        let frames = focus_lost_frames(3, vec![]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(Control::decode(&frames[0].payload).unwrap(), Control::Blur);
+    }
 
     #[test]
     fn debug_steps_text_compose_finish_and_ctrl_keys() {

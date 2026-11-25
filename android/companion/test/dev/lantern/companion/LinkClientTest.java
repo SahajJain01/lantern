@@ -135,6 +135,11 @@ public final class LinkClientTest {
                         public void sync() {
                             got.add("sync");
                         }
+
+                        @Override
+                        public void notifSync() {
+                            got.add("notif_sync");
+                        }
                     });
                     got.add("eof");
                 } catch (IOException e) {
@@ -180,6 +185,10 @@ public final class LinkClientTest {
                         @Override
                         public void sync() {
                         }
+
+                        @Override
+                        public void notifSync() {
+                        }
                     });
                 } catch (IOException e) {
                     // EOF
@@ -200,6 +209,68 @@ public final class LinkClientTest {
         }
     }
 
+    /** {@code notif_sync} reaches {@link LinkClient.Handler#notifSync}, in order with the others. */
+    static void notifSyncReachesTheHandler() throws Exception {
+        try (Rig r = new Rig()) {
+            check(r.handshake("{\"t\":\"hello\",\"version\":1,\"token\":\"\"}") == null, "linked");
+            List<String> got = Collections.synchronizedList(new ArrayList<>());
+            Thread t = new Thread(() -> {
+                try {
+                    r.client.run(new LinkClient.Handler() {
+                        @Override
+                        public void imePrev(String id) {
+                            got.add("ime_prev");
+                        }
+
+                        @Override
+                        public void ime(int display, String op, String text) {
+                            got.add("ime");
+                        }
+
+                        @Override
+                        public void sync() {
+                            got.add("sync");
+                        }
+
+                        @Override
+                        public void notifSync() {
+                            got.add("notif_sync");
+                        }
+                    });
+                    got.add("eof");
+                } catch (IOException e) {
+                    got.add("error " + e);
+                }
+            });
+            t.start();
+            r.send("{\"t\":\"sync\"}");
+            r.send("{\"t\":\"notif_sync\"}");
+            r.send("{\"t\":\"notif_open\",\"key\":\"0123456789abcdef0123456789abcdef\",\"win\":3}");
+            r.helper.shutdownOutput();
+            t.join(3000);
+            check(!t.isAlive(), "run returns at EOF");
+            eq("[sync, notif_sync, eof]", got.toString(), "notif_sync dispatched; notif_open is not the link's");
+            synchronized (r.logs) {
+                check(r.logs.toString().contains("unexpected notif_open dropped"), "notif_open dropped: " + r.logs);
+                check(!r.logs.toString().contains("notif_sync"), "notif_sync is not dropped: " + r.logs);
+            }
+        }
+    }
+
+    /** The companion's link-only set is the helper's {@code Msg.LINK_ONLY}, with Plan 6's types. */
+    static void linkOnlyIsMsgLinkOnly() {
+        check(LinkClient.LINK_ONLY == Msg.LINK_ONLY, "LINK_ONLY is Msg.LINK_ONLY");
+        for (String t : new String[] {"ime_prev", "sync", "notif_sync", "notif_ready"}) {
+            check(LinkClient.LINK_ONLY.contains(t), t + " is link-only");
+            check(LinkClient.LINK_TYPES.contains(t), t + " is a link type");
+        }
+        for (String t : new String[] {"notif", "notif_removed"}) {
+            check(LinkClient.LINK_TYPES.contains(t), t + " travels on the link");
+            check(!LinkClient.LINK_ONLY.contains(t), t + " also goes to lanternd");
+        }
+        check(!LinkClient.LINK_TYPES.contains("blur"), "the host-only blur never reaches the link");
+    }
+
     static void sendWritesControlFrames() throws Exception {
         try (Rig r = new Rig()) {
             check(r.client.send(Msg.of("apps_end").put("count", 0)), "send ok");
@@ -215,7 +286,9 @@ public final class LinkClientTest {
             check(!Msg.TYPES.contains(t), t + " is never a daemon type");
         }
         check(LinkClient.LINK_TYPES.containsAll(Msg.TYPES), "link types include every v1 type");
-        eq(Msg.TYPES.size() + 2, LinkClient.LINK_TYPES.size(), "exactly two link-only types");
+        // Plan 6 adds notif_sync and notif_ready (ProtoTest.linkTypesAddLinkOnly checks the set).
+        eq(Msg.TYPES.size() + Msg.LINK_ONLY.size(), LinkClient.LINK_TYPES.size(), "TYPES + LINK_ONLY");
+        check(LinkClient.LINK_ONLY == Msg.LINK_ONLY && LinkClient.LINK_TYPES == Msg.LINK_TYPES, "aliases of Msg's sets");
     }
 
     static void validatesLinkCall() {
@@ -259,6 +332,8 @@ public final class LinkClientTest {
             {"handshakeRejectsWrongReply", (Case) LinkClientTest::handshakeRejectsWrongReply},
             {"runStoresImePrevRoutesImeDropsOthers", (Case) LinkClientTest::runStoresImePrevRoutesImeDropsOthers},
             {"undecodableFrameNeverLogsThePayload", (Case) LinkClientTest::undecodableFrameNeverLogsThePayload},
+            {"notifSyncReachesTheHandler", (Case) LinkClientTest::notifSyncReachesTheHandler},
+            {"linkOnlyIsMsgLinkOnly", (Case) LinkClientTest::linkOnlyIsMsgLinkOnly},
             {"sendWritesControlFrames", (Case) LinkClientTest::sendWritesControlFrames},
             {"linkTypesAddImePrevAndSyncOnly", (Case) LinkClientTest::linkTypesAddImePrevAndSyncOnly},
             {"validatesLinkCall", (Case) LinkClientTest::validatesLinkCall},

@@ -12,7 +12,7 @@ use lantern::adb::{Adb, DeviceEvent};
 use lantern::clipboard::{ClipHandle, PcClipboard, PcOffer};
 use lantern::daemon::catalog::{Catalog, Dirs};
 use lantern::daemon::ipc;
-use lantern::daemon::session::{handshake, SessionConn};
+use lantern::daemon::session::{handshake, HelloOpts, SessionConn};
 use lantern::daemon::{serve, serve_with, Parts, RetryPolicy};
 use lantern::settings::{Key, SettingsHandle};
 use lantern_proto::{
@@ -110,6 +110,7 @@ impl FakeHelper {
                         token: String::new(),
                         keyboard: true,
                         screen_off: true,
+                        notifications: true,
                     },
                 );
                 write_frame_async(&mut wr, &reply).await.unwrap();
@@ -239,7 +240,7 @@ fn start_daemon_parts(port: Option<u16>, parts: Parts) -> Daemon {
     let starter = move |serial: String| async move {
         let port = port.expect("no phone in this test");
         let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-        let stream = handshake(stream, TOKEN, true, true).await?;
+        let stream = handshake(stream, TOKEN, HelloOpts::default()).await?;
         Ok(SessionConn::attach(stream, Adb::new(serial), "sha"))
     };
     let (stop, stop_rx) = oneshot::channel::<()>();
@@ -1695,6 +1696,8 @@ struct Ctl {
     connect: mpsc::Receiver<ConnectEvent>,
     /// Every `(serial, pkg, user)` the opener was asked to open.
     opened: Arc<std::sync::Mutex<Vec<(String, String, u32)>>>,
+    /// The activation token of each of those opens, in the same order.
+    open_tokens: Arc<std::sync::Mutex<Vec<Option<String>>>>,
     /// The daemon's settings (`autoconnect`), if it has any.
     settings: Option<SettingsHandle>,
     stop: Option<oneshot::Sender<()>>,
@@ -1835,12 +1838,17 @@ fn start_ctl_ports(
     let (connect_tx, connect) = mpsc::channel(32);
     let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
     let opens = opened.clone();
-    let opener: Opener = Arc::new(move |serial: &str, pkg: &str, user: u32| {
-        opens
-            .lock()
-            .unwrap()
-            .push((serial.to_owned(), pkg.to_owned(), user));
-    });
+    let open_tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tokens = open_tokens.clone();
+    let opener: Opener = Arc::new(
+        move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
+            opens
+                .lock()
+                .unwrap()
+                .push((serial.to_owned(), pkg.to_owned(), user));
+            tokens.lock().unwrap().push(token.map(str::to_owned));
+        },
+    );
     let settings = opts.autoconnect.map(|autoconnect| {
         SettingsHandle::fixed(Settings {
             autoconnect,
@@ -1882,7 +1890,7 @@ fn start_ctl_ports(
         async move {
             let port = port.ok_or_else(|| anyhow::anyhow!("no fake helper for {serial}"))?;
             let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-            let stream = handshake(stream, TOKEN, true, true).await?;
+            let stream = handshake(stream, TOKEN, HelloOpts::default()).await?;
             Ok(match slow {
                 Some(program) => {
                     SessionConn::attach(stream, Adb::with_program(program, serial), "sha")
@@ -1914,6 +1922,7 @@ fn start_ctl_ports(
         notes,
         connect,
         opened,
+        open_tokens,
         settings,
         stop: Some(stop),
         task,
@@ -3395,6 +3404,7 @@ async fn status_lists_every_phone() {
                 plugged: true,
                 off: false,
                 connected_at,
+                notifications: None,
             },
             PhoneReport {
                 serial: "b".into(),
@@ -3403,6 +3413,7 @@ async fn status_lists_every_phone() {
                 plugged: true,
                 off: false,
                 connected_at: None,
+                notifications: None,
             },
             PhoneReport {
                 serial: "old".into(),
@@ -3411,6 +3422,7 @@ async fn status_lists_every_phone() {
                 plugged: false,
                 off: true,
                 connected_at: None,
+                notifications: None,
             },
         ]
     );
@@ -4863,6 +4875,7 @@ impl DeafHelper {
                         token: String::new(),
                         keyboard: true,
                         screen_off: true,
+                        notifications: true,
                     },
                 );
                 write_frame_async(&mut socket, &reply).await.unwrap();
@@ -4947,5 +4960,91 @@ async fn wedged_helper_ends_only_its_own_session() {
     );
     assert!(!watch_dev.is_finished(), "dev's watcher failed");
     watch_dev.abort();
+    ctl.shutdown().await;
+}
+
+// --- phone notification clicks (Task 6) -------------------------------------------------------
+
+/// A click on a phone notification with no window open: the run loop has the opener start
+/// `lantern open` on that phone, with the click's activation token; the helper gets nothing
+/// until that window's `opened`.
+#[tokio::test]
+async fn notif_click_spawns_the_opener_with_token() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let (clicks_tx, clicks_rx) = mpsc::channel(16);
+    let mut ctl = start_ctl_with(port, &["dev"], None, |parts| {
+        parts.notif_clicks = Some(clicks_rx);
+    });
+    assert_eq!(helper.next_session().await, 0);
+    ctl.ready("dev").await;
+    let click = |session: u64| lantern::notifs::NotifClick {
+        serial: "dev".into(),
+        session,
+        key: "0123456789abcdef0123456789abcdef".into(),
+        pkg: "com.x".into(),
+        user: 10,
+        token: Some("tok".into()),
+    };
+    // A click from an earlier session number: dropped, nothing opens.
+    clicks_tx.send(click(7)).await.unwrap();
+    // The first session of the run is number 1.
+    clicks_tx.send(click(1)).await.unwrap();
+    let deadline = Instant::now() + STEP;
+    while ctl.opened().is_empty() {
+        assert!(Instant::now() < deadline, "the opener was never called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ctl.opened(), [("dev".into(), "com.x".into(), 10)]);
+    assert_eq!(*ctl.open_tokens.lock().unwrap(), [Some("tok".to_owned())]);
+    helper.assert_quiet().await;
+    ctl.shutdown().await;
+}
+
+/// A1: the events channel is full when the phone's session ends; once it is drained, the
+/// session end arrives by itself (the run loop waits for room), with the ended session's
+/// number, and no other event is needed to carry it.
+#[tokio::test]
+async fn session_end_reaches_a_full_notifications_channel_once_drained() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let (events_tx, mut events) = mpsc::channel(1);
+    let mut ctl = start_ctl_with(port, &["dev"], None, |parts| {
+        parts.notif_events = Some(events_tx);
+    });
+    assert_eq!(helper.next_session().await, 0);
+    ctl.ready("dev").await;
+    helper.send(control(
+        0,
+        Control::Notif {
+            key: TOKEN.into(),
+            pkg: "com.x".into(),
+            user: 0,
+            title: lantern_proto::NotifText::new("Synthetic title lantern-test-a1".into()),
+            text: lantern_proto::NotifText::new("Synthetic text lantern-test-a1".into()),
+            when: 1,
+            silent: false,
+        },
+    ));
+    // The channel holds the Show; the session then ends with it still full.
+    let deadline = Instant::now() + STEP;
+    while events.capacity() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the notif never reached the channel"
+        );
+        tokio::task::yield_now().await;
+    }
+    helper.die();
+    // Its restart is the sign the session end was handled.
+    assert_eq!(helper.next_session().await, 1);
+    match timeout(STEP, events.recv()).await.unwrap() {
+        Some(lantern::notifs::NotifEvent::Show(shown)) => assert_eq!(shown.session, 1),
+        other => panic!("expected the Show, got {other:?}"),
+    }
+    match timeout(STEP, events.recv()).await.unwrap() {
+        Some(lantern::notifs::NotifEvent::SessionEnded { serial, session }) => {
+            assert_eq!((serial.as_str(), session), ("dev", 1))
+        }
+        other => panic!("expected SessionEnded, got {other:?}"),
+    }
     ctl.shutdown().await;
 }

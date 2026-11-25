@@ -40,6 +40,26 @@
 //!                     Control::UnlockResult { ok: false, reason: Some("lock screen not reached") }
 //!                     payload = {"t":"unlock_result","ok":false,"reason":"lock screen not reached"}
 //!                     (There is never a golden for `unlock`: it carries the PIN.)
+//! control_notif.bin : kind=Control(1), stream=0, K = "0123456789abcdef0123456789abcdef",
+//!                     Control::Notif { key: K, pkg: "com.example.chat", user: 0,
+//!                                      title: "Synthetic title", text: "Synthetic text ✓ <b>&",
+//!                                      when: 1794960000000, silent: false }
+//!                     payload = {"t":"notif","key":K,"pkg":"com.example.chat","user":0,"title":"Synthetic title","text":"Synthetic text ✓ <b>&","when":1794960000000}
+//!                     (raw UTF-8, no \u escapes; silent: false is omitted)
+//! control_notif_removed.bin : kind=Control(1), stream=0, Control::NotifRemoved { key: K }
+//!                     payload = {"t":"notif_removed","key":K}
+//! control_notif_open.bin : kind=Control(1), stream=0, Control::NotifOpen { key: K, win: 3 }
+//!                     payload = {"t":"notif_open","key":K,"win":3}
+//! control_notif_state.bin : kind=Control(1), stream=0,
+//!                     Control::NotifState { state: Unavailable, msg: Some("notification access not granted") }
+//!                     payload = {"t":"notif_state","state":"unavailable","msg":"notification access not granted"}
+//! control_hello_notifications_off.bin : kind=Control(1), stream=0,
+//!                     Control::Hello { version: 1, token: "t", keyboard: true, screen_off: true,
+//!                                      notifications: false }
+//!                     payload = {"t":"hello","version":1,"token":"t","notifications":false}
+//!                     (notifications: true is omitted, so every other hello keeps its v1 bytes)
+//! control_blur.bin  : kind=Control(1), stream=1, Control::Blur
+//!                     payload = {"t":"blur"}  (host-only: window -> lanternd, never to the helper)
 //! input_pointer.bin : kind=Input(3), stream=1,
 //!                     InputEvent::Pointer { action: Move(2), id: 7, x: 0.25, y: 0.75, buttons: 1, pressure: 0.5 }
 //! input_key.bin     : kind=Input(3), stream=1,
@@ -139,7 +159,73 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
             "control_unlock_result",
             frame_bytes(Kind::Control, 0, unlock_result().encode()),
         ),
+        (
+            "control_notif",
+            frame_bytes(Kind::Control, 0, notif().encode()),
+        ),
+        (
+            "control_notif_removed",
+            frame_bytes(Kind::Control, 0, notif_removed().encode()),
+        ),
+        (
+            "control_notif_open",
+            frame_bytes(Kind::Control, 0, notif_open().encode()),
+        ),
+        (
+            "control_notif_state",
+            frame_bytes(Kind::Control, 0, notif_state().encode()),
+        ),
+        (
+            "control_hello_notifications_off",
+            frame_bytes(Kind::Control, 0, hello_notifications_off().encode()),
+        ),
+        (
+            "control_blur",
+            frame_bytes(Kind::Control, 1, Control::Blur.encode()),
+        ),
     ]
+}
+
+const K: &str = "0123456789abcdef0123456789abcdef";
+
+fn notif() -> Control {
+    Control::Notif {
+        key: K.into(),
+        pkg: "com.example.chat".into(),
+        user: 0,
+        title: NotifText::new("Synthetic title".into()),
+        text: NotifText::new("Synthetic text ✓ <b>&".into()),
+        when: 1_794_960_000_000,
+        silent: false,
+    }
+}
+
+fn notif_removed() -> Control {
+    Control::NotifRemoved { key: K.into() }
+}
+
+fn notif_open() -> Control {
+    Control::NotifOpen {
+        key: K.into(),
+        win: 3,
+    }
+}
+
+fn notif_state() -> Control {
+    Control::NotifState {
+        state: CompanionState::Unavailable,
+        msg: Some("notification access not granted".into()),
+    }
+}
+
+fn hello_notifications_off() -> Control {
+    Control::Hello {
+        version: 1,
+        token: "t".into(),
+        keyboard: true,
+        screen_off: true,
+        notifications: false,
+    }
 }
 
 fn locked() -> Control {
@@ -174,6 +260,7 @@ fn hello_keyboard_off() -> Control {
         token: "t".into(),
         keyboard: false,
         screen_off: true,
+        notifications: true,
     }
 }
 
@@ -183,6 +270,7 @@ fn hello_screen_on() -> Control {
         token: "t".into(),
         keyboard: true,
         screen_off: false,
+        notifications: true,
     }
 }
 
@@ -322,6 +410,57 @@ fn golden_files_decode() {
                     br#"{"t":"unlock_result","ok":false,"reason":"lock screen not reached"}"#
                 );
                 assert_eq!(Control::decode(&f.payload).unwrap(), unlock_result());
+            }
+            "control_notif" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    format!(
+                        r#"{{"t":"notif","key":"{K}","pkg":"com.example.chat","user":0,"title":"Synthetic title","text":"Synthetic text ✓ <b>&","when":1794960000000}}"#
+                    )
+                    .as_bytes()
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), notif());
+            }
+            "control_notif_removed" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    format!(r#"{{"t":"notif_removed","key":"{K}"}}"#).as_bytes()
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), notif_removed());
+            }
+            "control_notif_open" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    format!(r#"{{"t":"notif_open","key":"{K}","win":3}}"#).as_bytes()
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), notif_open());
+            }
+            "control_notif_state" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"notif_state","state":"unavailable","msg":"notification access not granted"}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), notif_state());
+            }
+            "control_hello_notifications_off" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"hello","version":1,"token":"t","notifications":false}"#
+                );
+                assert_eq!(
+                    Control::decode(&f.payload).unwrap(),
+                    hello_notifications_off()
+                );
+            }
+            "control_blur" => {
+                assert_eq!(f.stream, 1);
+                assert_eq!(f.payload, br#"{"t":"blur"}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), Control::Blur);
             }
             _ => unreachable!(),
         }
