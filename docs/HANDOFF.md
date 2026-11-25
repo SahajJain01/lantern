@@ -271,8 +271,14 @@ today's acceptance records its results on its own branches, not here.
   (node is not on the system PATH here: the gate sets `LANTERN_NODE`, e.g.
   `~/.hermes/tools/node-26.12.1-linux-x64/bin/node`; without node the tests skip with one
   `KWIN SCRIPT TESTS SKIPPED: node not found` line, with `LANTERN_REQUIRE_NODE=1` they fail).
-  Item 48 is to be re-run, then R1b–R9 with
-  Sahaj), on
+  Item 48 is to be re-run (plus 44–49 as a regression), then R1b–R9 with
+  Sahaj). Self-test leak, found 26 Nov while gating fix round 2: under `env -i` the self-tests'
+  fake tools had an empty `#!` (no `sys.executable`), so `acc run -- …` fell through PATH to the
+  PC's real `systemctl --user stop/start lanternd`, `adb … KEYCODE_SLEEP`, `busctl` and
+  `loginctl` (lanternd restarted twice at 01:56). Fixed on this branch (`b7e9c2b`, `45b5ed4`: the
+  fakes run under `/proc/self/exe`, a tripwire directory sits before `/usr/bin` on every test
+  PATH, the tests use a scratch runtime dir); **local `main` (`d2ec5f6`) still has the leak: don't
+  run main's `tools/test_acc.py` until Plan 8a is merged.** Run on
   branch `plan8-mcp`
   (worktree `.worktrees/plan8`), built on top of the unmerged `plan7-saved-pin` (`b48bc8d`).
   **Merge order: Plan 5, 6, 7, then 8a** (each fast-forwards over the one before). Device steps
