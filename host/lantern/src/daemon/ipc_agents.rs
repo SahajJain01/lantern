@@ -38,17 +38,17 @@ pub(super) struct AgentState {
     /// run loop spawns them as agents' opens whether or not an agent still waits (it was told
     /// `locked`, "reopens the app after it").
     pub(super) reopens: Vec<(String, String, u32)>,
+    /// The agents' window processes lanternd spawned (the list Lantern's KWin script reads):
+    /// a window whose connection's pid is listed when it claims its app is an agent's open.
+    pub(super) pids: Option<crate::agent_focus::AgentFocus>,
     /// Agent window -> his window: after the agent's `opened`, lanternd gave the phone's focus
     /// back to his PC-focused window; the agent window's map-time leave (KWin's script handing
     /// the PC focus back) gives it back again (fix 4, group B). Disarmed by that leave, another
     /// window's `focus`, his input in the agent window, or either window's release.
     pub(super) handback: HashMap<u32, u32>,
-    /// Agents' reopens handed to the run loop whose window hasn't claimed its app yet
-    /// `(serial, pkg, user, when)`: the window that claims it within the open limit is an
-    /// agent's open although no agent waits for it.
-    pub(super) respawns: Vec<(String, String, u32, Instant)>,
-    /// Windows of agents' reopens (no agent waits for them).
-    pub(super) reopened: HashSet<u32>,
+    /// Agents' windows: the windows whose connection came from a process lanternd spawned for
+    /// an agent ([`Self::pids`]), whether or not an agent still waits for them (fix 4 round 1).
+    pub(super) spawned: HashSet<u32>,
     /// Each live phone's launcher apps, from its session's catalogue messages.
     pub(super) apps: HashMap<String, Apps>,
     /// Each window's display size, from its `opened` and `resized`.
@@ -411,6 +411,21 @@ impl Hub {
         self.agent_limits = limits;
     }
 
+    /// The agents' window pids (lanternd's [`crate::agent_focus::AgentFocus`] listing): a
+    /// window is an agent's open when its connection's pid is listed as it claims its app.
+    /// Without it, every window is his.
+    pub fn set_agent_pids(&mut self, pids: crate::agent_focus::AgentFocus) {
+        self.agents.pids = Some(pids);
+    }
+
+    /// Whether process `pid` is an agent's `lantern open` lanternd spawned (and still runs).
+    pub(super) fn agents_pid(&self, pid: Option<u32>) -> bool {
+        match (pid, &self.agents.pids) {
+            (Some(pid), Some(pids)) => pids.listed(pid),
+            _ => false,
+        }
+    }
+
     /// The earliest deadline of a waiting agent request.
     pub fn agent_deadline(&self) -> Option<Instant> {
         self.agents.pending.values().map(|p| p.deadline).min()
@@ -455,7 +470,9 @@ impl Hub {
 
     /// The windows to spawn for agents' `open_app` since the last call, `(serial, pkg, user)`:
     /// the run loop opens each with no activation token. Only those still waited for, and the
-    /// agents' opens the lock blocked whose phone has been unlocked since (each app once).
+    /// agents' opens the lock blocked whose phone has been unlocked since (each app once, and
+    /// none whose app has an opened window on that phone by now: it is reused, as `open_app`
+    /// reuses one, with nothing sent to it; the blocked window itself never opened).
     pub fn take_agent_opens(&mut self) -> Vec<(String, String, u32)> {
         let opens = std::mem::take(&mut self.agents.opens);
         let mut opens: Vec<(String, String, u32)> = opens
@@ -464,15 +481,29 @@ impl Hub {
             .collect();
         // Fix 4 (N0): an agent's open the lock blocked comes back as an agent's, once.
         for reopen in std::mem::take(&mut self.agents.reopens) {
-            if !opens.contains(&reopen) {
-                let (serial, pkg, user) = reopen.clone();
-                self.agents
-                    .respawns
-                    .push((serial, pkg, user, Instant::now()));
+            let (serial, pkg, user) = &reopen;
+            let open = self.open_window_of(serial, pkg, *user);
+            if let Some(win) = open.filter(|win| self.opened.contains(win)) {
+                tracing::info!(
+                    win,
+                    serial,
+                    pkg,
+                    user,
+                    "agent's reopen after the unlock: reusing the window"
+                );
+            } else if !opens.contains(&reopen) {
                 opens.push(reopen);
             }
         }
         opens
+    }
+
+    /// The window of `serial|pkg:user`, if one is open (or opening).
+    fn open_window_of(&self, serial: &str, pkg: &str, user: u32) -> Option<u32> {
+        self.info
+            .values()
+            .find(|w| w.phone.as_deref() == Some(serial) && w.pkg == pkg && w.user == user)
+            .map(|w| w.id)
     }
 
     /// The run loop has no opener: the agents waiting for these spawns get `open_failed`.
@@ -831,11 +862,7 @@ impl Hub {
                 }
             }
         }
-        let open = self
-            .info
-            .values()
-            .find(|w| w.phone.as_deref() == Some(serial.as_str()) && w.pkg == pkg && w.user == user)
-            .map(|w| w.id);
+        let open = self.open_window_of(&serial, &pkg, user);
         let limit = self.agent_limits.open;
         if let Some(win) = open {
             if self.opened.contains(&win) {
@@ -1639,7 +1666,6 @@ impl Hub {
         self.agents.apps.remove(serial);
         self.agents.opens.retain(|(s, ..)| s != serial);
         self.agents.reopens.retain(|(s, ..)| s != serial);
-        self.agents.respawns.retain(|(s, ..)| s != serial);
         // The helper is gone, and the display with what was pressed on it.
         self.agents.owed.remove(serial);
     }
@@ -1649,7 +1675,7 @@ impl Hub {
     /// stopped by [`Self::answer`]).
     pub(super) fn agents_release(&mut self, win: u32) {
         self.agents.sizes.remove(&win);
-        self.agents.reopened.remove(&win);
+        self.agents.spawned.remove(&win);
         self.agents
             .handback
             .retain(|agent, his| *agent != win && *his != win);
@@ -1678,19 +1704,19 @@ impl Hub {
         }
     }
 
-    /// New window `win` claimed `serial|pkg:user`: every agent waiting for a spawn of that app
-    /// on that phone waits for this window.
-    pub(super) fn agents_bind(&mut self, serial: &str, pkg: &str, user: u32, win: u32) {
-        let limit = self.agent_limits.open;
-        self.agents.respawns.retain(|(.., at)| at.elapsed() < limit);
-        if let Some(i) = self
-            .agents
-            .respawns
-            .iter()
-            .position(|(s, p, u, _)| s == serial && p == pkg && *u == user)
-        {
-            self.agents.respawns.remove(i);
-            self.agents.reopened.insert(win);
+    /// New window `win` claimed `serial|pkg:user` (`spawned`: its connection is an agent's
+    /// spawn, [`Self::agents_pid`]): every agent waiting for a spawn of that app on that phone
+    /// waits for this window, whoever's it is.
+    pub(super) fn agents_bind(
+        &mut self,
+        serial: &str,
+        pkg: &str,
+        user: u32,
+        win: u32,
+        spawned: bool,
+    ) {
+        if spawned {
+            self.agents.spawned.insert(win);
         }
         for e in self.agents.pending.values_mut() {
             if let Wait::Open {
@@ -1738,18 +1764,29 @@ impl Hub {
         let Some(back) = self.restore_target(serial, win) else {
             return Ok(());
         };
+        self.agents.handback.insert(win, back);
+        // An action running on the phone (a `type` between its `focus` and its commit) is
+        // not cut into: its own restore gives his window the phone's focus at its end.
+        if self.phone_acting(serial) {
+            tracing::debug!(
+                win,
+                back,
+                "agent window opened during an action: no focus-back"
+            );
+            return Ok(());
+        }
         tracing::debug!(
             win,
             back,
             "agent window opened: phone focus back to his window"
         );
-        self.agents.handback.insert(win, back);
         self.focus_back(serial, back).await
     }
 
     /// Agent window `win` lost the PC focus: when it is the armed map-time leave and it was the
     /// focused window, his window `back` (which KWin's script gave the PC focus back to) is the
-    /// focused one again and gets the phone's focus back. `true` when it did.
+    /// focused one again and gets the phone's focus back (at once, or by a running action's
+    /// restore). `true` when it did.
     pub(super) async fn agents_hand_back(&mut self, win: u32) -> Result<bool, HelperWedged> {
         let Some(back) = self.agents.handback.remove(&win) else {
             return Ok(false);
@@ -1768,7 +1805,10 @@ impl Hub {
         );
         self.focused = Some(back);
         self.agents_focus_changed();
-        self.focus_back(&serial, back).await?;
+        // As at the `opened`: a running action's restore does it at the action's end.
+        if !self.phone_acting(&serial) {
+            self.focus_back(&serial, back).await?;
+        }
         Ok(true)
     }
 
@@ -1794,10 +1834,12 @@ impl Hub {
         Ok(())
     }
 
-    /// Whether window `win` is an agent's open: an agent's `open_app` waits for it to open, or
-    /// it is an agent's open reopened after the phone's unlock.
+    /// Whether window `win` is an agent's open: its connection came from a process lanternd
+    /// spawned for an agent (an `open_app`, or an agent's open reopened after the unlock),
+    /// whether or not an agent still waits for it. His window that claims the app while an
+    /// agent's spawn of it is in flight is his.
     pub(super) fn agents_window(&self, win: u32) -> bool {
-        self.agents.reopened.contains(&win) || !self.open_waits(win).is_empty()
+        self.agents.spawned.contains(&win)
     }
 
     /// The requests waiting for window `win` to open.

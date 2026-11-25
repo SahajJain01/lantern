@@ -9,12 +9,13 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use lantern::adb::{Adb, DeviceEvent};
+use lantern::agent_focus::{AgentFocus, Connector, Listed};
 use lantern::daemon::control::{OpenFor, Opener};
 use lantern::daemon::ipc::{self, AgentLimits};
 use lantern::daemon::session::{handshake, HelloOpts, SessionConn};
@@ -233,6 +234,8 @@ pub struct Daemon {
     pub sock: PathBuf,
     pub stop: Option<oneshot::Sender<()>>,
     pub task: JoinHandle<anyhow::Result<()>>,
+    /// The agents' window pids the recording opener lists (set by [`rig_with`]).
+    pub pids: Option<AgentPids>,
 }
 
 /// Starts `serve_with` on a private runtime dir. With `port`, phone `dev` is online and every
@@ -289,10 +292,16 @@ pub fn start_phones_in(rt: &Path, ports: &[(&str, u16)], parts: Parts) -> Daemon
         sock,
         stop: Some(stop),
         task,
+        pids: None,
     }
 }
 
 impl Daemon {
+    /// The recording opener's pid listing (only a [`rig_with`] daemon has one).
+    pub fn pids(&self) -> &AgentPids {
+        self.pids.as_ref().expect("a rig daemon")
+    }
+
     pub async fn shutdown(mut self) {
         let _ = self.stop.take().unwrap().send(());
         timeout(Duration::from_secs(5), self.task)
@@ -310,10 +319,64 @@ pub type Open = (String, String, u32, Option<String>, bool);
 pub type Opens = Arc<Mutex<Vec<Open>>>;
 
 pub fn recording_opener() -> (Opener, Opens) {
+    recording_opener_with(None)
+}
+
+/// lanternd's listing of the agents' window processes (the one Lantern's KWin script reads),
+/// as the recording opener fills it: each agent open lists `pid` (by default this test
+/// process, whose connections are the fake windows) as a real spawn lists its child, until
+/// [`AgentPids::his_turn`] (the agent's window process has claimed its app: the windows that
+/// connect next are his). The hub classifies a window by its connection's peer pid when it
+/// claims its app.
+#[derive(Clone)]
+pub struct AgentPids {
+    pub focus: AgentFocus,
+    pid: Arc<AtomicU32>,
+    listed: Arc<Mutex<Vec<Listed>>>,
+}
+
+impl AgentPids {
+    pub fn new() -> Self {
+        let never: Connector = Arc::new(|| Box::pin(async { Err(zbus::Error::Unsupported) }));
+        Self {
+            focus: AgentFocus::new(PathBuf::from("/nonexistent"), never),
+            pid: Arc::new(AtomicU32::new(std::process::id())),
+            listed: Arc::default(),
+        }
+    }
+
+    /// The next agent opens list `pid` (one that is not this test process: the agent's spawn
+    /// is another process than every fake window).
+    pub fn spawning_as(&self, pid: u32) {
+        self.pid.store(pid, Ordering::SeqCst);
+    }
+
+    /// The agents' spawns so far have exited: nothing is listed.
+    pub fn his_turn(&self) {
+        self.listed.lock().unwrap().clear();
+    }
+
+    fn spawned(&self) {
+        let pid = self.pid.load(Ordering::SeqCst);
+        self.listed.lock().unwrap().push(self.focus.register(pid));
+    }
+}
+
+impl Default for AgentPids {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The recording opener; with `pids`, an agent's open lists its pid there.
+pub fn recording_opener_with(pids: Option<AgentPids>) -> (Opener, Opens) {
     let opens: Opens = Arc::default();
     let seen = opens.clone();
     let opener: Opener = Arc::new(
         move |serial: &str, pkg: &str, user: u32, open_for: OpenFor<'_>| {
+            if let Some(pids) = pids.as_ref().filter(|_| open_for.is_agent()) {
+                pids.spawned();
+            }
             seen.lock().unwrap().push((
                 serial.to_owned(),
                 pkg.to_owned(),
@@ -324,6 +387,18 @@ pub fn recording_opener() -> (Opener, Opens) {
         },
     );
     (opener, opens)
+}
+
+/// Parts with the recording opener listing agents' pids in `pids` (and the hub reading them).
+pub fn agent_parts(limits: AgentLimits, pids: &AgentPids) -> (Parts, Opens) {
+    let (opener, opens) = recording_opener_with(Some(pids.clone()));
+    let parts = Parts {
+        opener: Some(opener),
+        agent_limits: limits,
+        agent_focus: Some(pids.focus.clone()),
+        ..Default::default()
+    };
+    (parts, opens)
 }
 
 /// Waits until the opener has been asked `n` times; returns what it saw.
@@ -353,14 +428,11 @@ pub async fn rig_with(
     more: impl FnOnce(&mut Parts),
 ) -> (Daemon, FakeHelper, Opens) {
     let (mut helper, port) = FakeHelper::spawn().await;
-    let (opener, opens) = recording_opener();
-    let mut parts = Parts {
-        opener: Some(opener),
-        agent_limits: limits,
-        ..Default::default()
-    };
+    let pids = AgentPids::new();
+    let (mut parts, opens) = agent_parts(limits, &pids);
     more(&mut parts);
-    let daemon = start_daemon_parts(Some(port), parts);
+    let mut daemon = start_daemon_parts(Some(port), parts);
+    daemon.pids = Some(pids);
     helper.next_session().await;
     (daemon, helper, opens)
 }

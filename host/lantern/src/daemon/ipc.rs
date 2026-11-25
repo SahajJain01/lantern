@@ -328,6 +328,8 @@ enum ClientKind {
 struct Client {
     out: mpsc::Sender<Frame>,
     kind: ClientKind,
+    /// The connecting process's pid (`SO_PEERCRED`), when the kernel gave one.
+    pid: Option<u32>,
     reader: AbortHandle,
     writer: AbortHandle,
 }
@@ -1684,6 +1686,12 @@ impl Hub {
     fn add_client(&mut self, stream: UnixStream) {
         self.next_cid += 1;
         let cid = self.next_cid;
+        // Whose process this is: a window of an agent's spawn is told apart by it.
+        let pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok());
         let (mut rd, mut wr) = stream.into_split();
         let (out, mut queue) = mpsc::channel::<Frame>(CLIENT_QUEUE);
         let events = self.events_tx.clone();
@@ -1740,6 +1748,7 @@ impl Hub {
             Client {
                 out,
                 kind: ClientKind::Pending,
+                pid,
                 reader: reader.abort_handle(),
                 writer: writer.abort_handle(),
             },
@@ -2043,12 +2052,15 @@ impl Hub {
         }
         match claim {
             Claim::New(win) => {
-                tracing::info!(cid, win, serial, pkg, user, "opening window");
+                // An agent's window: its process is one lanternd spawned for an agent.
+                let pid = self.clients.get(&cid).and_then(|client| client.pid);
+                let agents = self.agents_pid(pid);
+                tracing::info!(cid, win, serial, pkg, user, agents, "opening window");
                 if let Some(client) = self.clients.get_mut(&cid) {
                     client.kind = ClientKind::Window(win);
                 }
                 // Agents waiting for this app's spawn on this phone wait for this window.
-                self.agents_bind(&serial, &pkg, user, win);
+                self.agents_bind(&serial, &pkg, user, win, agents);
                 self.windows.insert(win, (cid, serial.clone()));
                 self.info.insert(
                     win,
@@ -2397,7 +2409,7 @@ impl Hub {
         }
         let first_open =
             matches!(decoded, Some(Control::Opened { .. })) && !self.opened.contains(&win);
-        // An agent's open (an agent waits for this window; asked before it is answered below).
+        // An agent's open (its process is an agent's spawn).
         let agents_open = first_open && self.agents_window(win);
         // An `error` before `opened`: the helper's msg, or `None` when the lock was in the way.
         let mut failed_open = match &decoded {
@@ -2422,8 +2434,7 @@ impl Hub {
                     && self.lock_events.is_some()
                     && !self.opened.contains(&win) =>
             {
-                // An agent waits for this window: it is an agent's open (asked before the
-                // agents are answered below).
+                // An agent's spawn: reopened as an agent's whether or not an agent still waits.
                 let for_agent = self.agents_window(win);
                 if let Some(info) = self.info.get(&win) {
                     tracing::info!(

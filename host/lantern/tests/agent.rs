@@ -385,7 +385,8 @@ async fn agent_open_reopened_after_the_unlock_stays_an_agents() {
     let (_agents, win) = start_window(&daemon.sock, &mut helper, "com.example.y", 0).await;
     helper.send(control(win, Control::error("Lantern test: keyguard")));
     assert_eq!(err_code(agent.reply(id).await).0, code::LOCKED);
-    // His open, blocked.
+    // His open, blocked (his window is not the agent's spawn).
+    daemon.pids().his_turn();
     let (mut his, win) = start_window(&daemon.sock, &mut helper, "com.example.his", 0).await;
     helper.send(control(win, Control::error("Lantern test: keyguard")));
     assert_eq!(
@@ -814,6 +815,10 @@ async fn agent_paths_log_no_text() {
 // Task 5: trees, screenshots, input, his input pausing the phone, his window's focus.
 
 const TWO: &str = "com.example.two";
+const THREE: &str = "com.example.three";
+/// A pid that is none of this test's fake windows (they are all this process's connections):
+/// an agent's spawn that hasn't connected yet.
+const OTHER_PID: u32 = u32::MAX - 1;
 /// How far apart two frames sent by one task with a delay between them may arrive closer than
 /// that delay (each is timestamped when the test reads it, not when lanternd sent it).
 const JITTER: Duration = Duration::from_millis(30);
@@ -1800,6 +1805,8 @@ async fn agent_open_gives_the_phones_focus_back_to_his_window() {
         "his window's focus after the agent window's hand-back"
     );
     helper.assert_quiet(Duration::from_millis(300)).await;
+    // Never the PC's focus: his window's client got nothing from either focus-back.
+    assert_quiet_client(&mut c1).await;
     // His typing in his window goes straight on (the phone's focus is his window's already).
     let key = his_key(w1, KeyAction::Down);
     his_frame(&mut c1, &mut helper, key).await;
@@ -1883,6 +1890,235 @@ async fn agents_reopen_after_the_unlock_gives_the_focus_back_too() {
         "his window's focus after the reopened agent window's opened"
     );
     helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 4 round 1 (M5): his PC-focused window is on ANOTHER phone: an agent's open on `dev`
+/// sends no `focus` to either phone (the map-time enter/leave included), and his window's
+/// client gets nothing.
+#[tokio::test]
+async fn agent_open_with_his_focused_window_on_another_phone_sends_no_focus() {
+    let focus = || Control::Focus {
+        activation_token: None,
+    };
+    let pids = AgentPids::new();
+    let (parts, opens) = agent_parts(AgentLimits::default(), &pids);
+    let (daemon, mut dev, mut b) = two_phones(parts).await;
+    let (mut cb, wb) = open_window_on(&daemon.sock, &mut b, SETTINGS, "b").await;
+    his_frame(&mut cb, &mut b, control(wb, focus())).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    assert!(opens_until(&opens, 1).await[0].4);
+    let (mut ca, wa) = open_window_on(&daemon.sock, &mut dev, TWO, "dev").await;
+    assert_eq!(
+        agent.reply(id).await,
+        Ok(AgentResult::Opened {
+            win: wa,
+            reused: false
+        })
+    );
+    his_frame(&mut ca, &mut dev, control(wa, focus())).await;
+    send(&mut ca, &control(wa, Control::Blur)).await;
+    dev.assert_quiet(Duration::from_millis(300)).await;
+    b.assert_quiet(Duration::from_millis(100)).await;
+    assert_quiet_client(&mut cb).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 4 round 1 (M1): an agent window's `opened` while another agent's `type_text` runs on
+/// that phone sends no focus-back (it would move the phone's focus off the typed-into window
+/// before the commit, and the companion would drop the text): the commit lands, and the
+/// type's own restore gives his window the phone's focus at its end.
+#[tokio::test]
+async fn agent_open_sends_no_focus_back_while_an_action_runs() {
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let (_c2, w2) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let mut typer = FakeAgent::connect(&daemon.sock).await;
+    helper.send(companion_ready(None));
+    sync(&mut typer, &mut helper, w2).await;
+    let mut opener = FakeAgent::connect(&daemon.sock).await;
+    let open_id = opener.call(open_app(THREE, None)).await;
+    opens_until(&opens, 1).await;
+    let (mut ca, wa) = start_window(&daemon.sock, &mut helper, THREE, 0).await;
+    let id = typer.call(type_text(w2, "Lantern test")).await;
+    let first = helper.next().await;
+    assert!(is_focus(&first) && first.stream == w2, "focus on w2 first");
+    // The agent's window opens during the type's keyboard settle.
+    helper.send(opened(wa, 720, 1440));
+    assert_eq!(recv(&mut ca).await, Some(opened(wa, 720, 1440)));
+    assert_eq!(
+        opener.reply(open_id).await,
+        Ok(AgentResult::Opened {
+            win: wa,
+            reused: false
+        })
+    );
+    let next = helper.next().await;
+    assert!(
+        is_commit(&next, "Lantern test") && next.stream == w2,
+        "the focus-back cut into the type (focus: {}, stream {})",
+        is_focus(&next),
+        next.stream
+    );
+    let restore = helper.next().await;
+    assert!(
+        is_focus(&restore) && restore.stream == w1,
+        "the type's restore"
+    );
+    assert_eq!(typer.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 4 round 1 (M2): the unlock's reopen of an agent's blocked open, when a window of that
+/// app on that phone is open by then, reuses it as `open_app` does: no spawn, nothing to that
+/// window.
+#[tokio::test]
+async fn agents_reopen_reuses_an_open_window_of_its_app() {
+    let (events, _events_rx) = mpsc::unbounded_channel();
+    let (daemon, mut helper, opens) =
+        rig_with(AgentLimits::default(), |p| p.lock_events = Some(events)).await;
+    helper.send(control(
+        0,
+        Control::Locked {
+            reason: LockReason::Open,
+        },
+    ));
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    let (mut blocked, win) = start_window(&daemon.sock, &mut helper, TWO, 0).await;
+    helper.send(control(win, Control::error("Lantern test: keyguard")));
+    helper.send(control(
+        win,
+        Control::Closed {
+            reason: CloseReason::Error,
+        },
+    ));
+    assert_eq!(err_code(agent.reply(id).await).0, code::LOCKED);
+    drain_to_eof(&mut blocked).await;
+    daemon.pids().his_turn();
+    // His window of the app is open by the unlock.
+    let (mut his, w) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    assert_ne!(w, win);
+    helper.send(control(0, Control::Unlocked));
+    // The unlock is handled (an answered call after it), then the run loop's turn.
+    agent.ask(list_windows()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        opens.lock().unwrap().len(),
+        1,
+        "the agent's app was spawned again"
+    );
+    assert_quiet_client(&mut his).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 4 round 1 (M3): his window that claims the app while an agent's spawn of it is in
+/// flight is his (its connection's pid is not the agent's spawn): no focus-back at its
+/// `opened`, and when the lock blocks it, the unlock prompt reopens it as his.
+#[tokio::test]
+async fn his_window_claiming_during_an_agents_spawn_is_his() {
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    daemon.pids().spawning_as(OTHER_PID);
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    // His click on the app connects before the agent's spawn does.
+    let (_c2, w2) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    assert_eq!(
+        agent.reply(id).await,
+        Ok(AgentResult::Opened {
+            win: w2,
+            reused: false
+        })
+    );
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+
+    use lantern::unlock::LockEvent;
+    let (events, mut events_rx) = mpsc::unbounded_channel();
+    let (daemon, mut helper, opens) =
+        rig_with(AgentLimits::default(), |p| p.lock_events = Some(events)).await;
+    helper.send(control(
+        0,
+        Control::Locked {
+            reason: LockReason::Open,
+        },
+    ));
+    daemon.pids().spawning_as(OTHER_PID);
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    let (_his, win) = start_window(&daemon.sock, &mut helper, TWO, 0).await;
+    helper.send(control(win, Control::error("Lantern test: keyguard")));
+    assert_eq!(err_code(agent.reply(id).await).0, code::LOCKED);
+    helper.send(control(0, Control::Unlocked));
+    let deadline = Instant::now() + STEP;
+    let apps = loop {
+        match events_rx.try_recv() {
+            Ok(LockEvent::Reopen { apps, .. }) => break apps,
+            Ok(_) => {}
+            Err(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "his blocked open was not reopened as his"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    assert_eq!(apps, [(TWO.to_owned(), 0)]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(opens.lock().unwrap().len(), 1, "reopened as an agent's");
+    daemon.shutdown().await;
+}
+
+/// Fix 4 round 1 (M3): an agent's window whose agent stopped waiting before the lock's error
+/// (its open timed out) is still the agent's spawn: the unlock reopens it as an agent's.
+#[tokio::test]
+async fn agents_open_whose_agent_left_before_the_lock_error_reopens_as_an_agents() {
+    use lantern::unlock::LockEvent;
+    let (events, mut events_rx) = mpsc::unbounded_channel();
+    let limits = limits_with(|l| l.open = Duration::from_millis(300));
+    let (daemon, mut helper, opens) = rig_with(limits, |p| p.lock_events = Some(events)).await;
+    helper.send(control(
+        0,
+        Control::Locked {
+            reason: LockReason::Open,
+        },
+    ));
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    let (_agents, win) = start_window(&daemon.sock, &mut helper, TWO, 0).await;
+    assert_eq!(err_code(agent.reply(id).await).0, code::TIMEOUT);
+    drop(agent);
+    helper.send(control(win, Control::error("Lantern test: keyguard")));
+    helper.send(control(0, Control::Unlocked));
+    let seen = opens_until(&opens, 2).await;
+    assert_eq!(
+        seen[1],
+        ("dev".into(), TWO.into(), 0, None, true),
+        "reopened as his"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(event) = events_rx.try_recv() {
+        assert!(
+            !matches!(event, LockEvent::Reopen { .. }),
+            "the prompt reopens the agent's app"
+        );
+    }
     daemon.shutdown().await;
 }
 

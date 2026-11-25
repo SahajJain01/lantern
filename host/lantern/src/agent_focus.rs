@@ -253,6 +253,12 @@ impl AgentFocus {
         }
     }
 
+    /// Whether `pid` is listed: an agent's `lantern open` lanternd spawned, still running (the
+    /// hub's test for "this window connection is an agent's window", fix 4 round 1).
+    pub fn listed(&self, pid: u32) -> bool {
+        self.0.listing.borrow().pids.contains(&pid)
+    }
+
     /// lanternd stops: KWin unloads the script and its file is removed. Nothing to do if no
     /// agent opened a window in this run. Later [`AgentFocus::ensure`] calls never load it.
     pub async fn stop(&self) {

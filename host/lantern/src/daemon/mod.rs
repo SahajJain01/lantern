@@ -383,6 +383,10 @@ where
     } = parts;
     let mut hub = Hub::new(Some(listener));
     hub.set_agent_limits(agent_limits);
+    // Fix 4 round 1: a window is an agent's when its process is an agent's spawn.
+    if let Some(focus) = &agent_focus {
+        hub.set_agent_pids(focus.clone());
+    }
     if let Some(events) = notif_events {
         hub.set_notif_events(events);
     }
