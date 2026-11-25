@@ -73,8 +73,6 @@ pub(super) enum Wait {
         gate: Arc<StdMutex<ActGate>>,
         /// The session's helper queue the task sends to (a cancel goes there too).
         helper: mpsc::Sender<Frame>,
-        /// His PC-focused window on that phone, which gets the phone's focus back at the end.
-        restore: Option<u32>,
     },
 }
 
@@ -83,17 +81,24 @@ pub(super) enum Wait {
 /// under the same lock and cancels the pointer at `down`. So once the hub has stopped a task,
 /// no frame of it reaches the helper, and its cancel is queued before anything the hub sends
 /// next.
+///
+/// `restore` is his PC-focused window on that phone other than the action's own (Decision 11),
+/// kept current by the hub ([`Hub::agents_focus_changed`]) and read by the task when it is
+/// about to send the restore; `restored` is the window it sent the restore to.
 #[derive(Default)]
 pub(super) struct ActGate {
     pub(super) stopped: bool,
     pub(super) down: Option<(f32, f32)>,
+    pub(super) restore: Option<u32>,
+    pub(super) restored: Option<u32>,
 }
 
 /// One frame of an action, `after` its start; `down` is how it moves the pointer
-/// (`Some(Some(at))` pressed at `at`, `Some(None)` released, `None` unchanged).
+/// (`Some(Some(at))` pressed at `at`, `Some(None)` released, `None` unchanged). A `frame` of
+/// `None` is the restore: a `focus` for the gate's `restore` window at that time, if any.
 pub(super) struct ActStep {
     after: Duration,
-    frame: Frame,
+    frame: Option<Frame>,
     down: Option<Option<(f32, f32)>>,
 }
 
@@ -191,7 +196,19 @@ async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
                 return Some(Err(user_active(run.pause, left)));
             }
         }
-        permit.send(step.frame);
+        match step.frame {
+            Some(frame) => permit.send(frame),
+            None => match gate.restore.filter(|back| *back != run.win) {
+                Some(back) => {
+                    let focus = Control::Focus {
+                        activation_token: None,
+                    };
+                    permit.send(control(back, focus));
+                    gate.restored = Some(back);
+                }
+                None => drop(permit),
+            },
+        }
         if let Some(down) = step.down {
             gate.down = down;
         }
@@ -1062,20 +1079,38 @@ impl Hub {
         late
     }
 
-    /// Action `rid`'s task finished: its restore moved the phone's focus to his window, and
-    /// its agent gets the outcome.
+    /// The PC focus changed (his `focus`, `blur`, or the focused window's release): every
+    /// running action's restore target becomes his PC-focused window if it is another window of
+    /// that action's phone, else none (I-A: the window focused when the action ends).
+    pub(super) fn agents_focus_changed(&self) {
+        for p in self.agents.pending.values() {
+            if let Wait::Act {
+                serial, win, gate, ..
+            } = &p.wait
+            {
+                lock_gate(gate).restore = self.restore_target(serial, *win);
+            }
+        }
+    }
+
+    /// His PC-focused window, when it is another window than `win` on phone `serial`.
+    fn restore_target(&self, serial: &str, win: u32) -> Option<u32> {
+        self.focused
+            .filter(|b| *b != win)
+            .filter(|b| self.windows.get(b).is_some_and(|(_, s)| s == serial))
+    }
+
+    /// Action `rid`'s task finished: a restore it sent moved the phone's focus to his window,
+    /// and its agent gets the outcome.
     pub(super) fn agents_done(&mut self, rid: u64, outcome: Result<AgentResult, AgentError>) {
-        if let (
-            Ok(_),
-            Some(Wait::Act {
-                serial,
-                restore: Some(back),
-                ..
-            }),
-        ) = (&outcome, self.agents.pending.get(&rid).map(|p| &p.wait))
-        {
-            self.focused_on_phone
-                .insert(serial.clone(), (*back, Instant::now()));
+        let restored = match self.agents.pending.get(&rid).map(|p| &p.wait) {
+            Some(Wait::Act { serial, gate, .. }) => {
+                lock_gate(gate).restored.map(|back| (serial.clone(), back))
+            }
+            _ => None,
+        };
+        if let Some((serial, back)) = restored {
+            self.focused_on_phone.insert(serial, (back, Instant::now()));
         }
         self.answer(rid, outcome);
     }
@@ -1121,23 +1156,15 @@ impl Hub {
         } = planned;
         let l = self.agent_limits;
         let now = Instant::now();
-        // His PC-focused window on this phone gets the phone's focus back afterwards.
-        let restore = self
-            .focused
-            .filter(|b| *b != win)
-            .filter(|b| self.windows.get(b).is_some_and(|(_, s)| *s == serial));
-        if let Some(back) = restore {
-            let last = steps.last().map_or(Duration::ZERO, |s| s.after);
-            let after = if typing { last + l.ime_settle } else { last };
-            let focus = Control::Focus {
-                activation_token: None,
-            };
-            steps.push(ActStep {
-                after,
-                frame: control(back, focus),
-                down: None,
-            });
-        }
+        // His PC-focused window on this phone (as it is when the action ends: the hub keeps
+        // the gate's target current) gets the phone's focus back afterwards.
+        let restore = self.restore_target(&serial, win);
+        let last = steps.last().map_or(Duration::ZERO, |s| s.after);
+        steps.push(ActStep {
+            after: if typing { last + l.ime_settle } else { last },
+            frame: None,
+            down: None,
+        });
         let length = steps.last().map_or(Duration::ZERO, |s| s.after);
         let limit = l.act_deadline.unwrap_or(if typing {
             ACT_MARGIN + 2 * l.ime_settle
@@ -1147,14 +1174,16 @@ impl Hub {
         if moves_focus {
             self.focused_on_phone.insert(serial.clone(), (win, now));
         }
-        let gate = Arc::new(StdMutex::new(ActGate::default()));
+        let gate = Arc::new(StdMutex::new(ActGate {
+            restore,
+            ..ActGate::default()
+        }));
         let wait = Wait::Act {
             serial: serial.clone(),
             win,
             task: None,
             gate: gate.clone(),
             helper: helper.clone(),
-            restore,
         };
         let rid = self.wait_for(cid, id, limit, wait);
         tracing::info!(
@@ -1275,7 +1304,7 @@ impl Hub {
             .into_iter()
             .map(|s| ActStep {
                 after: s.after,
-                frame: input_frame(win, s.event),
+                frame: Some(input_frame(win, s.event)),
                 down: pointer_effect(&s.event),
             })
             .collect()
@@ -1321,7 +1350,7 @@ impl Hub {
                 };
                 planned.steps.push(ActStep {
                     after: Duration::ZERO,
-                    frame: control(win, focus),
+                    frame: Some(control(win, focus)),
                     down: None,
                 });
                 planned.moves_focus = true;
@@ -1334,7 +1363,7 @@ impl Hub {
         };
         planned.steps.push(ActStep {
             after: commit_after,
-            frame: control(win, commit),
+            frame: Some(control(win, commit)),
             down: None,
         });
         planned.typing = true;

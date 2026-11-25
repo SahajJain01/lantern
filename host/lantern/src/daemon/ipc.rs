@@ -1608,6 +1608,7 @@ impl Hub {
         self.agents_release(win);
         if self.focused == Some(win) {
             self.focused = None;
+            self.agents_focus_changed();
         }
         self.opened.remove(&win);
         self.windows.remove(&win);
@@ -1800,12 +1801,14 @@ impl Hub {
                 Ok(Control::Blur) if stream == win => {
                     if self.focused == Some(win) {
                         self.focused = None;
+                        self.agents_focus_changed();
                     }
                     tracing::debug!(cid, win, "window lost the focus");
                     return Ok(());
                 }
                 Ok(Control::Focus { .. }) if stream == win => {
                     self.focused = Some(win);
+                    self.agents_focus_changed();
                     moves_focus = true;
                 }
                 _ => {}

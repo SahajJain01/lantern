@@ -2493,3 +2493,86 @@ async fn his_input_pauses_open_close_and_disconnect() {
     assert!(agent.ask(list_windows()).await.is_ok());
     daemon.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Fix round 1.
+
+/// I-A: the restore goes to the window that has the PC focus when the action ends.
+#[tokio::test]
+async fn restore_follows_his_focus_change_mid_action() {
+    let focus = || Control::Focus {
+        activation_token: None,
+    };
+    let press = |win| AgentCall::LongPress {
+        win,
+        x: 1,
+        y: 1,
+        ms: 500,
+        size: None,
+    };
+    // He focuses w2 itself mid-press: nothing goes to w1 after the up.
+    let (daemon, mut helper, (mut c1, w1), (mut c2, w2)) =
+        two_windows(AgentLimits::default()).await;
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(press(w2)).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    his_frame(&mut c2, &mut helper, control(w2, focus())).await;
+    let up = helper.next().await;
+    assert_eq!(
+        (up.stream, ptr(&up).map(|p| p.0)),
+        (w2, Some(PointerAction::Up))
+    );
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+
+    // Focus moves from w1 to w3 mid-press: the restore goes to w3.
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let (mut c3, w3) = open_window(
+        &daemon.sock,
+        &mut helper,
+        "com.example.three",
+        0,
+        (720, 1440),
+    )
+    .await;
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(press(w2)).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    his_frame(&mut c3, &mut helper, control(w3, focus())).await;
+    let up = helper.next().await;
+    assert_eq!(
+        (up.stream, ptr(&up).map(|p| p.0)),
+        (w2, Some(PointerAction::Up))
+    );
+    let restore = helper.next().await;
+    assert!(is_focus(&restore), "no restore after the up");
+    assert_eq!(restore.stream, w3, "the restore went to the window he left");
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    // He blurs to a non-Lantern window mid-press: no restore at all.
+    let id = agent.call(press(w2)).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    send(&mut c3, &control(w3, Control::Blur)).await;
+    // The blur is host-only: a tree read that the hub handles after it is the sync point.
+    let read = agent.call(AgentCall::ReadTree { win: w1 }).await;
+    let rid = ui_tree_id(&mut helper, w1).await;
+    helper.send(golden_tree(rid, w1));
+    assert!(agent.reply(read).await.is_ok());
+    let up = helper.next().await;
+    assert_eq!(ptr(&up).map(|p| p.0), Some(PointerAction::Up));
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
