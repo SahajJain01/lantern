@@ -369,13 +369,16 @@ longer than the 5 s screenshot limit: expect `screenshot: timeout` there, not a 
 - `<W>` in a command is the window id the step's `open_app` printed (`window <W> reused=false`;
   the same id goes into `opened.txt`). Each step closes every window it opened with `mcp
   close_window '{"window": <W>}'` before it ends.
+- An `open_app` answering `reused=true` in R1b, R3–R6d or R8 means his own Settings window is
+  open: stop, ask him to close it, and run the step again (never tap in or close that id).
 
 **The other Plan 8a subcommands** (each prints a result word for both outcomes; numbers only):
 - `a11y <serial>`: `accessibility_enabled`, the number of his bound accessibility services, and
   the two rotation keys `accelerometer_rotation` and `user_rotation` (Android writes both back
   itself each time a UiAutomation connection closes; Lantern never writes them). `--record` keeps
-  the four values once (R1); `--compare` prints `SAME AS RECORDED` or a `DIFFERS: <key> was …,
-  now …` line per value.
+  the four values once (R1; bound services alone `UNKNOWN` is kept as `UNKNOWN`); `--compare`
+  prints `SAME AS RECORDED` or a `DIFFERS: <key> was …, now …` line per value, and `<key>: not
+  compared (unknown at R1)` for a value recorded as `UNKNOWN`.
 - `holder <serial>`: the pid R1b's holder printed for itself (`holder pid N`, the last such line
   of `holder.log`) against `pidof uiautomator`: `SAME PID`, `LISTED WITH OTHERS`, `DIFFERENT
   PID` or `NOT RUNNING`. `kill-holder <serial>` kills that pid only, and only while `pidof`
@@ -484,8 +487,10 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      These are his values: no UiAutomation of Lantern's has been attached yet, and no Lantern
      session ever writes them. `NOT RECORDED` (a value `UNKNOWN`): run it again once; an
      `UNKNOWN` for bound services that stays means the phone's `dumpsys accessibility` has a
-     layout the tool doesn't know: record it and go on (R3 then compares `accessibility_enabled`
-     only). `accessibility_enabled: 1`: one of his services is on; see "A check that can't see
+     layout the tool doesn't know: `--record` still records the other three (`bound services
+     UNKNOWN`), and every later `--compare` prints `bound services: not compared (unknown at R1)`
+     and judges the other three, so R10's `SAME AS RECORDED` still holds them (R3's count:
+     "cannot judge"). `accessibility_enabled: 1`: one of his services is on; see "A check that can't see
      what it checks".
    - `suite-state` (before the first item that writes the suite's state file: items 44–49 record
      what they owe there, and the notification items their permission originals) must print
@@ -926,7 +931,8 @@ R7. **The locked PC** (decides whether Plan 8c is needed; Xiaomi; with him). Bef
    - **Which calls count:** a call counts only when the `locked` lines right before and right
      after it both read `LOCKED`. The file starts with `HH:MM:SS LOCKED (after N s)`; a first
      line `NOT LOCKED (waited 300 s)`: he didn't lock; nothing ran: run R7 again (with a new
-     `windows-save` name, `r7b`). A call with a `NOT LOCKED` or `UNKNOWN` beside it ran while
+     `windows-save` name, `r7b`); a first line `HH:MM:SS UNKNOWN (…)`: logind's lock state
+     couldn't be read; nothing ran: he locks again and R7 runs again (the same way). A call with a `NOT LOCKED` or `UNKNOWN` beside it ran while
      the PC was unlocked (or its state is unknown): "not judged".
    - Expect, all counted: `open_app: ok` with `window <W> reused=false`, `read_tree: ok`,
      `screenshot: ok` with a PNG size, `element …` and `tap: ok`, then `R7-DONE`; and from him:
@@ -3680,7 +3686,7 @@ fsync, prune after the wait) were fixed in Plan 2 Task 1.
   - Text: the first character after switching windows may be dropped (the Lantern IME is
     recreated per display, and an `ime` for another display than the IME's is dropped on purpose
     so text never lands in the previous window's editor); a dead key with Ctrl/Alt/Super is swallowed; CapsLock/NumLock
-    characters go as text, not keys; the `LANTERN_DEBUG_INPUT` step log prints the typed test text.
+    characters go as text, not keys.
   - "Connect your phone" also shows when lanternd isn't running at all.
 - **Plan 3** (`minor (deferred)` in the Plan 3 SDD ledger; none leaves the phone changed)
   - Catalogue (multi-phone):

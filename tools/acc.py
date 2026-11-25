@@ -1734,8 +1734,9 @@ def a11y_values(serial):
 
 def cmd_a11y(a):
     """`accessibility_enabled`, user 0's bound accessibility services (a count only) and the
-    two rotation keys. --record keeps the four values once (step 1); --compare says SAME AS
-    RECORDED or DIFFERS per value."""
+    two rotation keys. --record keeps the four values once (step 1; bound services alone
+    UNKNOWN is kept as UNKNOWN); --compare says SAME AS RECORDED or DIFFERS per value, and skips
+    a value recorded as UNKNOWN."""
     if a.record and a.compare:
         raise Refused("--record or --compare, not both")
     f = path(f"a11y-{a.serial}.json")
@@ -1744,9 +1745,12 @@ def cmd_a11y(a):
                       "1's record is never overwritten")
     vals, rc = a11y_values(a.serial)
     if a.record:
-        if rc:
+        # Bound services alone UNKNOWN (a dumpsys layout this tool doesn't know): the three
+        # settings are still recorded, bound services as UNKNOWN (never compared).
+        if any(vals[k] is None for k in A11Y_KEYS if k != "bound services"):
             print(f"NOT RECORDED: {a.serial}: a value is UNKNOWN; run it again")
             return 2
+        vals = {k: "UNKNOWN" if v is None else v for k, v in vals.items()}
         DIR.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps(dict(vals, time=datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
                      + "\n")
@@ -1757,14 +1761,18 @@ def cmd_a11y(a):
             print(f"UNKNOWN: {a.serial}: nothing recorded (step 1's `a11y {a.serial} --record`)")
             return 2
         was = read_json(f)
-        differs = [k for k in A11Y_KEYS if vals.get(k) != was.get(k)]
+        judged = [k for k in A11Y_KEYS if was.get(k) != "UNKNOWN"]
+        for k in A11Y_KEYS:
+            if k not in judged:
+                print(f"{a.serial} {k}: not compared (unknown at R1)")
+        differs = [k for k in judged if vals.get(k) != was.get(k)]
         for k in differs:
             print(f"{a.serial} DIFFERS: {k} was {was.get(k)}, now "
                   f"{vals.get(k) if vals.get(k) is not None else 'UNKNOWN'}")
         if not differs:
             print(f"{a.serial} SAME AS RECORDED")
             return 0
-        return 2 if rc else 1
+        return 2 if any(vals.get(k) is None for k in differs) else 1
     return rc
 
 

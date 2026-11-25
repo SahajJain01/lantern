@@ -3217,6 +3217,41 @@ class Plan8aTests(unittest.TestCase):
         rc, out = self.w.acc("a11y", X, "--record", "--compare")
         self.assertEqual(rc, 2, out)
 
+    def test_a11y_unknown_bound_services_still_records_and_compares_the_three_settings(self):
+        # Residual R-C (FD-N1): a dumpsys layout the tool doesn't know leaves the three settings
+        # recorded and judged; bound services alone is recorded as UNKNOWN and never compared.
+        self.w.update(lambda d: d["phones"][X].update({"a11y_dump": "no such layout"}))
+        rc, out = self.w.acc("a11y", X, "--record")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{X} bound services: UNKNOWN", out)
+        self.assertEqual(out.splitlines()[-1], f"RECORDED: {X}: accessibility_enabled 0, bound "
+                                               "services UNKNOWN, accelerometer_rotation 1, "
+                                               "user_rotation 0")
+        rc, out = self.w.acc("a11y", X, "--compare")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{X} bound services: not compared (unknown at R1)", out)
+        self.assertEqual(out.splitlines()[-1], f"{X} SAME AS RECORDED")
+        self.w.update(lambda d: d["phones"][X].pop("a11y_dump"))  # readable now: still skipped
+        rc, out = self.w.acc("a11y", X, "--compare")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines()[-1], f"{X} SAME AS RECORDED")
+        self.w.update(lambda d: d["phones"][X]["settings"].update(
+            {"system/user_rotation": "1"}))
+        rc, out = self.w.acc("a11y", X, "--compare")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{X} DIFFERS: user_rotation was 0, now 1", out)
+        self.assertNotIn("SAME AS RECORDED", out)
+        self.assertNotIn("DIFFERS: bound services", out)
+        self.assertEqual(writes(self.w.calls()), [])
+        # A setting UNKNOWN still records nothing.
+        self.w.update(lambda d: d["phones"][M].update({"a11y_dump": "no such layout"}))
+        self.w.update(lambda d: d["phones"][M]["settings"].update(
+            {"system/accelerometer_rotation": "7"}))
+        rc, out = self.w.acc("a11y", M, "--record")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("NOT RECORDED", out)
+        self.assertFalse((self.w.dir / f"a11y-{M}.json").exists())
+
     # holder and kill-holder (R1b, the stop box, R10: the holder's own printed pid only)
     def holder_log(self, *lines):
         self.w.dir.mkdir(parents=True, exist_ok=True)
