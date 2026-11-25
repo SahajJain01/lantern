@@ -297,9 +297,10 @@ today's acceptance records its results on its own branches, not here.
   - Suite: items 44–49 (all automatic; 48 on the real, unlocked desktop). Tools: `acc.py a11y`
     (with `--record`/`--compare`), `procs`, `mcp`, `test-screen`, `test-text`, `holder`,
     `kill-holder`, `locked`, `windows-save`, `windows-new`, `suite-state` for the run sheet.
-  - Tests (filled in after the final review): `cargo test --workspace --offline` <CARGO_COUNT>;
-    helper <HELPER_COUNT> and companion <COMPANION_COUNT> host-JVM tests;
-    `tools/test_device_test.py` Ran <DEVICE_TEST_RAN>; `tools/test_acc.py` Ran <ACC_RAN>.
+  - Tests (after the final review and its residual fixes, 25 Nov, `0a20268`): `cargo test
+    --workspace --offline` 938 passed, 0 failed, 1 ignored (clippy and fmt clean); helper 321 and
+    companion 65 host-JVM tests; `tools/test_device_test.py` Ran 246; `tools/test_acc.py` Ran 132
+    (also under `env -i`). Existing goldens unchanged; seven new ones.
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-23-lantern-mcp-a/` (copy it to the main checkout before removing
     the worktree).

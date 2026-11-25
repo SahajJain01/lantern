@@ -3496,9 +3496,11 @@ class Plan8aSheetTests(unittest.TestCase):
                 "their own branches; merge order 5, 6, 7, then 8a")
         self.assertIn(line, text)
         self.assertIn(line, " ".join(plan8a_sheet().split()))
+        # The controller filled the test counts after the final review: no placeholder is left.
         for name in ("<CARGO_COUNT>", "<HELPER_COUNT>", "<COMPANION_COUNT>", "<DEVICE_TEST_RAN>",
                      "<ACC_RAN>"):
-            self.assertIn(name, text)
+            self.assertNotIn(name, text)
+        self.assertIn("938 passed, 0 failed, 1 ignored", text)
         self.assertIn("Known minor issues", text)
         # The final fix wave: the minors list is the one after the final review, and the Plan
         # 5 + 6 status lines carried over from plan7 are dated (ruling D2).
