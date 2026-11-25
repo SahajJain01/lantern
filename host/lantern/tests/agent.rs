@@ -2576,3 +2576,46 @@ async fn restore_follows_his_focus_change_mid_action() {
     helper.assert_quiet(Duration::from_millis(300)).await;
     daemon.shutdown().await;
 }
+
+/// A5: `Done` carries the window's size when the action ends.
+#[tokio::test]
+async fn done_carries_the_current_size() {
+    let (daemon, mut helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let press = AgentCall::LongPress {
+        win: w1,
+        x: 1,
+        y: 1,
+        ms: 300,
+        size: None,
+    };
+    let id = agent.call(press).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    let resized = control(w1, Control::Resized { w: 1000, h: 1000 });
+    helper.send(resized.clone());
+    assert_eq!(recv(&mut c1).await, Some(resized));
+    assert_eq!(agent.reply(id).await, done(w1, 1000, 1000));
+    daemon.shutdown().await;
+}
+
+/// B4: a picture over the cap is answered `too_large`; the agent stays connected.
+#[tokio::test]
+async fn oversize_screenshot_is_too_large() {
+    let (daemon, _helper, (mut c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(AgentCall::Screenshot { win: w1 }).await;
+    let rid = shot_id(&mut c1, w1).await;
+    let over = "A".repeat(lantern_proto::MAX_SHOT_PNG.div_ceil(3) * 4 + 1);
+    send(&mut c1, &shot_result(w1, rid, &over)).await;
+    let (code, msg) = err_code(agent.reply(id).await);
+    assert_eq!(code, code::TOO_LARGE);
+    assert_eq!(msg, "the window sent a picture over the limit");
+    assert!(
+        agent.ask(list_windows()).await.is_ok(),
+        "the agent was dropped"
+    );
+    daemon.shutdown().await;
+}

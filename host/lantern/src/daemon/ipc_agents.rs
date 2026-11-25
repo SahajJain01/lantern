@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use lantern_proto::{
     code, AgentApp, AgentCall, AgentPhone, AgentWindow, ImeOp, KeyAction, PointerAction, ShotPng,
-    UiText, UiTreeJson,
+    UiText, UiTreeJson, MAX_SHOT_PNG,
 };
 
 use super::super::agent_input::{self, Gesture, UserActivity};
@@ -101,6 +101,9 @@ pub(super) struct ActGate {
     pub(super) down: Option<(f32, f32)>,
     /// The keycode of a key the action has pressed and not released.
     pub(super) key: Option<u32>,
+    /// The task has handled its last frame (sent it, or found no restore to send): the action
+    /// happened, and only its `AgentDone` is on its way (I-C).
+    pub(super) finished: bool,
     pub(super) restore: Option<u32>,
     pub(super) restored: Option<u32>,
 }
@@ -209,6 +212,7 @@ pub(super) async fn act(run: ActRun) {
 /// The frames of `run`; `None` when the hub stopped it (the hub answers then).
 async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
     let start = Instant::now();
+    let last = run.steps.len().saturating_sub(1);
     for (i, step) in run.steps.into_iter().enumerate() {
         tokio::time::sleep_until(start + step.after).await;
         let Ok(permit) = run.helper.reserve().await else {
@@ -247,6 +251,7 @@ async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
         if let Some(key) = step.key {
             gate.key = key;
         }
+        gate.finished = i == last;
         drop(gate);
     }
     let (w, h) = run.size;
@@ -1040,6 +1045,11 @@ impl Hub {
             "agent screenshot: the window answered"
         );
         let reply = match (failed, png) {
+            // The window caps its PNG; one over the cap would not fit the agent's reply frame.
+            (None, Some(png)) if png.len() > MAX_SHOT_PNG.div_ceil(3) * 4 => Err(error(
+                code::TOO_LARGE,
+                "the window sent a picture over the limit",
+            )),
             (None, Some(png)) => Ok(AgentResult::Shot {
                 win,
                 w,
@@ -1157,7 +1167,11 @@ impl Hub {
             .agents
             .pending
             .iter()
-            .filter(|(_, p)| matches!(&p.wait, Wait::Act { serial: s, .. } if s == serial))
+            .filter(|(_, p)| {
+                // A finished action happened: its `AgentDone` answers it `done`.
+                matches!(&p.wait, Wait::Act { serial: s, gate, .. }
+                    if s == serial && !lock_gate(gate).finished)
+            })
             .map(|(rid, _)| *rid)
             .collect();
         let pause = self.agent_limits.user_pause;
@@ -1200,6 +1214,14 @@ impl Hub {
         if let Some((serial, back)) = restored {
             self.focused_on_phone.insert(serial, (back, Instant::now()));
         }
+        // Every action's result carries the window's current size (Decision 4).
+        let outcome = match outcome {
+            Ok(AgentResult::Done { win, w, h }) => {
+                let (w, h) = self.agents.sizes.get(&win).copied().unwrap_or((w, h));
+                Ok(AgentResult::Done { win, w, h })
+            }
+            other => other,
+        };
         self.answer(rid, outcome);
     }
 
@@ -2018,5 +2040,58 @@ mod tests {
         his_down(&mut hub, &mut window, win).await.unwrap();
         assert!(is_cancel(&rx.try_recv().unwrap(), win));
         assert!(is_his_down(&rx.try_recv().unwrap()));
+    }
+
+    /// A4 (I-C): an action that has sent its last frame is done, even when his input reaches
+    /// the hub before its `AgentDone`.
+    #[tokio::test]
+    async fn finished_action_is_done_not_user_active() {
+        let (mut hub, _tx, mut rx, _window, win, mut ours) = pressed(16).await;
+        // Its up goes 2000 ms after the down (no restore: no PC-focused window).
+        let up = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev(&up),
+            InputEvent::Pointer {
+                action: PointerAction::Up,
+                ..
+            }
+        ));
+        let finished = || {
+            hub.agents
+                .pending
+                .values()
+                .any(|p| matches!(&p.wait, Wait::Act { gate, .. } if lock_gate(gate).finished))
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !finished() {
+            assert!(Instant::now() < deadline, "the action never finished");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // His down, handed to the hub before the task's AgentDone.
+        let owner = hub.windows[&win].0;
+        let down = InputEvent::Pointer {
+            action: PointerAction::Down,
+            id: 0,
+            x: 0.1,
+            y: 0.1,
+            buttons: 1,
+            pressure: 1.0,
+        };
+        hub.on_client(ClientEvent::Frame(owner, input_frame(win, down)))
+            .await
+            .unwrap();
+        assert!(is_his_down(&rx.try_recv().unwrap()));
+        let event = timeout(Duration::from_secs(2), hub.next_event())
+            .await
+            .unwrap();
+        hub.on_client(event).await.unwrap();
+        assert_eq!(
+            reply(&mut ours).await,
+            (1, "ok".into()),
+            "a finished action was not done"
+        );
     }
 }
