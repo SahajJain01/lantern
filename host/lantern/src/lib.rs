@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod connect;
 pub mod daemon;
 pub mod desktop;
+pub mod mcp;
 pub mod naming;
 pub mod notices;
 pub mod notifs;

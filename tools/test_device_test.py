@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -3513,6 +3514,645 @@ class SavedPinFinalTests(unittest.TestCase):
         first = dt.STEPS["saved_pin_unlocks"][0]
         self.assertIn("Once the suite locks it, don't unlock it on the phone: only through "
                       "Lantern's dialog.", first)
+
+
+# --- Plan 8a: the agent items (44-49) and McpClient ------------------------------------------
+
+AGENT_ITEMS = {
+    44: "agent_reads_settings_tree",
+    45: "agent_taps_and_goes_back",
+    46: "agent_types_into_test_screen",
+    47: "his_input_pauses_the_agent",
+    48: "agent_open_takes_no_focus",
+    49: "ui_automation_in_use_by_another_tool",
+}
+
+
+def _method_source(name):
+    import ast
+    import textwrap
+    text = (HERE / "device_test.py").read_text()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return textwrap.dedent(ast.get_source_segment(text, node)), node
+    raise AssertionError(f"no function {name}")
+
+
+FAKE_LANTERN = r'''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_MCP_ARGV"], "w") as f:
+    json.dump([os.path.basename(sys.argv[0])] + sys.argv[1:], f)
+seen = []
+for line in sys.stdin:
+    msg = json.loads(line)
+    seen.append(msg)
+    with open(os.environ["FAKE_MCP_SEEN"], "w") as f:
+        json.dump(seen, f)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "lantern", "version": "0"}}
+    elif msg["method"] == "tools/call":
+        name = msg["params"]["name"]
+        # A stray answer for another id first: the client must skip it.
+        print(json.dumps({"jsonrpc": "2.0", "id": 9999, "result": {}}), flush=True)
+        if name == "screenshot":
+            result = {"content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo"},
+                                  {"type": "text", "text": json.dumps({"window": 3, "width": 720,
+                                                                       "height": 1440, "scale": 1})}],
+                      "isError": False}
+        elif name == "tap":
+            result = {"content": [{"type": "text", "text": json.dumps(
+                {"error": "user_active", "message": "m", "retry_ms": 900})}], "isError": True}
+        else:
+            result = {"content": [{"type": "text", "text": json.dumps(
+                {"op": "phones", "phones": [], "echo": msg["params"]["arguments"]})}],
+                "isError": False}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+'''
+
+
+class AgentItemsTests(unittest.TestCase):
+    def test_mcp_client_speaks_json_rpc(self):
+        """The suite's McpClient runs `lantern mcp` (a fake `lantern` on a scratch PATH), sends
+        one JSON-RPC line per request, matches answers by id and skips a stray one."""
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        fake = d / "bin" / "lantern"
+        fake.parent.mkdir()
+        fake.write_text(FAKE_LANTERN.replace("/usr/bin/env python3", sys.executable))
+        fake.chmod(0o755)
+        argv_file, seen_file = d / "argv.json", d / "seen.json"
+        env = {"FAKE_MCP_ARGV": str(argv_file), "FAKE_MCP_SEEN": str(seen_file)}
+        lantern = shutil.which("lantern", path=str(fake.parent))
+        with patched(dt, subprocess=subprocess, LANTERN=lantern, LOG_DIR=d), \
+                mock.patch.dict(os.environ, env):
+            with dt.McpClient("selftest") as mcp:
+                ok, body = mcp.call("list_phones", timeout=10)
+                self.assertTrue(ok)
+                self.assertEqual(body["op"], "phones")
+                ok, body = mcp.call("open_app", timeout=10, serial="s", package="p")
+                self.assertEqual(body["echo"], {"serial": "s", "package": "p"})
+                ok, body = mcp.call("tap", timeout=10, window=3, x=1, y=2)
+                self.assertFalse(ok)
+                self.assertEqual(body["error"], "user_active")
+                ok, body = mcp.call("screenshot", timeout=10, window=3)
+                self.assertTrue(ok)
+                self.assertEqual((body["png"], body["width"], body["scale"]),
+                                 ("iVBORw0KGgo", 720, 1))
+            self.assertIsNotNone(mcp.p.poll(), "the client left lantern mcp running")
+        self.assertEqual(json.loads(argv_file.read_text()), ["lantern", "mcp"])
+        seen = json.loads(seen_file.read_text())
+        self.assertEqual(seen[0]["method"], "initialize")
+        self.assertEqual(seen[0]["params"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(seen[1], {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        calls = [m for m in seen if m.get("method") == "tools/call"]
+        self.assertEqual([m["params"]["name"] for m in calls],
+                         ["list_phones", "open_app", "tap", "screenshot"])
+        ids = [m["id"] for m in seen if "id" in m]
+        self.assertEqual(ids, sorted(set(ids)), "ids reused or out of order")
+        for m in seen:
+            self.assertEqual(m["jsonrpc"], "2.0")
+
+    def test_items_44_49_registered(self):
+        for n, name in AGENT_ITEMS.items():
+            self.assertEqual(dt.ITEMS.index(name) + 1, n, name)
+            self.assertNotIn(name, dt.MANUAL, f"{name} is automatic")
+            self.assertNotIn(name, dt.PAIR)
+            self.assertNotIn(name, dt.EXPLICIT)
+            self.assertNotIn(name, dt.STEPS, "an automatic item has no steps for Sahaj")
+            self.assertIn(name, dt.default_items(manual=False, pair=False))
+            self.assertTrue(callable(getattr(dt.Suite, name)))
+        self.assertEqual(len(dt.ITEMS), 49)
+        for name in dt.MANUAL:  # the manual ones keep their steps
+            self.assertIn(name, dt.STEPS)
+        suite = dt.Suite.__new__(dt.Suite)
+        touched = []
+        quiet = dict(wait_ready=lambda *a, **k: touched.append("wait_ready"),
+                     status=lambda: touched.append("status") or {},
+                     adb=lambda *a, **k: touched.append("adb"))
+        # 48 refuses --nested and a locked desktop; 47 a locked desktop without --nested.
+        for over, item, want in (
+                (dict(NESTED=object(), desktop_locked=lambda: False), 48, "--nested"),
+                (dict(NESTED=None, desktop_locked=lambda: True), 48, "unlock"),
+                (dict(NESTED=None, desktop_locked=lambda: True), 47, "--nested")):
+            with patched(dt, **quiet, **over), self.assertRaises(dt.Fail) as cm:
+                getattr(suite, AGENT_ITEMS[item])()
+            self.assertIn(want, str(cm.exception))
+            self.assertIn(f"item {item}", str(cm.exception))
+        self.assertEqual(touched, [], "a refusal touched something first")
+        self.assertIn("47", dt.LOCKED_WARNING)
+        self.assertIn("48", dt.LOCKED_WARNING)
+
+    def test_item_44_reads_a11y_setting_without_writing(self):
+        src = (HERE / "device_test.py").read_text()
+        item, _ = _method_source("agent_reads_settings_tree")
+        helper, _ = _method_source("a11y_enabled")
+        self.assertIn("a11y_enabled()", item)
+        self.assertIn('"settings", "get", "secure", "accessibility_enabled"', helper)
+        self.assertNotIn("settings put", src.replace('"settings", "put"', "settings put")
+                         [src.index("# --- Plan 8a"):src.index("class Suite")])
+        for text in (item, helper):
+            self.assertNotIn('"put"', text)
+            self.assertNotIn("put ", text)
+        # Nothing in the agent part of the suite writes the setting.
+        agent_part = src[src.index("# --- Plan 8a: the agent connection"):src.index("class Suite")]
+        agent_items = src[src.index("# --- Plan 8a: AI agents"):src.index("\nITEMS = [")]
+        for part in (agent_part, agent_items):
+            self.assertNotIn('"put"', part)
+            self.assertNotRegex(part, r"settings\W+put")
+
+    def test_uiautomator_holder_is_found_by_pidof(self):
+        item, _ = _method_source("ui_automation_in_use_by_another_tool")
+        pids, _ = _method_source("uiautomator_pids")
+        holder, _ = _method_source("start_holder")
+        kill, _ = _method_source("kill_phone_pid")
+        self.assertIn('"pidof", "uiautomator"', pids)
+        self.assertIn('"uiautomator", "events"', holder)
+        self.assertIn('"kill", str(pid)', kill)
+        self.assertIn("uiautomator_pids()", item)
+        self.assertIn("kill_phone_pid(pid)", item)
+        src = (HERE / "device_test.py").read_text()
+        agent = src[src.index("# --- Plan 8a: the agent connection"):src.index("class Suite")]
+        agent += src[src.index("# --- Plan 8a: AI agents"):src.index("\nITEMS = [")]
+        for bad in ("pgrep", "pkill", "killall"):
+            self.assertNotIn(bad, agent)
+
+    def test_agent_items_leave_nothing(self):
+        """Each item's cleanup runs inside cleanup_block, through `cleanup`'s separately guarded
+        steps: it closes the windows it opened (and stops lantern mcp); 46 and 47 disable the
+        test screen; 47 closes his window; 49 kills the holder it started."""
+        import ast
+        for name in AGENT_ITEMS.values():
+            text, node = _method_source(name)
+            tries = [n for n in ast.walk(node) if isinstance(n, ast.Try) and n.finalbody]
+            self.assertEqual(len(tries), 1, name)
+            fin = tries[0].finalbody
+            self.assertEqual(len(fin), 1, name)
+            self.assertIsInstance(fin[0], ast.With, name)
+            self.assertEqual(fin[0].items[0].context_expr.func.id, "cleanup_block", name)
+            body = ast.unparse(fin[0])
+            self.assertIn("cleanup(ok", body, name)
+            self.assertIn("agent_window_steps(lambda: mcp, wins)", body, name)
+            screen = "test_activity(False)" in body
+            self.assertEqual(screen, name in ("agent_types_into_test_screen",
+                                              "his_input_pauses_the_agent"), name)
+            self.assertEqual("stop_holders(started, holder)" in body,
+                             name == "ui_automation_in_use_by_another_tool", name)
+            self.assertEqual("his.kill()" in body, name == "his_input_pauses_the_agent", name)
+            # Nothing is started before the try.
+            first = node.body.index(tries[0]) if tries[0] in node.body else None
+            self.assertIsNotNone(first, name)
+            for stmt in node.body[:first]:
+                src = ast.unparse(stmt)
+                for started in ("McpClient(", "Window(", "start_holder(", "agent_open("):
+                    self.assertNotIn(started, src, f"{name} starts something before its try")
+        steps = dt.agent_window_steps(lambda: None, [3, 5])
+        self.assertEqual([w for w, _ in steps], ["close window 3", "close window 5",
+                                                 "stop lantern mcp"])
+        # The final cleanup is the backstop: windows lanternd opened for an agent item, the
+        # holders item 49 started, the test screen after 46 and 47.
+        final, _ = _method_source("final_cleanup")
+        self.assertIn("stop_agent_windows()", final)
+        self.assertIn("stop_holders(", final)
+        for name in ("agent_types_into_test_screen", "his_input_pauses_the_agent"):
+            self.assertIn(f'"{name}"', final)
+
+    def test_pure_helpers(self):
+        self.assertEqual(dt.video_size(720, 1440), (720, 1440))
+        self.assertEqual(dt.video_size(721, 1447), (720, 1440))
+        self.assertEqual(dt.video_size(10, 10), (10, 10))
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\xd0"
+                               b"\x00\x00\x05\xa0\x08\x02\x00\x00\x00" + b"x" * 40).decode()
+        self.assertEqual(dt.png_size(png), (720, 1440))
+        self.assertIsNone(dt.png_size(base64.b64encode(b"GIF89a" + b"x" * 40).decode()))
+        dump = ("WINDOW MANAGER DISPLAY CONTENTS\n  Display: mDisplayId=7 rootTasks=1\n"
+                "    mFocusedApp=ActivityRecord{x u0 seven}\n"
+                "  Display: mDisplayId=0 rootTasks=3\n"
+                "    mFocusedApp=ActivityRecord{y u0 zero}\n")
+        self.assertEqual(dt.focused_app_display0(dump), "mFocusedApp=ActivityRecord{y u0 zero}")
+        self.assertIsNone(dt.focused_app_display0(dump.split("  Display: mDisplayId=0")[0]))
+        top = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+        self.assertFalse(dt.page_changed(top, top))
+        self.assertFalse(dt.page_changed(top - {"a", "b"} | {"x"}, top))
+        self.assertTrue(dt.page_changed({"a", "x", "y"}, top))
+        self.assertTrue(dt.top_page_again(top - {"a"} | {"z"}, top))
+        self.assertFalse(dt.top_page_again(top - {"a", "b"}, top))
+        self.assertFalse(dt.page_changed(set(), set()))
+        tree = {"elements": [{"id": "1:0", "flags": []},
+                             {"id": "1:1", "text": "Storage", "flags": ["clickable"]},
+                             {"id": "1:2", "text": "Battery", "desc": "d", "flags": ["editable"]}]}
+        self.assertEqual(dt.element_with_text(tree, dt.TARGETS), "1:2")
+        self.assertEqual(dt.element_with_text(tree, ("Storage",)), "1:1")
+        self.assertIsNone(dt.element_with_text(tree, ("Wi-Fi",)))
+        self.assertEqual(dt.editable_element(tree), "1:2")
+        self.assertEqual(dt.tree_texts(tree), {"Storage", "Battery", "d"})
+        procs = {10: ["/x/lantern", "open", "--phone", "20e9318", "--", dt.SETTINGS],
+                 11: ["/x/lantern", "open", "--phone", "other", "--", dt.SETTINGS],
+                 12: ["/x/lantern", "open", dt.SETTINGS],
+                 13: ["/x/lantern", "open", "--phone", "20e9318", "--", dt.COMPANION]}
+        with patched(dt, SERIAL="20e9318"):
+            self.assertEqual(list(dt.lantern_open_pids(procs, dt.SETTINGS)), [10])
+
+
+class FakeAgentWorld:
+    """Items 44-49 against fakes: `lantern mcp` (a fake McpClient that answers from the world),
+    the phone (accessibility_enabled, logcat, uiautomator pids), lanternd's status, KWin. By
+    default every item passes. `calls` records every outside effect in order."""
+
+    SETTINGS_TEXTS = [f"Lantern test {i}" for i in range(48)] + ["Battery", "Storage"]
+
+    def __init__(self):
+        self.calls = []
+        self.a11y = "0"
+        self.attached_until = 0.0
+        self.windows = {}  # win -> pkg
+        self.next_win = 7
+        self.page = "top"
+        self.logcat = []  # (tag, message)
+        self.holder_running = False
+        self.uia_pids = set()
+        self.active = "org.kde.konsole"
+        self.paused_until = 0.0
+        self.his = None
+        self.refuse = {}  # tool -> body: answered as an error
+        self.texts = list(self.SETTINGS_TEXTS)
+
+    # -- the fake lantern mcp
+    def mcp_call(self, name, args):
+        self.calls.append(("mcp", name, dict(args)))
+        if name in self.refuse:
+            return False, self.refuse[name]
+        win = args.get("window")
+        if name == "open_app":
+            for w, pkg in self.windows.items():
+                if pkg == args["package"]:
+                    return True, {"op": "opened", "win": w, "reused": True}
+            w = self.next_win
+            self.next_win += 1
+            self.windows[w] = args["package"]
+            return True, {"op": "opened", "win": w, "reused": False}
+        if name == "close_window":
+            self.windows.pop(win, None)
+            return True, {"op": "closed", "win": win}
+        if name == "list_windows":
+            return True, {"op": "windows", "windows": [
+                {"win": w, "serial": "20e9318", "pkg": p, "user": 0, "label": None, "w": 721,
+                 "h": 1447, "opened": True} for w, p in self.windows.items()]}
+        if name == "read_tree":
+            if self.holder_running:
+                return False, {"error": "ui_in_use",
+                               "message": "UiAutomation is in use by another tool"}
+            self.attached_until = time.monotonic() + 0.03
+            self.logcat.append(("lantern", "ui: attached"))
+            self.logcat.append(("lantern", "ui: detached"))
+            if self.windows.get(win) == dt.COMPANION:
+                els = [{"id": "1:0", "flags": []},
+                       {"id": "1:1", "flags": ["editable", "clickable"], "text": ""}]
+            elif self.page == "top":
+                els = [{"id": f"1:{i}", "text": t, "flags": ["clickable"]}
+                       for i, t in enumerate(self.texts)]
+            else:
+                els = [{"id": "2:0", "text": "Lantern test sub", "flags": []}]
+            return True, {"window": win, "snapshot": 1, "width": 721, "height": 1447,
+                          "truncated": False, "elements": els}
+        if name in ("tap", "type_text", "press_key"):
+            if time.monotonic() < self.paused_until:
+                return False, {"error": "user_active", "message": "his input", "retry_ms": 100}
+            if name == "tap" and self.windows.get(win) == dt.SETTINGS and self.page == "top":
+                self.page = "sub"
+            if name == "press_key":
+                self.page = "top"
+            if name == "type_text":
+                self.logcat.append(("LanternTest", f"text={args['text']}"))
+            return True, {"op": "done", "win": win, "w": 721, "h": 1447}
+        if name == "screenshot":
+            import base64
+            png = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\xd0"
+                                   b"\x00\x00\x05\xa0" + b"x" * 30).decode()
+            return True, {"window": win, "width": 720, "height": 1440, "scale": 1, "png": png}
+        raise AssertionError(f"unexpected tool {name}")
+
+    def adb(self, *args, timeout=20, serial=None):
+        self.calls.append(("adb",) + args)
+        if args[:3] == ("shell", "settings", "get"):
+            return "1\n" if time.monotonic() < self.attached_until else f"{self.a11y}\n"
+        if args[:3] == ("shell", "dumpsys", "window"):
+            return "  Display: mDisplayId=0\n    mFocusedApp=ActivityRecord{launcher}\n"
+        if args[:2] in (("shell", "uiautomator"), ("shell", "rm")):
+            return ""
+        if args[:2] == ("shell", "kill"):
+            self.uia_pids.discard(int(args[2]))
+            self.holder_running = bool(self.uia_pids)
+            return ""
+        raise AssertionError(f"unexpected adb {args}")
+
+    def patches(self, **extra):
+        world = self
+
+        class Mcp:
+            def __init__(self, tag):
+                world.calls.append(("mcp start", tag))
+                self.closed = False
+
+            def start(self):
+                pass
+
+            def call(self, name, timeout=None, **args):
+                return world.mcp_call(name, args)
+
+            def close(self):
+                world.calls.append(("mcp close",))
+
+        class Holder:
+            def poll(self):
+                return None if world.holder_running else 0
+
+            def terminate(self):
+                world.calls.append(("holder terminate",))
+
+            def wait(self, t=None):
+                return 0
+
+        def start_holder():
+            world.calls.append(("start holder",))
+            world.holder_running = True
+            world.uia_pids = {4242}
+            return Holder()
+
+        class His:
+            def __init__(self, pkg, tag, debug_input=None, phone=None):
+                world.calls.append(("his window", pkg, phone, debug_input))
+                world.his = self
+                self.t0 = time.time()
+                world.paused_until = time.monotonic() + 0.4
+                self.p = types.SimpleNamespace(poll=lambda: None)
+
+            def find(self, event, after=None):
+                return [(0, {})] if event == "opened" else []
+
+            def lines(self):
+                return []
+
+            def kill(self):
+                world.calls.append(("his kill",))
+
+        def status():
+            return {"serial": "20e9318", "companion": "ready", "state": "ready",
+                    "windows": [{"id": w, "pkg": p, "user": 0, "phone": "20e9318"}
+                                for w, p in self.windows.items()]}
+
+        p = dict(McpClient=Mcp, adb=self.adb, start_holder=start_holder, Window=His,
+                 status=status, wait_ready=lambda *a, **k: None, phone_now=lambda *a: 0,
+                 logcat_since=lambda since, tags, serial=None: [(0, m) for t, m in self.logcat
+                                                                if t in tags],
+                 test_activity=lambda on, serial=None: self.calls.append(("test screen", on)),
+                 test_activity_listed=lambda serial=None: True,
+                 uiautomator_pids=lambda serial=None: set(self.uia_pids),
+                 proc_cmdlines=lambda: {},
+                 desktop_locked=lambda: False, NESTED=None, SERIAL="20e9318",
+                 active_class=lambda: self.active,
+                 kwin_on=lambda *a, **k: ["count=1"],
+                 debug_steps_sent=lambda w: [w.t0 + 0.05 * i for i in range(4)],
+                 A11Y_SETTLE=0.1, A11Y_DURING=1.0, UI_RELEASED_AFTER=0.05, HIS_QUIET=0.6,
+                 A11Y_ORIGINAL=None, LAST_TREE_READ=None)
+        p.update(extra)
+        return patched(dt, **p)
+
+
+class AgentFlowTests(unittest.TestCase):
+    def run_item(self, n, world=None, **extra):
+        world = world or FakeAgentWorld()
+        out = io.StringIO()
+        with world.patches(**extra), contextlib.redirect_stdout(out):
+            error = None
+            try:
+                getattr(dt.Suite.__new__(dt.Suite), AGENT_ITEMS[n])()
+            except dt.Fail as e:
+                error = e
+        return world, error, out.getvalue()
+
+    def test_every_item_passes_against_the_fake_world(self):
+        for n in AGENT_ITEMS:
+            world, error, out = self.run_item(n)
+            self.assertIsNone(error, f"item {n}: {error}")
+            # Each item closed what it opened and stopped its lantern mcp.
+            self.assertEqual(world.windows, {}, f"item {n} left a window")
+            self.assertIn(("mcp close",), world.calls, n)
+            # Tree texts are never printed.
+            for t in FakeAgentWorld.SETTINGS_TEXTS:
+                self.assertNotIn(t, out, f"item {n} printed a tree text")
+
+    def test_item_44_judges_the_setting(self):
+        world, error, _ = self.run_item(44)
+        self.assertIsNone(error)
+        gets = [c for c in world.calls if c[:3] == ("adb", "shell", "settings")]
+        self.assertTrue(all(c[3] == "get" for c in gets))
+        self.assertEqual(len(gets), 4)  # the run's original, before, during, after
+        # Still attached after the settle time: fails.
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def attached(name, args):
+            r = real(name, args)
+            world.attached_until = time.monotonic() + 60
+            return r
+        world.mcp_call = attached
+        _, error, _ = self.run_item(44, world)
+        self.assertIn("want '0'", str(error))
+        # Never attached: fails.
+        world = FakeAgentWorld()
+        real2 = world.mcp_call
+
+        def never(name, args):
+            r = real2(name, args)
+            world.attached_until = 0
+            return r
+        world.mcp_call = never
+        _, error, _ = self.run_item(44, world)
+        self.assertIn("want 1", str(error))
+        # The dump file is deleted whatever happened.
+        self.assertIn(("adb", "shell", "rm", "-f", dt.UI_DUMP_44), world.calls)
+        # A text in the helper's log fails without printing it.
+        world = FakeAgentWorld()
+        world.logcat.append(("lantern", "leak Battery here"))
+        _, error, out = self.run_item(44, world)
+        self.assertIn("hold element text", str(error))
+        self.assertNotIn("Battery", str(error) + out)
+        # Too few elements.
+        world = FakeAgentWorld()
+        world.texts = ["Battery"]
+        _, error, _ = self.run_item(44, world)
+        self.assertIn("at least 50", str(error))
+
+    def test_item_45_touches_nothing_without_a_target(self):
+        world = FakeAgentWorld()
+        world.texts = [t for t in world.texts if t not in dt.TARGETS]
+        world, error, _ = self.run_item(45, world)
+        self.assertIn("nothing was tapped", str(error))
+        self.assertFalse([c for c in world.calls if c[:2] in (("mcp", "tap"),
+                                                              ("mcp", "press_key"))])
+        self.assertEqual(world.windows, {})
+
+    def test_item_45_taps_battery_first_and_checks_display_0(self):
+        world, error, _ = self.run_item(45)
+        self.assertIsNone(error)
+        taps = [c for c in world.calls if c[:2] == ("mcp", "tap")]
+        self.assertEqual(taps[0][2]["element"], "1:48")  # Battery, before Storage
+        # Display 0's focus changing fails.
+        world = FakeAgentWorld()
+        seen = []
+        real = world.adb
+
+        def adb(*args, **kw):
+            if args[:3] == ("shell", "dumpsys", "window"):
+                seen.append(1)
+                return f"  Display: mDisplayId=0\n    mFocusedApp=ActivityRecord{{{len(seen)}}}\n"
+            return real(*args, **kw)
+        _, error, _ = self.run_item(45, world, adb=adb)
+        self.assertIn("display 0's focused app changed", str(error))
+
+    def test_item_46_types_and_disables_the_screen(self):
+        world, error, _ = self.run_item(46)
+        self.assertIsNone(error)
+        types_ = [c for c in world.calls if c[:2] == ("mcp", "type_text")]
+        self.assertEqual(types_[0][2]["text"], dt.TEXT_46)
+        self.assertEqual([c for c in world.calls if c[0] == "test screen"],
+                         [("test screen", True), ("test screen", False)])
+        # A failure still disables the screen and closes the window.
+        world = FakeAgentWorld()
+        world.refuse["type_text"] = {"error": "keyboard_unavailable", "message": "m"}
+        world, error, _ = self.run_item(46, world)
+        self.assertIn("keyboard_unavailable", str(error))
+        self.assertEqual(world.calls[-1], ("test screen", False))
+        self.assertEqual(world.windows, {})
+        # The typed text in the helper's log fails.
+        world = FakeAgentWorld()
+        world.logcat.append(("LanternCompanion", f"ime {dt.TEXT_46}"))
+        _, error, _ = self.run_item(46, world)
+        self.assertIn("hold the typed text", str(error))
+
+    def test_item_47_tap_refused_during_his_input_then_through(self):
+        world, error, _ = self.run_item(47)
+        self.assertIsNone(error)
+        taps = [c for c in world.calls if c[:2] == ("mcp", "tap")]
+        self.assertEqual(len(taps), 2)
+        his = [c for c in world.calls if c[0] == "his window"][0]
+        self.assertEqual(his[1:], (dt.SETTINGS, "20e9318", dt.HIS_STEPS))
+        self.assertIn(("his kill",), world.calls)
+        # Under --nested his window gets `focus;` first.
+        world, error, _ = self.run_item(47, NESTED=object(),
+                                        debug_steps_sent=lambda w: [w.t0 + 0.05 * i
+                                                                    for i in range(5)])
+        self.assertIsNone(error)
+        his = [c for c in world.calls if c[0] == "his window"][0]
+        self.assertEqual(his[3], "focus;" + dt.HIS_STEPS)
+        # A tap that is not refused fails (the pause is not vacuous).
+        np_world = FakeAgentWorld()
+        real = np_world.mcp_call
+
+        def no_pause(name, args):
+            np_world.paused_until = 0
+            return real(name, args)
+        np_world.mcp_call = no_pause
+        world, error, _ = self.run_item(47, np_world)
+        self.assertIn("not refused user_active", str(error))
+        self.assertIn(("his kill",), world.calls)
+        self.assertEqual(world.calls[-1], ("test screen", False))
+        # A Settings window already open: refused before anything opens.
+        world = FakeAgentWorld()
+        world.windows = {3: dt.SETTINGS}
+        world, error, _ = self.run_item(47, world)
+        self.assertIn("already has a Lantern window", str(error))
+        self.assertFalse([c for c in world.calls if c[0] in ("his window", "mcp start")])
+
+    def test_item_48_refuses_an_open_settings_and_judges_the_focus(self):
+        world = FakeAgentWorld()
+        world.windows = {3: dt.SETTINGS}
+        world, error, _ = self.run_item(48, world)
+        self.assertIn("reuse proves nothing", str(error))
+        self.assertFalse([c for c in world.calls if c[0] == "mcp start"])
+        world, error, _ = self.run_item(48)
+        self.assertIsNone(error)
+        self.assertIn(("mcp", "close_window", {"window": 7}), world.calls)
+        # The active window changing fails, and the window is still closed.
+        world = FakeAgentWorld()
+        reads = iter(["a", "b"])
+        world, error, _ = self.run_item(48, world, active_class=lambda: next(reads))
+        self.assertIn("took the keyboard focus", str(error))
+        self.assertEqual(world.windows, {})
+
+    def test_item_49_flow_and_cleanup(self):
+        world, error, _ = self.run_item(49)
+        self.assertIsNone(error)
+        order = [c for c in world.calls if c[:1] in (("start holder",),)
+                 or c[:2] in (("mcp", "read_tree"), ("adb", "shell"))]
+        start = order.index(("start holder",))
+        self.assertTrue(any(c[:2] == ("mcp", "read_tree") for c in order[start:]))
+        self.assertIn(("adb", "shell", "kill", "4242"), world.calls)
+        self.assertEqual(dt.HOLDER_PIDS, set())
+        # Another uiautomator already running: refused before starting a holder.
+        world = FakeAgentWorld()
+        world.uia_pids = {77}
+        world, error, _ = self.run_item(49, world)
+        self.assertIn("already running", str(error))
+        self.assertNotIn(("start holder",), world.calls)
+        self.assertNotIn(("adb", "shell", "kill", "77"), world.calls, "killed another tool")
+        # A holder that crashes at start ends the wait at once.
+        world = FakeAgentWorld()
+        t0 = time.monotonic()
+
+        def crashing():
+            world.calls.append(("start holder",))
+            return types.SimpleNamespace(poll=lambda: 1, terminate=lambda: None,
+                                         wait=lambda t=None: 1)
+        world, error, _ = self.run_item(49, world, start_holder=crashing)
+        self.assertIn("exited at start", str(error))
+        self.assertLess(time.monotonic() - t0, 5)
+        # A failure after the holder started still kills it (by its pid).
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def no_refusal(name, args):
+            if name == "read_tree" and world.holder_running:
+                return True, {"elements": []}
+            return real(name, args)
+        world.mcp_call = no_refusal
+        world, error, _ = self.run_item(49, world)
+        self.assertIn("it worked", str(error))
+        self.assertIn(("adb", "shell", "kill", "4242"), world.calls)
+        self.assertEqual(world.windows, {})
+
+    def test_cleanup_steps_are_each_guarded(self):
+        """A failing window close does not skip stopping lantern mcp or the test screen."""
+        world = FakeAgentWorld()
+        world.refuse["close_window"] = {"error": "not_connected", "message": "gone"}
+        world.refuse["type_text"] = {"error": "busy", "message": "m"}
+        world, error, out = self.run_item(46, world)
+        self.assertIn("busy", str(error))
+        self.assertIn("cleanup failed: close window 7", out)
+        self.assertIn(("mcp close",), world.calls)
+        self.assertEqual(world.calls[-1], ("test screen", False))
+
+    def test_final_cleanup_stops_agent_windows_and_holders(self):
+        procs = {50: ["/x/lantern", "open", "--phone", "20e9318", "--", dt.SETTINGS],
+                 51: ["/x/lantern", "open", "--phone", "20e9318", "--", dt.SETTINGS]}
+        killed = []
+        with patched(dt, AGENT_PIDS={50: procs[50], 52: ["gone"]}, proc_cmdlines=lambda: procs), \
+                mock.patch.object(dt.os, "kill", lambda pid, sig: killed.append(pid)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.stop_agent_windows()
+        self.assertEqual(killed, [50], "only the agent's own still-running window is stopped")
+        kills = []
+        with patched(dt, HOLDER_PIDS={4242, 4243}, uiautomator_pids=lambda serial=None: {4242, 9},
+                     kill_phone_pid=lambda pid, serial=None: kills.append(pid)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.stop_holders(set(dt.HOLDER_PIDS))
+            self.assertEqual(dt.HOLDER_PIDS, set())
+        self.assertEqual(kills, [4242], "a uiautomator the suite did not start was killed")
 
 
 if __name__ == "__main__":

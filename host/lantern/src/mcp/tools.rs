@@ -1,0 +1,1381 @@
+//! The MCP tools: their list, argument parsing into [`AgentCall`]s, result rendering, and the
+//! tree snapshots that element ids resolve against (Decision 4).
+//!
+//! Pure: no I/O. A [`ToolError`]'s message names the argument and the type it must have, never
+//! the value the client sent; nothing here logs.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use lantern_proto::{code, AgentCall, AgentError, AgentResult, UiNode, UiText, MAX_IME_TEXT};
+use serde_json::{json, Map, Value};
+
+use crate::daemon::agent_input::{video_size, MS_ERROR, TAP_MS};
+use crate::daemon::ipc::{CLOSE_LIMIT, IME_SETTLE, OPEN_LIMIT, SHOT_LIMIT, TREE_LIMIT};
+
+/// `lantern mcp` waits for lanternd this much longer than lanternd's own limit for the call.
+pub const MCP_MARGIN: Duration = Duration::from_secs(5);
+/// lanternd's limit for a call that names no other one.
+const OTHER_LIMIT: Duration = Duration::from_secs(2);
+/// A long press without `ms` (Decision 17: Android's long-press delay can be 1.5 s).
+pub const LONG_PRESS_MS: u32 = 2000;
+/// A swipe without `ms`.
+pub const SWIPE_MS: u32 = 300;
+/// A window id this process has not been given on the current connection (Decision 4).
+pub const NOT_LISTED: &str = "lanternd restarted or this window was not listed; list windows again";
+/// `read_tree`'s note when no element has text or a description.
+pub const NO_TEXT_NOTE: &str =
+    "the tree has no text; the app may draw its own content: use screenshot";
+
+/// `press_key`'s key names and their Android keycodes.
+pub const KEYS: [(&str, u32); 16] = [
+    ("back", 4),
+    ("enter", 66),
+    ("tab", 61),
+    ("escape", 111),
+    ("backspace", 67),
+    ("delete", 112),
+    ("up", 19),
+    ("down", 20),
+    ("left", 21),
+    ("right", 22),
+    ("space", 62),
+    ("page_up", 92),
+    ("page_down", 93),
+    ("move_home", 122),
+    ("move_end", 123),
+    ("menu", 82),
+];
+
+/// Element flags, one letter each in [`UiNode::f`], and their names in `read_tree`.
+const FLAGS: [(char, &str); 10] = [
+    ('c', "clickable"),
+    ('l', "long_clickable"),
+    ('f', "focusable"),
+    ('F', "focused"),
+    ('e', "editable"),
+    ('k', "checked"),
+    ('n', "enabled"),
+    ('s', "scrollable"),
+    ('S', "selected"),
+    ('p', "password"),
+];
+
+/// One tree as `read_tree` returned it: snapshot `n` of a `w`×`h` window.
+pub struct Snapshot {
+    pub n: u64,
+    pub w: u32,
+    pub h: u32,
+    pub nodes: Vec<UiNode>,
+}
+
+/// Per `lantern mcp` process: the next snapshot number (from 1), each window's latest snapshot,
+/// and the window ids lanternd returned on the current connection (`generation`). A new
+/// connection clears both (lanternd's window ids restart with each run).
+pub struct Snapshots {
+    pub next: u64,
+    pub latest: HashMap<u32, Snapshot>,
+    pub known: HashSet<u32>,
+    pub generation: u64,
+}
+
+impl Default for Snapshots {
+    fn default() -> Self {
+        Snapshots {
+            next: 1,
+            latest: HashMap::new(),
+            known: HashSet::new(),
+            generation: 0,
+        }
+    }
+}
+
+impl Snapshots {
+    /// Notes that lanternd is (or was) reached on connection `generation`. A newer one clears
+    /// every snapshot and window id. Returns whether `generation` is the current one (false for
+    /// an older connection's result, which must teach nothing).
+    pub fn observe(&mut self, generation: u64) -> bool {
+        if generation > self.generation {
+            self.generation = generation;
+            self.latest.clear();
+            self.known.clear();
+        }
+        generation == self.generation
+    }
+
+    /// Remembers the window ids a result of the current connection names.
+    fn learn(&mut self, result: &AgentResult) {
+        match result {
+            AgentResult::Opened { win, .. } => {
+                self.known.insert(*win);
+            }
+            AgentResult::Windows { windows } => self.known.extend(windows.iter().map(|w| w.win)),
+            AgentResult::Phones { phones } => {
+                self.known
+                    .extend(phones.iter().flat_map(|p| p.windows.iter().copied()));
+            }
+            AgentResult::Closed { win } => {
+                self.known.remove(win);
+                self.latest.remove(win);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Why a `tools/call` was not sent to lanternd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolError {
+    /// No such tool: a JSON-RPC `-32602` error, not a tool result.
+    UnknownTool,
+    /// Answered as a tool result with `isError: true`.
+    Refused(AgentError),
+}
+
+fn bad(msg: impl Into<String>) -> ToolError {
+    ToolError::Refused(AgentError::new(code::BAD_REQUEST, msg))
+}
+
+fn refused(code: &str, msg: impl Into<String>) -> ToolError {
+    ToolError::Refused(AgentError::new(code, msg))
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object", "properties": properties, "required": required},
+    })
+}
+
+/// Every tool with its name, description and input schema.
+pub fn list() -> Value {
+    let serial = json!({"type": "string", "description": "the phone's serial (list_phones)"});
+    let window = json!({"type": "integer", "minimum": 0,
+                        "description": "a window id from list_windows, list_phones or open_app"});
+    let element = json!({"type": "string",
+                         "description": "an element id \"<snapshot>:<index>\" from this window's latest read_tree"});
+    let x = json!({"type": "integer", "description": "window pixels from the left"});
+    let y = json!({"type": "integer", "description": "window pixels from the top"});
+    let point = json!({"oneOf": [
+        {"type": "string", "description": "an element id from the latest read_tree"},
+        {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+         "description": "[x, y] in window pixels"}]});
+    let ms = |default: u32| {
+        json!({"type": "integer", "minimum": 10, "maximum": 5000,
+               "description": format!("duration in milliseconds (default {default})")})
+    };
+    let key_names: Vec<&str> = KEYS.iter().map(|(n, _)| *n).collect();
+    json!([
+        tool(
+            "list_phones",
+            "List the phones Lantern knows: serial, name, state (ready means \
+              connected), whether it is locked, and its open windows' ids.",
+            json!({}),
+            &[]
+        ),
+        tool(
+            "connect_phone",
+            "Ask Lantern to connect a plugged-in phone (as the tray's \
+              Connect does). Returns at once; poll list_phones for ready.",
+            json!({"serial": serial}),
+            &["serial"]
+        ),
+        tool(
+            "disconnect_phone",
+            "Ask Lantern to disconnect a phone (as the tray does). \
+              Closes its windows.",
+            json!({"serial": serial}),
+            &["serial"]
+        ),
+        tool(
+            "list_apps",
+            "List a connected phone's launcher apps: package, Android user, \
+              label, work profile. synced false means the list may still be incomplete.",
+            json!({"serial": serial}),
+            &["serial"]
+        ),
+        tool(
+            "open_app",
+            "Open an app of a connected phone in its own Lantern window (or \
+              return the window it already has). It takes no keyboard focus. Returns the \
+              window id.",
+            json!({"serial": serial,
+                    "package": {"type": "string", "description": "the app's package name"},
+                    "user": {"type": "integer", "minimum": 0,
+                             "description": "Android user (default 0; 10 is often the work profile)"}}),
+            &["serial", "package"]
+        ),
+        tool(
+            "close_window",
+            "Close a Lantern window (the app leaves its display).",
+            json!({"window": window}),
+            &["window"]
+        ),
+        tool(
+            "list_windows",
+            "List the open Lantern windows (all phones, or one): id, \
+              phone, package, user, label, size in pixels, and whether it is opened.",
+            json!({"serial": serial}),
+            &[]
+        ),
+        tool(
+            "read_tree",
+            "Read a window's element tree: each element's id, parent, \
+              class, text, description, resource id, bounds [left, top, right, bottom] in \
+              window pixels and flags. Use the ids with tap, long_press, swipe and scroll; they \
+              stay valid until the next read_tree of that window.",
+            json!({"window": window}),
+            &["window"]
+        ),
+        tool(
+            "screenshot",
+            "The window's current picture as a PNG; width and height are \
+              window pixels, scale says how much the PNG was shrunk to fit.",
+            json!({"window": window}),
+            &["window"]
+        ),
+        tool(
+            "tap",
+            "Tap an element (its visible centre) or a point of a window.",
+            json!({"window": window, "element": element, "x": x, "y": y}),
+            &["window"]
+        ),
+        tool(
+            "long_press",
+            "Press and hold an element or a point of a window.",
+            json!({"window": window, "element": element, "x": x, "y": y,
+                    "ms": ms(LONG_PRESS_MS)}),
+            &["window"]
+        ),
+        tool(
+            "swipe",
+            "Swipe in a window from one element or point to another.",
+            json!({"window": window, "from": point, "to": point, "ms": ms(SWIPE_MS)}),
+            &["window", "from", "to"]
+        ),
+        tool(
+            "scroll",
+            "Scroll a window at an element or a point, in wheel notches; \
+              dy < 0 scrolls the content up.",
+            json!({"window": window, "element": element, "x": x, "y": y,
+                    "dx": {"type": "integer", "description": "notches to the side (default 0)"},
+                    "dy": {"type": "integer", "description": "notches; < 0 scrolls the content up"}}),
+            &["window", "dy"]
+        ),
+        tool(
+            "press_key",
+            "Press a key in a window. Keys that act on the whole phone \
+              (home, volume, power, ...) are refused.",
+            json!({"window": window,
+                    "key": {"oneOf": [{"type": "string", "enum": key_names},
+                                      {"type": "integer", "minimum": 1, "maximum": 316,
+                                       "description": "an Android keycode"}]}}),
+            &["window", "key"]
+        ),
+        tool(
+            "type_text",
+            "Type text into the window's focused field (tap the field \
+              first) through the Lantern keyboard.",
+            json!({"window": window,
+                    "text": {"type": "string", "description": "the text to type"}}),
+            &["window", "text"]
+        ),
+    ])
+}
+
+/// What `initialize` tells the client about using these tools.
+pub const INSTRUCTIONS: &str = "Lantern shows Android phone apps as windows on this PC. List \
+    phones and windows, open an app with open_app, then read the window's element tree with \
+    read_tree first and act on element ids (tap, long_press, swipe, scroll); use screenshot \
+    as a fallback when the tree has no text (an app that draws its own content). Coordinates \
+    are window pixels, the same as the tree's bounds and the screenshot. Element ids are valid \
+    only until the window's next read_tree or resize. When the phone's owner uses any of that \
+    phone's windows, actions there are refused with user_active for a few seconds (retry_ms \
+    says when); reads keep working.";
+
+fn args_object(args: &Value) -> Result<&Map<String, Value>, ToolError> {
+    match args {
+        Value::Object(map) => Ok(map),
+        _ => Err(bad("arguments must be an object")),
+    }
+}
+
+fn string(args: &Map<String, Value>, key: &str) -> Result<String, ToolError> {
+    match args.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => Err(bad(format!("{key} must be a string"))),
+    }
+}
+
+fn opt_string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        _ => Err(bad(format!("{key} must be a string"))),
+    }
+}
+
+fn opt_u32(args: &Map<String, Value>, key: &str, what: &str) -> Result<Option<u32>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| bad(format!("{key} must be {what}"))),
+    }
+}
+
+fn int(v: &Value) -> Option<i32> {
+    v.as_i64().and_then(|n| i32::try_from(n).ok())
+}
+
+fn opt_i32(args: &Map<String, Value>, key: &str) -> Result<Option<i32>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => int(v)
+            .map(Some)
+            .ok_or_else(|| bad(format!("{key} must be an integer"))),
+    }
+}
+
+/// The window id argument; it must be one lanternd returned on the current connection.
+fn window(args: &Map<String, Value>, snaps: &Snapshots) -> Result<u32, ToolError> {
+    let win = opt_u32(
+        args,
+        "window",
+        "a window id (a non-negative integer) from list_windows",
+    )?
+    .ok_or_else(|| bad("window must be a window id (a non-negative integer) from list_windows"))?;
+    if !snaps.known.contains(&win) {
+        return Err(refused(code::NO_WINDOW, NOT_LISTED));
+    }
+    Ok(win)
+}
+
+/// `element` or `x` and `y`: the point and, for an element, its snapshot's size.
+fn point(
+    args: &Map<String, Value>,
+    snaps: &Snapshots,
+    win: u32,
+) -> Result<(i32, i32, Option<[u32; 2]>), ToolError> {
+    const EITHER: &str = "pass either element (a string) or x and y (integers)";
+    let has = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
+    match (has("element"), has("x") || has("y")) {
+        (true, false) => {
+            let id = match args.get("element") {
+                Some(Value::String(id)) => id,
+                _ => return Err(bad("element must be a string \"<snapshot>:<index>\"")),
+            };
+            let (x, y, size) = element(snaps, win, id)?;
+            Ok((x, y, Some(size)))
+        }
+        (false, true) => {
+            let x = opt_i32(args, "x")?.ok_or_else(|| bad("x must be an integer"))?;
+            let y = opt_i32(args, "y")?.ok_or_else(|| bad("y must be an integer"))?;
+            Ok((x, y, None))
+        }
+        _ => Err(bad(EITHER)),
+    }
+}
+
+/// A swipe end: an element id or `[x, y]`.
+fn end(
+    v: Option<&Value>,
+    key: &str,
+    snaps: &Snapshots,
+    win: u32,
+) -> Result<(i32, i32, Option<[u32; 2]>), ToolError> {
+    match v {
+        Some(Value::String(id)) => {
+            let (x, y, size) = element(snaps, win, id)?;
+            Ok((x, y, Some(size)))
+        }
+        Some(Value::Array(xy)) if xy.len() == 2 => match (int(&xy[0]), int(&xy[1])) {
+            (Some(x), Some(y)) => Ok((x, y, None)),
+            _ => Err(bad(format!(
+                "{key} must be an element id (a string) or [x, y] (two integers)"
+            ))),
+        },
+        _ => Err(bad(format!(
+            "{key} must be an element id (a string) or [x, y] (two integers)"
+        ))),
+    }
+}
+
+fn ms(args: &Map<String, Value>, default: u32) -> Result<u32, ToolError> {
+    let ms =
+        opt_u32(args, "ms", "an integer number of milliseconds (10..5000)")?.unwrap_or(default);
+    if !(10..=5000).contains(&ms) {
+        return Err(bad(MS_ERROR));
+    }
+    Ok(ms)
+}
+
+/// `press_key`'s `key`: a name of [`KEYS`] or an Android keycode.
+pub fn key_code(v: Option<&Value>) -> Result<u32, ToolError> {
+    let names = || {
+        let names: Vec<&str> = KEYS.iter().map(|(n, _)| *n).collect();
+        bad(format!(
+            "key must be one of {} or an Android keycode (an integer)",
+            names.join(", ")
+        ))
+    };
+    match v {
+        Some(Value::String(name)) => KEYS
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, code)| *code)
+            .ok_or_else(names),
+        Some(n @ Value::Number(_)) => n
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(names),
+        _ => Err(names()),
+    }
+}
+
+/// The element `id` (`"<n>:<i>"`) of window `win`: the centre of its bounds clipped to the
+/// captured video, and the snapshot's size. `n` must be the window's latest snapshot, the node
+/// must exist, and its clipped bounds must not be empty (Decision 4).
+pub fn element(snaps: &Snapshots, win: u32, id: &str) -> Result<(i32, i32, [u32; 2]), ToolError> {
+    let malformed = || bad("element must be a string \"<snapshot>:<index>\" from read_tree");
+    let (n, i) = id.split_once(':').ok_or_else(malformed)?;
+    let n: u64 = n.parse().map_err(|_| malformed())?;
+    let i: u32 = i.parse().map_err(|_| malformed())?;
+    let Some(snap) = snaps.latest.get(&win) else {
+        return Err(refused(
+            code::STALE_TREE,
+            format!("window {win} has no tree read on this connection; read_tree first"),
+        ));
+    };
+    if snap.n != n {
+        return Err(refused(
+            code::STALE_TREE,
+            format!(
+                "the element is not from window {win}'s latest tree (snapshot {}); \
+                 use its ids or read the tree again",
+                snap.n
+            ),
+        ));
+    }
+    let node = snap.nodes.iter().find(|node| node.i == i).ok_or_else(|| {
+        bad(format!(
+            "element is not in snapshot {} of window {win}",
+            snap.n
+        ))
+    })?;
+    let (vw, vh) = video_size(snap.w, snap.h);
+    let [l, t, r, b] = node.b;
+    let (l, t) = (l.max(0), t.max(0));
+    let (r, b) = (r.min(vw as i32), b.min(vh as i32));
+    if l >= r || t >= b {
+        return Err(refused(
+            code::OUTSIDE,
+            "the element has no visible area in the window",
+        ));
+    }
+    Ok(((l + r) / 2, (t + b) / 2, [snap.w, snap.h]))
+}
+
+/// The [`AgentCall`] for tool `name` with `args`.
+pub fn call(name: &str, args: &Value, snaps: &mut Snapshots) -> Result<AgentCall, ToolError> {
+    // An unknown tool is a protocol error even when its arguments are bad too.
+    if !KNOWN.contains(&name) {
+        return Err(ToolError::UnknownTool);
+    }
+    let args = args_object(args)?;
+    let snaps = &*snaps;
+    Ok(match name {
+        "list_phones" => AgentCall::ListPhones,
+        "connect_phone" => AgentCall::Connect {
+            serial: string(args, "serial")?,
+        },
+        "disconnect_phone" => AgentCall::Disconnect {
+            serial: string(args, "serial")?,
+        },
+        "list_apps" => AgentCall::ListApps {
+            serial: string(args, "serial")?,
+        },
+        "open_app" => AgentCall::OpenApp {
+            serial: string(args, "serial")?,
+            pkg: string(args, "package")?,
+            user: opt_u32(
+                args,
+                "user",
+                "an Android user number (a non-negative integer)",
+            )?,
+        },
+        "list_windows" => AgentCall::ListWindows {
+            serial: opt_string(args, "serial")?,
+        },
+        "close_window" => AgentCall::CloseWindow {
+            win: window(args, snaps)?,
+        },
+        "read_tree" => AgentCall::ReadTree {
+            win: window(args, snaps)?,
+        },
+        "screenshot" => AgentCall::Screenshot {
+            win: window(args, snaps)?,
+        },
+        "tap" => {
+            let win = window(args, snaps)?;
+            let (x, y, size) = point(args, snaps, win)?;
+            AgentCall::Tap { win, x, y, size }
+        }
+        "long_press" => {
+            let win = window(args, snaps)?;
+            let (x, y, size) = point(args, snaps, win)?;
+            let ms = ms(args, LONG_PRESS_MS)?;
+            AgentCall::LongPress {
+                win,
+                x,
+                y,
+                ms,
+                size,
+            }
+        }
+        "swipe" => {
+            let win = window(args, snaps)?;
+            let (x1, y1, s1) = end(args.get("from"), "from", snaps, win)?;
+            let (x2, y2, s2) = end(args.get("to"), "to", snaps, win)?;
+            let ms = ms(args, SWIPE_MS)?;
+            AgentCall::Swipe {
+                win,
+                x1,
+                y1,
+                x2,
+                y2,
+                ms,
+                size: s1.or(s2),
+            }
+        }
+        "scroll" => {
+            let win = window(args, snaps)?;
+            let (x, y, size) = point(args, snaps, win)?;
+            let dx = opt_i32(args, "dx")?.unwrap_or(0);
+            let dy = opt_i32(args, "dy")?.ok_or_else(|| bad("dy must be an integer"))?;
+            AgentCall::Scroll {
+                win,
+                x,
+                y,
+                dx,
+                dy,
+                size,
+            }
+        }
+        "press_key" => AgentCall::Key {
+            win: window(args, snaps)?,
+            keycode: key_code(args.get("key"))?,
+        },
+        "type_text" => {
+            let win = window(args, snaps)?;
+            let text = match args.get("text") {
+                Some(Value::String(t)) if !t.is_empty() => t.clone(),
+                _ => return Err(bad("text must be a non-empty string")),
+            };
+            if text.len() > MAX_IME_TEXT {
+                return Err(bad(format!(
+                    "text must be at most {MAX_IME_TEXT} bytes of UTF-8"
+                )));
+            }
+            AgentCall::Type {
+                win,
+                text: UiText::new(text),
+            }
+        }
+        _ => return Err(ToolError::UnknownTool),
+    })
+}
+
+/// The tool names, in [`list`]'s order.
+pub const KNOWN: [&str; 15] = [
+    "list_phones",
+    "connect_phone",
+    "disconnect_phone",
+    "list_apps",
+    "open_app",
+    "close_window",
+    "list_windows",
+    "read_tree",
+    "screenshot",
+    "tap",
+    "long_press",
+    "swipe",
+    "scroll",
+    "press_key",
+    "type_text",
+];
+
+/// Whether `call` names a window (it is then only sent on the connection whose window ids
+/// were checked).
+pub fn names_window(call: &AgentCall) -> bool {
+    !matches!(
+        call,
+        AgentCall::ListPhones
+            | AgentCall::Connect { .. }
+            | AgentCall::Disconnect { .. }
+            | AgentCall::ListApps { .. }
+            | AgentCall::OpenApp { .. }
+            | AgentCall::ListWindows { .. }
+    )
+}
+
+/// How long `lantern mcp` waits for lanternd's answer to `call`: lanternd's limit for that op
+/// plus [`MCP_MARGIN`].
+pub fn limit(call: &AgentCall) -> Duration {
+    let ms = |ms: u64| Duration::from_millis(ms) + Duration::from_secs(1);
+    let lanternd = match call {
+        AgentCall::ReadTree { .. } => TREE_LIMIT,
+        AgentCall::Screenshot { .. } => SHOT_LIMIT,
+        AgentCall::OpenApp { .. } => OPEN_LIMIT,
+        AgentCall::CloseWindow { .. } => CLOSE_LIMIT,
+        AgentCall::Tap { .. } => ms(TAP_MS),
+        AgentCall::LongPress { ms: m, .. } | AgentCall::Swipe { ms: m, .. } => ms(u64::from(*m)),
+        AgentCall::Type { .. } => OTHER_LIMIT + 2 * IME_SETTLE,
+        _ => OTHER_LIMIT,
+    };
+    lanternd + MCP_MARGIN
+}
+
+fn text_item(value: &Value) -> Value {
+    json!({"type": "text", "text": value.to_string()})
+}
+
+fn tool_result(content: Vec<Value>, is_error: bool) -> Value {
+    json!({"content": content, "isError": is_error})
+}
+
+/// A refusal as a tool result.
+pub fn render_error(err: &AgentError) -> Value {
+    let mut body = json!({"error": err.code, "message": err.msg});
+    if let Some(retry) = err.retry_ms {
+        body["retry_ms"] = json!(retry);
+    }
+    tool_result(vec![text_item(&body)], true)
+}
+
+/// The `CallToolResult` for tool `name`'s outcome. A tree becomes the window's latest snapshot
+/// (numbered from [`Snapshots::next`]); window ids in the result become known.
+pub fn render(name: &str, result: Result<AgentResult, AgentError>, snaps: &mut Snapshots) -> Value {
+    let _ = name;
+    let ok = match result {
+        Ok(ok) => ok,
+        Err(err) => return render_error(&err),
+    };
+    snaps.learn(&ok);
+    match ok {
+        AgentResult::Tree {
+            win,
+            w,
+            h,
+            nodes,
+            truncated,
+        } => {
+            let n = snaps.next;
+            snaps.next += 1;
+            let mut body = json!({
+                "window": win,
+                "snapshot": n,
+                "width": w,
+                "height": h,
+                "truncated": truncated,
+            });
+            if !nodes
+                .iter()
+                .any(|node| node.t.is_some() || node.d.is_some())
+            {
+                body["note"] = json!(NO_TEXT_NOTE);
+            }
+            body["elements"] =
+                Value::Array(nodes.iter().map(|node| element_json(n, node)).collect());
+            let item = text_item(&body);
+            snaps.latest.insert(win, Snapshot { n, w, h, nodes });
+            tool_result(vec![item], false)
+        }
+        AgentResult::Shot {
+            win,
+            w,
+            h,
+            scale,
+            png,
+        } => {
+            let image = json!({"type": "image", "mimeType": "image/png", "data": png.expose()});
+            let info = json!({"window": win, "width": w, "height": h, "scale": scale});
+            tool_result(vec![image, text_item(&info)], false)
+        }
+        other => {
+            let value = serde_json::to_value(&other).unwrap_or(Value::Null);
+            tool_result(vec![text_item(&value)], false)
+        }
+    }
+}
+
+fn element_json(n: u64, node: &UiNode) -> Value {
+    let mut e = json!({
+        "id": format!("{n}:{}", node.i),
+        "parent": if node.p >= 0 { json!(format!("{n}:{}", node.p)) } else { Value::Null },
+        "class": node.c,
+    });
+    if let Some(t) = &node.t {
+        e["text"] = json!(t.expose());
+    }
+    if let Some(d) = &node.d {
+        e["desc"] = json!(d.expose());
+    }
+    if let Some(r) = &node.r {
+        e["res"] = json!(r);
+    }
+    e["bounds"] = json!(node.b);
+    let flags: Vec<&str> = FLAGS
+        .iter()
+        .filter(|(letter, _)| node.f.contains(*letter))
+        .map(|(_, name)| *name)
+        .collect();
+    e["flags"] = json!(flags);
+    e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lantern_proto::{AgentPhone, AgentWindow, PhoneState, ShotPng};
+
+    fn node(i: u32, p: i32, b: [i32; 4], t: Option<&str>, f: &str) -> UiNode {
+        UiNode {
+            i,
+            p,
+            c: "android.widget.TextView".into(),
+            t: t.map(|t| UiText::new(t.into())),
+            d: None,
+            r: None,
+            b,
+            f: f.into(),
+        }
+    }
+
+    fn tree(win: u32, nodes: Vec<UiNode>) -> AgentResult {
+        AgentResult::Tree {
+            win,
+            w: 720,
+            h: 1440,
+            nodes,
+            truncated: false,
+        }
+    }
+
+    /// Snapshots that know window `win` (as if list_windows had returned it).
+    fn knowing(win: u32) -> Snapshots {
+        let mut snaps = Snapshots::default();
+        snaps.observe(1);
+        snaps.known.insert(win);
+        snaps
+    }
+
+    fn text_of(v: &Value) -> Value {
+        serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn err_of(r: Result<AgentCall, ToolError>) -> AgentError {
+        match r {
+            Err(ToolError::Refused(e)) => e,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tools_list_shapes() {
+        let tools = list();
+        let tools = tools.as_array().unwrap();
+        assert_eq!(tools.len(), 15);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, KNOWN);
+        for t in tools {
+            assert!(!t["description"].as_str().unwrap().is_empty());
+            let schema = &t["inputSchema"];
+            assert_eq!(schema["type"], "object", "{}", t["name"]);
+            assert!(schema["properties"].is_object());
+            let required = schema["required"].as_array().unwrap();
+            for r in required {
+                assert!(
+                    schema["properties"].get(r.as_str().unwrap()).is_some(),
+                    "{} requires an unknown property",
+                    t["name"]
+                );
+            }
+        }
+        let required = |name: &str| -> Vec<String> {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap();
+            serde_json::from_value(t["inputSchema"]["required"].clone()).unwrap()
+        };
+        assert_eq!(required("open_app"), ["serial", "package"]);
+        assert_eq!(required("swipe"), ["window", "from", "to"]);
+        assert_eq!(required("list_phones"), Vec::<String>::new());
+        assert_eq!(required("type_text"), ["window", "text"]);
+    }
+
+    #[test]
+    fn element_resolves_to_clipped_centre() {
+        let mut snaps = knowing(7);
+        render(
+            "read_tree",
+            Ok(tree(7, vec![node(0, -1, [-20, 100, 740, 200], None, "")])),
+            &mut snaps,
+        );
+        assert_eq!(element(&snaps, 7, "1:0"), Ok((360, 150, [720, 1440])));
+        // Clipped to the captured video (align16 down), not the display: 721x1447 -> 720x1440.
+        let mut snaps = knowing(7);
+        render(
+            "read_tree",
+            Ok(AgentResult::Tree {
+                win: 7,
+                w: 721,
+                h: 1447,
+                nodes: vec![node(0, -1, [700, 1400, 721, 1447], None, "")],
+                truncated: false,
+            }),
+            &mut snaps,
+        );
+        assert_eq!(element(&snaps, 7, "1:0"), Ok((710, 1420, [721, 1447])));
+        // tap by element carries the point and the snapshot's size.
+        let call = call("tap", &json!({"window": 7, "element": "1:0"}), &mut snaps).unwrap();
+        assert_eq!(
+            call,
+            AgentCall::Tap {
+                win: 7,
+                x: 710,
+                y: 1420,
+                size: Some([721, 1447])
+            }
+        );
+    }
+
+    #[test]
+    fn old_snapshot_is_stale() {
+        let mut snaps = knowing(7);
+        snaps.next = 3;
+        let nodes = || {
+            vec![
+                node(0, -1, [0, 0, 720, 1440], None, ""),
+                node(1, 0, [0, 0, 10, 10], None, ""),
+            ]
+        };
+        let first = render("read_tree", Ok(tree(7, nodes())), &mut snaps);
+        assert_eq!(text_of(&first)["snapshot"], 3);
+        let second = render("read_tree", Ok(tree(7, nodes())), &mut snaps);
+        assert_eq!(text_of(&second)["snapshot"], 4);
+        let e = err_of(call(
+            "tap",
+            &json!({"window": 7, "element": "3:1"}),
+            &mut snaps,
+        ));
+        assert_eq!(e.code, code::STALE_TREE);
+        assert!(e.msg.contains("snapshot 4"), "{}", e.msg);
+        assert!(call("tap", &json!({"window": 7, "element": "4:1"}), &mut snaps).is_ok());
+    }
+
+    #[test]
+    fn element_of_another_window_is_stale() {
+        let mut snaps = knowing(7);
+        snaps.known.insert(8);
+        render(
+            "read_tree",
+            Ok(tree(7, vec![node(0, -1, [0, 0, 720, 1440], None, "")])),
+            &mut snaps,
+        );
+        render(
+            "read_tree",
+            Ok(tree(8, vec![node(0, -1, [0, 0, 720, 1440], None, "")])),
+            &mut snaps,
+        );
+        // "1:0" is window 7's; window 8's latest is snapshot 2.
+        let e = err_of(call(
+            "tap",
+            &json!({"window": 8, "element": "1:0"}),
+            &mut snaps,
+        ));
+        assert_eq!(e.code, code::STALE_TREE);
+        // A window with no tree at all.
+        snaps.known.insert(9);
+        let e = err_of(call(
+            "tap",
+            &json!({"window": 9, "element": "1:0"}),
+            &mut snaps,
+        ));
+        assert_eq!(e.code, code::STALE_TREE);
+    }
+
+    #[test]
+    fn empty_bounds_refused() {
+        let mut snaps = knowing(7);
+        render(
+            "read_tree",
+            Ok(tree(
+                7,
+                vec![
+                    node(0, -1, [100, 100, 100, 200], None, ""),
+                    node(1, -1, [800, 0, 900, 100], None, ""),
+                    node(2, -1, [0, 1440, 720, 1500], None, ""),
+                    node(3, -1, [0, 0, 1, 1], None, ""),
+                ],
+            )),
+            &mut snaps,
+        );
+        for id in ["1:0", "1:1", "1:2"] {
+            assert_eq!(
+                element(&snaps, 7, id).unwrap_err(),
+                refused(
+                    code::OUTSIDE,
+                    "the element has no visible area in the window"
+                ),
+                "{id}"
+            );
+        }
+        assert_eq!(element(&snaps, 7, "1:3"), Ok((0, 0, [720, 1440])));
+        // A node that is not in the snapshot, and malformed ids.
+        assert!(
+            matches!(element(&snaps, 7, "1:9"), Err(ToolError::Refused(e)) if e.code == code::BAD_REQUEST)
+        );
+        for id in ["", "1", "a:b", "1:-1", ":"] {
+            assert!(
+                matches!(element(&snaps, 7, id), Err(ToolError::Refused(e)) if e.code == code::BAD_REQUEST),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn press_key_names() {
+        let mut snaps = knowing(7);
+        let want = [
+            4, 66, 61, 111, 67, 112, 19, 20, 21, 22, 62, 92, 93, 122, 123, 82,
+        ];
+        let names = [
+            "back",
+            "enter",
+            "tab",
+            "escape",
+            "backspace",
+            "delete",
+            "up",
+            "down",
+            "left",
+            "right",
+            "space",
+            "page_up",
+            "page_down",
+            "move_home",
+            "move_end",
+            "menu",
+        ];
+        for (name, code) in names.iter().zip(want) {
+            assert_eq!(
+                call("press_key", &json!({"window": 7, "key": name}), &mut snaps),
+                Ok(AgentCall::Key {
+                    win: 7,
+                    keycode: code
+                }),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            call("press_key", &json!({"window": 7, "key": 29}), &mut snaps),
+            Ok(AgentCall::Key {
+                win: 7,
+                keycode: 29
+            })
+        );
+        let e = err_of(call(
+            "press_key",
+            &json!({"window": 7, "key": "home"}),
+            &mut snaps,
+        ));
+        assert_eq!(e.code, code::BAD_REQUEST);
+        for name in names {
+            assert!(e.msg.contains(name), "{}", e.msg);
+        }
+        let words = e.msg.split(|c: char| !c.is_alphanumeric() && c != '_');
+        assert!(
+            !words.into_iter().any(|w| w == "home"),
+            "the message quotes the value: {}",
+            e.msg
+        );
+        let e = err_of(call(
+            "press_key",
+            &json!({"window": 7, "key": -3}),
+            &mut snaps,
+        ));
+        assert_eq!(e.code, code::BAD_REQUEST);
+    }
+
+    #[test]
+    fn render_tree_note() {
+        let mut snaps = knowing(7);
+        let quiet = render(
+            "read_tree",
+            Ok(tree(7, vec![node(0, -1, [0, 0, 720, 1440], None, "cn")])),
+            &mut snaps,
+        );
+        assert_eq!(quiet["isError"], false);
+        let body = text_of(&quiet);
+        assert_eq!(body["note"], NO_TEXT_NOTE);
+        assert_eq!(body["window"], 7);
+        assert_eq!(
+            (body["width"].clone(), body["height"].clone()),
+            (json!(720), json!(1440))
+        );
+        assert_eq!(body["truncated"], false);
+        let e = &body["elements"][0];
+        assert_eq!(e["id"], "1:0");
+        assert_eq!(e["parent"], Value::Null);
+        assert_eq!(e["flags"], json!(["clickable", "enabled"]));
+        assert!(e.get("text").is_none());
+
+        let mut n1 = node(1, 0, [24, 96, 696, 160], Some("Lantern test"), "ceknp");
+        n1.d = Some(UiText::new("desc".into()));
+        n1.r = Some("id/x".into());
+        let texty = render(
+            "read_tree",
+            Ok(tree(7, vec![node(0, -1, [0, 0, 720, 1440], None, ""), n1])),
+            &mut snaps,
+        );
+        let body = text_of(&texty);
+        assert!(body.get("note").is_none());
+        let e = &body["elements"][1];
+        assert_eq!(e["id"], "2:1");
+        assert_eq!(e["parent"], "2:0");
+        assert_eq!(e["text"], "Lantern test");
+        assert_eq!(e["desc"], "desc");
+        assert_eq!(e["res"], "id/x");
+        assert_eq!(e["bounds"], json!([24, 96, 696, 160]));
+        assert_eq!(
+            e["flags"],
+            json!(["clickable", "editable", "checked", "enabled", "password"])
+        );
+        // A description alone is text enough.
+        let mut d = node(0, -1, [0, 0, 1, 1], None, "");
+        d.d = Some(UiText::new("x".into()));
+        assert!(
+            text_of(&render("read_tree", Ok(tree(7, vec![d])), &mut snaps))
+                .get("note")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn render_error() {
+        let mut snaps = knowing(7);
+        let mut err = AgentError::new(code::USER_ACTIVE, "he is using the phone");
+        err.retry_ms = Some(1200);
+        let v = render("tap", Err(err), &mut snaps);
+        assert_eq!(v["isError"], true);
+        assert_eq!(v["content"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            text_of(&v),
+            json!({"error": "user_active", "message": "he is using the phone", "retry_ms": 1200})
+        );
+        let v = render("tap", Err(AgentError::new(code::BUSY, "busy")), &mut snaps);
+        assert_eq!(text_of(&v), json!({"error": "busy", "message": "busy"}));
+    }
+
+    #[test]
+    fn render_screenshot_and_others() {
+        let mut snaps = knowing(7);
+        let v = render(
+            "screenshot",
+            Ok(AgentResult::Shot {
+                win: 7,
+                w: 720,
+                h: 1440,
+                scale: 2,
+                png: ShotPng::new("iVBO".into()),
+            }),
+            &mut snaps,
+        );
+        assert_eq!(v["isError"], false);
+        assert_eq!(
+            v["content"][0],
+            json!({"type": "image", "mimeType": "image/png", "data": "iVBO"})
+        );
+        let info: Value = serde_json::from_str(v["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            info,
+            json!({"window": 7, "width": 720, "height": 1440, "scale": 2})
+        );
+        let v = render(
+            "tap",
+            Ok(AgentResult::Done {
+                win: 7,
+                w: 720,
+                h: 1440,
+            }),
+            &mut snaps,
+        );
+        assert_eq!(
+            text_of(&v),
+            json!({"op": "done", "win": 7, "w": 720, "h": 1440})
+        );
+    }
+
+    #[test]
+    fn window_ids_are_those_of_the_current_connection() {
+        let mut snaps = Snapshots::default();
+        // Nothing listed yet: refused before anything is sent.
+        let e = err_of(call("read_tree", &json!({"window": 3}), &mut snaps));
+        assert_eq!(
+            (e.code.as_str(), e.msg.as_str()),
+            (code::NO_WINDOW, NOT_LISTED)
+        );
+        assert!(snaps.observe(1));
+        render(
+            "list_windows",
+            Ok(AgentResult::Windows {
+                windows: vec![AgentWindow {
+                    win: 3,
+                    serial: "dev".into(),
+                    pkg: "p".into(),
+                    user: 0,
+                    label: None,
+                    w: 720,
+                    h: 1440,
+                    opened: true,
+                }],
+            }),
+            &mut snaps,
+        );
+        render(
+            "list_phones",
+            Ok(AgentResult::Phones {
+                phones: vec![AgentPhone {
+                    serial: "dev".into(),
+                    name: None,
+                    state: PhoneState::Ready,
+                    locked: false,
+                    windows: vec![4],
+                }],
+            }),
+            &mut snaps,
+        );
+        render(
+            "open_app",
+            Ok(AgentResult::Opened {
+                win: 5,
+                reused: false,
+            }),
+            &mut snaps,
+        );
+        for win in [3, 4, 5] {
+            assert!(
+                call("read_tree", &json!({"window": win}), &mut snaps).is_ok(),
+                "{win}"
+            );
+        }
+        render(
+            "read_tree",
+            Ok(tree(3, vec![node(0, -1, [0, 0, 9, 9], None, "")])),
+            &mut snaps,
+        );
+        assert!(snaps.latest.contains_key(&3));
+        // An older connection's result changes nothing; a new connection forgets everything.
+        assert!(!{
+            let mut s = Snapshots {
+                generation: 2,
+                ..Snapshots::default()
+            };
+            s.observe(1)
+        });
+        assert!(snaps.observe(1));
+        assert!(snaps.observe(2));
+        assert!(snaps.latest.is_empty());
+        let e = err_of(call("read_tree", &json!({"window": 3}), &mut snaps));
+        assert_eq!(e.code, code::NO_WINDOW);
+        // Closed forgets the window.
+        snaps.known.insert(3);
+        render(
+            "close_window",
+            Ok(AgentResult::Closed { win: 3 }),
+            &mut snaps,
+        );
+        assert_eq!(
+            err_of(call("read_tree", &json!({"window": 3}), &mut snaps)).code,
+            code::NO_WINDOW
+        );
+    }
+
+    #[test]
+    fn arguments_are_checked_and_never_quoted() {
+        let secret = "zq7-agent-secret-5813";
+        let mut snaps = knowing(7);
+        assert_eq!(
+            call("nope", &json!({}), &mut snaps),
+            Err(ToolError::UnknownTool)
+        );
+        let bad_calls = [
+            ("connect_phone", json!({})),
+            ("connect_phone", json!({"serial": 5})),
+            ("connect_phone", json!({"serial": [secret]})),
+            (
+                "open_app",
+                json!({"serial": "dev", "package": {"p": secret}}),
+            ),
+            ("open_app", json!({"serial": "dev", "package": 5})),
+            (
+                "open_app",
+                json!({"serial": secret, "package": "p", "user": secret}),
+            ),
+            (
+                "open_app",
+                json!({"serial": "dev", "package": "p", "user": -1}),
+            ),
+            ("list_windows", json!({"serial": [secret]})),
+            ("read_tree", json!({"window": secret})),
+            ("read_tree", json!({"window": -1})),
+            ("tap", json!({"window": 7})),
+            ("tap", json!({"window": 7, "x": 1})),
+            (
+                "tap",
+                json!({"window": 7, "x": 1, "y": 1, "element": "1:0"}),
+            ),
+            ("tap", json!({"window": 7, "element": secret})),
+            ("tap", json!({"window": 7, "x": secret, "y": 1})),
+            ("long_press", json!({"window": 7, "x": 1, "y": 1, "ms": 5})),
+            ("swipe", json!({"window": 7, "from": [1, 1]})),
+            (
+                "swipe",
+                json!({"window": 7, "from": [1, 1], "to": [secret, 1]}),
+            ),
+            ("scroll", json!({"window": 7, "x": 1, "y": 1})),
+            ("press_key", json!({"window": 7, "key": secret})),
+            ("type_text", json!({"window": 7, "text": ""})),
+            ("type_text", json!({"window": 7})),
+            (
+                "type_text",
+                json!({"window": 7, "text": "x".repeat(MAX_IME_TEXT + 1)}),
+            ),
+            ("list_phones", json!([secret])),
+        ];
+        for (name, args) in bad_calls {
+            let e = err_of(call(name, &args, &mut snaps));
+            assert_eq!(e.code, code::BAD_REQUEST, "{name} {args}");
+            assert!(
+                !e.msg.contains(secret) && !e.msg.contains("5813"),
+                "{name}: the message quotes the value"
+            );
+        }
+        // The defaults.
+        assert_eq!(
+            call(
+                "long_press",
+                &json!({"window": 7, "x": 1, "y": 2}),
+                &mut snaps
+            ),
+            Ok(AgentCall::LongPress {
+                win: 7,
+                x: 1,
+                y: 2,
+                ms: 2000,
+                size: None
+            })
+        );
+        assert_eq!(
+            call(
+                "swipe",
+                &json!({"window": 7, "from": [1, 2], "to": [3, 4]}),
+                &mut snaps
+            ),
+            Ok(AgentCall::Swipe {
+                win: 7,
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4,
+                ms: 300,
+                size: None
+            })
+        );
+        assert_eq!(
+            call(
+                "scroll",
+                &json!({"window": 7, "x": 1, "y": 2, "dy": -1}),
+                &mut snaps
+            ),
+            Ok(AgentCall::Scroll {
+                win: 7,
+                x: 1,
+                y: 2,
+                dx: 0,
+                dy: -1,
+                size: None
+            })
+        );
+        assert_eq!(
+            call(
+                "open_app",
+                &json!({"serial": "dev", "package": "p"}),
+                &mut snaps
+            ),
+            Ok(AgentCall::OpenApp {
+                serial: "dev".into(),
+                pkg: "p".into(),
+                user: None
+            })
+        );
+        assert_eq!(
+            call("type_text", &json!({"window": 7, "text": "hi"}), &mut snaps),
+            Ok(AgentCall::Type {
+                win: 7,
+                text: UiText::new("hi".into())
+            })
+        );
+        assert_eq!(
+            call("list_windows", &json!({}), &mut snaps),
+            Ok(AgentCall::ListWindows { serial: None })
+        );
+    }
+
+    #[test]
+    fn limits_are_lanternds_plus_the_margin() {
+        let s = Duration::from_secs;
+        assert_eq!(limit(&AgentCall::ReadTree { win: 1 }), s(15));
+        assert_eq!(limit(&AgentCall::Screenshot { win: 1 }), s(10));
+        assert_eq!(
+            limit(&AgentCall::OpenApp {
+                serial: "s".into(),
+                pkg: "p".into(),
+                user: None
+            }),
+            s(25)
+        );
+        assert_eq!(limit(&AgentCall::CloseWindow { win: 1 }), s(10));
+        assert_eq!(
+            limit(&AgentCall::Tap {
+                win: 1,
+                x: 0,
+                y: 0,
+                size: None
+            }),
+            Duration::from_millis(6050)
+        );
+        assert_eq!(
+            limit(&AgentCall::LongPress {
+                win: 1,
+                x: 0,
+                y: 0,
+                ms: 2000,
+                size: None
+            }),
+            s(8)
+        );
+        assert_eq!(
+            limit(&AgentCall::Type {
+                win: 1,
+                text: UiText::new("x".into())
+            }),
+            Duration::from_millis(7600)
+        );
+        assert_eq!(limit(&AgentCall::ListPhones), s(7));
+        assert!(names_window(&AgentCall::Key { win: 1, keycode: 4 }));
+        assert!(!names_window(&AgentCall::ListPhones));
+    }
+}
