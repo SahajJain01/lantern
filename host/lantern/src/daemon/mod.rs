@@ -317,6 +317,8 @@ pub struct Parts {
     pub notif_events: Option<mpsc::Sender<NotifEvent>>,
     /// Clicks on shown phone notifications.
     pub notif_clicks: Option<mpsc::Receiver<NotifClick>>,
+    /// Agent connections' limits (`lantern mcp`); tests pass smaller ones.
+    pub agent_limits: ipc::AgentLimits,
 }
 
 /// The parts of [`Parts`] the run loop itself uses.
@@ -371,8 +373,10 @@ where
         opener,
         notif_events,
         notif_clicks,
+        agent_limits,
     } = parts;
     let mut hub = Hub::new(Some(listener));
+    hub.set_agent_limits(agent_limits);
     if let Some(events) = notif_events {
         hub.set_notif_events(events);
     }
@@ -850,6 +854,8 @@ where
         let mut queued: Vec<Command> = Vec::new();
         // A phone's session end the notifications channel couldn't take yet: wait for room.
         let ended_room = hub.ended_room();
+        // The earliest deadline of a waiting agent request.
+        let agent_deadline = hub.agent_deadline();
         tokio::select! {
             why = &mut stop => quit = Some(why),
             cmd = async { commands.as_mut().expect("guarded").recv().await }, if commands.is_some() => {
@@ -1166,9 +1172,24 @@ where
                     Err(_) => tracing::debug!("notifications task gone; session ends dropped"),
                 }
             }
+            _ = tokio::time::sleep_until(agent_deadline.unwrap_or_else(Instant::now)), if agent_deadline.is_some() => {
+                hub.expire_agents();
+            }
             event = hub.next_event() => {
                 if let Err(wedged) = hub.on_client(event).await {
                     wedged_ends(&runs, wedged, &mut ended);
+                }
+                // Agents' `open_app`: spawned with no activation token (Decision 16).
+                let opens = hub.take_agent_opens();
+                match &opener {
+                    Some(opener) => {
+                        for (serial, pkg, user) in opens {
+                            tracing::info!(serial, pkg, user, "opening an app for an agent");
+                            opener(&serial, &pkg, user, None);
+                        }
+                    }
+                    None if !opens.is_empty() => hub.fail_agent_opens(opens),
+                    None => {}
                 }
                 queued.extend(hub.take_commands());
                 for (serial, pkg, user) in hub.take_refused() {
@@ -1733,6 +1754,7 @@ pub async fn run() -> Result<()> {
         opener: opener(),
         notif_events,
         notif_clicks,
+        agent_limits: ipc::AgentLimits::default(),
     };
     // Read at each session start: a changed `lantern_keyboard`, `screen_off` or
     // `notifications` applies from the next one.

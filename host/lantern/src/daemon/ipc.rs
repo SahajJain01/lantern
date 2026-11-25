@@ -15,6 +15,9 @@
 //!
 //! The helper side is never blocked by a client: each client has a bounded outbound queue, and a
 //! client that overflows it is dropped exactly as if it had disconnected (close = quit).
+//!
+//! A client whose first frame is `Control::Agent` is an agent (`lantern mcp`): it then sends
+//! `agent_call`s on stream 0 and gets one `agent_reply` per call (`ipc_agents.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
@@ -25,9 +28,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
 use lantern_proto::{
-    read_frame_async, valid_notif_key, write_frame_async, CompanionState, Control, DaemonCmd,
-    Frame, InputEvent, Kind, NotifStatus, NotifText, PhoneState, SessionState, StatusReport,
-    WindowInfo, MAX_CLIP, MAX_IME_TEXT, MAX_NOTIF_TEXT, MAX_NOTIF_TITLE,
+    read_frame_async, valid_notif_key, write_frame_async, AgentError, AgentResult, CompanionState,
+    Control, DaemonCmd, Frame, InputEvent, Kind, NotifStatus, NotifText, PhoneState, SessionState,
+    StatusReport, WindowInfo, MAX_CLIP, MAX_IME_TEXT, MAX_NOTIF_TEXT, MAX_NOTIF_TITLE,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::error::TrySendError;
@@ -75,6 +78,51 @@ pub const CLICK_SESSION_GONE: &str = "session ended or replaced";
 /// A phone's notification state msg in status while `notifications` is off in the settings
 /// (the helper's own text for a hello with notifications off).
 pub const NOTIFS_OFF: &str = "notifications off in Lantern settings";
+
+/// How long lanternd waits for a helper's `ui_tree_result` (Decision 17).
+pub const TREE_LIMIT: Duration = Duration::from_secs(10);
+/// How long lanternd waits for a window's `shot_result`.
+pub const SHOT_LIMIT: Duration = Duration::from_secs(5);
+/// How long an agent's `open_app` waits for its window's `opened`.
+pub const OPEN_LIMIT: Duration = Duration::from_secs(20);
+/// How long an agent's `close_window` waits for its window's release.
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+/// Agent actions on a phone wait this long after Sahaj's last input in any of its windows.
+pub const USER_PAUSE: Duration = Duration::from_secs(3);
+/// How long a commit waits after a `focus` moved the phone's keyboard to its window.
+pub const IME_SETTLE: Duration = Duration::from_millis(300);
+/// Agent connections open at once.
+pub const MAX_AGENTS: usize = 16;
+/// Requests one agent connection may have waiting at once.
+pub const MAX_INFLIGHT: usize = 8;
+
+/// The agent limits (Decision 17); tests pass smaller ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentLimits {
+    pub tree: Duration,
+    pub shot: Duration,
+    pub open: Duration,
+    pub close: Duration,
+    pub user_pause: Duration,
+    pub ime_settle: Duration,
+    pub max_agents: usize,
+    pub max_inflight: usize,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        Self {
+            tree: TREE_LIMIT,
+            shot: SHOT_LIMIT,
+            open: OPEN_LIMIT,
+            close: CLOSE_LIMIT,
+            user_pause: USER_PAUSE,
+            ime_settle: IME_SETTLE,
+            max_agents: MAX_AGENTS,
+            max_inflight: MAX_INFLIGHT,
+        }
+    }
+}
 
 /// What [`Hub::notif_click`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,12 +297,28 @@ pub struct HelperWedged {
 pub enum ClientEvent {
     Frame(u64, Frame),
     Gone(u64),
+    /// An agent request's task finished (Task 5's actions): answered by its `rid` only; an
+    /// `rid` no longer pending is dropped.
+    AgentDone {
+        rid: u64,
+        outcome: Result<AgentResult, AgentError>,
+    },
+}
+
+/// What a client is, by its first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientKind {
+    /// No first frame handled yet (or its window was released).
+    Pending,
+    /// A `lantern open` whose Open was accepted as this new window.
+    Window(u32),
+    /// A `lantern mcp` (first frame `agent`).
+    Agent,
 }
 
 struct Client {
     out: mpsc::Sender<Frame>,
-    /// The window this client owns, once its Open was accepted as new.
-    win: Option<u32>,
+    kind: ClientKind,
     reader: AbortHandle,
     writer: AbortHandle,
 }
@@ -407,6 +471,9 @@ fn log_catalogue(c: &Control) {
     }
 }
 
+#[path = "ipc_agents.rs"]
+mod agents;
+
 /// Routes frames between window clients and the live phones' helper sessions.
 pub struct Hub {
     listener: Option<UnixListener>,
@@ -478,6 +545,9 @@ pub struct Hub {
     focused: Option<u32>,
     /// Clicks waiting for their window's `opened`, oldest first.
     clicks: Vec<WaitingClick>,
+    /// Agent requests, their ids and what the agents read (apps, window sizes).
+    agents: agents::AgentState,
+    agent_limits: AgentLimits,
 }
 
 impl Hub {
@@ -518,6 +588,8 @@ impl Hub {
             ended: BTreeMap::new(),
             focused: None,
             clicks: Vec::new(),
+            agents: agents::AgentState::default(),
+            agent_limits: AgentLimits::default(),
         }
     }
 
@@ -761,6 +833,9 @@ impl Hub {
         if let Some(catalog) = self.catalog.as_mut() {
             catalog.start_session(serial);
         }
+        self.agents
+            .apps
+            .insert(serial.to_owned(), agents::Apps::default());
         self.clip.add(serial);
         tracing::debug!(
             serial,
@@ -781,6 +856,8 @@ impl Hub {
     /// Its blocked opens wait for its next unlock. Every other phone's links, windows and
     /// state are left alone. Clients still waiting to send Open are kept.
     pub fn session_down(&mut self, serial: &str) {
+        // Before the windows are released (which would answer them `window_closed`).
+        self.agents_session_down(serial);
         let wins: Vec<(u32, u64)> = self
             .windows
             .iter()
@@ -1509,8 +1586,9 @@ impl Hub {
         self.link(serial).and_then(|link| link.companion.clone())
     }
 
-    /// Forgets window `win` (registry and status).
+    /// Forgets window `win` (registry and status); agents waiting on it are answered.
     fn release(&mut self, win: u32) {
+        self.agents_release(win);
         if self.focused == Some(win) {
             self.focused = None;
         }
@@ -1602,7 +1680,7 @@ impl Hub {
             cid,
             Client {
                 out,
-                win: None,
+                kind: ClientKind::Pending,
                 reader: reader.abort_handle(),
                 writer: writer.abort_handle(),
             },
@@ -1627,10 +1705,17 @@ impl Hub {
     /// Drops a client now. A window it owned is closed on its phone (close = quit) and
     /// released.
     async fn drop_client(&mut self, cid: u64) -> Result<(), HelperWedged> {
+        if self.clients.get(&cid).map(|c| c.kind) == Some(ClientKind::Agent) {
+            self.drop_agent(cid);
+            return Ok(());
+        }
         let Some(client) = self.clients.remove(&cid) else {
             return Ok(());
         };
-        let win = client.win;
+        let win = match client.kind {
+            ClientKind::Window(win) => Some(win),
+            _ => None,
+        };
         client.kill();
         if let Some(win) = win {
             let helper = self.window_helper(win);
@@ -1648,12 +1733,18 @@ impl Hub {
         let (cid, frame) = match event {
             ClientEvent::Gone(cid) => return self.drop_client(cid).await,
             ClientEvent::Frame(cid, frame) => (cid, frame),
+            ClientEvent::AgentDone { rid, outcome } => {
+                self.answer(rid, outcome);
+                return Ok(());
+            }
         };
         let Some(client) = self.clients.get(&cid) else {
             return Ok(());
         };
-        let Some(win) = client.win else {
-            return self.on_open(cid, frame).await;
+        let win = match client.kind {
+            ClientKind::Pending => return self.on_open(cid, frame).await,
+            ClientKind::Agent => return self.on_agent(cid, frame).await,
+            ClientKind::Window(win) => win,
         };
         let (stream, kind) = (frame.stream, frame.kind);
         // The focus rule: `focus` (forwarded below) marks this window focused; `blur` is
@@ -1701,6 +1792,10 @@ impl Hub {
             tracing::debug!(cid, "status request");
             let report = Control::StatusReport(self.status());
             self.reply_and_finish(cid, control(0, report));
+            return Ok(());
+        }
+        if matches!(open, Some(Control::Agent)) {
+            self.agent_hello(cid);
             return Ok(());
         }
         if let Some(Control::Daemon { cmd, serial }) = open {
@@ -1796,8 +1891,10 @@ impl Hub {
             Claim::New(win) => {
                 tracing::info!(cid, win, serial, pkg, user, "opening window");
                 if let Some(client) = self.clients.get_mut(&cid) {
-                    client.win = Some(win);
+                    client.kind = ClientKind::Window(win);
                 }
+                // Agents waiting for this app's spawn on this phone wait for this window.
+                self.agents_bind(&serial, &pkg, user, win);
                 self.windows.insert(win, (cid, serial.clone()));
                 self.info.insert(
                     win,
@@ -1908,7 +2005,7 @@ impl Hub {
         match client.out.try_send(frame) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
-                tracing::warn!(cid, win = ?client.win, "client queue overflowed; dropping it");
+                tracing::warn!(cid, kind = ?client.kind, "client queue overflowed; dropping it");
                 self.drop_client(cid).await
             }
             Err(TrySendError::Closed(_)) => self.drop_client(cid).await,
@@ -1951,6 +2048,8 @@ impl Hub {
                     @ (Control::App { .. } | Control::AppsEnd { .. } | Control::AppRemoved { .. }),
                 ) => {
                     log_catalogue(&c);
+                    // Before `on_catalogue`, which returns at once without a `Catalog`.
+                    self.agents_catalogue(serial, &c);
                     self.on_catalogue(serial, c);
                 }
                 Ok(Control::Clip { text }) => self.on_phone_clip(serial, text),
@@ -2107,9 +2206,20 @@ impl Hub {
         }
         let first_open =
             matches!(decoded, Some(Control::Opened { .. })) && !self.opened.contains(&win);
+        // An `error` before `opened`: the helper's msg, or `None` when the lock was in the way.
+        let mut failed_open = match &decoded {
+            Some(Control::Error { msg, .. }) if !self.opened.contains(&win) => {
+                Some(Some(msg.clone()))
+            }
+            _ => None,
+        };
         match &decoded {
-            Some(Control::Opened { .. }) => {
+            Some(Control::Opened { w, h, .. }) => {
+                self.agents.sizes.insert(win, (*w, *h));
                 self.opened.insert(win);
+            }
+            Some(Control::Resized { w, h }) => {
+                self.agents.sizes.insert(win, (*w, *h));
             }
             // The open failed while the lock was in the way (the helper sends `locked{open}`
             // before this error): the client is told so and the app reopened after the unlock.
@@ -2131,14 +2241,21 @@ impl Hub {
                     self.blocked_open(serial, info.pkg.clone(), info.user);
                 }
                 frame = control(win, Control::error(PHONE_LOCKED));
+                failed_open = Some(None);
             }
             _ => {}
+        }
+        if first_open {
+            self.agents_opened(win);
+        }
+        if let Some(msg) = failed_open {
+            self.agents_open_failed(win, msg);
         }
         if matches!(decoded, Some(Control::Closed { .. })) {
             tracing::info!(cid, win, "window closed by helper");
             self.release(win);
             if let Some(client) = self.clients.get_mut(&cid) {
-                client.win = None;
+                client.kind = ClientKind::Pending;
             }
             self.reply_and_finish(cid, frame);
             return Ok(());
