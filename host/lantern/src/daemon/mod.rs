@@ -857,6 +857,9 @@ where
         let ended_room = hub.ended_room();
         // The earliest deadline of a waiting agent request.
         let agent_deadline = hub.agent_deadline();
+        // While an agent release (pointer cancel, key up) is owed to a helper, the loop
+        // retries it on its own after this long (it is also retried after every arm below).
+        let owed_retry = hub.owed_retry();
         tokio::select! {
             why = &mut stop => quit = Some(why),
             cmd = async { commands.as_mut().expect("guarded").recv().await }, if commands.is_some() => {
@@ -1176,6 +1179,7 @@ where
             _ = tokio::time::sleep_until(agent_deadline.unwrap_or_else(Instant::now)), if agent_deadline.is_some() => {
                 hub.expire_agents();
             }
+            _ = tokio::time::sleep(owed_retry.unwrap_or_default()), if owed_retry.is_some() => {}
             event = hub.next_event() => {
                 if let Err(wedged) = hub.on_client(event).await {
                     wedged_ends(&runs, wedged, &mut ended);
@@ -1216,6 +1220,13 @@ where
                         offers = None;
                     }
                 }
+            }
+        }
+        // After every arm (a deadline, a gone agent and any event can owe a release, and the
+        // retry timer lands here): owed releases go out now, not with the phone's next frame.
+        if hub.owed_retry().is_some() {
+            for wedged in hub.flush_all_owed().await {
+                wedged_ends(&runs, wedged, &mut ended);
             }
         }
         if let Some(why) = quit {

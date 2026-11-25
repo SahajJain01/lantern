@@ -96,6 +96,8 @@ pub const IME_SETTLE: Duration = Duration::from_millis(300);
 pub const MAX_AGENTS: usize = 16;
 /// Requests one agent connection may have waiting at once.
 pub const MAX_INFLIGHT: usize = 8;
+/// While an agent release is owed to a helper, the run loop retries sending it this often.
+pub const OWED_RETRY: Duration = Duration::from_millis(100);
 /// An agent action may take its gesture's length plus this (an action without one: this).
 pub const ACT_MARGIN: Duration = Duration::from_secs(2);
 
@@ -994,6 +996,13 @@ impl Hub {
             self.not_sent(serial, session, handoff);
             return Ok(false);
         };
+        // A stopped agent action's releases go before the unlock (I-B). A helper that does
+        // not take them is wedged: the PIN is not sent.
+        if let Err(wedged) = self.flush_owed(serial).await {
+            drop(pin);
+            self.not_sent(serial, session, handoff);
+            return Err(wedged);
+        }
         let frame = control(0, Control::Unlock { pin: pin.secret() });
         drop(pin);
         // As `to_helper`, except that a closed queue counts as not sent (the session is
@@ -1370,6 +1379,8 @@ impl Hub {
                     win,
                     "phone notification click: notif_open"
                 );
+                // A stopped agent action's releases go first (I-B).
+                self.flush_owed(&serial).await?;
                 to_helper(
                     &serial,
                     &helper,
@@ -1462,6 +1473,7 @@ impl Hub {
                 win,
                 "phone notification click: notif_open"
             );
+            self.flush_owed(serial).await?;
             to_helper(
                 serial,
                 &helper,

@@ -1159,6 +1159,31 @@ impl Hub {
         Ok(())
     }
 
+    /// While any release is owed: how long the run loop waits before it retries the flush on
+    /// its own ([`OWED_RETRY`]); `None` when nothing is owed.
+    pub fn owed_retry(&self) -> Option<Duration> {
+        self.agents
+            .owed
+            .values()
+            .any(|o| !o.frames.is_empty())
+            .then_some(OWED_RETRY)
+    }
+
+    /// Flushes every phone's owed releases ([`Self::flush_owed`]). The run loop calls this
+    /// after each arm that can owe one (a deadline, an agent gone, any event) and on its retry
+    /// timer, so an owed release does not wait for the next frame to that phone. Returns the
+    /// helpers that did not take theirs in time.
+    pub async fn flush_all_owed(&mut self) -> Vec<HelperWedged> {
+        let serials: Vec<String> = self.agents.owed.keys().cloned().collect();
+        let mut wedged = Vec::new();
+        for serial in serials {
+            if let Err(w) = self.flush_owed(&serial).await {
+                wedged.push(w);
+            }
+        }
+        wedged
+    }
+
     /// His input on phone `serial` (before his frame is forwarded): every running action of
     /// that phone stops, what it holds pressed released (or owed), and is answered
     /// `user_active`.
@@ -2093,5 +2118,73 @@ mod tests {
             (1, "ok".into()),
             "a finished action was not done"
         );
+    }
+
+    // Fix round 2 (L1, L2): an owed release does not wait for the next frame to its phone.
+
+    /// What the run loop does after an arm that can owe a release, and on its retry timer while
+    /// one is owed (`daemon/mod.rs` `drive`).
+    async fn run_loop_flush(hub: &mut Hub) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Some(retry) = hub.owed_retry() {
+            assert!(
+                Instant::now() < deadline,
+                "the owed release was never flushed"
+            );
+            assert!(
+                hub.flush_all_owed().await.is_empty(),
+                "flush reported a wedged helper"
+            );
+            if hub.owed_retry().is_some() {
+                tokio::time::sleep(retry).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn owed_release_from_a_deadline_is_sent_without_further_traffic() {
+        let (mut hub, tx, mut rx, _window, win, mut ours) = pressed(4).await;
+        let filled = owe_a_cancel(&mut hub, &tx, &mut ours).await;
+        for _ in 0..filled {
+            rx.try_recv().unwrap();
+        }
+        // No other frame for that phone: the run loop's own flush sends it.
+        assert_eq!(hub.owed_retry(), Some(OWED_RETRY));
+        run_loop_flush(&mut hub).await;
+        let cancel = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            is_cancel(&cancel, win),
+            "the helper did not read the cancel"
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(hub.owed_retry(), None);
+    }
+
+    #[tokio::test]
+    async fn owed_release_goes_before_an_unlock() {
+        let (mut hub, tx, mut rx, _window, win, mut ours) = pressed(4).await;
+        let filled = owe_a_cancel(&mut hub, &tx, &mut ours).await;
+        for _ in 0..filled {
+            rx.try_recv().unwrap();
+        }
+        let locked = Control::Locked {
+            reason: lantern_proto::LockReason::Open,
+        };
+        hub.on_helper("A", control(0, locked)).await.unwrap();
+        let pin = crate::unlock::Pin::parse("1234".into()).unwrap();
+        assert_eq!(hub.send_unlock("A", 1, 0, pin).await, Ok(true));
+        assert!(
+            is_cancel(&rx.try_recv().unwrap(), win),
+            "the unlock went first"
+        );
+        let unlock = rx.try_recv().unwrap();
+        assert!(matches!(
+            Control::decode(&unlock.payload),
+            Ok(Control::Unlock { .. })
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }
