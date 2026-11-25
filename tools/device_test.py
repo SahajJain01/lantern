@@ -232,6 +232,11 @@ class Fail(Exception):
     pass
 
 
+class CannotJudge(Fail):
+    """The item can't judge its claim on this phone as it is (e.g. an accessibility service of
+    his is on): reported as SKIP with the reason, never as a PASS."""
+
+
 class Abort(Fail):
     """A Fail that ends a `wait_until` at once: an observed mistake the wait can never recover
     from (he dismissed the notification instead of clicking it). A plain Fail inside a polled
@@ -2399,6 +2404,7 @@ def kwin_on(pkg, js, name, serial=None, **subst):
 
 MCP_CALL_WAIT = 40  # s: the longest a tool call may take (lantern mcp's own limits are shorter)
 MCP_PROTOCOL = "2025-06-18"
+MCP_CLOSE_WAIT = 3  # s lantern mcp gets to exit after its stdin closed; then it is killed
 # Item 44: the setting is read within this long after a tree read (the connection is held 2 s
 # after the last read), and again this long after it (released by then).
 A11Y_DURING = 1.0
@@ -2481,9 +2487,11 @@ class McpClient:
         except (OSError, ValueError):
             raise Fail("lantern mcp is gone (its stdin is closed)")
 
-    def request(self, method, params, timeout=MCP_CALL_WAIT):
-        """The answer (a dict) to request `method`; other ids' answers are kept for theirs."""
+    def request(self, method, params, timeout=None):
+        """The answer (a dict) to request `method` within `timeout` s (MCP_CALL_WAIT); other ids'
+        answers are kept for theirs."""
         import queue
+        timeout = MCP_CALL_WAIT if timeout is None else timeout
         rid = self.next_id
         self.next_id += 1
         self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
@@ -2508,7 +2516,7 @@ class McpClient:
                 return msg
             self.early[msg.get("id")] = msg
 
-    def call(self, name, timeout=MCP_CALL_WAIT, **args):
+    def call(self, name, timeout=None, **args):
         """Tool `name` with `args`: (ok, body). body is the first text item's JSON (for an error
         `{"error", "message", "retry_ms"?}`); a screenshot's PNG (base64) is in body["png"]."""
         reply = self.request("tools/call", {"name": name, "arguments": args}, timeout)
@@ -2537,7 +2545,7 @@ class McpClient:
         except OSError:
             pass
         try:
-            self.p.wait(3)
+            self.p.wait(MCP_CLOSE_WAIT)
         except subprocess.TimeoutExpired:
             self.p.kill()
             self.p.wait(3)
@@ -5637,6 +5645,9 @@ class Suite:
             before = a11y_enabled()
             a11y_original()
             note(f"accessibility_enabled before the item: {before}")
+            if before == "1":
+                raise CannotJudge("accessibility_enabled is 1 before the item (an accessibility "
+                                  "service is on): Lantern's attach and release can't be seen")
             since = phone_now()
             mcp = McpClient("agent-44")
             mcp.start()
@@ -5879,10 +5890,13 @@ class Suite:
             wait_ready(15)
             check(not settings_windows(status()), "Settings already has a Lantern window (the "
                                                   "agent would act in it): close it and run again")
+            original = a11y_original()
+            if original == "1":
+                raise CannotJudge("accessibility_enabled was 1 before the agent items (an "
+                                  "accessibility service is on): the release can't be seen")
             mcp = McpClient("agent-49")
             mcp.start()
             win, reused = agent_open(mcp, SETTINGS, wins)
-            original = a11y_original()
 
             def released():
                 quiet = LAST_TREE_READ is None or time.monotonic() - LAST_TREE_READ >= UI_RELEASED_AFTER
@@ -6629,11 +6643,13 @@ def main():
             try:
                 getattr(suite, name)()
                 ok, why = True, ""
+            except CannotJudge as e:  # not a pass, not a product failure
+                ok, why = None, f" (cannot judge: {e})"
             except Exception as e:  # any failure is this item's FAIL; the rest still run
                 ok, why = False, f": {type(e).__name__}: {e}"
-            results.append(ok)
-            print(f"{'PASS' if ok else 'FAIL'} {idx} {name} ({time.monotonic() - t0:.1f} s){why}",
-                  flush=True)
+            results.append(bool(ok))
+            word = "SKIP" if ok is None else "PASS" if ok else "FAIL"
+            print(f"{word} {idx} {name} ({time.monotonic() - t0:.1f} s){why}", flush=True)
             if not ok and suite.settings and suite.settings.p.poll() is None:
                 # Close the Settings window a failed item left open (KWin close = quit the app),
                 # then make sure its process is gone.

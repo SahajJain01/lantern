@@ -4319,6 +4319,17 @@ class HolderFix1Tests(unittest.TestCase):
         self.assertEqual(children, [])
         self.assertEqual(child.signals, ["TERM"])
 
+    def test_a_pid_still_listed_after_the_kill_stays_owed(self):
+        child = FakeChild()
+        owed, children = {4242}, [child]
+        with patched(dt, HOLDER_PIDS=owed, HOLDERS=children,
+                     uiautomator_pids=lambda serial=None: {4242},
+                     kill_phone_pid=lambda pid, serial=None: None, wait_until=_fast_wait), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(dt.Fail):
+            dt.stop_holders()
+        self.assertEqual(owed, {4242}, "a holder pidof still lists was forgotten")
+        self.assertEqual(children, [])
+
     def test_uiautomator_pids_is_tri_state(self):
         def run(rc, out="", err="", exc=None):
             def fake(args, **kw):
@@ -4553,6 +4564,291 @@ class LeftoverFix1Tests(unittest.TestCase):
         error, out = self.run_item(44, world)
         self.assertIn("without saying it dumped", str(error))
         self.assertNotIn("idle state", str(error) + out)
+
+
+FAKE_SILENT_MCP = r'''#!/usr/bin/env python3
+import signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for line in sys.stdin:
+    pass  # never answers
+while True:  # and ignores the end of its stdin
+    time.sleep(1)
+'''
+
+FAKE_EARLY_MCP = r'''#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+        continue
+    # The answer to the NEXT request comes first, then this one's.
+    nxt = {"content": [{"type": "text", "text": json.dumps({"op": "early"})}], "isError": False}
+    now = {"content": [{"type": "text", "text": json.dumps({"op": "now"})}], "isError": False}
+    if msg["id"] % 2 == 0:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"] + 1, "result": nxt}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": now}), flush=True)
+'''
+
+
+class JudgeFix1Tests(unittest.TestCase):
+    """Fix round 1, group 3 (S2, S5, S8; J3): every check the plan names for items 44-49 fails a
+    self-test when it is removed (the reviewer's 16 breaks); 44 and 49 can't judge with an
+    accessibility service on; McpClient's limit and kill."""
+
+    def run_item(self, n, world=None, **extra):
+        world = world or FakeAgentWorld()
+        out = io.StringIO()
+        with world.patches(**extra), contextlib.redirect_stdout(out):
+            try:
+                getattr(dt.Suite.__new__(dt.Suite), AGENT_ITEMS[n])()
+                return world, None
+            except dt.Fail as e:
+                return world, e
+
+    def fake_lantern(self, script):
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        (d / "bin").mkdir()
+        fake = d / "bin" / "lantern"
+        fake.write_text(script.replace("/usr/bin/env python3", sys.executable))
+        fake.chmod(0o755)
+        return d, str(fake)
+
+    # -- S5
+    def test_44_and_49_cannot_judge_with_an_accessibility_service_on(self):
+        self.assertTrue(issubclass(dt.CannotJudge, dt.Fail))
+        for n in (44, 49):
+            world = FakeAgentWorld()
+            world.a11y = "1"
+            world, error = self.run_item(n, world)
+            self.assertIsInstance(error, dt.CannotJudge, n)
+            self.assertIn("accessibility service is on", str(error))
+            self.assertFalse([c for c in world.calls if c[0] in ("mcp start", "start holder")], n)
+        main, _ = _method_source("main")
+        self.assertIn("except CannotJudge", main)
+        self.assertIn('"SKIP" if ok is None', main)
+
+    # -- S8
+    def test_mcp_client_limit_fires_and_the_child_is_killed_and_reaped(self):
+        d, fake = self.fake_lantern(FAKE_SILENT_MCP)
+        with patched(dt, subprocess=subprocess, LANTERN=fake, LOG_DIR=d, MCP_CALL_WAIT=0.5,
+                     MCP_CLOSE_WAIT=0.3):
+            mcp = dt.McpClient("silent")
+            t0 = time.monotonic()
+            with self.assertRaises(dt.Fail) as cm:
+                mcp.start()
+            self.assertIn("no answer to initialize", str(cm.exception))
+            self.assertLess(time.monotonic() - t0, 5)
+            mcp.close()
+        self.assertEqual(mcp.p.returncode, -9, "not killed")
+        self.assertFalse(Path(f"/proc/{mcp.p.pid}").exists(), "not reaped")
+
+    def test_mcp_client_takes_an_answer_that_came_early(self):
+        d, fake = self.fake_lantern(FAKE_EARLY_MCP)
+        with patched(dt, subprocess=subprocess, LANTERN=fake, LOG_DIR=d, MCP_CALL_WAIT=5):
+            with dt.McpClient("early") as mcp:
+                self.assertEqual(mcp.call("list_phones")[1], {"op": "now"})   # id 2
+                self.assertEqual(mcp.call("list_phones")[1], {"op": "early"})  # id 3, parked
+
+    # -- S2: the reviewer's breaks
+    def test_49_waits_for_the_release_before_the_holder(self):
+        world = FakeAgentWorld()
+        world.attached_until = time.monotonic() + 0.3  # an earlier item's read still attached
+        real_start = world.patches
+
+        def start_holder():
+            # S9: a holder started while Lantern's connection is attached crashes at start.
+            crashed = (time.monotonic() < world.attached_until
+                       or time.monotonic() - dt.LAST_TREE_READ < 0.2)
+            child = FakeChild()
+            if crashed:
+                child.poll = lambda: 1
+            else:
+                world.holder_running = True
+                world.uia_pids = {4242}
+            world.holders.append(child)
+            dt.HOLDERS.append(child)
+            dt.HOLDER_PIDS.add(4242)
+            return child, 4242
+        world, error = self.run_item(49, world, start_holder=start_holder,
+                                     LAST_TREE_READ=time.monotonic(), UI_RELEASED_AFTER=0.2,
+                                     A11Y_ORIGINAL="0")
+        self.assertIsNone(error)
+        del real_start
+
+    def test_46_47_recheck_the_test_screen_after_open_app(self):
+        for n in (46, 47):
+            world = FakeAgentWorld()
+            listed = {"v": True}
+            real = world.mcp_call
+
+            def reset(name, args, real=real, listed=listed):
+                if name == "open_app":
+                    listed["v"] = False  # a new companion link reset it
+                return real(name, args)
+            world.mcp_call = reset
+            world, error = self.run_item(n, world, test_activity_listed=lambda serial=None:
+                                         listed["v"])
+            self.assertIn("disabled again", str(error), n)
+
+    def test_the_test_screen_waits_for_the_companion_ready(self):
+        for n in (46, 47):
+            world = FakeAgentWorld()
+            polls = {"n": 0}
+            base = world.patches().attrs["status"]
+
+            def status():
+                polls["n"] += 1
+                st = base()
+                if polls["n"] <= 3:
+                    st["companion"] = "starting"
+                return st
+            enabled_at = []
+
+            def test_activity(on, serial=None):
+                world.calls.append(("test screen", on))
+                if on:
+                    enabled_at.append(polls["n"])
+            world, error = self.run_item(n, world, status=status, test_activity=test_activity)
+            self.assertIsNone(error, n)
+            self.assertTrue(enabled_at and enabled_at[0] > 3,
+                            f"item {n} enabled the test screen before the companion was ready")
+
+    def test_agent_open_records_the_window_process(self):
+        world = FakeAgentWorld()
+        argv = ["/x/lantern", "open", "--phone", "20e9318", "--", dt.SETTINGS]
+        opened = {"v": False}
+        real = world.mcp_call
+
+        def mark(name, args):
+            if name == "open_app":
+                opened["v"] = True
+            return real(name, args)
+        world.mcp_call = mark
+        pids = {}
+        with world.patches(AGENT_PIDS=pids,
+                           proc_cmdlines=lambda: {77: argv} if opened["v"] else {}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.agent_open(types.SimpleNamespace(call=lambda n, **a: world.mcp_call(n, a)),
+                          dt.SETTINGS, [])
+        self.assertEqual(pids, {77: argv})
+
+    def test_44_judges_its_timing_dump_and_detach(self):
+        _, error = self.run_item(44, A11Y_DURING=-1)
+        self.assertIn("can't judge", str(error))
+        world = FakeAgentWorld()
+        real = world.adb
+
+        def adb(*args, **kw):
+            if args[:2] == ("shell", "uiautomator"):
+                raise dt.Fail("adb -s 20e9318 shell uiautomator dump -> 1: ")
+            return real(*args, **kw)
+        _, error = self.run_item(44, world, adb=adb)
+        self.assertIn("uiautomator dump", str(error))
+        world = FakeAgentWorld()
+        real_call = world.mcp_call
+
+        def no_detach(name, args):
+            r = real_call(name, args)
+            world.logcat = [x for x in world.logcat if x[1] != "ui: detached"]
+            return r
+        world.mcp_call = no_detach
+        _, error = self.run_item(44, world)
+        self.assertIn("ui: detached", str(error))
+
+    def test_45_judges_the_screenshot_and_the_way_back(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def shot(width=720, png_w=720):
+            def call(name, args):
+                ok, body = real(name, args)
+                if name == "screenshot":
+                    import base64
+                    body = dict(body, width=width, png=base64.b64encode(
+                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + png_w.to_bytes(4, "big")
+                        + (1440).to_bytes(4, "big") + b"x" * 30).decode())
+                return ok, body
+            return call
+        world.mcp_call = shot(width=704)
+        _, error = self.run_item(45, world)
+        self.assertIn("screenshot size", str(error))
+        world = FakeAgentWorld()
+        real = world.mcp_call
+        world.mcp_call = shot(png_w=360)
+        _, error = self.run_item(45, world)
+        self.assertIn("PNG", str(error))
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def stuck(name, args):
+            r = real(name, args)
+            if name == "press_key":
+                world.page = "sub"  # back went nowhere
+            return r
+        world.mcp_call = stuck
+        _, error = self.run_item(45, world, wait_until=_fast_wait)
+        self.assertIn("the top page again", str(error))
+
+    def test_47_needs_read_tree_during_the_pause(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def refused(name, args):
+            if name == "read_tree" and time.monotonic() < world.paused_until:
+                return False, {"error": "user_active", "message": "his input"}
+            return real(name, args)
+        world.mcp_call = refused
+        _, error = self.run_item(47, world)
+        self.assertIn("read_tree during his input", str(error))
+
+    def test_48_refuses_a_reused_window(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def reused(name, args):
+            ok, body = real(name, args)
+            if name == "open_app":
+                body = dict(body, reused=True)
+            return ok, body
+        world.mcp_call = reused
+        _, error = self.run_item(48, world)
+        self.assertIn("reused", str(error))
+
+    def test_49_judges_the_holder_and_the_read_after_it(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def kills_holder(name, args):
+            r = real(name, args)
+            if name == "read_tree" and not r[0]:
+                world.uia_pids.discard(4242)  # the holder died on Lantern's read
+                world.holder_running = False
+            return r
+        world.mcp_call = kills_holder
+        _, error = self.run_item(49, world)
+        self.assertIn("stopped", str(error))
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def still_refused(name, args):
+            if name == "read_tree" and any(c[:2] == ("adb", "shell") and c[2:3] == ("kill",)
+                                           for c in world.calls):
+                return False, {"error": "ui_in_use", "message": "in use by another tool"}
+            return real(name, args)
+        world.mcp_call = still_refused
+        _, error = self.run_item(49, world, wait_until=_fast_wait)
+        self.assertIn("read_tree works again", str(error))
+
+
+def _fast_wait(what, timeout, fn, interval=0.1):
+    """dt.wait_until with its limits cut to 0.3 s (the fakes never change their mind later)."""
+    return _REAL_WAIT_UNTIL(what, min(timeout, 0.3), fn, interval=0.01)
+
+
+_REAL_WAIT_UNTIL = dt.wait_until
 
 
 if __name__ == "__main__":
