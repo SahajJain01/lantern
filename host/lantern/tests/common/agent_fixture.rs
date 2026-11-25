@@ -1,7 +1,7 @@
-//! Fixtures shared by the agent test binaries: copied from `tests/agent.rs` as they are at
-//! 14cb84d (made `pub`, nothing else changed), plus [`start_phones_in`] (a daemon on a given
-//! runtime dir, for a restart on the same one). No phone, no adb, no desktop: the daemon runs
-//! in-process on a scratch runtime dir and its phones are fake helpers on local TCP sockets.
+//! Fixtures shared by the agent test binaries (`tests/agent.rs`, `tests/mcp.rs`), plus
+//! [`start_phones_in`] (a daemon on a given runtime dir, for a restart on the same one). No
+//! phone, no adb, no desktop: the daemon runs in-process on a scratch runtime dir and its phones
+//! are fake helpers on local TCP sockets.
 //!
 //! Declared with `#[path = "common/agent_fixture.rs"] mod agent_fixture;` (not through
 //! `common/mod.rs`, so the other test binaries do not compile it).
