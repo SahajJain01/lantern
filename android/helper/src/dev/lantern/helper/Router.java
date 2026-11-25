@@ -508,9 +508,14 @@ public final class Router {
     }
 
     private Win live(int win, String what) {
+        return live(win, what, "ignored");
+    }
+
+    /** As {@link #live(int, String)}; {@code outcome} says in the log what is done instead. */
+    private Win live(int win, String what, String outcome) {
         Win wn = windows.get(win);
         if (wn == null || wn.closing.get()) {
-            log.accept("router: " + what + " for unknown or closing win=" + win + ", ignored");
+            log.accept("router: " + what + " for unknown or closing win=" + win + ", " + outcome);
             return null;
         }
         return wn;
@@ -682,7 +687,7 @@ public final class Router {
         }
         long id = (Long) idv;
         int win = (int) (long) (Long) winv;
-        Win wn = live(win, "ui_tree");
+        Win wn = live(win, "ui_tree", "answered no_window");
         if (wn == null) {
             sendSession(Msg.of("ui_tree_result").put("id", id).put("win", win).put("w", 0).put("h", 0)
                 .put("error", "window not open").put("code", "no_window"));

@@ -1257,9 +1257,17 @@ public final class RouterTest {
             r.send(0, "{\"t\":\"ui_tree\",\"id\":41,\"win\":32}");
             Rig.await("ui_tree reaches extras", 2000, () -> got.size() == 1);
             eq("41 32 42 1280x800", got.get(0), "id, win, the window's display and size");
-            r.open(33); // the session goes on, and the router itself answered nothing
+            r.open(33); // the session goes on: the next frame is win 33's opened, nothing on stream 0
             r.send(0, "{\"t\":\"bye\"}");
             r.awaitExit(2000);
+            // Nothing else came from the router: no ui_tree_result of its own for a live window.
+            for (Proto.Frame f = r.frame(); f != null; f = r.frame()) {
+                String p = new String(f.payload, java.nio.charset.StandardCharsets.UTF_8);
+                check(!p.contains("ui_tree_result"), "the router answered a live window itself: " + p);
+            }
+            synchronized (r.logs) {
+                check(r.logs.contains("router: ui_tree id=41 win=32 display=42"), "logged: " + r.logs);
+            }
         }
     }
 
@@ -1285,6 +1293,10 @@ public final class RouterTest {
             eq(8L, c.num("id"), "id");
             eq("no_window", c.str("code"), "closed window");
             check(got.isEmpty(), "extras never called");
+            synchronized (r.logs) {
+                check(r.logs.contains("router: ui_tree for unknown or closing win=9, answered no_window"), "logged: " + r.logs);
+                check(r.logs.contains("router: ui_tree for unknown or closing win=1, answered no_window"), "logged: " + r.logs);
+            }
             r.send(0, "{\"t\":\"bye\"}");
             r.awaitExit(2000);
         }
@@ -1309,6 +1321,8 @@ public final class RouterTest {
             "{\"t\":\"ui_tree\",\"id\":-5813,\"win\":1}",
             "{\"t\":\"ui_tree\",\"id\":\"zq7-agent-secret-5813\",\"win\":1}",
             "{\"t\":\"ui_tree\",\"win\":1}",
+            "{\"t\":\"ui_tree\",\"id\":5813.5,\"win\":1}",
+            "{\"t\":\"ui_tree\",\"id\":true,\"win\":1}",
             "{\"t\":\"ui_tree\",\"id\":1,\"win\":0}",
             "{\"t\":\"ui_tree\",\"id\":1,\"win\":-5813}",
             "{\"t\":\"ui_tree\",\"id\":1,\"win\":58130000000}",

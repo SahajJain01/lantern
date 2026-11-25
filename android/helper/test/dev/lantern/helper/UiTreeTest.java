@@ -757,6 +757,45 @@ public final class UiTreeTest {
         eq(1024, UiTree.MAX_UI_TEXT, "MAX_UI_TEXT");
     }
 
+    /** M1: the 3 MiB cap counts UTF-8 bytes, not chars (CJK: 3 bytes per char). */
+    static void size_cap_counts_utf8_bytes() throws Exception {
+        Rig r = new Rig();
+        StringBuilder cjk = new StringBuilder();
+        for (int i = 0; i < 341; i++) {
+            cjk.append('\u6f22'); // 3 bytes: 341 chars = 1023 bytes
+        }
+        FakeNode root = flat(r.src, 2000);
+        root.text = cjk.toString();
+        root.desc = cjk.toString();
+        for (FakeNode k : root.kids) {
+            k.text = cjk.toString();
+            k.desc = cjk.toString();
+        }
+        r.src.put(5, root);
+        Msg m = r.read(1, 5);
+        String json = m.str("nodes");
+        int bytes = json.getBytes(StandardCharsets.UTF_8).length;
+        check(bytes <= UiTree.MAX_UI_TREE, "at most 3 MiB of UTF-8: " + bytes);
+        check(bytes > UiTree.MAX_UI_TREE - 8 * 1024, "stopped near the cap: " + bytes);
+        check(json.length() < UiTree.MAX_UI_TREE / 2, "far fewer chars than bytes: " + json.length());
+        eq(Boolean.TRUE, m.fields().get("truncated"), "truncated");
+        int n = nodeCount(json);
+        check(n > 1300 && n < 1600, "about 1450 nodes: " + n);
+        check(json.endsWith("}]"), "still a closed list");
+        eq(r.src.fetched.get(), r.src.recycled.get(), "every fetched node recycled");
+    }
+
+    /** A naive recursive walk (the control for the 64 KiB stack): visit, then recurse into child 0. */
+    static int recursiveWalk(UiTree.Node n, int id, int depth) {
+        StringBuilder one = new StringBuilder(128);
+        UiTree.Writer.node(one, id, id - 1, n.cls(), n.text(), n.desc(), n.res(), n.bounds(), n.flags());
+        if (depth >= UiTree.MAX_UI_NODES - 1 || n.childCount() == 0) {
+            return one.length();
+        }
+        UiTree.Node c = n.child(0);
+        return one.length() + (c == null ? 0 : recursiveWalk(c, id + 1, depth + 1));
+    }
+
     static String between(String s, String start, String end) {
         int a = s.indexOf(start);
         check(a >= 0, "missing " + start);
@@ -781,6 +820,19 @@ public final class UiTreeTest {
         check(json.contains("{\"i\":1999,\"p\":1998,"), "a chain: each node's parent is the one before");
         eq(Boolean.TRUE, m.fields().get("truncated"), "truncated");
         eq(r.src.fetched.get(), r.src.recycled.get(), "every node recycled");
+        // Control (M2): a recursive walk of the same 2000-node chain on the same 64 KiB worker must
+        // overflow, or this test proves nothing about recursion on this JVM.
+        Throwable[] got = {null};
+        r.exec.execute(() -> {
+            try {
+                recursiveWalk(root, 0, 0);
+            } catch (Throwable t) {
+                got[0] = t;
+            }
+        });
+        r.exec.idle();
+        check(got[0] instanceof StackOverflowError,
+            "stack too large for this test to mean anything (the recursive control did not overflow: " + got[0] + ")");
     }
 
     static void walk_stops_at_its_time_budget() throws Exception {
@@ -959,6 +1011,7 @@ public final class UiTreeTest {
             {"disconnect_throwing_after_failed_connect_is_contained", (Case) UiTreeTest::disconnect_throwing_after_failed_connect_is_contained},
             {"busy_past_the_queue", (Case) UiTreeTest::busy_past_the_queue},
             {"walk_caps_nodes_text_and_size", (Case) UiTreeTest::walk_caps_nodes_text_and_size},
+            {"size_cap_counts_utf8_bytes", (Case) UiTreeTest::size_cap_counts_utf8_bytes},
             {"deep_tree_is_walked_without_recursion", (Case) UiTreeTest::deep_tree_is_walked_without_recursion},
             {"walk_stops_at_its_time_budget", (Case) UiTreeTest::walk_stops_at_its_time_budget},
             {"throw_during_the_walk_detaches", (Case) UiTreeTest::throw_during_the_walk_detaches},

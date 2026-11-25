@@ -369,6 +369,13 @@ final class UiTree {
             }
         }
 
+        /**
+         * The {@link #WALK_LIMIT_MS} budget bounds the walk's node work only, not the whole read:
+         * the queue wait, the connect (the platform waits up to 5 s for its bind), windows(), the
+         * first root() and one binder call still in flight when the budget passes all come on top.
+         * A reply later than lanternd's TREE_LIMIT finds no pending request there and is dropped by
+         * its id; the stale check keeps the queue from compounding it.
+         */
         boolean outOfTime() {
             return clock.now() - t0 >= WALK_LIMIT_MS;
         }
