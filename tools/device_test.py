@@ -1086,6 +1086,30 @@ def suite_state_file():
     return Path(base) / "lantern-device-test" / "state.json"
 
 
+def write_suite_state(path, state):
+    """Writes the suite's state file atomically: a temp file in the same directory, fsync, then
+    os.replace, all inside cleanup_block() (a SIGTERM/SIGHUP is held across it), so an
+    interrupted write leaves the old file whole and no temp file behind."""
+    with cleanup_block():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        done = False
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(state, indent=1) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            done = True
+        finally:
+            with cleanup_block():
+                if not done:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+
+
 def record_original(state, serial, granted):
     """`state` with `serial`'s original POST_NOTIFICATIONS grant, unless one is recorded: the
     first item's read is the original, a later item's read is the suite's own grant."""
@@ -1108,8 +1132,7 @@ def post_permission(serial=None):
         state = json.loads(path.read_text())
     except (OSError, ValueError):
         state = {}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record_original(state, serial, granted), indent=1) + "\n")
+    write_suite_state(path, record_original(state, serial, granted))
     if not granted:
         adb("shell", "pm", "grant", "--user", "0", COMPANION, POST_NOTIFICATIONS, serial=serial)
         now = post_granted(adb("shell", "dumpsys", "package", COMPANION, serial=serial))
@@ -2679,30 +2702,52 @@ def lantern_open_pids(procs, pkg, serial=None):
 
 def update_agent_owed(change):
     """Applies `change` (a function on the `agent_owed` dict: {"dumps": [serial], "windows":
-    [entry]}) to the suite's state file (the one --restore-permissions uses), so what an agent
+    [record]}) to the suite's state file (the one --restore-permissions uses), so what an agent
     item still owes is known to the next run's cleanup when this run was killed. A state file
-    that can't be read is never overwritten (Fail)."""
+    that can't be read is never overwritten (Fail); the write is atomic (write_suite_state)."""
     path = suite_state_file()
     state, why = read_suite_state(path)
     if state is None:
         raise Fail(f"the suite's state file {path} is {why}; not writing to it")
     owed = state.get("agent_owed")
     owed = dict(owed) if isinstance(owed, dict) else {}
-    owed.setdefault("dumps", [])
-    owed.setdefault("windows", [])
+    for k in ("dumps", "windows"):
+        owed[k] = list(owed[k]) if isinstance(owed.get(k), list) else []
     change(owed)
-    state = dict(state, agent_owed=owed)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=1) + "\n")
+    write_suite_state(path, dict(state, agent_owed=owed))
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def valid_window_record(rec):
+    """A window record a later run may act on: {key, item, serial: str, pkg: Settings' or the
+    companion's exact package, lanternd: int, ids: [int]} and nothing else."""
+    return (isinstance(rec, dict) and set(rec) == {"key", "item", "serial", "pkg", "lanternd",
+                                                   "ids"}
+            and isinstance(rec["key"], str) and isinstance(rec["item"], str)
+            and isinstance(rec["serial"], str) and rec["serial"]
+            and rec["pkg"] in (SETTINGS, COMPANION) and is_int(rec["lanternd"])
+            and isinstance(rec["ids"], list) and all(is_int(i) for i in rec["ids"]))
 
 
 def read_agent_owed():
-    """The state file's `agent_owed` ({"dumps": [], "windows": []} when nothing is owed)."""
+    """The state file's `agent_owed`: {"dumps": [serial], "windows": [record], "invalid": n}
+    with only valid entries (a dump serial a non-empty string, a window record as
+    valid_window_record); "invalid" counts the rest, which is never acted on."""
     state, why = read_suite_state(suite_state_file())
     if state is None:
         raise Fail(f"the suite's state file is {why}")
     owed = state.get("agent_owed") if isinstance(state.get("agent_owed"), dict) else {}
-    return {"dumps": list(owed.get("dumps", [])), "windows": list(owed.get("windows", []))}
+    dumps = owed.get("dumps", [])
+    windows = owed.get("windows", [])
+    dumps = dumps if isinstance(dumps, list) else [None]  # not a list: one invalid entry
+    windows = windows if isinstance(windows, list) else [None]
+    good_dumps = [d for d in dumps if isinstance(d, str) and d]
+    good_windows = [w for w in windows if valid_window_record(w)]
+    return {"dumps": good_dumps, "windows": good_windows,
+            "invalid": len(dumps) - len(good_dumps) + len(windows) - len(good_windows)}
 
 
 def lanternd_pid():
@@ -2719,23 +2764,42 @@ def window_ids(mcp, pkg, serial=None):
                   if w.get("pkg") == pkg and w.get("serial", serial) == serial)
 
 
-def agent_open(mcp, pkg, owed):
+def set_record_ids(key, ids):
+    """The state file's window record `key` now owes exactly `ids` (dropped when empty)."""
+    def change(o):
+        for rec in list(o["windows"]):
+            if isinstance(rec, dict) and rec.get("key") == key:
+                if ids:
+                    rec["ids"] = sorted(ids)
+                else:
+                    o["windows"].remove(rec)
+    update_agent_owed(change)
+
+
+def agent_open(mcp, pkg, owed, item="an agent item"):
     """An agent `open_app` of `pkg` on SERIAL: (window id, reused). Before it is sent, the ids of
-    `pkg`'s windows on SERIAL (list_windows) and lanternd's pid are recorded as an entry owed a
-    close (in `owed`, the item's list, and in the state file), so every window of `pkg` on SERIAL
-    not in that set is closed by the item's cleanup or the final one even when open_app's
-    answer is lost. The `lantern open` process lanternd started is also recorded (AGENT_PIDS)."""
-    entry = {"serial": SERIAL, "pkg": pkg, "before": window_ids(mcp, pkg),
-             "lanternd": lanternd_pid()}
-    update_agent_owed(lambda o: o["windows"].append(entry))
+    `pkg`'s windows on SERIAL (list_windows) are kept in the item's `owed` entry (its before-set,
+    in memory only: only this item's own cleanup closes by it), and a record without ids is
+    written to the state file (item, phone, package, lanternd's pid). The answer's window id is
+    then recorded exactly; a later run closes only exact recorded ids. The `lantern open` process
+    lanternd started is also recorded (AGENT_PIDS)."""
+    now = lanternd_pid()
+    rec = {"key": f"{os.getpid()}-{time.monotonic_ns()}", "item": str(item), "serial": SERIAL,
+           "pkg": pkg, "lanternd": int(now) if now.isdigit() else 0, "ids": []}
+    entry = dict(rec, before=window_ids(mcp, pkg))
+    update_agent_owed(lambda o: o["windows"].append(rec))
     owed.append(entry)
     before = lantern_open_pids(proc_cmdlines(), pkg)
     body = tool_ok(mcp, "open_app", serial=SERIAL, package=pkg)
     win, reused = body["win"], body["reused"]
     if not reused:
+        entry["ids"] = [win]
+        set_record_ids(rec["key"], [win])
         for pid, argv in lantern_open_pids(proc_cmdlines(), pkg).items():
             if pid not in before:
                 AGENT_PIDS[pid] = argv
+    else:
+        set_record_ids(rec["key"], [])
     note(f"open_app {pkg}: window {win}" + (" (reused)" if reused else ""))
     return win, reused
 
@@ -2749,21 +2813,30 @@ def close_agent_window(mcp, win):
                interval=0.3)
 
 
-def close_new_windows(mcp, entry):
-    """Closes every window of the entry's package on its phone that is not in its before-set
-    (each close guarded on its own), then forgets the entry (state file) when none failed."""
-    errors = []
-    for win in window_ids(mcp, entry["pkg"], entry["serial"]):
-        if win in entry["before"]:
-            continue
+def close_windows(mcp, ids, key):
+    """Closes each of `ids` (guarded on its own); the state file's record `key` keeps exactly
+    the ids whose close failed. Raises the collected errors."""
+    errors, left = [], []
+    for win in ids:
         try:
             close_agent_window(mcp, win)
             note(f"closed window {win}")
         except Exception as e:
             errors.append(f"window {win}: {e}")
+            left.append(win)
+    set_record_ids(key, left)
     if errors:
         raise Fail("; ".join(errors))
-    update_agent_owed(lambda o: o["windows"].remove(entry) if entry in o["windows"] else None)
+
+
+def close_new_windows(mcp, entry):
+    """The item's own cleanup (same run): every window of the entry's package on its phone that
+    is not in its before-set is closed. Those exact ids (this run's list_windows diff) are
+    recorded first, so a later run closes only them if this run is killed or a close fails."""
+    new = [w for w in window_ids(mcp, entry["pkg"], entry["serial"])
+           if w not in entry["before"]]
+    set_record_ids(entry["key"], new)
+    close_windows(mcp, new, entry["key"])
 
 
 def agent_window_steps(get_mcp, owed):
@@ -2791,11 +2864,18 @@ def delete_dump(serial=None):
 
 def heal_agent_leftovers():
     """Final cleanup backstop (also for an earlier run that was killed): item 44's dump file is
-    deleted on each phone it is owed on; each owed window entry has its new windows closed
-    through a fresh `lantern mcp` while the same lanternd runs (after a lanternd restart its
-    windows are gone and the entry is dropped). Each step guarded; returns the warnings."""
+    deleted on each phone it is owed on; each window record closes only its exact recorded ids
+    that are still its package on its phone, through a fresh `lantern mcp`, while the same
+    lanternd runs (after a restart its windows are gone and the record is dropped). A record
+    without ids (open_app's answer lost and no cleanup diff) is warned about and dropped, never
+    closed by guess; an invalid entry likewise. Each step guarded; returns the warnings."""
     warnings = []
     owed = read_agent_owed()
+    if owed["invalid"]:
+        warnings.append(f"dropped {owed['invalid']} invalid agent record(s) from the suite's "
+                        "state file (not acted on)")
+        keep = owed["dumps"], owed["windows"]
+        update_agent_owed(lambda o: o.update(dumps=list(keep[0]), windows=list(keep[1])))
     for serial in owed["dumps"]:
         try:
             delete_dump(serial)
@@ -2807,18 +2887,24 @@ def heal_agent_leftovers():
     mcp = None
     try:
         now = lanternd_pid()
-        for entry in owed["windows"]:
+        now = int(now) if now.isdigit() else 0
+        for rec in owed["windows"]:
             try:
-                if now in ("", "0") or entry.get("lanternd") != now:
-                    update_agent_owed(lambda o, e=entry: o["windows"].remove(e)
-                                      if e in o["windows"] else None)
+                if not rec["ids"]:
+                    warnings.append(f"item {rec['item']} left a window record without window "
+                                    f"ids on {rec['serial']}; nothing closed, record dropped")
+                    set_record_ids(rec["key"], [])
+                    continue
+                if now == 0 or rec["lanternd"] != now:
+                    set_record_ids(rec["key"], [])
                     continue
                 if mcp is None:
                     mcp = McpClient("agent-backstop")
                     mcp.start()
-                close_new_windows(mcp, entry)
+                listed = window_ids(mcp, rec["pkg"], rec["serial"])
+                close_windows(mcp, [w for w in rec["ids"] if w in listed], rec["key"])
             except Exception as e:
-                warnings.append(f"could not close the agent's {entry.get('pkg')} windows: {e}")
+                warnings.append(f"could not close item {rec['item']}'s windows: {e}")
     finally:
         with cleanup_block():
             if mcp is not None:
@@ -5651,7 +5737,7 @@ class Suite:
             since = phone_now()
             mcp = McpClient("agent-44")
             mcp.start()
-            win, reused = agent_open(mcp, SETTINGS, wins)
+            win, reused = agent_open(mcp, SETTINGS, wins, "44")
             got, tree = read_tree(mcp, win)
             done = time.monotonic()
             check(got, f"read_tree: {tool_refusal(tree)}")
@@ -5707,7 +5793,7 @@ class Suite:
                                                   "agent would act in it): close it and run again")
             mcp = McpClient("agent-45")
             mcp.start()
-            win, reused = agent_open(mcp, SETTINGS, wins)
+            win, reused = agent_open(mcp, SETTINGS, wins, "45")
             got, top = read_tree(mcp, win)
             check(got, f"read_tree: {tool_refusal(top)}")
             target = element_with_text(top, TARGETS)
@@ -5761,7 +5847,7 @@ class Suite:
             since = phone_now()
             mcp = McpClient("agent-46")
             mcp.start()
-            win, reused = agent_open(mcp, COMPANION, wins)
+            win, reused = agent_open(mcp, COMPANION, wins, "46")
             check(test_activity_listed(), "the test screen was disabled again after it was "
                                           "enabled (a new companion link resets it); run again")
 
@@ -5805,7 +5891,7 @@ class Suite:
             companion_ready_with_test_screen()
             mcp = McpClient("agent-47")
             mcp.start()
-            win, reused = agent_open(mcp, COMPANION, wins)
+            win, reused = agent_open(mcp, COMPANION, wins, "47")
             check(test_activity_listed(), "the test screen was disabled again after it was "
                                           "enabled (a new companion link resets it); run again")
             listed = [w for w in tool_ok(mcp, "list_windows", serial=SERIAL)["windows"]
@@ -5862,7 +5948,7 @@ class Suite:
             before = active_class()
             mcp = McpClient("agent-48")
             mcp.start()
-            win, reused = agent_open(mcp, SETTINGS, wins)
+            win, reused = agent_open(mcp, SETTINGS, wins, "48")
             check(not reused, "open_app reused a window")
             wait_until("KWin lists the window", 10,
                        lambda: (d := kwin_on(SETTINGS, FIND, "lantern_count")) and "count=1" in d[0],
@@ -5896,7 +5982,7 @@ class Suite:
                                   "accessibility service is on): the release can't be seen")
             mcp = McpClient("agent-49")
             mcp.start()
-            win, reused = agent_open(mcp, SETTINGS, wins)
+            win, reused = agent_open(mcp, SETTINGS, wins, "49")
 
             def released():
                 quiet = LAST_TREE_READ is None or time.monotonic() - LAST_TREE_READ >= UI_RELEASED_AFTER
@@ -6319,7 +6405,7 @@ def restore_permissions():
         changed = True
     if changed:
         state["post_notifications"] = originals
-        path.write_text(json.dumps(state, indent=1) + "\n")
+        write_suite_state(path, state)
         print(f"entries left: {len(originals)}", flush=True)
     return rc
 

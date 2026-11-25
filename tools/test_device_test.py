@@ -4413,7 +4413,8 @@ class LeftoverFix1Tests(unittest.TestCase):
 
     def owed(self, world):
         with patched(dt, suite_state_file=lambda: world.state_path):
-            return dt.read_agent_owed()
+            owed = dt.read_agent_owed()
+        return {"dumps": owed["dumps"], "windows": owed["windows"]}
 
     def heal(self, world, **extra):
         out = io.StringIO()
@@ -4476,37 +4477,39 @@ class LeftoverFix1Tests(unittest.TestCase):
         self.assertEqual(world.windows, {3: dt.COMPANION})
         self.assertNotIn(("mcp", "close_window", {"window": 3}), world.calls)
 
-    def test_a_killed_runs_windows_are_closed_by_the_next_run(self):
-        world = FakeAgentWorld()
-        world.windows = {3: dt.SETTINGS, 9: dt.SETTINGS}
+    def record(self, world, ids, lanternd=1000, pkg=None, **extra):
+        rec = dict({"key": "k1", "item": "45", "serial": "20e9318", "pkg": pkg or dt.SETTINGS,
+                    "lanternd": lanternd, "ids": ids}, **extra)
         with patched(dt, suite_state_file=lambda: world.state_path):
-            dt.update_agent_owed(lambda o: o["windows"].append(
-                {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [3], "lanternd": "1000"}))
+            dt.update_agent_owed(lambda o: o["windows"].append(rec))
+        return rec
+
+    def test_a_killed_runs_windows_are_closed_by_the_next_run(self):
+        # Exact ids only: 9 was recorded; 3 and 10 (his) are never closed.
+        world = FakeAgentWorld()
+        world.windows = {3: dt.SETTINGS, 9: dt.SETTINGS, 10: dt.SETTINGS}
+        self.record(world, [9])
         warnings, _ = self.heal(world)
         self.assertEqual(warnings, [])
-        self.assertEqual(world.windows, {3: dt.SETTINGS}, "closed his window or kept the agent's")
+        self.assertEqual(world.windows, {3: dt.SETTINGS, 10: dt.SETTINGS})
         self.assertIn(("mcp close",), world.calls)
         self.assertEqual(self.owed(world)["windows"], [])
         # After a lanternd restart its windows are gone (ids restart): nothing is closed.
         world = FakeAgentWorld()
         world.windows = {9: dt.SETTINGS}
-        with patched(dt, suite_state_file=lambda: world.state_path):
-            dt.update_agent_owed(lambda o: o["windows"].append(
-                {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [], "lanternd": "999"}))
+        self.record(world, [9], lanternd=999)
         warnings, _ = self.heal(world)
         self.assertEqual(world.windows, {9: dt.SETTINGS})
         self.assertFalse([c for c in world.calls if c[0] == "mcp start"])
         self.assertEqual(self.owed(world)["windows"], [])
-        # A close that fails keeps the entry owed and is reported.
+        # A close that fails keeps the record owed and is reported.
         world = FakeAgentWorld()
         world.windows = {9: dt.SETTINGS}
         world.refuse["close_window"] = {"error": "not_connected", "message": "gone"}
-        with patched(dt, suite_state_file=lambda: world.state_path):
-            dt.update_agent_owed(lambda o: o["windows"].append(
-                {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [], "lanternd": "1000"}))
+        self.record(world, [9])
         warnings, _ = self.heal(world)
         self.assertEqual(len(warnings), 1)
-        self.assertEqual(len(self.owed(world)["windows"]), 1)
+        self.assertEqual([r["ids"] for r in self.owed(world)["windows"]], [[9]])
 
     def test_each_close_is_guarded_on_its_own(self):
         world = FakeAgentWorld()
@@ -4518,12 +4521,11 @@ class LeftoverFix1Tests(unittest.TestCase):
                 return False, {"error": "busy", "message": "m"}
             return real(name, args)
         world.mcp_call = first_fails
-        with patched(dt, suite_state_file=lambda: world.state_path):
-            dt.update_agent_owed(lambda o: o["windows"].append(
-                {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [], "lanternd": "1000"}))
+        self.record(world, [8, 9])
         warnings, _ = self.heal(world)
         self.assertEqual(world.windows, {8: dt.SETTINGS})
         self.assertIn("window 8", warnings[0])
+        self.assertEqual([r["ids"] for r in self.owed(world)["windows"]], [[8]])
 
     def test_a_corrupt_state_file_is_never_overwritten(self):
         world = FakeAgentWorld()
@@ -4849,6 +4851,162 @@ def _fast_wait(what, timeout, fn, interval=0.1):
 
 
 _REAL_WAIT_UNTIL = dt.wait_until
+
+
+class RecordFix2Tests(unittest.TestCase):
+    """Fix round 2 (S-N1, S-N2, S-N3): a later run closes only exact recorded window ids under
+    the same lanternd; a record without ids is warned about and dropped; records are validated;
+    every state-file write is atomic with signals held."""
+
+    run_item = LeftoverFix1Tests.run_item
+    owed = LeftoverFix1Tests.owed
+    heal = LeftoverFix1Tests.heal
+    record = LeftoverFix1Tests.record
+
+    def test_a_record_without_ids_closes_nothing(self):
+        world = FakeAgentWorld()
+        world.windows = {9: dt.SETTINGS, 10: dt.COMPANION}
+        self.record(world, [], item="44")
+        warnings, out = self.heal(world)
+        self.assertEqual(world.windows, {9: dt.SETTINGS, 10: dt.COMPANION})
+        self.assertFalse([c for c in world.calls if c[:2] == ("mcp", "close_window")])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("item 44", warnings[0])
+        self.assertEqual(self.owed(world)["windows"], [])
+
+    def test_the_before_set_is_never_persisted(self):
+        world = FakeAgentWorld()
+        world.windows = {3: dt.COMPANION}
+        seen = []
+        real = world.mcp_call
+
+        def spy(name, args):
+            if name == "open_app":
+                seen.append(self.owed(world)["windows"])
+            return real(name, args)
+        world.mcp_call = spy
+        with world.patches(), contextlib.redirect_stdout(io.StringIO()):
+            owed = []
+            win, reused = dt.agent_open(types.SimpleNamespace(
+                call=lambda n, **a: world.mcp_call(n, a)), dt.SETTINGS, owed, "45")
+        self.assertEqual(len(seen[0]), 1)
+        self.assertEqual(seen[0][0]["ids"], [], "ids recorded before the answer")
+        recs = self.owed(world)["windows"]
+        self.assertEqual([r["ids"] for r in recs], [[win]])
+        self.assertNotIn("before", recs[0])
+        self.assertEqual((recs[0]["item"], recs[0]["lanternd"]), ("45", 1000))
+
+    def test_a_failed_item_close_leaves_only_its_id_for_later(self):
+        # Item 45's close fails: the record keeps its exact id; he opens another Settings
+        # window afterwards; a later run closes only the recorded one.
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def refuse_close(name, args):
+            if name == "close_window":
+                return False, {"error": "busy", "message": "m"}
+            return real(name, args)
+        world.mcp_call = refuse_close
+        error, _ = self.run_item(45, world)
+        self.assertIsNotNone(error)
+        recs = self.owed(world)["windows"]
+        self.assertEqual(len(recs), 1)
+        mine = recs[0]["ids"]
+        self.assertEqual(len(mine), 1)
+        world.mcp_call = real
+        world.windows[50] = dt.SETTINGS  # his, opened later
+        warnings, _ = self.heal(world)
+        self.assertEqual(warnings, [])
+        self.assertEqual(world.windows, {50: dt.SETTINGS})
+
+    def test_a_lost_answer_gets_exact_ids_from_the_same_runs_diff(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+        recorded = []
+
+        def lost(name, args):
+            if name == "close_window":
+                recorded.append(self.owed(world)["windows"])
+            r = real(name, args)
+            if name == "open_app":
+                raise dt.Fail("lantern mcp: no answer to tools/call within 40 s")
+            return r
+        world.mcp_call = lost
+        error, _ = self.run_item(45, world)
+        self.assertIn("no answer", str(error))
+        self.assertEqual([r["ids"] for r in recorded[0]], [[world.next_win - 1]])
+        self.assertEqual(world.windows, {})
+
+    def test_records_are_validated(self):
+        good = {"key": "k", "item": "45", "serial": "20e9318", "pkg": dt.SETTINGS,
+                "lanternd": 1000, "ids": [9]}
+        bad = [dict(good, pkg="com.example.other"), dict(good, ids=["9"]),
+               dict(good, ids=[True]), dict(good, ids=9), dict(good, lanternd="1000"),
+               dict(good, lanternd=True), dict(good, serial=5),
+               {"serial": "20e9318", "pkg": dt.SETTINGS, "before": [], "lanternd": "1000"},
+               "x", None]
+        for rec in bad:
+            world = FakeAgentWorld()
+            world.windows = {9: dt.SETTINGS, 10: "com.example.other"}
+            world.state_path.write_text(json.dumps({"agent_owed": {"dumps": [],
+                                                                   "windows": [rec]}}))
+            warnings, out = self.heal(world)
+            self.assertEqual(world.windows, {9: dt.SETTINGS, 10: "com.example.other"}, rec)
+            self.assertFalse([c for c in world.calls if c[0] == "mcp start"], rec)
+            self.assertEqual(len(warnings), 1, rec)
+            self.assertNotIn("com.example.other", warnings[0])
+            self.assertEqual(self.owed(world)["windows"], [], rec)
+        for dumps in (["20e9318", 5], [["x"]], [""], "20e9318"):
+            world = FakeAgentWorld()
+            world.state_path.write_text(json.dumps({"agent_owed": {"dumps": dumps,
+                                                                   "windows": []}}))
+            warnings, _ = self.heal(world)
+            self.assertFalse([c for c in world.calls if c[:2] == ("adb", "shell")
+                              and c[2] == "rm" and c[-1] != dt.UI_DUMP_44], dumps)
+            rms = [c for c in world.calls if c[:3] == ("adb", "shell", "rm")]
+            self.assertEqual(len(rms), 1 if dumps == ["20e9318", 5] else 0, dumps)
+            self.assertTrue(warnings, dumps)
+            self.assertEqual(self.owed(world)["dumps"], [], dumps)
+        # The valid one is acted on.
+        world = FakeAgentWorld()
+        world.windows = {9: dt.SETTINGS}
+        world.state_path.write_text(json.dumps({"agent_owed": {"dumps": [], "windows": [good]}}))
+        self.assertEqual(self.heal(world)[0], [])
+        self.assertEqual(world.windows, {})
+
+    def test_an_interrupted_write_leaves_the_old_file(self):
+        world = FakeAgentWorld()
+        world.state_path.write_text('{"post_notifications": {"s": true}}\n')
+        old = world.state_path.read_text()
+        depth = []
+
+        def broken(src, dst):
+            depth.append(dt.CLEANUP_DEPTH)
+            raise KeyboardInterrupt("signal 15")
+        fake_os = types.SimpleNamespace(**dict(
+            {k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, replace=broken))
+        with patched(dt, suite_state_file=lambda: world.state_path, os=fake_os), \
+                self.assertRaises(KeyboardInterrupt):
+            dt.update_agent_owed(lambda o: o["dumps"].append("20e9318"))
+        self.assertEqual(world.state_path.read_text(), old)
+        self.assertEqual(sorted(p.name for p in world.state_path.parent.iterdir()),
+                         ["state.json"], "the temp file was left behind")
+        self.assertEqual(depth, [1], "the write was not inside cleanup_block")
+        self.assertEqual(dt.CLEANUP_DEPTH, 0)
+        # A good write replaces the file whole.
+        with patched(dt, suite_state_file=lambda: world.state_path):
+            dt.update_agent_owed(lambda o: o["dumps"].append("20e9318"))
+        self.assertEqual(json.loads(world.state_path.read_text())["agent_owed"]["dumps"],
+                         ["20e9318"])
+
+    def test_every_state_writer_is_atomic(self):
+        for name in ("update_agent_owed", "post_permission", "restore_permissions"):
+            src, _ = _method_source(name)
+            self.assertIn("write_suite_state(", src, name)
+            self.assertNotIn("write_text", src, name)
+        src, _ = _method_source("write_suite_state")
+        for needed in ("cleanup_block()", "mkstemp(", "fsync(", "os.replace("):
+            self.assertIn(needed, src)
 
 
 if __name__ == "__main__":
