@@ -23,6 +23,9 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRATCH = tempfile.mkdtemp(prefix="lantern-device-selftest-")
+# The fake `lantern`s' interpreter: this process's own binary. Not sys.executable: Python started
+# without PATH (`env -i python3 ...`) leaves that empty, and an empty `#!` line can't start.
+PYTHON = os.path.realpath("/proc/self/exe")
 
 
 def _load(env_over=None):
@@ -3612,7 +3615,7 @@ class AgentItemsTests(unittest.TestCase):
         d = Path(tempfile.mkdtemp(dir=SCRATCH))
         fake = d / "bin" / "lantern"
         fake.parent.mkdir()
-        fake.write_text(FAKE_LANTERN.replace("/usr/bin/env python3", sys.executable))
+        fake.write_text(FAKE_LANTERN.replace("/usr/bin/env python3", PYTHON))
         fake.chmod(0o755)
         argv_file, seen_file = d / "argv.json", d / "seen.json"
         env = {"FAKE_MCP_ARGV": str(argv_file), "FAKE_MCP_SEEN": str(seen_file)}
@@ -4730,7 +4733,7 @@ class JudgeFix1Tests(unittest.TestCase):
         d = Path(tempfile.mkdtemp(dir=SCRATCH))
         (d / "bin").mkdir()
         fake = d / "bin" / "lantern"
-        fake.write_text(script.replace("/usr/bin/env python3", sys.executable))
+        fake.write_text(script.replace("/usr/bin/env python3", PYTHON))
         fake.chmod(0o755)
         return d, str(fake)
 
