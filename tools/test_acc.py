@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -27,6 +28,7 @@ acc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acc)
 
 IME = acc.IME
+REAL_RUNTIME_DIR = acc.RUNTIME_DIR  # before setUpModule swaps in a scratch one
 GBOARD = "kbd.g/.G"
 SWIFT = "kbd.s/.S"
 LISTENER = "dev.lantern.companion/dev.lantern.companion.Notifs"
@@ -381,9 +383,9 @@ def adb(argv):
             return 0
         sys.stderr.write("kill: " + " ".join(line.split()[1:]) + ": No such process\n")
         return 1
-    r = subprocess.run(["/bin/sh", "-c", line], env=dict(
-        os.environ, PATH=w["phone_bin"] + ":/usr/bin:/bin", PHONE=s), capture_output=True,
-        text=True)
+    path = ":".join((w["phone_bin"], w["trip"], "/usr/bin", "/bin"))  # tripwire before the PC's
+    r = subprocess.run(["/bin/sh", "-c", line], env=dict(os.environ, PATH=path, PHONE=s),
+                       capture_output=True, text=True)
     sys.stdout.write(r.stdout)
     sys.stderr.write(r.stderr)
     return r.returncode
@@ -778,10 +780,22 @@ def phone_state(stay="0", default=GBOARD, enabled=f"{GBOARD};-921088104;77:{SWIF
                                        "global/zen_mode": "0"}}
 
 
+# The stand-ins' interpreter: this process's own binary. Not sys.executable: Python started
+# without PATH (`env -i python3 ...`) leaves that empty, and an empty `#!` line made every
+# stand-in fail to start, so Python's subprocess went on down PATH to the PC's own tool.
+PYTHON = os.path.realpath("/proc/self/exe")
+
+
 class World:
     """A scratch fake world; `with World(...) as w:` runs acc in it (in-process)."""
 
-    def __init__(self, phones=None, up=True, enabled="enabled"):
+    def __init__(self, phones=None, up=True, enabled="enabled", tripwire=False):
+        self.tripwire = tripwire  # this test means to reach the tripwire
+        self.trip_mark = None
+        # the kernel reads 255 bytes of a `#!` line; a stand-in that can't start must not be
+        # possible (the tripwire would catch it, but the test would mean nothing)
+        assert os.path.isabs(PYTHON) and os.access(PYTHON, os.X_OK) and len(PYTHON) < 200, PYTHON
+        assert TRIP, "World needs the tripwire (setUpModule)"
         self.root = Path(tempfile.mkdtemp(prefix="acc-selftest-"))
         self.bin, self.phone_bin = self.root / "bin", self.root / "phone"
         self.home, self.dir = self.root / "home", self.root / "home/acceptance"
@@ -792,11 +806,11 @@ class World:
                                                      "python3", "busctl", "loginctl")] + \
                 [(f"phone:{t}", self.phone_bin) for t in PHONE_TOOLS]:
             f = where / tool.split(":")[-1]
-            f.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(self.bin)!r})"
+            f.write_text(f"#!{PYTHON}\nimport sys\nsys.path.insert(0, {str(self.bin)!r})"
                          f"\nimport fakeworld\nfakeworld.main({tool!r})\n")
             f.chmod(0o755)
         self.world = self.root / "world.json"
-        self.save({"up": up, "enabled": enabled, "env": {}, "home": str(self.home),
+        self.save({"up": up, "enabled": enabled, "env": {}, "home": str(self.home), "trip": TRIP,
                    "phone_bin": str(self.phone_bin), "journal": [],
                    "phones": phones if phones is not None else {X: phone_state()}})
         self.patches = []
@@ -854,8 +868,13 @@ class World:
             rc = acc.main(["--dir", str(self.dir), *argv])
         return rc, out.getvalue()
 
+    def trip_hits(self):
+        """The tripwire's catches since this world was entered."""
+        return trip_hits()[self.trip_mark:]
+
     def __enter__(self):
-        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home),
+        self.trip_mark = len(trip_hits())
+        env = {"PATH": safe_path(self.bin), "HOME": str(self.home),
                "FAKE_WORLD": str(self.world)}
         self.patches = [mock.patch.dict(os.environ, env),
                         mock.patch.object(acc, "POLL", 0.01),
@@ -899,7 +918,73 @@ class World:
         for p in reversed(self.patches):
             p.stop()
         shutil.rmtree(self.root, ignore_errors=True)
+        if self.trip_mark is None:
+            return False
+        hits = self.trip_hits()
+        # this world's catches are judged here, not again at the module's end
+        lines = (Path(TRIP) / "hits.log").read_text().splitlines(True) if hits else []
+        if hits:
+            (Path(TRIP) / "hits.log").write_text("".join(lines[:self.trip_mark]))
+        self.trip_mark = None
+        if hits and not self.tripwire:
+            raise AssertionError(f"this test reached the PC's own tools: {hits}")
         return False
+
+
+# The tripwire: every PC tool acc.py or the suite could reach, as a script that records the call
+# and fails (exit 97, nothing run). Its directory comes right after a test's own stand-ins on
+# every PATH the self-tests build, before /usr/bin and /bin: a stand-in that can't run (a
+# Python's subprocess then tries the next PATH entry) or a tool the test didn't stand in for
+# lands here, never on the PC's own systemctl, adb or lanternd. The module fails at its end if
+# any test reached it without saying so (World(..., tripwire=True)).
+TRIP_TOOLS = ("adb", "lantern", "systemctl", "journalctl", "busctl", "loginctl", "python3",
+              "python", "notify-send", "kdialog", "gdbus", "dbus-send", "qdbus", "qdbus6",
+              "secret-tool", "kwallet-query", "kbuildsycoca6", "kwriteconfig6", "kreadconfig6",
+              "scrcpy", "pkill")
+TRIP = ""  # the tripwire's directory (setUpModule makes it)
+TRIP_EXIT = 97
+_module_patches = []
+
+
+def trip_hits():
+    """[tool, *args] of every call the tripwire caught so far."""
+    f = Path(TRIP) / "hits.log"
+    return [l.split("\x1f") for l in f.read_text().splitlines()] if f.exists() else []
+
+
+def safe_path(*dirs):
+    """PATH for a test's own stand-in directories: them, the tripwire, then the system."""
+    return ":".join([*map(str, dirs), TRIP, "/usr/bin", "/bin"])
+
+
+def setUpModule():
+    global TRIP
+    TRIP = tempfile.mkdtemp(prefix="acc-tripwire-")
+    hits = Path(TRIP) / "hits.log"
+    for tool in TRIP_TOOLS:
+        f = Path(TRIP) / tool
+        f.write_text(f"#!/bin/sh\n(IFS=$(printf '\\037'); printf '%s\\n' \"{tool}${{*:+$IFS$*}}\")"
+                     f" >> {shlex.quote(str(hits))}\n"
+                     f"echo 'TRIPWIRE: an acc self-test reached the PC'\"'\"'s own {tool};"
+                     f" nothing ran' >&2\nexit {TRIP_EXIT}\n")
+        f.chmod(0o755)
+    # acc.clean_env gives every child the user's runtime dir and session bus: under the
+    # self-tests that is a scratch runtime dir with no bus in it, so even a real systemctl,
+    # busctl or lantern that some future leak reached finds no session to command.
+    rt = Path(TRIP) / "run"
+    rt.mkdir(mode=0o700)
+    _module_patches[:] = [mock.patch.object(acc, "RUNTIME_DIR", str(rt))]
+    for p in _module_patches:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_module_patches):
+        p.stop()
+    hits = trip_hits()
+    shutil.rmtree(TRIP, ignore_errors=True)
+    if hits:
+        raise AssertionError(f"acc self-tests reached the PC's own tools: {hits}")
 
 
 WRITE_VERBS = {
@@ -927,6 +1012,48 @@ def writes(calls):
 
 def two_phones(**kw):
     return {X: phone_state(**kw), M: phone_state(**kw)}
+
+
+class NoRealToolTests(unittest.TestCase):
+    """No self-test reaches the PC's own tools, his session bus or his lanternd."""
+
+    def test_the_stand_ins_run_when_python_was_started_without_a_path(self):
+        # `env -i python3 -m unittest ...` leaves sys.executable empty: the stand-ins' `#!` line
+        # was empty, none could start, and Python's subprocess went on down PATH to /usr/bin.
+        with mock.patch.object(sys, "executable", ""), World() as w:
+            rc, out = w.acc("run", "--", "adb", "devices")
+            self.assertEqual(rc, 0, out)
+            self.assertIn(["devices"], [c["argv"] for c in w.calls() if c["tool"] == "adb"])
+            self.assertEqual(w.trip_hits(), [])
+
+    def test_a_stand_in_that_cannot_start_lands_on_the_tripwire_not_the_pc(self):
+        with World(tripwire=True) as w:
+            (w.bin / "systemctl").write_text("#!\n")  # exec fails (ENOEXEC)
+            rc, out = w.acc("run", "--", "systemctl", "--user", "is-active", "lanternd")
+            self.assertEqual(rc, TRIP_EXIT, out)
+            self.assertIn("TRIPWIRE: an acc self-test reached the PC's own systemctl", out)
+            self.assertEqual(w.trip_hits(), [["systemctl", "--user", "is-active", "lanternd"]])
+
+    def test_a_tool_the_world_does_not_stand_in_for_lands_on_the_tripwire(self):
+        with World(tripwire=True) as w:
+            self.assertEqual(acc.run("secret-tool", "search", "x", "y")[0], TRIP_EXIT)
+            self.assertEqual(w.trip_hits(), [["secret-tool", "search", "x", "y"]])
+
+    def test_a_world_whose_test_reached_the_tripwire_unannounced_fails(self):
+        with self.assertRaises(AssertionError) as cm:
+            with World():
+                acc.run("secret-tool", "search", "x", "y")
+        self.assertIn("reached the PC's own tools: [['secret-tool', 'search', 'x', 'y']]",
+                      str(cm.exception))
+
+    def test_children_get_a_scratch_session_not_his(self):
+        env = acc.clean_env()
+        real = f"/run/user/{os.getuid()}"
+        self.assertNotEqual(env["XDG_RUNTIME_DIR"], real)
+        self.assertTrue(env["XDG_RUNTIME_DIR"].startswith(TRIP), env)
+        self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"],
+                         f"unix:path={env['XDG_RUNTIME_DIR']}/bus")
+        self.assertFalse(Path(env["XDG_RUNTIME_DIR"], "bus").exists())
 
 
 class AccTests(unittest.TestCase):
@@ -964,7 +1091,9 @@ class AccTests(unittest.TestCase):
                                           "XDG_RUNTIME_DIR": "/scratch/rt", "LANTERN_SERIAL": "Q",
                                           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dead"}):
             env = acc.clean_env()
-        rt = f"/run/user/{os.getuid()}"
+        # his runtime dir from the uid; the self-tests swap in a scratch one (setUpModule)
+        self.assertEqual(REAL_RUNTIME_DIR, f"/run/user/{os.getuid()}")
+        rt = acc.RUNTIME_DIR
         self.assertEqual(env["XDG_RUNTIME_DIR"], rt)
         self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={rt}/bus")
         for k in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "LANTERN_SERIAL"):
@@ -981,12 +1110,12 @@ class AccTests(unittest.TestCase):
 
     def test_run_gives_a_real_child_the_clean_environment(self):
         d = self.real_child('env; printf "List of devices attached\\r\\n"')
-        with mock.patch.dict(os.environ, {"PATH": f"{d}:/usr/bin:/bin", "LANTERN_SERIAL": "Q",
+        with mock.patch.dict(os.environ, {"PATH": safe_path(d), "LANTERN_SERIAL": "Q",
                                           "XDG_STATE_HOME": "/scratch/s",
                                           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dead"}):
             code, out, err = acc.run("adb", "devices")
         self.assertEqual(code, 0)
-        rt = f"/run/user/{os.getuid()}"
+        rt = acc.RUNTIME_DIR
         self.assertIn(f"DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus\n", out)
         self.assertIn(f"XDG_RUNTIME_DIR={rt}\n", out)
         self.assertNotIn("LANTERN_SERIAL", out)
@@ -999,9 +1128,11 @@ class AccTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, empty, True)
         hung = self.real_child("sleep 30")
         real_run = acc.run
-        for name, path in (("missing", empty), ("hung", hung)):
+        # missing: no adb anywhere on PATH (with /usr/bin on it, a PC that has adb there would
+        # run his own); hung: the stand-in first, then the tripwire and the system for `sleep`
+        for name, path in (("missing", str(empty)), ("hung", safe_path(hung))):
             with self.subTest(name), World() as w, \
-                    mock.patch.dict(os.environ, {"PATH": f"{path}:/usr/bin:/bin"}), \
+                    mock.patch.dict(os.environ, {"PATH": path}), \
                     mock.patch.object(acc, "run",
                                       lambda *a, timeout=30: real_run(*a, timeout=1)):
                 code, out, err = real_run("adb", "devices", timeout=1)

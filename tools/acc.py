@@ -161,12 +161,15 @@ def env_problems():
     return out
 
 
+RUNTIME_DIR = f"/run/user/{os.getuid()}"  # the user's own (its self-tests swap in a scratch one)
+
+
 def clean_env():
     """The environment for every process this tool starts: the user's real session (runtime
     dir and bus from the uid), no scratch XDG_*_HOME and no LANTERN_* variable."""
     env = {k: v for k, v in os.environ.items()
            if k not in XDG_HOMES and not k.startswith("LANTERN_")}
-    rt = f"/run/user/{os.getuid()}"
+    rt = RUNTIME_DIR
     env.update(XDG_RUNTIME_DIR=rt, DBUS_SESSION_BUS_ADDRESS=f"unix:path={rt}/bus")
     return env
 
