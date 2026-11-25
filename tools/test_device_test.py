@@ -3857,6 +3857,9 @@ class FakeAgentWorld:
         # Item 45: texts whose rows are below the window (read_tree marks them offscreen, a tap
         # on them is refused `outside`) until `scrolls_to_show` scrolls with dy < 0 happened.
         self.offscreen = set()
+        # Texts the list doesn't lay out at all (not even offscreen, as a RecyclerView may not
+        # below the fold) until the same scrolls happened.
+        self.unlaid = set()
         self.scrolls_to_show = 0
 
     def _offscreen_ids(self):
@@ -3896,7 +3899,7 @@ class FakeAgentWorld:
             elif self.page == "top":
                 els = [{"id": f"1:{i}", "text": t, "flags": ["clickable"],
                         "bounds": [0, 20 * i, 721, 20 * i + 20]}
-                       for i, t in enumerate(self.texts)]
+                       for i, t in enumerate(self.texts) if t not in self.unlaid]
                 for e in els:
                     if e["text"] in self.offscreen:
                         e["bounds"] = [0, 0, 0, 0]
@@ -3910,13 +3913,16 @@ class FakeAgentWorld:
                 self.scrolls_to_show -= 1
                 if self.scrolls_to_show <= 0:
                     self.offscreen = set()
+                    self.unlaid = set()
             return True, {"op": "done", "win": win, "w": 721, "h": 1447}
         if name in ("tap", "type_text", "press_key"):
             if time.monotonic() < self.paused_until:
                 return False, {"error": "user_active", "message": "his input", "retry_ms": 100}
             if name == "tap" and args.get("element") in self._offscreen_ids():
                 return False, {"error": "outside",
-                               "message": "the element has no visible area in the window"}
+                               "message": "the element has no visible area in the window "
+                                          "(read_tree marks it offscreen); scroll it into view "
+                                          "and read the tree again"}
             if name == "tap" and self.windows.get(win) == dt.SETTINGS and self.page == "top":
                 self.page = "sub"
             if name == "press_key":
@@ -4119,6 +4125,32 @@ class AgentFlowTests(unittest.TestCase):
                                                               ("mcp", "press_key"))])
         self.assertEqual(world.windows, {})
 
+    def test_item_45_scrolls_when_the_list_lays_out_no_rows_below_the_window(self):
+        """A list that lays out no rows below the fold lists neither target at all, not even
+        offscreen: the item scrolls as for offscreen rows, and if neither ever appears its
+        failure line says they are not in the tree at all (not "not on the top page")."""
+        world = FakeAgentWorld()
+        world.unlaid = set(dt.TARGETS)
+        world.scrolls_to_show = 2
+        world, error, _ = self.run_item(45, world)
+        self.assertIsNone(error)
+        self.assertEqual(len([c for c in world.calls if c[:2] == ("mcp", "scroll")]), 2)
+        taps = [c[2] for c in world.calls if c[:2] == ("mcp", "tap")]
+        self.assertEqual([t["element"] for t in taps], ["1:48"])
+        # Never laid out: a clear failure line after the scrolls, nothing tapped.
+        world = FakeAgentWorld()
+        world.unlaid = set(dt.TARGETS)
+        world.scrolls_to_show = 99
+        world, error, _ = self.run_item(45, world)
+        self.assertIn("neither Battery nor Storage is in Settings' tree at all", str(error))
+        self.assertIn(f"after {dt.SCROLLS_45} scrolls", str(error))
+        self.assertIn("lays out no rows below the window", str(error))
+        self.assertNotIn("top page", str(error))
+        self.assertNotIn("still offscreen", str(error))
+        self.assertFalse([c for c in world.calls if c[:2] in (("mcp", "tap"),
+                                                              ("mcp", "press_key"))])
+        self.assertEqual(world.windows, {})
+
     def test_item_45_taps_battery_first_and_checks_display_0(self):
         world, error, _ = self.run_item(45)
         self.assertIsNone(error)
@@ -4136,6 +4168,29 @@ class AgentFlowTests(unittest.TestCase):
             return real(*args, **kw)
         _, error, _ = self.run_item(45, world, adb=adb)
         self.assertIn("display 0's focused app changed", str(error))
+
+    def test_item_45_checks_display_0_across_its_scrolls(self):
+        """The scrolls are inside item 45's display-0 check: display 0's focused app is read
+        before the first scroll, so a change the scrolls make fails the item."""
+        world = FakeAgentWorld()
+        world.offscreen = set(dt.TARGETS)
+        world.scrolls_to_show = 2
+        real = world.adb
+
+        def adb(*args, **kw):
+            if args[:3] == ("shell", "dumpsys", "window"):
+                n = len([c for c in world.calls if c[:2] == ("mcp", "scroll")])
+                return f"  Display: mDisplayId=0\n    mFocusedApp=ActivityRecord{{{min(n, 1)}}}\n"
+            return real(*args, **kw)
+        world, error, _ = self.run_item(45, world, adb=adb)
+        self.assertIn("display 0's focused app changed", str(error))
+        self.assertFalse([c for c in world.calls if c[:2] == ("mcp", "tap")])
+        # Unchanged across the scrolls: the item passes (the same fake without the change).
+        world = FakeAgentWorld()
+        world.offscreen = set(dt.TARGETS)
+        world.scrolls_to_show = 2
+        world, error, _ = self.run_item(45, world)
+        self.assertIsNone(error)
 
     def test_item_45_scrolls_an_offscreen_target_into_view(self):
         """Acceptance 26 Nov: in a 702-high window Battery was in the tree but below the

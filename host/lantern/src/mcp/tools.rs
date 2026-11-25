@@ -967,8 +967,9 @@ mod tests {
 
     /// Item 45 (acceptance 26 Nov): a tree lists elements the window doesn't show (list rows
     /// scrolled out of a shorter display). Each one `tap` refuses `outside` is marked
-    /// `"offscreen": true` in `read_tree`, and only those: an agent never gets an unmarked
-    /// element it can't tap.
+    /// `"offscreen": true` in `read_tree`, and only those: an unmarked element is never
+    /// refused `outside`. The window is 721x1447, so its captured video (720x1440) leaves an
+    /// uncaptured bottom strip and right column: a mark that used the raw size would miss them.
     #[test]
     fn offscreen_elements_are_marked_exactly_as_tap_refuses() {
         let mut snaps = knowing(7);
@@ -980,6 +981,7 @@ mod tests {
             [100, 100, 100, 200],   // zero width
             [-50, -80, -10, -1],    // above and left
             [0, 1440, 720, 1447],   // only in the uncaptured bottom strip
+            [720, 0, 721, 1447],    // only in the uncaptured right column
             [700, 1400, 721, 1447], // partly captured: on-screen
             [-10, 1430, 30, 1500],  // a corner inside
         ];
@@ -987,7 +989,14 @@ mod tests {
             .zip(bounds)
             .map(|(i, b)| node(i, -1, b, Some("Battery"), "cn"))
             .collect();
-        let shown = render("read_tree", Ok(tree(7, nodes)), &mut snaps);
+        let window = AgentResult::Tree {
+            win: 7,
+            w: 721,
+            h: 1447,
+            nodes,
+            truncated: false,
+        };
+        let shown = render("read_tree", Ok(window), &mut snaps);
         let body = text_of(&shown);
         let marked: Vec<bool> = body["elements"]
             .as_array()
@@ -1003,7 +1012,7 @@ mod tests {
             .collect();
         assert_eq!(
             marked,
-            [false, false, true, true, true, true, true, false, false]
+            [false, false, true, true, true, true, true, true, false, false]
         );
         for (i, offscreen) in marked.iter().enumerate() {
             let tapped = element(&snaps, 7, &format!("1:{i}"));
