@@ -1539,7 +1539,9 @@ fn undo_runner() -> UndoRunner {
 /// The opener's child, `lantern open --phone S [--user N] -- pkg`, built by `base` (the desktop
 /// session's environment in production). A click's activation token goes into its environment
 /// only (the window passes it on to KWin); it is never an argument or logged. Without one, an
-/// inherited `XDG_ACTIVATION_TOKEN` is removed.
+/// inherited `XDG_ACTIVATION_TOKEN` is removed. An agent's open (`for_agent`) sets
+/// [`AGENT_WINDOW_ENV`](crate::window::AGENT_WINDOW_ENV), so its window never writes his saved
+/// size; his opens remove it.
 fn open_command(
     base: impl FnOnce(&Path, &[String]) -> std::process::Command,
     exe: &Path,
@@ -1547,12 +1549,18 @@ fn open_command(
     pkg: &str,
     user: u32,
     token: Option<&str>,
+    for_agent: bool,
 ) -> std::process::Command {
     let mut command = base(exe, &unlock::reopen_args(pkg, user, Some(serial)));
     match token {
         Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),
         None => command.env_remove("XDG_ACTIVATION_TOKEN"),
     };
+    if for_agent {
+        command.env(crate::window::AGENT_WINDOW_ENV, "1");
+    } else {
+        command.env_remove(crate::window::AGENT_WINDOW_ENV);
+    }
     command
 }
 
@@ -1582,6 +1590,7 @@ fn opener(focus: Option<AgentFocus>) -> Option<Opener> {
             let exe = exe.clone();
             let (serial, pkg) = (serial.to_owned(), pkg.to_owned());
             let token = open_for.token().map(str::to_owned);
+            let for_agent = open_for.is_agent();
             let focus = focus_for(open_for, focus.as_ref());
             tokio::spawn(async move {
                 // desktop::command's systemctl lookup blocks: keep it off the async workers.
@@ -1594,6 +1603,7 @@ fn opener(focus: Option<AgentFocus>) -> Option<Opener> {
                         &pkg,
                         user,
                         token.as_deref(),
+                        for_agent,
                     )
                 })
                 .await;
@@ -1883,7 +1893,7 @@ mod tests {
     #[test]
     fn opener_puts_the_token_in_the_environment_only() {
         let exe = Path::new("/usr/bin/lantern-test");
-        let with = open_command(plain, exe, "S1", "com.x", 10, Some("tok-123"));
+        let with = open_command(plain, exe, "S1", "com.x", 10, Some("tok-123"), false);
         let args: Vec<String> = with
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1894,13 +1904,39 @@ mod tests {
         );
         assert!(!args.iter().any(|a| a.contains("tok-123")));
         assert_eq!(token_env(&with), [Some("tok-123".to_owned())]);
-        let without = open_command(plain, exe, "S1", "com.x", 0, None);
+        let without = open_command(plain, exe, "S1", "com.x", 0, None, false);
         let args: Vec<String> = without
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, ["open", "--phone", "S1", "--", "com.x"]);
         assert_eq!(token_env(&without), [None], "an inherited token is removed");
+    }
+
+    /// Ruling on accept-fix3 Important 1: only an agent's open marks its window (in the
+    /// environment, not in the arguments, title or app_id), so the window never writes his
+    /// saved size; his opens carry no marker (an inherited one is removed).
+    #[test]
+    fn only_an_agents_open_marks_its_window() {
+        let exe = Path::new("/usr/bin/lantern-test");
+        let marker = |command: &std::process::Command| -> Vec<Option<String>> {
+            command
+                .get_envs()
+                .filter(|(k, _)| *k == crate::window::AGENT_WINDOW_ENV)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let agent = open_command(plain, exe, "S1", "com.x", 0, None, true);
+        let args: Vec<String> = agent
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["open", "--phone", "S1", "--", "com.x"]);
+        assert_eq!(marker(&agent), [Some("1".to_owned())]);
+        let his = open_command(plain, exe, "S1", "com.x", 0, Some("tok"), false);
+        assert_eq!(marker(&his), [None], "his window carries no agent marker");
+        let his = open_command(plain, exe, "S1", "com.x", 0, None, false);
+        assert_eq!(marker(&his), [None]);
     }
 
     /// Decision 15: quitting waits for the prompts to end, but never longer than its cap.

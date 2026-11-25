@@ -457,7 +457,8 @@ lanternd must be running.
 
 **What an agent can do** (tools): list your phones (`list_phones`), connect or disconnect one
 (`connect_phone`, `disconnect_phone`), list a phone's apps (`list_apps`), open an app in its
-normal Lantern window (`open_app`; an app already open is reused) and close a window
+normal Lantern window (`open_app`; an app already open is reused; a window opened for an agent
+starts at your remembered size for that app but never changes it) and close a window
 (`close_window`), list the windows (`list_windows`), read a window's element tree (`read_tree`:
 each element's class, text, description, resource id, bounds and flags, from Android's
 accessibility API) and take its screenshot (`screenshot`, a PNG of what the window shows), and

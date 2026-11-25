@@ -96,9 +96,29 @@ fn remembered_size(key: &str) -> (u32, u32) {
     }
 }
 
-fn remember_size(key: &str, size: (u32, u32)) {
-    let Some(path) = sizes_path() else { return };
-    if let Err(error) = remember_size_in(&path, key, size) {
+/// The environment marker lanternd sets (to `1`) only on the `lantern open` it spawns for an
+/// agent ([`OpenFor::Agent`](crate::daemon::control::OpenFor)); his opens never carry it. It is
+/// not in the title or app_id, and the window removes it so its children don't inherit it.
+pub const AGENT_WINDOW_ENV: &str = "LANTERN_AGENT_WINDOW";
+
+/// Whether the marker's value says lanternd opened this window for an agent.
+fn opened_for_agent(marker: Option<std::ffi::OsString>) -> bool {
+    marker.is_some_and(|v| v == "1")
+}
+
+/// Saves a closing window's final size under `key` in `path`, unless it was opened for an
+/// agent: an agent's window may start at his saved size but never writes it (KWin may shrink
+/// it, the agent may resize it; neither is his choice). No final size (maximized or
+/// fullscreen) writes nothing.
+fn keep_final_size(path: Option<&Path>, key: &str, size: Option<(u32, u32)>, for_agent: bool) {
+    let (Some(path), Some(size)) = (path, size) else {
+        return;
+    };
+    if for_agent {
+        tracing::info!("agent window: its size is not remembered");
+        return;
+    }
+    if let Err(error) = remember_size_in(path, key, size) {
         tracing::warn!(%error, path = %path.display(), "could not remember window size");
     }
 }
@@ -1091,6 +1111,8 @@ pub fn run(id: &identity::Identity) -> Result<i32> {
         .filter(|t| !t.is_empty());
     std::env::remove_var("XDG_ACTIVATION_TOKEN");
     std::env::remove_var("DESKTOP_STARTUP_ID");
+    let for_agent = opened_for_agent(std::env::var_os(AGENT_WINDOW_ENV));
+    std::env::remove_var(AGENT_WINDOW_ENV);
 
     let sock_path = ipc::socket_path_in(&ipc::runtime_dir()?);
     if id.phone.is_none() {
@@ -1166,9 +1188,12 @@ pub fn run(id: &identity::Identity) -> Result<i32> {
     };
     event_loop.run_app(&mut app).context("event loop")?;
 
-    if let Some(size) = app.final_size {
-        remember_size(&size_key, size);
-    }
+    keep_final_size(
+        sizes_path().as_deref(),
+        &size_key,
+        app.final_size,
+        for_agent,
+    );
     // Let the writer flush (e.g. our `close`), but never hang on a stuck daemon.
     let code = app.exit_code;
     drop(app);
@@ -1295,6 +1320,46 @@ mod tests {
         assert_eq!(sizes.len(), 2);
         assert_eq!((sizes["com.a"].w, sizes["com.a"].h), (900, 700));
         assert_eq!((sizes["com.a:10"].w, sizes["com.a:10"].h), (500, 400));
+    }
+
+    /// Ruling on accept-fix3 Important 1: a window lanternd opened for an agent may start at his
+    /// saved size but never writes it, however it was resized before it closed; his own windows
+    /// still save theirs.
+    #[test]
+    fn an_agent_window_leaves_his_saved_size_untouched() {
+        let dir = std::env::temp_dir().join(format!("lantern-sizes-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("windows.json");
+        let key = "com.android.settings@20e9318";
+        remember_size_in(&path, key, (900, 900)).unwrap();
+        let saved = |path: &Path| {
+            let s = load_sizes(path)[key];
+            (s.w, s.h)
+        };
+        // KWin shrank the agent's window to 702 and it closed: his 900x900 stays.
+        keep_final_size(Some(&path), key, Some((900, 702)), true);
+        assert_eq!(saved(&path), (900, 900), "an agent window wrote his size");
+        // His own window still saves its final size (regression).
+        keep_final_size(Some(&path), key, Some((1000, 800)), false);
+        assert_eq!(
+            saved(&path),
+            (1000, 800),
+            "his window no longer saves its size"
+        );
+        // A maximized/fullscreen close (no final size) writes nothing either way.
+        keep_final_size(Some(&path), key, None, false);
+        assert_eq!(saved(&path), (1000, 800));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The marker lanternd sets only on an agent's open: exactly `1` counts.
+    #[test]
+    fn only_the_agent_marker_makes_an_agent_window() {
+        use std::ffi::OsString;
+        assert!(opened_for_agent(Some(OsString::from("1"))));
+        assert!(!opened_for_agent(None));
+        assert!(!opened_for_agent(Some(OsString::from(""))));
+        assert!(!opened_for_agent(Some(OsString::from("0"))));
     }
 
     #[test]

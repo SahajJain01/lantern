@@ -375,7 +375,15 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     `outside` (item 45 failed three times on Battery, below the fold of a 702-high window). Each
     element whose bounds, clipped to the captured video, are empty gets `"offscreen": true` in
     `read_tree`, decided by the same function as `tap`'s `outside` check (so an unmarked element
-    can always be tapped, a marked one never); the `outside` message and `read_tree`'s description
-    say to scroll it into view and read the tree again. Elements are still all listed (ids and
-    parents stay intact). Item 45 taps only an unmarked target and scrolls the page up (at most
-    6 times, 3 notches) while both targets are marked.
+    is never refused `outside`, a marked one always is); the `outside` message and `read_tree`'s
+    description say to scroll it into view and read the tree again. Elements are still all
+    listed (ids and parents stay intact). Item 45 taps only an unmarked target and scrolls the
+    page up (at most 6 times, 3 notches) while neither target is unmarked (offscreen, or not
+    laid out at all; the failure line says which).
+18. **An agent's window never writes his saved size (ruling on acceptance fix 3's review).** The
+    900x702 of item 45's runs was saved by an agent's window (25 Nov 19:37) under the
+    `windows.json` key his own windows of that app and phone use. lanternd now spawns an
+    agent's `lantern open` (`OpenFor::Agent` only) with `LANTERN_AGENT_WINDOW=1` in its
+    environment (not in its arguments, title or app_id; the window removes it so its children
+    don't inherit it). Such a window still starts at his saved size, but never writes it at
+    close; his windows read and write exactly as before.

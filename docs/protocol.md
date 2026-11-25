@@ -1101,13 +1101,17 @@ never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
   when the window's current size differs. Plain points get no stale check.
 - `read_tree` marks an element whose bounds, clipped to the captured video, are empty (a list row
   scrolled out of a short window, which Android's tree still lists) with `"offscreen": true`; the
-  key is absent otherwise. It is the same test as the element's `outside` refusal, whose message
-  says "(read_tree marks it offscreen); scroll it into view and read the tree again".
+  key is absent otherwise. It is the same test as the element's `outside` refusal (an unmarked
+  element is never refused `outside`; it may still fail `stale_tree`, `user_active` or a closing
+  window), whose message says "(read_tree marks it offscreen); scroll it into view and read the
+  tree again".
 - A point outside the captured video (`align16` down of the display size) fails `outside`.
   lanternd converts a point to the input path's normalized form by the captured video size.
 - `open_app` spawns `lantern open --phone S [--user N] -- pkg` with no activation token and
   answers when its `opened` arrives. The new window takes no keyboard focus: lanternd lists the
-  spawned pid for Lantern's KWin script (below) until the process exits. An app already open on
+  spawned pid for Lantern's KWin script (below) until the process exits. The spawn alone has
+  `LANTERN_AGENT_WINDOW=1` in its environment (his opens never do; the window removes it): such a
+  window starts at the `windows.json` size of its key but never writes it. An app already open on
   that phone (single instance by phone, package and user) is reused and nothing is sent to its
   window. A second `open_app` for a spawn still on its way joins it. `user` defaults to 0; a
   package the synced catalogue lists only for other users fails `not_on_phone` naming the users;
