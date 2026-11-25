@@ -118,7 +118,11 @@ Build only: `python3 tools/build.py helper` (jar), `companion` (APK) or `all` (b
 `cargo build --release`). The companion is signed with a key created on first build at
 `~/.local/share/lantern/companion-signing.p12` (`LANTERN_COMPANION_KEY` overrides). The build
 pins that key's certificate into the helper, which links only to a companion signed with it.
-Tests: `cd host && cargo test`.
+Tests: `cd host && cargo test`. The KWin script's self-tests need node:
+`python3 -m unittest tools/test_kwin_script.py` finds it on `PATH`, then at `$LANTERN_NODE`; without
+it they skip with one line `KWIN SCRIPT TESTS SKIPPED: node not found` on stderr, and with
+`LANTERN_REQUIRE_NODE=1` they fail instead (the gate runs with `LANTERN_NODE` set and
+`LANTERN_REQUIRE_NODE=1`).
 
 ## Use
 

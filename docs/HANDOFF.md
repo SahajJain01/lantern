@@ -267,7 +267,11 @@ today's acceptance records its results on its own branches, not here.
   agent's window and KWin's focus"). Known costs: the agent's window comes up behind his window
   and gets a keyboard enter/leave at map; without KWin's script API it may take focus as
   before (one warning per lanternd run). Script self-tests (node, fake KWin):
-  `python3 -m unittest tools/test_kwin_script.py`. Item 48 is to be re-run, then R1b–R9 with
+  `LANTERN_NODE=<node> LANTERN_REQUIRE_NODE=1 python3 -m unittest tools/test_kwin_script.py`
+  (node is not on the system PATH here: the gate sets `LANTERN_NODE`, e.g.
+  `~/.hermes/tools/node-26.12.1-linux-x64/bin/node`; without node the tests skip with one
+  `KWIN SCRIPT TESTS SKIPPED: node not found` line, with `LANTERN_REQUIRE_NODE=1` they fail).
+  Item 48 is to be re-run, then R1b–R9 with
   Sahaj), on
   branch `plan8-mcp`
   (worktree `.worktrees/plan8`), built on top of the unmerged `plan7-saved-pin` (`b48bc8d`).
@@ -348,7 +352,9 @@ phones or lanternd:
 2. Merge Plans 5, 6 and 7 as those sheets say; if any of their fixes landed on `plan7-saved-pin`
    after `plan8-mcp` branched, rebase (or merge) `plan8-mcp` onto the result first.
 3. Run the full gate on the Plan 8a tree (`cargo test --workspace --offline`, `python3
-   tools/build.py all`, both suite self-tests).
+   tools/build.py all`, both suite self-tests, and the KWin script's self-tests with node:
+   `LANTERN_NODE=<node> LANTERN_REQUIRE_NODE=1 python3 -m unittest tools/test_kwin_script.py`,
+   which fail rather than skip when node isn't found).
 4. Then this sheet.
 
 **Its own backup directory: `~/lantern-acceptance-8a`**, a top-level directory of its own, not
@@ -570,6 +576,14 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      runs after an agent open; `false` means lanternd could not load it (its log then has one
      warning "Lantern's KWin script is not loaded"). After R10's Quit the same command must
      print `false` (lanternd unloads it when it stops).
+   - Item 48's window opened unfocused (the KWin script gave focus back; the window still had a
+     keyboard enter/leave at its map): item 46-style typing by the agent into that window
+     (`type_text`/`press_key` on its window id) must still reach that window's display on the
+     phone, and his other Lantern window's display must keep the phone's focus. Record either
+     result.
+   - The agent's window comes up covered by his window: the agent's `screenshot` of it and the
+     window's first frames must still work while it is covered (no blank or stale picture from
+     render throttling of hidden surfaces). Record either result.
    - **Sahaj:** keeps the desktop unlocked; leaves the Xiaomi alone. **PIN:** none (the Xiaomi).
    - **If it fails:** an install `EXIT` not 0: stop (the old build keeps running). An item
      `FAIL`: record its line, then re-run it alone once (the Plan 5 + 6 sheet's "Re-running one
