@@ -38,6 +38,17 @@ pub(super) struct AgentState {
     /// run loop spawns them as agents' opens whether or not an agent still waits (it was told
     /// `locked`, "reopens the app after it").
     pub(super) reopens: Vec<(String, String, u32)>,
+    /// Agent window -> his window: after the agent's `opened`, lanternd gave the phone's focus
+    /// back to his PC-focused window; the agent window's map-time leave (KWin's script handing
+    /// the PC focus back) gives it back again (fix 4, group B). Disarmed by that leave, another
+    /// window's `focus`, his input in the agent window, or either window's release.
+    pub(super) handback: HashMap<u32, u32>,
+    /// Agents' reopens handed to the run loop whose window hasn't claimed its app yet
+    /// `(serial, pkg, user, when)`: the window that claims it within the open limit is an
+    /// agent's open although no agent waits for it.
+    pub(super) respawns: Vec<(String, String, u32, Instant)>,
+    /// Windows of agents' reopens (no agent waits for them).
+    pub(super) reopened: HashSet<u32>,
     /// Each live phone's launcher apps, from its session's catalogue messages.
     pub(super) apps: HashMap<String, Apps>,
     /// Each window's display size, from its `opened` and `resized`.
@@ -454,6 +465,10 @@ impl Hub {
         // Fix 4 (N0): an agent's open the lock blocked comes back as an agent's, once.
         for reopen in std::mem::take(&mut self.agents.reopens) {
             if !opens.contains(&reopen) {
+                let (serial, pkg, user) = reopen.clone();
+                self.agents
+                    .respawns
+                    .push((serial, pkg, user, Instant::now()));
                 opens.push(reopen);
             }
         }
@@ -1624,6 +1639,7 @@ impl Hub {
         self.agents.apps.remove(serial);
         self.agents.opens.retain(|(s, ..)| s != serial);
         self.agents.reopens.retain(|(s, ..)| s != serial);
+        self.agents.respawns.retain(|(s, ..)| s != serial);
         // The helper is gone, and the display with what was pressed on it.
         self.agents.owed.remove(serial);
     }
@@ -1633,6 +1649,10 @@ impl Hub {
     /// stopped by [`Self::answer`]).
     pub(super) fn agents_release(&mut self, win: u32) {
         self.agents.sizes.remove(&win);
+        self.agents.reopened.remove(&win);
+        self.agents
+            .handback
+            .retain(|agent, his| *agent != win && *his != win);
         let mut closed = Vec::new();
         let mut gone = Vec::new();
         for (rid, p) in &self.agents.pending {
@@ -1661,6 +1681,17 @@ impl Hub {
     /// New window `win` claimed `serial|pkg:user`: every agent waiting for a spawn of that app
     /// on that phone waits for this window.
     pub(super) fn agents_bind(&mut self, serial: &str, pkg: &str, user: u32, win: u32) {
+        let limit = self.agent_limits.open;
+        self.agents.respawns.retain(|(.., at)| at.elapsed() < limit);
+        if let Some(i) = self
+            .agents
+            .respawns
+            .iter()
+            .position(|(s, p, u, _)| s == serial && p == pkg && *u == user)
+        {
+            self.agents.respawns.remove(i);
+            self.agents.reopened.insert(win);
+        }
         for e in self.agents.pending.values_mut() {
             if let Wait::Open {
                 serial: s,
@@ -1695,9 +1726,78 @@ impl Hub {
         }
     }
 
-    /// Whether window `win` is an agent's open: an agent's `open_app` waits for it to open.
+    /// Fix 4 group B: agent window `win` on phone `serial` reported its first `opened` (Android
+    /// focused its display at the launch, before that). When his window of that phone holds the
+    /// PC focus, the phone's focus goes back to it, after the launch's own move, and the agent
+    /// window's map-time leave is armed to give it back again. Never moves the PC's focus.
+    pub(super) async fn agents_focus_back_after_open(
+        &mut self,
+        serial: &str,
+        win: u32,
+    ) -> Result<(), HelperWedged> {
+        let Some(back) = self.restore_target(serial, win) else {
+            return Ok(());
+        };
+        tracing::debug!(
+            win,
+            back,
+            "agent window opened: phone focus back to his window"
+        );
+        self.agents.handback.insert(win, back);
+        self.focus_back(serial, back).await
+    }
+
+    /// Agent window `win` lost the PC focus: when it is the armed map-time leave and it was the
+    /// focused window, his window `back` (which KWin's script gave the PC focus back to) is the
+    /// focused one again and gets the phone's focus back. `true` when it did.
+    pub(super) async fn agents_hand_back(&mut self, win: u32) -> Result<bool, HelperWedged> {
+        let Some(back) = self.agents.handback.remove(&win) else {
+            return Ok(false);
+        };
+        let Some(serial) = self.windows.get(&win).map(|(_, s)| s.clone()) else {
+            return Ok(false);
+        };
+        let his = self.windows.get(&back).is_some_and(|(_, s)| *s == serial);
+        if self.focused != Some(win) || !his {
+            return Ok(false);
+        }
+        tracing::debug!(
+            win,
+            back,
+            "agent window handed the focus back: phone focus to his window"
+        );
+        self.focused = Some(back);
+        self.agents_focus_changed();
+        self.focus_back(&serial, back).await?;
+        Ok(true)
+    }
+
+    /// A `focus` from window `win`: an armed hand-back of any other window is over (the PC's
+    /// focus moved by itself).
+    pub(super) fn agents_focus_from(&mut self, win: u32) {
+        self.agents.handback.retain(|agent, _| *agent == win);
+    }
+
+    /// Sends `focus` for window `back` to phone `serial`'s helper (after its owed releases), as
+    /// an agent action's restore does; lanternd then counts the phone's focus on `back`.
+    async fn focus_back(&mut self, serial: &str, back: u32) -> Result<(), HelperWedged> {
+        let Some(helper) = self.link(serial).map(|link| link.helper.clone()) else {
+            return Ok(());
+        };
+        self.flush_owed(serial).await?;
+        let focus = Control::Focus {
+            activation_token: None,
+        };
+        to_helper(serial, &helper, control(back, focus)).await?;
+        self.focused_on_phone
+            .insert(serial.to_owned(), (back, Instant::now()));
+        Ok(())
+    }
+
+    /// Whether window `win` is an agent's open: an agent's `open_app` waits for it to open, or
+    /// it is an agent's open reopened after the phone's unlock.
     pub(super) fn agents_window(&self, win: u32) -> bool {
-        !self.open_waits(win).is_empty()
+        self.agents.reopened.contains(&win) || !self.open_waits(win).is_empty()
     }
 
     /// The requests waiting for window `win` to open.

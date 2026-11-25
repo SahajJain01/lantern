@@ -1841,6 +1841,11 @@ impl Hub {
                 // is host-only and ends here. Only this window's own blur clears it: another
                 // window's `focus` may have arrived before this late blur.
                 Ok(Control::Blur) if stream == win => {
+                    // An agent window's map-time leave: the PC focus went back to his window,
+                    // and so does the phone's (fix 4, group B).
+                    if self.agents_hand_back(win).await? {
+                        return Ok(());
+                    }
                     if self.focused == Some(win) {
                         self.focused = None;
                         self.agents_focus_changed();
@@ -1849,6 +1854,7 @@ impl Hub {
                     return Ok(());
                 }
                 Ok(Control::Focus { .. }) if stream == win => {
+                    self.agents_focus_from(win);
                     self.focused = Some(win);
                     self.agents_focus_changed();
                     moves_focus = true;
@@ -1869,6 +1875,8 @@ impl Hub {
                 // His input: the phone is in use. Every running agent action on it stops (its
                 // pointer cancelled) before his frame is forwarded, in this same call.
                 if counts_as_his_input(&frame) {
+                    // He works in this window: a hand-back armed on it is over.
+                    self.agents.handback.remove(&win);
                     self.user.mark(&serial, Instant::now());
                     if let Some(event) = &event {
                         self.user.track(&serial, win, event);
@@ -2389,6 +2397,8 @@ impl Hub {
         }
         let first_open =
             matches!(decoded, Some(Control::Opened { .. })) && !self.opened.contains(&win);
+        // An agent's open (an agent waits for this window; asked before it is answered below).
+        let agents_open = first_open && self.agents_window(win);
         // An `error` before `opened`: the helper's msg, or `None` when the lock was in the way.
         let mut failed_open = match &decoded {
             Some(Control::Error { msg, .. }) if !self.opened.contains(&win) => {
@@ -2451,6 +2461,11 @@ impl Hub {
         self.send_to_client(cid, frame).await?;
         if first_open {
             self.opened_clicks(serial, win).await?;
+        }
+        // Android moved the phone's focus to the agent's display at the launch: his focused
+        // window of this phone gets it back (fix 4, group B).
+        if agents_open {
+            self.agents_focus_back_after_open(serial, win).await?;
         }
         Ok(())
     }

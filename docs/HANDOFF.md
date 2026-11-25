@@ -288,7 +288,12 @@ today's acceptance records its results on its own branches, not here.
   for him. Fix round 4, group A: an agent's `open_app` that the phone's lock blocked is reopened
   after the unlock as an agent's window (marker, KWin listing, no token; it was reopened as his),
   the unlock prompt's reopen of his own opens removes an inherited marker or token, and an agent's
-  window he reuses stays non-saving (amendment 18). Item 45 is to be re-run (plus 44–49 as a regression), then R1b–R9 with Sahaj). Self-test
+  window he reuses stays non-saving (amendment 18). Group B (W34's finding on `ef1ef29`: an agent
+  open left the phone's `mTopFocusedDisplayId` on the agent's display while his Lantern window kept
+  the PC focus): when his Lantern window of that phone holds the PC focus, lanternd sends `focus`
+  for it after the agent window's `opened` and again after that window's map-time enter/leave
+  (amendment 19); no PC focus moves; with no Lantern window of the phone focused nothing changes.
+  Run-sheet line after item 48 (R1's notes). Item 45 is to be re-run (plus 44–49 as a regression), then R1b–R9 with Sahaj). Self-test
   leak, found 26 Nov while gating fix round 2: under `env -i` the self-tests' fake tools had an
   empty `#!` (no `sys.executable`), so `acc run -- …` fell through PATH to the PC's real `systemctl
   --user stop/start lanternd`, `adb … KEYCODE_SLEEP`, `busctl` and `loginctl` (lanternd restarted
@@ -610,6 +615,20 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      (`type_text`/`press_key` on its window id) must still reach that window's display on the
      phone, and his other Lantern window's display must keep the phone's focus. Record either
      result.
+   - **Fix round 4, group B (design amendment 19): the phone's top focused display after item
+     48's open.** The suite doesn't read it; do it by hand after `windows-save r1` (no lanternd
+     restart in between): `test-screen 20e9318 on`, click the Lantern test window so his own
+     window of the Xiaomi holds the PC focus (computer use; not Settings), then from the terminal
+     tool (no desktop window takes the focus) read the phone's top focused display with `python3
+     tools/acc.py --dir ~/lantern-acceptance-8a run -- sh -c "adb -s 20e9318 shell dumpsys window
+     | grep -m1 -o 'mTopFocusedDisplayId=[0-9]*'"` (a read only; it prints
+     `mTopFocusedDisplayId=N` and nothing of the screen), run `mcp open_app '{"serial":
+     "20e9318", "package": "com.android.settings"}'`, read it again 3 s later, then `mcp
+     close_window '{"window": <W>}'` and `test-screen 20e9318 off`. Expect the same `N` before and
+     after the open (his test window's display) and KWin's active window still his test window. A
+     different `N` while the agent's window is open (the agent's display) is the finding. Record
+     both numbers. With no Lantern window of the Xiaomi focused (as in item 48 itself, run from a
+     terminal), `N` may stay the agent's display: expected.
    - The agent's window comes up covered by his window: the agent's `screenshot` of it and the
      window's first frames must still work while it is covered (no blank or stale picture from
      render throttling of hidden surfaces). Record either result.

@@ -1171,6 +1171,21 @@ previous window in the same call, so no key reaches the agent's window; any othe
 left alone. A load that fails (no KWin, refused) logs one warning for lanternd's run, and agents'
 windows open as before (and may take focus).
 
+The phone's focus after an agent's open (design amendment 19): Android focuses the launched
+app's display at the launch, and the agent's window sends `focus` at its map (KWin's enter, before
+the script's hand-back, whose leave is a host-only `blur`). So when one of his Lantern windows of
+the same phone holds the PC focus (the last window whose `focus` lanternd saw, not since blurred),
+lanternd sends `focus` (no token) for that window to the phone's helper twice: right after it
+handled the agent window's first `opened` (an open an agent's `open_app` waits for, or an agent's
+open reopened after the unlock), and again when the agent window's first `blur` follows its own
+`focus` (the map-time enter/leave); lanternd then counts his window as focused again. The second
+is not sent when another window's `focus` came in between, when he gave the agent window input,
+or when either window is released. The agent window's own `focus` is forwarded as before (without
+the script, the agent's window keeps the PC focus and his typing there needs the phone's focus).
+No PC (KWin) focus is moved. With none of his Lantern windows of that phone focused, nothing is
+sent and the phone's focus may stay on the agent's display until that window closes or he focuses
+one of his windows. His own opens send nothing extra.
+
 ### Sahaj's input pauses agent actions (`user_active`)
 
 lanternd marks a phone "in use" from the input frames his windows already send through it

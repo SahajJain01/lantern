@@ -396,3 +396,23 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     an inherited marker or activation token removed (N1, the same `open_command` as his other
     opens). An open is the agent's when an agent's `open_app` waits for that window; if he and
     an agent both opened the app while the phone was locked, his open wins (one window, his).
+19. **His focused window keeps the phone's focus after an agent's open (W34's finding on
+    `ef1ef29`; Sahaj's choice).** An agent's open moved the phone's top focused display
+    (`mTopFocusedDisplayId`) to the agent's display until that window closed, while his Lantern
+    window kept the PC's focus: Android focuses the launched app's display, the agent window's
+    map-time `focus` (KWin's enter, amendment 16's known cost) went to the phone, and the script's
+    hand-back yields only a host-side `blur`. Now, when one of his Lantern windows of the same
+    phone holds the PC focus (`focused` in lanternd), lanternd sends `focus` for it after the
+    agent window's first `opened` (after the launch's own move) and once more after that window's
+    map-time leave (its first `blur` right after its own `focus`), the same frame as an agent
+    action's restore (4); his window counts as focused again. The agent window's map-time `focus`
+    is not dropped: without Lantern's KWin script that window keeps the PC focus, and dropping it
+    would leave his typing there with the phone focused elsewhere. The hand-back is disarmed by
+    another window's `focus`, his input in the agent window, or a release. It never moves PC
+    (KWin) focus. Costs: up to two extra `setFocusedTask` calls and the agent window's display
+    focused for a moment at the map. No Lantern window of that phone focused (his terminal, a
+    browser): nothing is restored, and the phone's focus may stay on the agent's display until
+    that window closes or he focuses one of his windows. Without the script, a later leave of an
+    agent window he never gave input (he switches to another program) also restores, and lanternd
+    then counts his window as focused (it only hides that app's phone notifications until a
+    window's next `focus`/`blur`).

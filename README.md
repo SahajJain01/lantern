@@ -476,7 +476,10 @@ then works from the screenshot.
 - Take your keyboard focus: a window an agent opens comes up behind the window you are using,
   without taking its focus (Lantern loads a small KWin script of its own while lanternd runs, and
   unloads it when lanternd stops; it changes no KWin setting and touches only agents' windows;
-  if KWin refuses it, lanternd's log says so once and the window may take focus), and when an
+  if KWin refuses it, lanternd's log says so once and the window may take focus); if you are in
+  one of your Lantern windows of that phone, Lantern also gives that window the phone's focus back
+  right after the agent's window opens (with no Lantern window of that phone focused, the phone's
+  own focus may stay on the agent's window until it closes), and when an
   agent acts in one window of a phone while you are typing in another window of that phone,
   Lantern gives your window the phone's focus back when the action ends, so your next typing
   lands there. If the action was stopped early (by your input), your next key, typed text or

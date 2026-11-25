@@ -1761,6 +1761,157 @@ async fn agent_action_restores_his_window_focus() {
     daemon.shutdown().await;
 }
 
+/// Fix 4 group B: an agent's open moves the phone's focus to its display (Android focuses the
+/// launched app; the agent window's map-time `focus`). When his window of that phone holds the
+/// PC focus, lanternd sends `focus` for his window after the agent's `opened`, and again after
+/// the agent window's map-time enter/leave (KWin's script handed the PC focus back): his
+/// window's `focus` is the last one the helper sees.
+#[tokio::test]
+async fn agent_open_gives_the_phones_focus_back_to_his_window() {
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let focus = || Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    let (mut ca, wa) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    assert_eq!(
+        agent.reply(id).await,
+        Ok(AgentResult::Opened {
+            win: wa,
+            reused: false
+        })
+    );
+    let back = helper.next().await;
+    assert!(
+        is_focus(&back) && back.stream == w1,
+        "his window's focus after the agent's opened"
+    );
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    // The agent window maps: KWin's enter (forwarded), the script's hand-back (its leave).
+    his_frame(&mut ca, &mut helper, control(wa, focus())).await;
+    send(&mut ca, &control(wa, Control::Blur)).await;
+    let back = helper.next().await;
+    assert!(
+        is_focus(&back) && back.stream == w1,
+        "his window's focus after the agent window's hand-back"
+    );
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    // His typing in his window goes straight on (the phone's focus is his window's already).
+    let key = his_key(w1, KeyAction::Down);
+    his_frame(&mut c1, &mut helper, key).await;
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 4 group B: no extra `focus` when no Lantern window of that phone has the PC focus (the
+/// phone's focus may stay on the agent's display), and none for his own opens.
+#[tokio::test]
+async fn agent_open_without_his_focused_window_and_his_open_send_no_focus() {
+    let focus = || Control::Focus {
+        activation_token: None,
+    };
+    // His window lost the PC focus (another program has it).
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    send(&mut c1, &control(w1, Control::Blur)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    // The blur reached the hub before the open (an answered call comes after it).
+    agent.ask(list_windows()).await.unwrap();
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    let (mut ca, wa) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    agent.reply(id).await.unwrap();
+    his_frame(&mut ca, &mut helper, control(wa, focus())).await;
+    send(&mut ca, &control(wa, Control::Blur)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+    // His own open while his window has the PC focus: nothing but his new window's own focus.
+    let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    let (mut c2, w2) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    his_frame(&mut c2, &mut helper, control(w2, focus())).await;
+    send(&mut c2, &control(w2, Control::Blur)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 4 groups A+B: the agent's open the lock blocked, reopened after the unlock, is an agent's
+/// open too: its `opened` gives the phone's focus back to his focused window.
+#[tokio::test]
+async fn agents_reopen_after_the_unlock_gives_the_focus_back_too() {
+    let (events, _events_rx) = mpsc::unbounded_channel();
+    let (daemon, mut helper, opens) =
+        rig_with(AgentLimits::default(), |p| p.lock_events = Some(events)).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    helper.send(control(
+        0,
+        Control::Locked {
+            reason: LockReason::Open,
+        },
+    ));
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    let (_blocked, win) = start_window(&daemon.sock, &mut helper, TWO, 0).await;
+    helper.send(control(win, Control::error("Lantern test: keyguard")));
+    helper.send(control(
+        win,
+        Control::Closed {
+            reason: CloseReason::Error,
+        },
+    ));
+    assert_eq!(err_code(agent.reply(id).await).0, code::LOCKED);
+    helper.send(control(0, Control::Unlocked));
+    assert!(opens_until(&opens, 2).await[1].4, "reopened as the agent's");
+    // No agent waits for the reopened window; it is still the agent's open.
+    let (_ca, wa) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    assert_ne!(wa, win);
+    let back = helper.next().await;
+    assert!(
+        is_focus(&back) && back.stream == w1,
+        "his window's focus after the reopened agent window's opened"
+    );
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 4 group B: the hand-back is the agent window's map-time leave only. Without Lantern's
+/// KWin script the agent's window keeps the PC focus; his click in it then disarms the
+/// hand-back, and its later leave sends nothing.
+#[tokio::test]
+async fn his_input_in_the_agent_window_disarms_the_hand_back() {
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let focus = || Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    let (mut ca, wa) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    agent.reply(id).await.unwrap();
+    let back = helper.next().await;
+    assert!(is_focus(&back) && back.stream == w1);
+    his_frame(&mut ca, &mut helper, control(wa, focus())).await;
+    his_frame(&mut ca, &mut helper, his(wa, PointerAction::Down)).await;
+    his_frame(&mut ca, &mut helper, his(wa, PointerAction::Up)).await;
+    send(&mut ca, &control(wa, Control::Blur)).await;
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn type_is_refused_while_locked_or_without_the_keyboard() {
     let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
