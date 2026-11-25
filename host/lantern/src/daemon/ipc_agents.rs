@@ -101,9 +101,13 @@ pub(super) struct ActGate {
     pub(super) down: Option<(f32, f32)>,
     /// The keycode of a key the action has pressed and not released.
     pub(super) key: Option<u32>,
-    /// The task has handled its last frame (sent it, or found no restore to send): the action
-    /// happened, and only its `AgentDone` is on its way (I-C).
+    /// The task has sent its last frame that changes the phone's content (the up, the key up,
+    /// the commit): the action happened, whatever follows (only the restore can), and its
+    /// `AgentDone` answers it `done` (I-C).
     pub(super) finished: bool,
+    /// His input came after `finished`: the restore is dropped (his own input decides the
+    /// phone's focus now), and later PC-focus changes do not bring it back.
+    pub(super) restore_dropped: bool,
     pub(super) restore: Option<u32>,
     pub(super) restored: Option<u32>,
 }
@@ -212,7 +216,8 @@ pub(super) async fn act(run: ActRun) {
 /// The frames of `run`; `None` when the hub stopped it (the hub answers then).
 async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
     let start = Instant::now();
-    let last = run.steps.len().saturating_sub(1);
+    // The restore is never the step that decides `finished`: the last real frame is.
+    let last = run.steps.iter().rposition(|s| s.frame.is_some());
     for (i, step) in run.steps.into_iter().enumerate() {
         tokio::time::sleep_until(start + step.after).await;
         let Ok(permit) = run.helper.reserve().await else {
@@ -223,7 +228,8 @@ async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
         if gate.stopped {
             return None;
         }
-        if i > 0 {
+        // A finished action has nothing left to stop: its restore is dropped by his input.
+        if i > 0 && !gate.finished {
             if let Some(left) = run.user.busy(&run.serial, Instant::now(), run.pause) {
                 gate.stopped = true;
                 if let Some(release) = take_release(run.win, &mut gate) {
@@ -234,7 +240,10 @@ async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
         }
         match step.frame {
             Some(frame) => permit.send(frame),
-            None => match gate.restore.filter(|back| *back != run.win) {
+            None => match gate
+                .restore
+                .filter(|back| *back != run.win && !gate.restore_dropped)
+            {
                 Some(back) => {
                     let focus = Control::Focus {
                         activation_token: None,
@@ -251,7 +260,9 @@ async fn run_steps(run: ActRun) -> Option<Result<AgentResult, AgentError>> {
         if let Some(key) = step.key {
             gate.key = key;
         }
-        gate.finished = i == last;
+        if Some(i) == last {
+            gate.finished = true;
+        }
         drop(gate);
     }
     let (w, h) = run.size;
@@ -1171,10 +1182,18 @@ impl Hub {
 
     /// Flushes every phone's owed releases ([`Self::flush_owed`]). The run loop calls this
     /// after each arm that can owe one (a deadline, an agent gone, any event) and on its retry
-    /// timer, so an owed release does not wait for the next frame to that phone. Returns the
-    /// helpers that did not take theirs in time.
-    pub async fn flush_all_owed(&mut self) -> Vec<HelperWedged> {
-        let serials: Vec<String> = self.agents.owed.keys().cloned().collect();
+    /// timer, so an owed release does not wait for the next frame to that phone. Phones in
+    /// `skip` (found wedged earlier in the same turn: their session is ending) are not waited on
+    /// a second time; their releases stay owed. Returns the helpers that did not take theirs in
+    /// time.
+    pub async fn flush_all_owed(&mut self, skip: &[String]) -> Vec<HelperWedged> {
+        let serials: Vec<String> = self
+            .agents
+            .owed
+            .keys()
+            .filter(|s| !skip.contains(s))
+            .cloned()
+            .collect();
         let mut wedged = Vec::new();
         for serial in serials {
             if let Err(w) = self.flush_owed(&serial).await {
@@ -1185,8 +1204,8 @@ impl Hub {
     }
 
     /// His input on phone `serial` (before his frame is forwarded): every running action of
-    /// that phone stops, what it holds pressed released (or owed), and is answered
-    /// `user_active`.
+    /// that phone that has not finished stops, what it holds pressed released (or owed), and is
+    /// answered `user_active`; a finished one only drops its restore.
     pub(super) fn agents_his_input(&mut self, serial: &str) {
         let acts: Vec<u64> = self
             .agents
@@ -1204,6 +1223,19 @@ impl Hub {
             self.stop_act(rid);
             self.answer(rid, Err(user_active(pause, pause)));
         }
+        // Finished ones only lose their pending restore; their `AgentDone` answers `done`.
+        for p in self.agents.pending.values() {
+            if let Wait::Act {
+                serial: s, gate, ..
+            } = &p.wait
+            {
+                let mut gate = lock_gate(gate);
+                if s == serial && gate.finished {
+                    gate.restore = None;
+                    gate.restore_dropped = true;
+                }
+            }
+        }
     }
 
     /// The PC focus changed (his `focus`, `blur`, or the focused window's release): every
@@ -1215,7 +1247,10 @@ impl Hub {
                 serial, win, gate, ..
             } = &p.wait
             {
-                lock_gate(gate).restore = self.restore_target(serial, *win);
+                let mut gate = lock_gate(gate);
+                if !gate.restore_dropped {
+                    gate.restore = self.restore_target(serial, *win);
+                }
             }
         }
     }
@@ -2132,7 +2167,7 @@ mod tests {
                 "the owed release was never flushed"
             );
             assert!(
-                hub.flush_all_owed().await.is_empty(),
+                hub.flush_all_owed(&[]).await.is_empty(),
                 "flush reported a wedged helper"
             );
             if hub.owed_retry().is_some() {
@@ -2186,5 +2221,25 @@ mod tests {
             Ok(Control::Unlock { .. })
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// B-N1: the end-of-turn flush skips phones already found wedged this turn (no second 1 s
+    /// wait in one turn); their releases stay owed.
+    #[tokio::test]
+    async fn end_of_turn_flush_skips_a_phone_already_wedged() {
+        let (mut hub, tx, _rx, _window, _win, mut ours) = pressed(4).await;
+        owe_a_cancel(&mut hub, &tx, &mut ours).await;
+        let started = Instant::now();
+        let wedged = hub.flush_all_owed(&["A".to_owned()]).await;
+        assert!(wedged.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "waited on a wedged phone"
+        );
+        assert_eq!(
+            hub.agents.owed["A"].frames.len(),
+            1,
+            "the skipped release was dropped"
+        );
     }
 }

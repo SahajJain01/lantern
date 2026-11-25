@@ -1225,7 +1225,10 @@ where
         // After every arm (a deadline, a gone agent and any event can owe a release, and the
         // retry timer lands here): owed releases go out now, not with the phone's next frame.
         if hub.owed_retry().is_some() {
-            for wedged in hub.flush_all_owed().await {
+            // A phone already found wedged this turn is not waited on twice (its session ends
+            // below, which drops what it owed).
+            let wedged_now: Vec<String> = ended.iter().map(|(s, _)| s.clone()).collect();
+            for wedged in hub.flush_all_owed(&wedged_now).await {
                 wedged_ends(&runs, wedged, &mut ended);
             }
         }

@@ -2654,3 +2654,42 @@ async fn oversize_screenshot_is_too_large() {
     );
     daemon.shutdown().await;
 }
+
+/// Fix round 3, A-N1 (I-C): a type is finished at its commit; his input during the settle before
+/// the restore only drops the restore, and the agent gets `Done`.
+#[tokio::test]
+async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_active() {
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    helper.send(companion_ready(None));
+    sync(&mut agent, &mut helper, w2).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let id = agent.call(type_text(w2, "Lantern test")).await;
+    let first = helper.next().await;
+    assert!(is_focus(&first) && first.stream == w2, "focus on w2 first");
+    let commit = helper.next().await;
+    assert!(is_commit(&commit, "Lantern test") && commit.stream == w2);
+    // His key on w1 within the settle after the commit (before the restore is due).
+    let key = input(
+        w1,
+        InputEvent::Key {
+            action: KeyAction::Down,
+            keycode: 29,
+            meta: 0,
+            repeat: 0,
+        },
+    );
+    his_frame(&mut c1, &mut helper, key).await;
+    // A PC-focus change after his input does not bring the dropped restore back.
+    let again = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, again)).await;
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    // No restore focus for that action afterwards.
+    helper.assert_quiet(Duration::from_millis(600)).await;
+    daemon.shutdown().await;
+}
