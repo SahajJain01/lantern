@@ -527,3 +527,43 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     after the type (lanternd's restore; the read right after the type is a diagnostic, as is the
     one before it); 20 (b)'s keyboard diagnostics are dropped from item 50. His own typing after
     switching between his Lantern windows (R6) is still the open device check.
+22. **The hand-back goes to the window he has, also one that took the focus by mapping (W34's
+    re-run on `3b4b74e`, item 50 failed 4 of 4; fix round 7, Sahaj approved P21).** Lantern's
+    KWin script (16) remembered the window active before an agent's window by `windowActivated`,
+    but skipped every window still being added, because KWin activates a new window before
+    `windowAdded`. That skip was meant for the agent's own window and also dropped his: a Lantern
+    window he opens takes the focus by mapping (Plasma's "Low" activates every new window), and
+    KWin sends no second `windowActivated` when that window is activated again while it is active.
+    So with the script already loaded (an earlier agent open in the same lanternd run: item 48,
+    then item 50, run 1), the next agent window handed the focus to the window he had before his
+    new one (`dev.conduit`, `KWin's active window is not his`). Reproduced with scratch windows
+    (a copy of the script in a scratch-named KWin script, three scratch Wayland windows: the
+    agent's window handed the focus to the window before his in 5 of 5 runs; with the fix to his
+    in 4 of 4, held 3 s until closed). Now only an agent's window being added (its pid listed)
+    is skipped; any other window activated while it is added counts, so the hand-back target is
+    the window active right before the agent's window, whatever made it active. Node tests:
+    `test_his_window_that_mapped_after_the_load_gets_focus_back` and
+    `test_a_second_agent_window_never_hands_focus_to_the_first`; the fake KWin now sends no
+    `windowActivated` for the window already active, as KWin's `setActiveWindow` does.
+    *Not explained by this, and open:* in runs 2-4 the script was loaded after his window mapped
+    and handed the focus back to his window within a millisecond; 0.5-2.5 s later (1.02 s and
+    1.16 s in the two runs W34 watched) the window he had before (`dev.conduit`, `google-chrome`)
+    became active again. KWin 6.6.7's source has no delayed activation on these paths (the
+    script hands back inside `addWaylandWindow`; `activateNextWindow` runs only for a removed,
+    minimised, hidden or rule-refused active window and would pick the agent's window first;
+    the ping timer only marks a window unresponsive), and scratch windows (softbuffer and
+    wgpu/Vulkan clients, Lantern's script, his scratch window mapped before the load) never
+    showed it with the pointer still (9 runs, 3-3.3 s each). Re-activations of the window in use
+    were seen in the spike only while someone was using the desktop (the active window changed
+    from Chrome to Conduit mid-run). A click (or Alt+Tab) of his own is his choice and Lantern
+    must not undo it, so nothing in Lantern re-activates anything later; device item 50 is
+    re-run hands-off with a pointer-logging watcher to decide it (HANDOFF, item 50 notes).
+    *The phone's focus with no Lantern window focused (19, kept):* when his PC focus is in
+    another program, lanternd restores nothing after an agent action, and the phone's focus may
+    stay on the agent's display until he focuses one of his Lantern windows, whose own `focus`
+    then moves it (14). Restoring to his last focused Lantern window instead would move the
+    phone's keyboard to a window he isn't using and needs no change while his window's enter
+    does it. *(Fix round 7, part C.)* A late type result that sends no restore (another agent
+    action runs on that phone, or no other window of his has the PC focus) now counts the
+    phone's focus on the late type's window, so his next key, `ime` or scroll in his window
+    sends its `focus` first (14); a running action's later restore is newer and wins.

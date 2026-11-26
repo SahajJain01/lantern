@@ -322,7 +322,17 @@ today's acceptance records its results on its own branches, not here.
   retryable); empty
   text is refused `bad_request`. Items 46 and 50 (b) now check the text came that way (the
   helper's `ui: type win=<win> done`, no keyboard commit; 50: the focused display his window's
-  again within 3 s after the type); item 50's keyboard diagnostics are gone. Still open on
+  again within 3 s after the type); item 50's keyboard diagnostics are gone. Fix round 7 (W34's
+  re-run on `3b4b74e`: 44–49 pass, item 50 failed 4 of 4, design amendment 22): Lantern's KWin
+  script skipped every window activated while it was being added, his new Lantern window
+  included, so with the script already loaded (item 48 then 50 in one lanternd run) an agent's
+  window handed the focus to the window he had before his (run 1); now only an agent's window
+  being added is skipped (reproduced and fixed with scratch windows). Runs 2–4's later
+  re-activation (0.5–2.5 s after the hand-back) of the window he had before is not reproduced
+  by KWin, the script or scratch windows; it is decided by re-running item 50 hands-off with a
+  pointer-logging watcher (item 50 notes below). A late type result with no restore now counts
+  the phone's focus on its window (re-review Minor). Re-run 47, 48 and 50, then 44–49 as a
+  regression. Still open on
   the device: his own typing after switching between his Lantern windows (R6). Item 45 is to be re-run
   (plus 44–50 as a regression), then R1b–R9 with Sahaj). Self-test
   leak, found 26 Nov while gating fix round 2: under `env -i` the self-tests' fake tools had an
@@ -663,6 +673,27 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      every `timeline:` and `helper: +N ms ui: type win=…` line (the helper's type outcomes since
      before his window opened, numbers and outcome words only), or its `helper: no \`ui: type
      win=…\` line` line.
+   - **Item 50 after fix round 7 (amendment 22): hands off, with a watcher.** Ask Sahaj not to
+     touch the keyboard or mouse from the start of the `--only 48 50` run until it prints its
+     summary (no click, no Alt+Tab). In a second terminal in the worktree, just before that
+     run, start `bash .superpowers/sdd/2026-11-23-lantern-mcp-a/kwin_watch_cursor.sh 120`
+     (read-only: one scratch KWin script that prints every active-window change with
+     `pointer-inside`/`pointer-outside` for the window activated, every window added/removed,
+     and every pointer move; it unloads itself and prints `watcher loaded after unload:
+     false`). Copy its lines from item 50's start to its end, and lanternd's journal lines of
+     that time with `agent action started` (their `restore="…"`) and `Lantern's KWin script
+     loaded`/`unloaded`. What they mean:
+     (1) `act lantern.dev.lantern.companion…` then at once `act lantern.com.android.settings…`
+     and no other `act` until the item ends, item 50 passes: fixed (run 1's cause), and runs
+     2–4's later re-activation was input of his. (2) A later `act <his previous window>` with
+     `pointer` lines just before it and `pointer-inside`: a click (his, or something moving the
+     pointer); record it and re-run hands-off. (3) A later `act <his previous window>` with no
+     `pointer` line since the agent's window was added (`pointer-outside` or the pointer still):
+     not a click; something activates that window by itself. Then re-run once with a non-Chromium
+     window (a Konsole) active before the run instead of Chrome/Conduit, and report both runs to
+     the implementer (the program that re-activates is the next suspect). (4) The hand-back
+     line goes to another window than his Settings window: the fix is not installed (check the
+     install's sha) or a new case; report the lines.
    - **The same by hand** (only if item 50 can't run, e.g. no KDE scripting; no lanternd restart
      in between, no Settings window of the Xiaomi open first: a reused window is not a new one).
      His window is opened the way he opens it, never through an agent: he clicks Settings in the
