@@ -35,9 +35,11 @@ import java.util.function.Consumer;
  * (nothing when it shows its hint) plus the new text is set ({@link Node#setText}), the cursor put
  * at the end, and the field read back: {@code done} only when it now ends with the new text, else
  * {@code not_applied}. A password field is never read: it is set to the new text alone and
- * judged by the set action's answer. A type that waited longer than {@link #TYPE_STALE_MS} from its
- * receipt before it could run sets nothing and is answered {@code stale} (he may be using the
- * phone by now; lanternd checked his pause only when it sent the type).
+ * judged by the set action's answer. A type more than {@link #TYPE_STALE_MS} past its receipt
+ * when it would start, or again right before the set (after the attach, the window poll and the
+ * field search), sets nothing and is answered {@code stale} (he may be using the phone by now;
+ * lanternd checked his pause only when it sent the type). So every set starts within
+ * {@link #TYPE_STALE_MS} of the type's receipt.
  *
  * <p>Privacy: the tree's text goes only into the reply's {@code nodes} string; a typed text only
  * into the field. Logs and error strings carry ids, counts, sizes and exception class names, never
@@ -55,9 +57,10 @@ final class UiTree {
     /** A read that waited longer than this (lanternd's TREE_LIMIT) is answered busy unread. */
     static final long STALE_MS = 10_000;
     /**
-     * A type that waited longer than this from its receipt before it could run sets nothing and
-     * is answered {@code stale} (retryable): lanternd checked his pause when it sent the type,
-     * and he may be using the phone by now (fix 6 round 1, design amendment 21).
+     * A type more than this past its receipt (checked before it runs and again right before the
+     * set) sets nothing and is answered {@code stale} (retryable): lanternd checked his pause
+     * when it sent the type, and he may be using the phone by now (fix 6 rounds 1 and 2, design
+     * amendment 21).
      */
     static final long TYPE_STALE_MS = 1_000;
     /** For this long after an in-use answer, reads are answered {@code ui_in_use} without connecting. */
@@ -586,12 +589,15 @@ final class UiTree {
             } else if (isClosed()) {
                 outcome = "session_ended";
                 fail(r, "session_ended", "session ended");
-            } else if (setInto(field, r.text)) {
-                outcome = "done";
-                send.accept(Msg.of("ui_type_result").put("id", r.id).put("win", r.win));
             } else {
-                outcome = "not_applied";
-                fail(r, "not_applied", NOT_APPLIED);
+                outcome = setInto(field, r);
+                if (outcome.equals("done")) {
+                    send.accept(Msg.of("ui_type_result").put("id", r.id).put("win", r.win));
+                } else if (outcome.equals("stale")) {
+                    fail(r, "stale", STALE_TYPE);
+                } else {
+                    fail(r, "not_applied", NOT_APPLIED);
+                }
             }
         } catch (Throwable e) {
             synchronized (lock) {
@@ -607,8 +613,14 @@ final class UiTree {
         log.accept("ui: type win=" + r.win + " " + outcome + " ms=" + (clock.now() - t0));
     }
 
-    /** Sets {@code add} into {@code field} as {@link #type} says; true when it took it. */
-    private static boolean setInto(Node field, String add) {
+    /**
+     * Sets {@code r.text} into {@code field} as {@link #type} says: {@code done} when it took
+     * it, {@code not_applied} when not, {@code stale} (nothing set) when the type is more than
+     * {@link #TYPE_STALE_MS} past its receipt right before the set action (fix 6 round 2: the
+     * attach and a fresh attach's window poll can take seconds, and no set may start later).
+     */
+    private String setInto(Node field, Req r) {
+        String add = r.text;
         String flags = field.flags();
         boolean password = flags != null && flags.indexOf('p') >= 0;
         String want;
@@ -618,18 +630,21 @@ final class UiTree {
             CharSequence now = field.showingHint() ? null : field.text();
             want = (now == null ? "" : now.toString()) + add;
         }
+        if (clock.now() - r.at > TYPE_STALE_MS) {
+            return "stale";
+        }
         if (!field.setText(want)) {
-            return false;
+            return "not_applied";
         }
         field.setSelection(want.length(), want.length());
         if (password) {
-            return true;
+            return "done";
         }
         if (!field.refresh() || field.showingHint()) {
-            return false;
+            return "not_applied";
         }
         CharSequence after = field.text();
-        return after != null && after.toString().endsWith(add);
+        return after != null && after.toString().endsWith(add) ? "done" : "not_applied";
     }
 
     private static void recycleQuietly(Node n) {

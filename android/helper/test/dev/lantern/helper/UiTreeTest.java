@@ -1494,6 +1494,43 @@ public final class UiTreeTest {
         eq(java.util.Arrays.asList("x"), field.focus.sets, "set");
     }
 
+    /**
+     * Fix 6 round 2 (re-review Important 1): the 1 s from the type's receipt is checked again
+     * right before the set, after the attach and the fresh attach's window poll. A type whose
+     * poll took it past 1 s sets nothing and is answered {@code stale}; one that is at exactly
+     * 1 s when its field is found still sets.
+     */
+    static void type_past_a_second_after_the_window_poll_is_stale_and_sets_nothing() throws Exception {
+        Rig r = new Rig();
+        FakeNode root = withField(r.src, "cfeFn", "");
+        r.src.put(5, root);
+        // The fresh attach's first ask and 20 polls (50 ms each) see no window: found at 1050 ms.
+        r.src.emptyWindowCalls = 21;
+        Msg m = r.type(2, 5, SECRET);
+        eq("ui_type_result", m.t, "t");
+        eq(2L, m.num("id"), "id");
+        eq("stale", m.str("code"), "code: " + m.fields());
+        eq(UiTree.STALE_TYPE, m.str("error"), "error");
+        eq(22, r.src.windowCalls.size(), "the poll ran");
+        check(root.focus.sets.isEmpty(), "nothing set");
+        check(!r.allText().contains("5813"), "nothing of the text in a reply or log");
+        boolean line = false;
+        synchronized (r.logs) {
+            for (String l : r.logs) {
+                line |= l.startsWith("ui: type win=3 stale ms=");
+            }
+        }
+        check(line, "logged as stale: " + r.logs);
+        // Found at exactly 1 s from receipt: still set.
+        Rig q = new Rig();
+        FakeNode field = withField(q.src, "cfeFn", "");
+        q.src.put(5, field);
+        q.src.emptyWindowCalls = 20;
+        Msg ok = q.type(2, 5, "x");
+        check(!ok.fields().containsKey("code"), "typed at 1000 ms: " + ok.fields());
+        eq(java.util.Arrays.asList("x"), field.focus.sets, "set");
+    }
+
     static String stripComments(String src) {
         String s = src.replaceAll("(?s)/\\*.*?\\*/", "");
         return s.replaceAll("//[^\n]*", "");
@@ -1574,6 +1611,7 @@ public final class UiTreeTest {
             {"type_and_reads_share_one_connection_and_its_idle_detach", (Case) UiTreeTest::type_and_reads_share_one_connection_and_its_idle_detach},
             {"type_failure_detaches_and_says_the_class_only", (Case) UiTreeTest::type_failure_detaches_and_says_the_class_only},
             {"type_that_waited_over_a_second_is_stale_and_sets_nothing", (Case) UiTreeTest::type_that_waited_over_a_second_is_stale_and_sets_nothing},
+            {"type_past_a_second_after_the_window_poll_is_stale_and_sets_nothing", (Case) UiTreeTest::type_past_a_second_after_the_window_poll_is_stale_and_sets_nothing},
             {"close_answers_waiting_types_and_logs_no_text", (Case) UiTreeTest::close_answers_waiting_types_and_logs_no_text},
         };
         int failed = 0;
