@@ -3694,7 +3694,9 @@ class Plan8aSheetTests(unittest.TestCase):
         self.assertIn("|| exit 0", sh[1])
 
     def test_the_sheet_reaches_phones_only_through_the_tool(self):
-        sheet = plan8a_sheet()
+        # The one `--manual` run allowed: item 50 by hand (its only person step is his click on
+        # his own window; fix 7 round 1), which selects no other manual item.
+        sheet = plan8a_sheet().replace("--only 50 --manual", "--only 50")
         for word in ("journalctl", ".hermes", "adb logcat", "uiautomator dump", "secret-tool",
                      "kwallet", "busctl", "adb reconnect", "kill-server", "settings put",
                      "lantern connect", "--manual", "~/lantern-acceptance/"):

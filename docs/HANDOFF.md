@@ -662,7 +662,7 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      amendments 19, 20 and 21).** Item 50 opens "his" Settings window the way he does (`lantern
      open --phone 20e9318`, started by the suite, which `acc.py run` starts with the clean
      environment: no agent marker, no activation token), makes it KWin's active window (by
-     script; with `--manual` by his click on its title bar, fix 7 round 1), and
+     script; run as `--only 50 --manual` by his click on its title bar, fix 7 round 1), and
      checks (a) that the phone's top focused display (`mTopFocusedDisplayId`) is his window's
      again within 5 s of an agent's `open_app` of the test screen and stays there 2 s, (b) that
      after the agent's `tap` (his window has the phone's focus again within 3 s: the tap's
@@ -706,7 +706,7 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      window than his Settings window: the fix is not installed (check the sha) or a new case.
      Outcome: arm 3 R0 while arm 1 R1 (arm 2 R0 expected too) = an artefact of the scripted
      activation (his window holds no input, the app he last touched activates itself; design
-     amendment 22): real use is fine; item 50 is accepted on arm 3 (`--manual`) and the result
+     amendment 22): real use is fine; item 50 is accepted on arm 3 (`--only 50 --manual`) and the result
      goes into amendment 22. R1 in arm 2 (the Konsole or another window re-activated with no
      input) or in arm 3, or R1 in every arm: a KWin/Lantern/suite path, a product bug: send the
      lines back for another round. Arm 1 R0 proves nothing about the cause (the app did not ask
