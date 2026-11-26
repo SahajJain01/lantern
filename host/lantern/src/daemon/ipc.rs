@@ -2244,7 +2244,7 @@ impl Hub {
                     code,
                 }) => {
                     let failed = (error.is_some() || code.is_some()).then_some((error, code));
-                    self.agents_type_result(serial, id, win, failed);
+                    self.agents_type_result(serial, id, win, failed).await?;
                 }
                 // Host-only types never come from a helper (never formatted: type and size).
                 Ok(

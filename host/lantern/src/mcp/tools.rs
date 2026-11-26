@@ -278,10 +278,13 @@ pub fn list() -> Value {
         tool(
             "type_text",
             "Add text to the end of the window's focused text field (tap the field \
-              first). The phone sets the field's text directly; nothing else on the phone or \
-              the PC moves. In a password field the text replaces what is there. Refused \
+              first). The phone sets the field's text directly. The phone's focus may move to \
+              this window for the moment of the set; Lantern hands it back to the owner's \
+              window afterwards. In a password field the text replaces what is there. Refused \
               no_field when no text field has input focus, not_applied when the app did not \
-              take the text, ui_in_use while another tool holds the phone's UI automation.",
+              take the text, ui_in_use while another tool holds the phone's UI automation, \
+              user_active when the owner used the phone before it was set, stale when it \
+              waited too long on the phone (nothing set; retry after retry_ms).",
             json!({"window": window,
                     "text": {"type": "string", "description": "the text to type"}}),
             &["window", "text"]
@@ -839,12 +842,17 @@ mod tests {
         let typing = tools.iter().find(|t| t["name"] == "type_text").unwrap();
         let d = typing["description"].as_str().unwrap();
         assert!(!d.contains("keyboard"), "{d}");
+        // Fix 6 round 1: the set can move the phone's focus for a moment; Lantern hands it back.
+        assert!(!d.contains("nothing else"), "{d}");
         for word in [
             "tap the field first",
             "no_field",
             "not_applied",
             "ui_in_use",
             "password",
+            "stale",
+            "user_active",
+            "hands it back",
         ] {
             assert!(d.contains(word), "{word}: {d}");
         }

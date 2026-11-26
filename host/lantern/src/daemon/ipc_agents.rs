@@ -90,7 +90,8 @@ pub(super) enum Wait {
     /// `screenshot`: window `win`'s `shot_result`.
     Shot { win: u32 },
     /// `type_text`: phone `serial`'s helper's `ui_type_result` for window `win` (design
-    /// amendment 21: the helper sets the field's text through UiAutomation).
+    /// amendment 21: the helper sets the field's text through UiAutomation). While it waits it
+    /// is the phone's one agent action; his input on that phone answers it `user_active`.
     Type { serial: String, win: u32 },
     /// An input action's task ([`act`]) on window `win` of phone `serial`.
     Act {
@@ -307,6 +308,10 @@ pub(super) struct Apps {
 }
 
 /// Why an open spawned by the run loop cannot happen.
+/// `retry_ms` of a `stale` type (the helper's UI queue was busy; nothing was set): try again
+/// soon.
+const STALE_RETRY_MS: u64 = 500;
+
 pub(super) const NO_OPENER: &str = "Lantern can't open windows here";
 /// `open_app` failed while the phone's PIN lock was in the way.
 pub(super) const OPEN_LOCKED: &str =
@@ -1026,9 +1031,13 @@ impl Hub {
     /// `type_text` (design amendment 21): `ui_type{id: rid, win, text}` to the window's phone's
     /// helper on stream 0, which sets the text of the field with input focus on that window's
     /// display through its UiAutomation connection; answered by its `ui_type_result` with that
-    /// id ([`Self::agents_type_result`]). No `focus` or `ime` frame and no restore: nothing on
-    /// the phone moves. Refused like an action while he uses the phone (Decision 8) and while
-    /// its lock is in the way. The text is never logged or formatted.
+    /// id ([`Self::agents_type_result`]). No `focus` or `ime` frame goes before it. Android's
+    /// `performAccessibilityAction` moves the phone's focus to the agent's window, so the type
+    /// is the phone's one agent action while it waits ([`Self::phone_acting`]), lanternd counts
+    /// the phone's focus on that window from the send, and the result is followed by the same
+    /// restore of his PC-focused window an action gets (fix 6 round 1). Refused like an action
+    /// while he uses the phone (Decision 8), while another action runs, while its lock is in the
+    /// way, and for empty or over-limit text. The text is never logged or formatted.
     async fn agent_type(
         &mut self,
         cid: u64,
@@ -1061,9 +1070,19 @@ impl Hub {
             self.reply_now(cid, id, Err(error(code::LOCKED, msg)));
             return Ok(());
         }
+        if text.is_empty() {
+            // The helper treats an empty `ui_type` text as a protocol error (session over).
+            self.reply_now(cid, id, Err(error(code::BAD_REQUEST, "text is empty")));
+            return Ok(());
+        }
         if text.len() > MAX_IME_TEXT {
             let msg = format!("text is over {MAX_IME_TEXT} bytes");
             self.reply_now(cid, id, Err(error(code::BAD_REQUEST, msg)));
+            return Ok(());
+        }
+        if self.phone_acting(&serial) {
+            let msg = format!("phone {serial} is doing another agent action; wait for its answer");
+            self.reply_now(cid, id, Err(error(code::BUSY, msg)));
             return Ok(());
         }
         let limit = self.agent_limits.tree;
@@ -1073,6 +1092,10 @@ impl Hub {
         };
         let rid = self.wait_for(cid, id, limit, wait);
         tracing::info!(cid, id, rid, win, serial, "agent type: asking the phone");
+        // The set may move the phone's focus to `win`: his key, `ime` or scroll from his window
+        // sends `focus` for it first until the restore (or his own input) moves it back.
+        self.focused_on_phone
+            .insert(serial.clone(), (win, Instant::now()));
         self.flush_owed(&serial).await?;
         to_helper(
             &serial,
@@ -1084,21 +1107,23 @@ impl Hub {
 
     /// A `ui_type_result` from phone `serial`'s helper: credited only to the waiting
     /// `type_text` with that `id` on that phone and window; `done` (with the window's current
-    /// size) when it carries no error, else its code (`ui_unavailable` when it has none).
-    /// Logged by id, serial and code only.
-    pub(super) fn agents_type_result(
+    /// size) when it carries no error, else its code (`ui_unavailable` when it has none; `stale`
+    /// with a `retry_ms`). Then, whatever the answer, his PC-focused window on that phone gets
+    /// the phone's focus back, as after an action (his input since the send would have answered
+    /// the type already, [`Self::agents_his_input`]). Logged by id, serial and code only.
+    pub(super) async fn agents_type_result(
         &mut self,
         serial: &str,
         id: u64,
         win: u32,
         failed: Option<(Option<String>, Option<String>)>,
-    ) {
+    ) -> Result<(), HelperWedged> {
         let ours = self.agents.pending.get(&id).is_some_and(
             |p| matches!(&p.wait, Wait::Type { serial: s, win: w } if s == serial && *w == win),
         );
         if !ours {
             tracing::debug!(id, serial, win, "type result for no waiting type; dropped");
-            return;
+            return Ok(());
         }
         let reply = match failed {
             None => {
@@ -1108,7 +1133,11 @@ impl Hub {
             Some((msg, code)) => {
                 let code = code.unwrap_or_else(|| code::UI_UNAVAILABLE.to_owned());
                 let msg = msg.unwrap_or_else(|| "the phone could not set the text".to_owned());
-                Err(error(&code, msg))
+                let retry_ms = (code == code::STALE).then_some(STALE_RETRY_MS);
+                Err(AgentError {
+                    retry_ms,
+                    ..error(&code, msg)
+                })
             }
         };
         tracing::info!(
@@ -1119,6 +1148,17 @@ impl Hub {
             "agent type: the phone answered"
         );
         self.answer(id, reply);
+        match self.restore_target(serial, win) {
+            Some(back) => {
+                tracing::debug!(
+                    win,
+                    back,
+                    "agent type answered: phone focus back to his window"
+                );
+                self.focus_back(serial, back).await
+            }
+            None => Ok(()),
+        }
     }
 
     /// A `ui_tree_result` from phone `serial`'s helper: credited only to the waiting tree read
@@ -1362,8 +1402,22 @@ impl Hub {
 
     /// His input on phone `serial` (before his frame is forwarded): every running action of
     /// that phone that has not finished stops, what it holds pressed released (or owed), and is
-    /// answered `user_active`; a finished one only drops its restore.
+    /// answered `user_active`; a finished one only drops its restore. A type the helper has not
+    /// answered yet is answered `user_active` too (its late result is dropped, with no restore;
+    /// the helper itself sets nothing once a type waited over 1 s in its queue).
     pub(super) fn agents_his_input(&mut self, serial: &str) {
+        let types: Vec<u64> = self
+            .agents
+            .pending
+            .iter()
+            .filter(|(_, p)| matches!(&p.wait, Wait::Type { serial: s, .. } if s == serial))
+            .map(|(rid, _)| *rid)
+            .collect();
+        let pause = self.agent_limits.user_pause;
+        for rid in types {
+            tracing::info!(rid, serial, "agent type: his input came first; cancelled");
+            self.answer(rid, Err(user_active(pause, pause)));
+        }
         let acts: Vec<u64> = self
             .agents
             .pending
@@ -1479,16 +1533,16 @@ impl Hub {
         }
     }
 
-    /// Whether phone `serial` has an action running (one per phone: one focused display and
-    /// one Lantern keyboard).
+    /// Whether phone `serial` has an agent action running or a type waiting for its result (one
+    /// per phone: each can move the phone's one focused display).
     fn phone_acting(&self, serial: &str) -> bool {
-        self.agents
-            .pending
-            .values()
-            .any(|p| matches!(&p.wait, Wait::Act { serial: s, .. } if s == serial))
+        self.agents.pending.values().any(|p| {
+            matches!(&p.wait, Wait::Act { serial: s, .. } | Wait::Type { serial: s, .. }
+                if s == serial)
+        })
     }
 
-    /// An input action (`tap`, `long_press`, `swipe`, `scroll`, `key`, `type`): checked, then
+    /// An input action (`tap`, `long_press`, `swipe`, `scroll`, `key`): checked, then
     /// run as one task in the hub's [`JoinSet`] that sends only on window `win`'s stream (and a
     /// restore on his window's) to that session's helper queue.
     async fn agent_act(&mut self, cid: u64, id: u64, call: AgentCall) -> Result<(), HelperWedged> {
@@ -1578,7 +1632,7 @@ impl Hub {
         }
     }
     /// Checks input action `call` and builds its frames (Decision 8's pause first, then the
-    /// snapshot size, one action per phone, the point, the gesture, the key, the keyboard).
+    /// snapshot size, one action per phone, the point, the gesture, the key).
     fn plan_act(&self, call: &AgentCall) -> Result<Planned, AgentError> {
         let Some(win) = call_win(call) else {
             return Err(error(code::BAD_REQUEST, "not an action"));

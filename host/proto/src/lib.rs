@@ -2328,8 +2328,8 @@ mod tests {
         assert_eq!(s, r#"{"t":"ui_type_result","id":43,"win":3}"#);
         assert_eq!(Control::decode(s.as_bytes()).unwrap(), done);
         assert_eq!(
-            (code::NO_FIELD, code::NOT_APPLIED),
-            ("no_field", "not_applied")
+            (code::NO_FIELD, code::NOT_APPLIED, code::STALE),
+            ("no_field", "not_applied", "stale")
         );
 
         let tap = serde_json::to_string(&AgentCall::Tap {

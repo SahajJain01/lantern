@@ -344,6 +344,8 @@ pub mod code {
     pub const NO_CONTENT: &str = "no_content";
     pub const LOCKED: &str = "locked";
     pub const REFUSED_KEY: &str = "refused_key";
+    /// No longer sent (design amendment 21: an agent's `type_text` needs no Lantern keyboard).
+    /// Kept for old clients that match on it.
     pub const KEYBOARD_UNAVAILABLE: &str = "keyboard_unavailable";
     pub const SESSION_ENDED: &str = "session_ended";
     pub const WINDOW_CLOSED: &str = "window_closed";
@@ -360,6 +362,10 @@ pub mod code {
     pub const NO_FIELD: &str = "no_field";
     /// `type_text`: the field did not take the text (the app ignored the set, or changed it).
     pub const NOT_APPLIED: &str = "not_applied";
+    /// `type_text`: the type waited too long in the helper's UI queue (over 1 s from its
+    /// receipt) and set nothing (helper -> lanternd `ui_type_result.code`); retryable, the reply
+    /// to the agent carries `retry_ms` (fix 6 round 1).
+    pub const STALE: &str = "stale";
 }
 
 #[cfg(test)]

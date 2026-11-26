@@ -1629,25 +1629,50 @@ async fn sync(agent: &mut FakeAgent, helper: &mut FakeHelper, win: u32) {
 }
 
 /// Amendment 21: `type_text` is one `ui_type` to the helper on stream 0 (the field's text set
-/// through UiAutomation). While his window w1 holds the PC focus nothing else goes to the phone:
-/// no `focus`, no `ime`, no restore, and lanternd's view of the phone's focus stays his (a later
-/// tap on w2 still gives w1 the phone's focus back). The keyboard is not needed (no companion).
+/// through UiAutomation): no `focus` or `ime` before it. Fix 6 round 1 (Important 1): Android's
+/// `performAccessibilityAction` moves the phone's focus to the agent's window, so after the
+/// type's result (done, not_applied or an error) lanternd sends `focus` for his PC-focused
+/// window w1, the same per-action restore a tap gets, and counts the phone's focus on w1 (his
+/// next key needs no second `focus`). The keyboard is not needed (no companion).
 #[tokio::test]
-async fn type_sets_the_field_through_the_helper_with_no_focus_ime_or_restore() {
-    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+async fn type_sets_the_field_through_the_helper_then_restores_his_focus() {
+    let pause = Duration::from_millis(100);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     let focus = Control::Focus {
         activation_token: None,
     };
     his_frame(&mut c1, &mut helper, control(w1, focus)).await;
-    let id = agent.call(type_text(w2, "Lantern test")).await;
-    let (rid, typed) = ui_type_of(&mut helper, w2).await;
-    assert_eq!(typed, "Lantern test");
-    helper.assert_quiet(Duration::from_millis(400)).await;
-    helper.send(type_result(rid, w2, None));
-    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
-    // No restore (or anything else) after it either.
-    helper.assert_quiet(Duration::from_millis(600)).await;
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    for result in [
+        None,
+        Some((code::NOT_APPLIED, "the field did not take the text")),
+        Some((code::NO_FIELD, "no text field")),
+    ] {
+        let id = agent.call(type_text(w2, "Lantern test")).await;
+        let (rid, typed) = ui_type_of(&mut helper, w2).await;
+        assert_eq!(typed, "Lantern test");
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        helper.send(type_result(rid, w2, result));
+        let restore = helper.next_not_bye().await;
+        assert!(
+            is_focus(&restore) && restore.stream == w1,
+            "no restore of his window after the type's result ({:?})",
+            result.map(|r| r.0)
+        );
+        let reply = agent.reply(id).await;
+        match result {
+            None => assert_eq!(reply, done(w2, 720, 1440)),
+            Some((code, _)) => assert_eq!(err_code(reply).0, code),
+        }
+        helper.assert_quiet(Duration::from_millis(200)).await;
+    }
+    // The phone's focus counts as w1's again: his key goes without a second `focus`.
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Down)).await;
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Up)).await;
+    helper.assert_quiet(Duration::from_millis(200)).await;
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
     // Taps are unchanged: down, up, then w1's focus back.
     assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
     let mut frames = Vec::new();
@@ -1661,6 +1686,156 @@ async fn type_sets_the_field_through_the_helper_with_no_focus_ime_or_restore() {
         "the tap's restore"
     );
     helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 6 round 1 (Important 1): a pending type is the phone's one agent action: a tap (or a
+/// second type) on any window of that phone is refused `busy` until its result, and a type is
+/// refused `busy` while a gesture runs.
+#[tokio::test]
+async fn a_pending_type_is_the_phones_one_action() {
+    let (daemon, mut helper, (_c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(type_text(w2, "x")).await;
+    let (rid, _) = ui_type_of(&mut helper, w2).await;
+    for call in [tap(w1, 1, 1), tap(w2, 1, 1), type_text(w1, "y")] {
+        assert_eq!(err_code(agent.ask(call).await).0, code::BUSY);
+    }
+    helper.assert_quiet(Duration::from_millis(200)).await;
+    helper.send(type_result(rid, w2, None));
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    // A type while a gesture runs is refused the same.
+    let press = AgentCall::LongPress {
+        win: w1,
+        x: 1,
+        y: 1,
+        ms: 800,
+        size: None,
+    };
+    let id = agent.call(press).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    assert_eq!(err_code(agent.ask(type_text(w2, "z")).await).0, code::BUSY);
+    assert_eq!(agent.reply(id).await, done(w1, 720, 1440));
+    daemon.shutdown().await;
+}
+
+/// Fix 6 round 1 (Important 1): an agent window's `opened` while a type is pending sends no
+/// focus-back (it would race the type's set); the type's restore after its result gives his
+/// window the phone's focus.
+#[tokio::test]
+async fn agent_open_sends_no_focus_back_while_a_type_is_pending() {
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let (_c2, w2) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let mut typer = FakeAgent::connect(&daemon.sock).await;
+    let mut opener = FakeAgent::connect(&daemon.sock).await;
+    let open_id = opener.call(open_app(THREE, None)).await;
+    opens_until(&opens, 1).await;
+    let (mut ca, wa) = start_window(&daemon.sock, &mut helper, THREE, 0).await;
+    let id = typer.call(type_text(w2, "x")).await;
+    let (rid, _) = ui_type_of(&mut helper, w2).await;
+    helper.send(opened(wa, 720, 1440));
+    assert_eq!(recv(&mut ca).await, Some(opened(wa, 720, 1440)));
+    assert_eq!(
+        opener.reply(open_id).await,
+        Ok(AgentResult::Opened {
+            win: wa,
+            reused: false
+        })
+    );
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    helper.send(type_result(rid, w2, None));
+    let restore = helper.next_not_bye().await;
+    assert!(
+        is_focus(&restore) && restore.stream == w1,
+        "the type's restore"
+    );
+    assert_eq!(typer.reply(id).await, done(w2, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+/// Fix 6 round 1 (Important 2): his input on that phone before the helper answered a type
+/// answers the agent `user_active` at once (with the pause as `retry_ms`); the phone's focus may
+/// be on the agent's window, so his key goes after `focus` for his window; the helper's late
+/// result is dropped (no restore, nothing to the agent).
+#[tokio::test]
+async fn his_input_cancels_a_pending_type() {
+    let pause = Duration::from_millis(300);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(type_text(w2, "x")).await;
+    let (rid, _) = ui_type_of(&mut helper, w2).await;
+    refocused_then(&mut c1, &mut helper, his_key(w1, KeyAction::Down)).await;
+    let Err(AgentError {
+        code: c,
+        retry_ms: Some(retry),
+        ..
+    }) = agent.reply(id).await
+    else {
+        panic!("not refused with a retry");
+    };
+    assert_eq!(c, code::USER_ACTIVE);
+    assert!(retry <= pause.as_millis() as u64, "{retry}");
+    helper.send(type_result(rid, w2, None));
+    helper.assert_quiet(Duration::from_millis(300)).await;
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Up)).await;
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    // The phone is free for the next action once his pause is over.
+    tokio::time::sleep(pause + Duration::from_millis(50)).await;
+    let id = agent.call(type_text(w2, "y")).await;
+    let (rid, _) = ui_type_of(&mut helper, w2).await;
+    helper.send(type_result(rid, w2, None));
+    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
+    daemon.shutdown().await;
+}
+
+/// Fix 6 round 1 (Important 2): the helper's `stale` (a type that waited over 1 s in its UI
+/// queue sets nothing) reaches the agent as `stale` with a `retry_ms`, like `user_active`.
+#[tokio::test]
+async fn a_stale_type_is_answered_retryable() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(type_text(w1, "x")).await;
+    let (rid, _) = ui_type_of(&mut helper, w1).await;
+    let msg = "the type waited too long behind other UI requests; nothing was set";
+    helper.send(type_result(rid, w1, Some(("stale", msg))));
+    let Err(AgentError {
+        code: c,
+        msg: m,
+        retry_ms: Some(_),
+    }) = agent.reply(id).await
+    else {
+        panic!("not answered with a retry");
+    };
+    assert_eq!((c.as_str(), m.as_str()), (code::STALE, msg));
+    daemon.shutdown().await;
+}
+
+/// Fix 6 round 1 (Minor 1): empty text is refused `bad_request` by lanternd; nothing goes to the
+/// helper (which treats an empty `ui_type` text as a protocol error that ends the session).
+#[tokio::test]
+async fn empty_type_text_is_refused_with_nothing_sent() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    assert_eq!(
+        err_code(agent.ask(type_text(w1, "")).await).0,
+        code::BAD_REQUEST
+    );
+    helper.assert_quiet(Duration::from_millis(300)).await;
     daemon.shutdown().await;
 }
 
@@ -2112,8 +2287,8 @@ async fn agent_open_with_his_focused_window_on_another_phone_sends_no_focus() {
 
 /// Fix 4 round 1 (M1): an agent window's `opened` while another agent's action runs on that
 /// phone sends no focus-back (it would cut into the action): the action's own restore gives his
-/// window the phone's focus at its end. (Amendment 21: `type_text` is no action any more; a
-/// long press stands in for it.)
+/// window the phone's focus at its end. (A type gets the same: see
+/// `agent_open_sends_no_focus_back_while_a_type_is_pending`.)
 #[tokio::test]
 async fn agent_open_sends_no_focus_back_while_an_action_runs() {
     let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
@@ -2451,7 +2626,14 @@ async fn host_only_agent_frames_never_reach_a_helper() {
         AgentCall::CloseWindow { win },
     ] {
         let id = agent.call(call).await;
-        seen.extend(helper.drain().await);
+        let frames = helper.drain().await;
+        // A type holds the phone until the helper answers it (fix 6 round 1): answer it.
+        for f in frames.iter().filter(|f| f.kind == Kind::Control) {
+            if let Control::UiType { id: rid, .. } = decode(f) {
+                helper.send(type_result(rid, win, None));
+            }
+        }
+        seen.extend(frames);
         // Each action is done (the close waits for a `closed` nobody sends).
         if let Ok(reply) = timeout(Duration::from_millis(100), agent.reply(id)).await {
             assert!(matches!(reply, Ok(AgentResult::Done { .. })));
