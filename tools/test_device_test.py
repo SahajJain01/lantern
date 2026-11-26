@@ -4408,8 +4408,11 @@ class AgentFlowTests(unittest.TestCase):
     def test_item_50_reads_the_log_from_before_his_window_and_records_the_timeline(self):
         """Fix 5 round 1 (Important 2): the phone's clock (ms) is read before his window opens
         (the log is read from there), and the focused display is read and timed after his window
-        is active, after the agent's open, after the tap, immediately before the type and right
-        after it (fix 6: the type has no restore; the tap's is waited for before the type)."""
+        is active, after the agent's open, after the tap, immediately before the type, right
+        after it and after the type's restore (fix 6 round 1: the type moves the phone's focus and
+        lanternd hands it back; the tap's restore is waited for before the type). Minor 4: the
+        "after the agent's open" mark is taken after (a)'s wait, so (a)'s limit runs from KWin
+        listing the agent's window, not from after the mark's reads."""
         world, error, out = self.run_item(50)
         self.assertIsNone(error)
         self.assertLess(world.calls.index(("phone now",)),
@@ -4421,7 +4424,8 @@ class AgentFlowTests(unittest.TestCase):
             "after the agent's open: focused display 54",
             "after the tap: focused display 54",
             "before the type: focused display 54",
-            "right after the type: focused display 54"])
+            "right after the type: focused display 54",
+            "after the type's restore: focused display 54"])
         # Phone times in ms from the read before his window (the fake clock moves 250 ms a read).
         ms = [int(re.match(r"timeline: \+(\d+) ms", m).group(1)) for m in marks]
         self.assertEqual(ms, sorted(ms))
@@ -4433,6 +4437,14 @@ class AgentFlowTests(unittest.TestCase):
                                               ("top focused",),
                                               ("phone now",), ("top focused",)])
         self.assertEqual(calls[typ + 1:typ + 3], [("phone now",), ("top focused",)])
+        # Then the wait for his display (one read: it is his), then the restore's mark.
+        self.assertEqual(calls[typ + 3:typ + 6], [("top focused",), ("phone now",),
+                                                  ("top focused",)])
+        # Minor 4: (a)'s wait reads the focused display before the open's mark reads the clock.
+        opened = calls.index(("mcp", "open_app"))
+        first_read = calls.index(("top focused",), opened)
+        open_mark = calls.index(("phone now",), opened)
+        self.assertLess(first_read, open_mark, "the open's mark came before (a)'s wait")
 
     def test_item_50_fails_when_the_phones_focus_stays_on_the_agents_display(self):
         """(a) failing no longer skips (b) (fix 5 round 1, Minor 1): both are run and reported."""
@@ -4505,9 +4517,9 @@ class AgentFlowTests(unittest.TestCase):
         self.assertIn("helper: +2500 ms ui: type win=7 not_applied ms=12", out)
         lines = [line.strip() for line in out.splitlines()
                  if line.strip().startswith(("helper:", "timeline:"))]
-        # After the five marks as they were read, the merged block: five marks and one line.
-        block = lines[5:]
-        self.assertEqual(len(block), 6, lines)
+        # After the six marks as they were read, the merged block: six marks and one line.
+        block = lines[6:]
+        self.assertEqual(len(block), 7, lines)
         at = [int(re.match(r"\w+: \+(\d+) ms", line).group(1)) for line in block]
         self.assertEqual(at, sorted(at))
         self.assertNotIn(dt.TEXT_50, out)
@@ -4562,12 +4574,28 @@ class AgentFlowTests(unittest.TestCase):
         world.mcp_call = steals
         _, error, _ = self.run_item(50, world)
         self.assertIn("took the keyboard focus", str(error))
-        # The type moved the phone's focused display (fix 6: it must move nothing).
+        # Fix 6 round 1 (Important 1): the type moved the phone's focused display and it never
+        # came back to his within 3 s (lanternd's restore after the type): fails.
         world = FakeAgentWorld()
         typed = lambda w: any(c[:2] == ("mcp", "type_text") for c in w.calls)  # noqa: E731
         world.top_reads = lambda w: 61 if typed(w) else w.HIS_DISPLAY
         _, error, _ = self.run_item(50, world, wait_until=_fast_wait)
-        self.assertIn("the type moved the phone's focused display from 54 to 61", str(error))
+        self.assertIn("(b) the phone's focused display back on his window's (54) after the type",
+                      str(error))
+        # Moved for the moment of the type, then handed back: passes (the move is a diagnostic).
+        world = FakeAgentWorld()
+        after_type = {"n": 0}
+
+        def back_later(w):
+            if not typed(w):
+                return w.HIS_DISPLAY
+            after_type["n"] += 1
+            return 61 if after_type["n"] == 1 else w.HIS_DISPLAY
+        world.top_reads = back_later
+        _, error, out = self.run_item(50, world, wait_until=_fast_wait)
+        self.assertIsNone(error)
+        self.assertIn("right after the type: focused display 61", out)
+        self.assertIn("after the type's restore: focused display 54", out)
         # The tap's restore never came: reported, and the item goes on to the type.
         world = FakeAgentWorld()
         tapped = lambda w: any(c[:2] == ("mcp", "tap") for c in w.calls)  # noqa: E731

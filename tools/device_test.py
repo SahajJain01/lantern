@@ -93,8 +93,8 @@ unjudged). 50 (real desktop, unlocked) opens "his" Settings window as he does (`
 --phone`), makes it KWin's active window and checks that after an agent opens the test screen
 the phone's focused display is his window's again within 5 s and stays there 2 s (fix 5 (a)),
 that the agent's typed text reaches its own window's test screen while his window is focused,
-through UI automation and moving nothing (design amendment 21: the focused display the same
-right before and after the type, the helper's `ui: type … done`, no keyboard commit; on a failure
+through UI automation (design amendment 21: the focused display his window's again within 3 s
+after the type, lanternd's restore; the helper's `ui: type … done`, no keyboard commit; on a failure
 it prints the timeline and the helper's type lines, numbers only).
 Backstops: each agent item records in the suite's state file, before acting, what it owes (item
 44's dump file; the Settings/companion windows it opens: the ids its `open_app` answered or that
@@ -6325,14 +6325,16 @@ class Suite:
         agent's window the phone's focused display is his again and stays so for HOLD_FOR s
         (design amendments 19, 20). Then, whether (a) held or not (both are reported), (b) the
         agent taps the test screen's field (the phone's focused display is his again within 3 s:
-        the tap's restore) and types TEXT_50 (design amendment 21: through UI automation, moving
-        nothing): the focused display reads the same right after the type as right before it, the
+        the tap's restore) and types TEXT_50 (design amendment 21: through UI automation; the set
+        may move the phone's focus to the agent's display for the moment of the type, and lanternd
+        hands it back): the focused display is his window's again within 3 s after the type, the
         test screen logs the text within 10 s, the helper logged `ui: type win=<the agent's
         window> done` and the Lantern keyboard committed nothing since before the type; KWin's
         active window is still his; no helper or companion line holds the text. The phone's clock
         (ms) is read before his window opens: the log is read from there, and the focused display
-        is read and timed after his window is active, after the agent's open, after the tap,
-        immediately before the type and right after it. On a (b) failure the timeline is printed
+        is read and timed after his window is active, after the agent's open ((a)'s wait done,
+        so the mark doesn't widen (a)'s limit), after the tap, immediately before the type, right
+        after it (a diagnostic) and after the type's restore. On a (b) failure the timeline is printed
         with the helper's `ui: type` lines (whole-line matches only: a window id, an outcome and a
         time, never text; the last 40). Cleanup closes his window and the agent's and disables
         the test screen."""
@@ -6388,7 +6390,6 @@ class Suite:
             wait_until("KWin lists the agent's window", 10,
                        lambda: (d := kwin_on(COMPANION, FIND, "lantern_count"))
                        and "count=1" in d[0], interval=0.3)
-            mark("after the agent's open")
             check(active_class() == his_class, "the agent's window took the keyboard focus "
                                                "(KWin's active window is not his)")
             try:
@@ -6408,6 +6409,8 @@ class Suite:
             except Fail as e:
                 failures.append(str(e))
                 note(f"(a) FAILED: {e}; going on with (b)")
+            # After (a)'s wait, so the mark's own reads don't widen (a)'s limit (fix 6 round 1).
+            mark("after the agent's open")
 
             def field():
                 got, tree = read_tree(mcp, win)
@@ -6423,10 +6426,20 @@ class Suite:
                 failures.append(str(e))
             type_at, before = mark("before the type")
             tool_ok(mcp, "type_text", window=win, text=TEXT_50)
+            # The set may move the phone's focus to the agent's display for a moment (Android's
+            # accessibility action); lanternd hands it back after the type's result (amendment
+            # 21, fix 6 round 1). The immediate read is a diagnostic; the check is the hand-back.
             _, after = mark("right after the type")
             if after != before:
-                failures.append(f"(b) the type moved the phone's focused display from {before} to "
-                                f"{after} (amendment 21: it moves nothing)")
+                note(f"(b) the type moved the phone's focused display from {before} to {after}; "
+                     f"waiting for lanternd's restore")
+            try:
+                wait_until(f"(b) the phone's focused display back on his window's ({his_display}) "
+                           f"after the type", 3, lambda: top_focused_display() == his_display,
+                           interval=0.3)
+            except Fail as e:
+                failures.append(str(e))
+            mark("after the type's restore")
             want = f"text={TEXT_50}"
             try:
                 _, secs = wait_until("the test screen logs the typed text", 10,
