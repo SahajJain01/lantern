@@ -1892,6 +1892,62 @@ async fn agent_map_events_in_any_order_leave_the_phones_focus_with_his_window() 
     }
 }
 
+/// Fix 5 round 1 (amendment 20's cost, pinned): the agent window never sent its map-time
+/// enter/leave, only his window did (blur, focus). The hand-back stays armed through his enter;
+/// when he later focuses the agent window without giving it input (Alt-Tab) and leaves it for
+/// another program, its leave hands the phone's focus back to his window and lanternd counts his
+/// window focused although KWin's active window is the other program: an agent's tap then
+/// restores his window. A change of this documented behaviour must be deliberate.
+#[tokio::test]
+async fn armed_hand_back_without_the_agent_windows_map_events_counts_his_window_focused() {
+    let focus = || Control::Focus {
+        activation_token: None,
+    };
+    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(open_app(TWO, None)).await;
+    opens_until(&opens, 1).await;
+    let (mut ca, wa) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+    agent.reply(id).await.unwrap();
+    let back = helper.next().await;
+    assert!(is_focus(&back) && back.stream == w1, "after opened");
+    // Only his window's map-time leave and enter.
+    send(&mut c1, &control(w1, Control::Blur)).await;
+    agent.ask(list_windows()).await.unwrap();
+    send(&mut c1, &control(w1, focus())).await;
+    agent.ask(list_windows()).await.unwrap();
+    helper.drain().await;
+    // Later: he Alt-Tabs to the agent window (no input in it), then to another program.
+    send(&mut ca, &control(wa, focus())).await;
+    agent.ask(list_windows()).await.unwrap();
+    send(&mut ca, &control(wa, Control::Blur)).await;
+    agent.ask(list_windows()).await.unwrap();
+    let frames = helper.drain().await;
+    let focuses: Vec<u32> = frames
+        .iter()
+        .filter(|f| is_focus(f))
+        .map(|f| f.stream)
+        .collect();
+    assert_eq!(
+        focuses,
+        vec![wa, w1],
+        "the agent window's focus, then the armed hand-back to his window"
+    );
+    // lanternd counts his window focused: the agent's tap restores it.
+    assert_eq!(agent.ask(tap(wa, 1, 1)).await, done(wa, 720, 1440));
+    helper.next().await;
+    helper.next().await;
+    let restore = helper.next().await;
+    assert!(
+        is_focus(&restore) && restore.stream == w1,
+        "the tap's restore goes to his window"
+    );
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
 /// Fix 4 group B: no extra `focus` when no Lantern window of that phone has the PC focus (the
 /// phone's focus may stay on the agent's display), and none for his own opens.
 #[tokio::test]
