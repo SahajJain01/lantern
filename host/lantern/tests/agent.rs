@@ -1814,6 +1814,84 @@ async fn agent_open_gives_the_phones_focus_back_to_his_window() {
     daemon.shutdown().await;
 }
 
+/// One map-time keyboard event of fix 5's interleavings: his window's (KWin's leave at the
+/// agent window's activation, its enter at the script's hand-back) or the agent window's.
+#[derive(Debug, Clone, Copy)]
+enum MapEvent {
+    HisBlur,
+    HisFocus,
+    AgentFocus,
+    AgentBlur,
+}
+
+/// Fix 5 (a): at the agent window's map, KWin's activation and the script's hand-back give his
+/// window a leave and an enter and the agent window an enter and a leave: four frames on two
+/// connections, in any interleaving that keeps each window's own order. Whatever order lanternd
+/// reads them in, the last `focus` the helper sees is his window's, and lanternd still counts
+/// his window as the PC-focused one (an agent's tap afterwards restores it). Before fix 5, his
+/// enter disarmed the hand-back, so the order his-leave, his-enter, agent-enter, agent-leave
+/// left the phone on the agent's display and lanternd with no focused window (W34's runs on
+/// `f47bbcd`: `restore=""` in the journal exactly where the phone's focus moved).
+#[tokio::test]
+async fn agent_map_events_in_any_order_leave_the_phones_focus_with_his_window() {
+    use MapEvent::*;
+    let orders: [[MapEvent; 4]; 6] = [
+        [AgentFocus, AgentBlur, HisBlur, HisFocus],
+        [AgentFocus, HisBlur, AgentBlur, HisFocus],
+        [AgentFocus, HisBlur, HisFocus, AgentBlur],
+        [HisBlur, AgentFocus, AgentBlur, HisFocus],
+        [HisBlur, AgentFocus, HisFocus, AgentBlur],
+        [HisBlur, HisFocus, AgentFocus, AgentBlur],
+    ];
+    let focus = || Control::Focus {
+        activation_token: None,
+    };
+    for order in orders {
+        let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+        let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        his_frame(&mut c1, &mut helper, control(w1, focus())).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(open_app(TWO, None)).await;
+        opens_until(&opens, 1).await;
+        let (mut ca, wa) = open_window(&daemon.sock, &mut helper, TWO, 0, (720, 1440)).await;
+        agent.reply(id).await.unwrap();
+        let back = helper.next().await;
+        assert!(
+            is_focus(&back) && back.stream == w1,
+            "{order:?}: after opened"
+        );
+        for event in order {
+            match event {
+                HisBlur => send(&mut c1, &control(w1, Control::Blur)).await,
+                HisFocus => send(&mut c1, &control(w1, focus())).await,
+                AgentFocus => send(&mut ca, &control(wa, focus())).await,
+                AgentBlur => send(&mut ca, &control(wa, Control::Blur)).await,
+            }
+            // The hub has read it before the next one is sent (an answered call comes after).
+            agent.ask(list_windows()).await.unwrap();
+        }
+        let frames = helper.drain().await;
+        let last = frames.iter().rev().find(|f| is_focus(f));
+        assert_eq!(
+            last.map(|f| f.stream),
+            Some(w1),
+            "{order:?}: the phone's last focus ({} frames)",
+            frames.len()
+        );
+        // lanternd still counts his window as the PC-focused one: an agent action restores it.
+        assert_eq!(agent.ask(tap(wa, 1, 1)).await, done(wa, 720, 1440));
+        helper.next().await;
+        helper.next().await;
+        let restore = helper.next().await;
+        assert!(
+            is_focus(&restore) && restore.stream == w1,
+            "{order:?}: the tap's restore"
+        );
+        helper.assert_quiet(Duration::from_millis(100)).await;
+        daemon.shutdown().await;
+    }
+}
+
 /// Fix 4 group B: no extra `focus` when no Lantern window of that phone has the PC focus (the
 /// phone's focus may stay on the agent's display), and none for his own opens.
 #[tokio::test]

@@ -1813,9 +1813,14 @@ impl Hub {
     }
 
     /// A `focus` from window `win`: an armed hand-back of any other window is over (the PC's
-    /// focus moved by itself).
+    /// focus moved by itself), unless `win` is that hand-back's own target. His window's enter
+    /// is KWin's script handing the PC focus back, and it can reach lanternd before the agent
+    /// window's map-time enter and leave do (two connections, fix 5): that leave must still
+    /// give the phone's focus back, else the agent window's forwarded enter is the last one.
     pub(super) fn agents_focus_from(&mut self, win: u32) {
-        self.agents.handback.retain(|agent, _| *agent == win);
+        self.agents
+            .handback
+            .retain(|agent, his| *agent == win || *his == win);
     }
 
     /// Sends `focus` for window `back` to phone `serial`'s helper (after its owed releases), as
