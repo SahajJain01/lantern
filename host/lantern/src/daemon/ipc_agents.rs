@@ -56,6 +56,11 @@ pub(super) struct AgentState {
     /// Per phone, the releases (pointer cancels, key ups) of stopped actions that its helper
     /// queue had no room for: sent before anything else the hub sends to that phone.
     pub(super) owed: HashMap<String, Owed>,
+    /// Types that stopped waiting without the helper's result (timed out, or their agent
+    /// left), by `rid`: `(serial, win)`. The helper may still set the text, so its late result
+    /// restores his window's focus with no reply (fix 6 round 2, re-review Minor 3). They do not
+    /// hold the phone. Gone with their result, their phone's session or their window.
+    pub(super) late_types: HashMap<u64, (String, u32)>,
 }
 
 /// Releases owed to one phone's helper, oldest first; `warned` once a flush failed.
@@ -91,8 +96,14 @@ pub(super) enum Wait {
     Shot { win: u32 },
     /// `type_text`: phone `serial`'s helper's `ui_type_result` for window `win` (design
     /// amendment 21: the helper sets the field's text through UiAutomation). While it waits it
-    /// is the phone's one agent action; his input on that phone answers it `user_active`.
-    Type { serial: String, win: u32 },
+    /// is the phone's one agent action. His input on that phone marks it `cancelled` but keeps
+    /// it (fix 6 round 2): the helper may be setting the text right then, so the agent gets
+    /// the helper's real outcome and his window the restore when the result comes.
+    Type {
+        serial: String,
+        win: u32,
+        cancelled: bool,
+    },
     /// An input action's task ([`act`]) on window `win` of phone `serial`.
     Act {
         serial: String,
@@ -307,8 +318,8 @@ pub(super) struct Apps {
     pub(super) synced: bool,
 }
 
-/// `retry_ms` of a `stale` type (the helper's UI queue was busy; nothing was set): try again
-/// soon.
+/// `retry_ms` of a `stale` type (it was over 1 s past its receipt on the phone; nothing was
+/// set): try again soon.
 const STALE_RETRY_MS: u64 = 500;
 
 /// Why an open spawned by the run loop cannot happen.
@@ -469,6 +480,10 @@ impl Hub {
                 Wait::Act { .. } => "the action did not finish in time".to_owned(),
             };
             tracing::info!(rid, "agent request timed out");
+            if let Wait::Type { serial, win, .. } = wait {
+                // The helper may still set it: its late result still restores his focus.
+                self.agents.late_types.insert(rid, (serial.clone(), *win));
+            }
             // A pressed pointer or key is released: nothing stays down on the phone.
             self.stop_act(rid);
             self.answer(rid, Err(error(code::TIMEOUT, msg)));
@@ -637,6 +652,14 @@ impl Hub {
             .collect();
         for rid in acts {
             self.stop_act(rid);
+        }
+        // Its types the helper may still set: their late results still restore his focus.
+        for (rid, p) in &self.agents.pending {
+            if let Wait::Type { serial, win, .. } = &p.wait {
+                if p.cid == cid {
+                    self.agents.late_types.insert(*rid, (serial.clone(), *win));
+                }
+            }
         }
         let before = self.agents.pending.len();
         self.agents.pending.retain(|_, p| p.cid != cid);
@@ -1089,6 +1112,7 @@ impl Hub {
         let wait = Wait::Type {
             serial: serial.clone(),
             win,
+            cancelled: false,
         };
         let rid = self.wait_for(cid, id, limit, wait);
         tracing::info!(cid, id, rid, win, serial, "agent type: asking the phone");
@@ -1108,9 +1132,13 @@ impl Hub {
     /// A `ui_type_result` from phone `serial`'s helper: credited only to the waiting
     /// `type_text` with that `id` on that phone and window; `done` (with the window's current
     /// size) when it carries no error, else its code (`ui_unavailable` when it has none; `stale`
-    /// with a `retry_ms`). Then, whatever the answer, his PC-focused window on that phone gets
-    /// the phone's focus back, as after an action (his input since the send would have answered
-    /// the type already, [`Self::agents_his_input`]). Logged by id, serial and code only.
+    /// with a `retry_ms`). A type his input cancelled gets the same real outcome: a set that
+    /// happened is `done`, never `user_active` (fix 6 round 2). Then, whatever the answer, his
+    /// PC-focused window on that phone gets the phone's focus back, as after an action: the
+    /// set may have moved it, even after his input. The late result of a type that timed out
+    /// or whose agent left ([`AgentState::late_types`]) answers no one and only restores, and
+    /// not while another agent action runs on the phone (its own restore comes at its end).
+    /// Logged by id, serial and code only.
     pub(super) async fn agents_type_result(
         &mut self,
         serial: &str,
@@ -1118,13 +1146,46 @@ impl Hub {
         win: u32,
         failed: Option<(Option<String>, Option<String>)>,
     ) -> Result<(), HelperWedged> {
-        let ours = self.agents.pending.get(&id).is_some_and(
-            |p| matches!(&p.wait, Wait::Type { serial: s, win: w } if s == serial && *w == win),
-        );
-        if !ours {
-            tracing::debug!(id, serial, win, "type result for no waiting type; dropped");
-            return Ok(());
-        }
+        let ours = self.agents.pending.get(&id).and_then(|p| match &p.wait {
+            Wait::Type {
+                serial: s,
+                win: w,
+                cancelled,
+            } if s == serial && *w == win => Some(*cancelled),
+            _ => None,
+        });
+        let Some(cancelled) = ours else {
+            let late = self
+                .agents
+                .late_types
+                .get(&id)
+                .is_some_and(|(s, w)| s == serial && *w == win);
+            if !late {
+                tracing::debug!(id, serial, win, "type result for no waiting type; dropped");
+                return Ok(());
+            }
+            self.agents.late_types.remove(&id);
+            let back = self
+                .restore_target(serial, win)
+                .filter(|_| !self.phone_acting(serial));
+            tracing::info!(
+                id,
+                serial,
+                win,
+                "agent type: late result; nothing to answer"
+            );
+            return match back {
+                Some(back) => {
+                    tracing::debug!(
+                        win,
+                        back,
+                        "late type result: phone focus back to his window"
+                    );
+                    self.focus_back(serial, back).await
+                }
+                None => Ok(()),
+            };
+        };
         let reply = match failed {
             None => {
                 let (w, h) = self.agents.sizes.get(&win).copied().unwrap_or((0, 0));
@@ -1144,6 +1205,7 @@ impl Hub {
             id,
             serial,
             win,
+            cancelled,
             code = reply.as_ref().err().map_or("", |e| e.code.as_str()),
             "agent type: the phone answered"
         );
@@ -1403,20 +1465,23 @@ impl Hub {
     /// His input on phone `serial` (before his frame is forwarded): every running action of
     /// that phone that has not finished stops, what it holds pressed released (or owed), and is
     /// answered `user_active`; a finished one only drops its restore. A type the helper has not
-    /// answered yet is answered `user_active` too (its late result is dropped, with no restore;
-    /// the helper itself sets nothing once a type waited over 1 s in its queue).
+    /// answered yet is marked cancelled and kept (fix 6 round 2): the helper may be setting it
+    /// right now (it sets nothing past 1 s from its receipt), so it still holds the phone, and
+    /// its result gives the agent the real outcome and his window the restore
+    /// ([`Self::agents_type_result`]).
     pub(super) fn agents_his_input(&mut self, serial: &str) {
-        let types: Vec<u64> = self
-            .agents
-            .pending
-            .iter()
-            .filter(|(_, p)| matches!(&p.wait, Wait::Type { serial: s, .. } if s == serial))
-            .map(|(rid, _)| *rid)
-            .collect();
-        let pause = self.agent_limits.user_pause;
-        for rid in types {
-            tracing::info!(rid, serial, "agent type: his input came first; cancelled");
-            self.answer(rid, Err(user_active(pause, pause)));
+        for (rid, p) in self.agents.pending.iter_mut() {
+            if let Wait::Type {
+                serial: s,
+                cancelled,
+                ..
+            } = &mut p.wait
+            {
+                if s == serial && !*cancelled {
+                    tracing::info!(rid, serial, "agent type: his input came first; cancelled");
+                    *cancelled = true;
+                }
+            }
         }
         let acts: Vec<u64> = self
             .agents
@@ -1747,6 +1812,7 @@ impl Hub {
             self.answer(rid, Err(error(code::SESSION_ENDED, msg)));
         }
         self.agents.apps.remove(serial);
+        self.agents.late_types.retain(|_, (s, _)| s != serial);
         self.agents.opens.retain(|(s, ..)| s != serial);
         self.agents.reopens.retain(|(s, ..)| s != serial);
         // The helper is gone, and the display with what was pressed on it.
@@ -1759,6 +1825,7 @@ impl Hub {
     pub(super) fn agents_release(&mut self, win: u32) {
         self.agents.sizes.remove(&win);
         self.agents.spawned.remove(&win);
+        self.agents.late_types.retain(|_, (_, w)| *w != win);
         self.agents
             .handback
             .retain(|agent, his| *agent != win && *his != win);

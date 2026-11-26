@@ -362,9 +362,10 @@ pub mod code {
     pub const NO_FIELD: &str = "no_field";
     /// `type_text`: the field did not take the text (the app ignored the set, or changed it).
     pub const NOT_APPLIED: &str = "not_applied";
-    /// `type_text`: the type waited too long in the helper's UI queue (over 1 s from its
-    /// receipt) and set nothing (helper -> lanternd `ui_type_result.code`); retryable, the reply
-    /// to the agent carries `retry_ms` (fix 6 round 1).
+    /// `type_text`: the type was over 1 s past its receipt before it ran or right before the
+    /// set (the helper's UI queue, the attach, a fresh attach's window poll) and set nothing
+    /// (helper -> lanternd `ui_type_result.code`); retryable, the reply to the agent carries
+    /// `retry_ms` (fix 6 rounds 1 and 2).
     pub const STALE: &str = "stale";
 }
 

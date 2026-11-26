@@ -283,8 +283,9 @@ pub fn list() -> Value {
               window afterwards. In a password field the text replaces what is there. Refused \
               no_field when no text field has input focus, not_applied when the app did not \
               take the text, ui_in_use while another tool holds the phone's UI automation, \
-              user_active when the owner used the phone before it was set, stale when it \
-              waited too long on the phone (nothing set; retry after retry_ms).",
+              user_active while the owner is using the phone (nothing sent), stale when it \
+              waited too long on the phone (nothing set; retry after retry_ms). Once sent, \
+              the answer says what the phone did, even if the owner used it meanwhile.",
             json!({"window": window,
                     "text": {"type": "string", "description": "the text to type"}}),
             &["window", "text"]
@@ -844,6 +845,9 @@ mod tests {
         assert!(!d.contains("keyboard"), "{d}");
         // Fix 6 round 1: the set can move the phone's focus for a moment; Lantern hands it back.
         assert!(!d.contains("nothing else"), "{d}");
+        // Fix 6 round 2: his input after the send no longer answers the type user_active (the
+        // set may still happen); user_active is only the refusal before anything is sent.
+        assert!(!d.contains("before it was set"), "{d}");
         for word in [
             "tap the field first",
             "no_field",

@@ -606,6 +606,42 @@ async fn debug_log_has_no_tree_or_typed_text() {
     daemon.shutdown().await;
 }
 
+/// Fix 6 round 2 (re-review Minor 1): the helper's `stale` for a type reaches the MCP client
+/// through `lantern mcp` as a tool error `stale` with `retry_ms` 500 (nothing was set; try
+/// again soon).
+#[tokio::test]
+async fn stale_type_reaches_the_client_with_retry_ms() {
+    let scratch = Scratch::new();
+    let (daemon, mut helper) = daemon_in(&scratch).await;
+    let (_client, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let mut mcp = Mcp::spawn(&scratch, "info");
+    mcp.initialize().await;
+    list_until(&mut mcp, w).await;
+    let id = mcp
+        .call("type_text", json!({"window": w, "text": "x"}))
+        .await;
+    let f = helper.next_not_bye().await;
+    let Control::UiType { id: rid, win, .. } = decode(&f) else {
+        panic!("the helper got something else than ui_type");
+    };
+    assert_eq!(win, w);
+    let msg = "the type waited too long behind other UI requests; nothing was set";
+    let stale = Control::UiTypeResult {
+        id: rid,
+        win: w,
+        error: Some(msg.into()),
+        code: Some("stale".into()),
+    };
+    helper.send(control(0, stale));
+    let r = mcp.result(&id).await;
+    assert_eq!(error_code(&r), "stale");
+    let body = text(&r);
+    assert_eq!(body["retry_ms"], 500, "{body}");
+    assert_eq!(body["message"], msg, "{body}");
+    drop(mcp);
+    daemon.shutdown().await;
+}
+
 /// H-M4: stdin ends while a call still waits (a tree read the helper never answers, limit
 /// 15 s): `lantern mcp` exits 0 after the 2 s grace, not at the call's limit.
 #[tokio::test]
