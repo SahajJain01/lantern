@@ -297,7 +297,15 @@ today's acceptance records its results on its own branches, not here.
   its connection's process is one lanternd spawned for an agent (the pids Lantern's KWin script
   reads), not when an agent waits for its app; no focus-back while an agent action runs on that
   phone (the action's restore does it); an agent's reopen after the unlock reuses an open window of
-  its app. Item 45 is to be re-run (plus 44–49 as a regression), then R1b–R9 with Sahaj). Self-test
+  its app. Fix round 5 (W34's re-run on `f47bbcd`: the phone's focus moved to the agent's display
+  in 3 of 6 opens, and an agent's `type_text` never arrived while his window was focused, 0 of 4):
+  (a) his window's own map-time enter no longer disarms the agent window's hand-back (the four
+  map-time frames come on two connections in any order; lanternd lost his focused window in
+  exactly the failing runs, journal `restore=""`; amendment 20); (b) BLOCKED on a device
+  experiment: the loss is on the phone (keyboard binding after `setFocusedTask`), and new item 50
+  prints what names it; (c) item 50 `agent_types_while_his_window_is_focused` (real desktop,
+  unlocked; run with 48) and the rewritten hand lines in R1's notes. Item 45 is to be re-run
+  (plus 44–50 as a regression), then R1b–R9 with Sahaj). Self-test
   leak, found 26 Nov while gating fix round 2: under `env -i` the self-tests' fake tools had an
   empty `#!` (no `sys.executable`), so `acc run -- …` fell through PATH to the PC's real `systemctl
   --user stop/start lanternd`, `adb … KEYCODE_SLEEP`, `busctl` and `loginctl` (lanternd restarted
@@ -342,7 +350,7 @@ today's acceptance records its results on its own branches, not here.
     3 s, his window's focus given back.
   - `lantern mcp` (`mcp/`): JSON-RPC 2.0 on stdio (2025-06-18, tools only), 15 tools, element
     ids per tree snapshot, window ids per lanternd connection; stdout carries only protocol.
-  - Suite: items 44–49 (all automatic; 48 on the real, unlocked desktop). Tools: `acc.py a11y`
+  - Suite: items 44–50 (all automatic; 48 and 50 on the real, unlocked desktop). Tools: `acc.py a11y`
     (with `--record`/`--compare`), `procs`, `mcp`, `test-screen`, `test-text`, `holder`,
     `kill-holder`, `locked`, `windows-save`, `windows-new`, `suite-state` for the run sheet.
   - Tests (after the final review and its residual fixes, 25 Nov, `0a20268`): `cargo test
@@ -558,7 +566,7 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
    after each). Tell him first: "While the next two runs go (a few minutes), please don't open
    Settings or Lantern's test screen on the Xiaomi by hand." (The suite closes any such window
    that an item opened and that wasn't there before the item, so a window he opened during an
-   item would be closed under him; and items 44, 45 and 47–49 refuse to start while Settings
+   item would be closed under him; and items 44, 45 and 47–50 refuse to start while Settings
    already has a Lantern window on the Xiaomi.)
 
    ```sh
@@ -566,7 +574,7 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
    python3 tools/acc.py --dir ~/lantern-acceptance-8a phones
    python3 tools/acc.py --dir ~/lantern-acceptance-8a run --log passA8a.log -- python3 -u tools/device_test.py --only 44 45 46 47 49
    python3 tools/acc.py --dir ~/lantern-acceptance-8a settle 20e9318 ready
-   python3 tools/acc.py --dir ~/lantern-acceptance-8a run --log item48.log -- python3 -u tools/device_test.py --only 48
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a run --log item48.log -- python3 -u tools/device_test.py --only 48 50
    python3 tools/acc.py --dir ~/lantern-acceptance-8a settle 20e9318 ready
    python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318 --compare
    python3 tools/acc.py --dir ~/lantern-acceptance-8a windows-save r1
@@ -574,8 +582,8 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
 
    - A separate `--only 48` or `--only 49` run must start at least 4 s after an earlier run's
      item 47 ended (his input pauses agents for 3 s; the in-run wait doesn't cross runs).
-   - Expect `EXIT 0` for the install, `5/5 PASS` in `passA8a.log` and `1/1 PASS` in
-     `item48.log`. The suite serves only the Xiaomi (its preflight pins `LANTERN_SERIAL`) and
+   - Expect `EXIT 0` for the install, `5/5 PASS` in `passA8a.log` and `2/2 PASS` in
+     `item48.log` (items 48 and 50). The suite serves only the Xiaomi (its preflight pins `LANTERN_SERIAL`) and
      puts lanternd back as before; the Motorola then reads `waiting` if it was connected. After a
      lost transcript, the result lines are read back with:
 
@@ -614,29 +622,39 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      first agent open and unloads it at every stop, and the suite restarts lanternd at its start and
      end (LANTERN_SERIAL is pinned, then put back), so the lanternd running afterwards has had no
      agent open. After R10's Quit the same command must print `false`.
-   - Item 48's window opened unfocused (the KWin script gave focus back; the window still had a
-     keyboard enter/leave at its map): item 46-style typing by the agent into that window
-     (`type_text`/`press_key` on its window id) must still reach that window's display on the
-     phone, and his other Lantern window's display must keep the phone's focus. Record either
-     result.
-   - **Fix round 4, group B (design amendment 19): the phone's top focused display after item
-     48's open.** The suite doesn't read it; do it by hand after `windows-save r1` (no lanternd
-     restart in between), with no Settings window of the Xiaomi open (close it first: a reused
-     window opens nothing, and the check would then show nothing). `test-screen 20e9318 on`, then
-     open the test window as R6 does, `mcp open_app '{"serial": "20e9318", "package":
-     "dev.lantern.companion"}'` (it prints the window's id `<B>`), and click the Lantern test
-     window so it holds the PC focus (computer use). Then from the terminal tool (no desktop
-     window takes the focus) read the phone's top focused display with `python3 tools/acc.py
-     --dir ~/lantern-acceptance-8a run -- sh -c "adb -s 20e9318 shell dumpsys window | grep -m1
-     -o 'mTopFocusedDisplayId=[0-9]*'"` (a read only; it prints `mTopFocusedDisplayId=N` and
-     nothing of the screen), run `mcp open_app '{"serial": "20e9318", "package":
-     "com.android.settings"}'` (it prints the window's id `<W>`), read it again 3 s later, then
-     `mcp close_window '{"window": <W>}'`, `mcp close_window '{"window": <B>}'` and
-     `test-screen 20e9318 off`. Expect the same `N` before and after the open (the test window's
-     display) and KWin's active window still the test window. A different `N` while the agent's
-     window is open (the agent's display) is the finding. Record both numbers. With no Lantern
-     window of the Xiaomi focused (as in item 48 itself, run from a terminal), `N` may stay the
-     agent's display: expected.
+   - **Item 50: his focused window while an agent opens and types (fix rounds 4 and 5, design
+     amendments 19 and 20).** Item 50 opens "his" Settings window the way he does (`lantern open
+     --phone 20e9318`, started by the suite, which `acc.py run` starts with the clean
+     environment: no agent marker, no activation token), makes it KWin's active window, and
+     checks (a) that the phone's top focused display (`mTopFocusedDisplayId`) is his window's
+     again within 5 s of an agent's `open_app` of the test screen and stays there 2 s, (b) that
+     the agent's `tap` + `type_text` into its own test window arrives (`LanternTest: text=`, as
+     item 46) while his window is focused, and that his window has the phone's focus again within
+     3 s after it, KWin's active window his throughout. Copy its `(a)` and `(b)` notes. On `FAIL
+     50 … (b) …` also copy every `keyboard: +N ms …` line and the `focused display …, keyboard
+     bound to display …` line it printed (numbers only): they are fix round 5's device experiment
+     for (b) (which display the Lantern keyboard was on when the commit came).
+   - **The same by hand** (only if item 50 can't run, e.g. no KDE scripting; no lanternd restart
+     in between, no Settings window of the Xiaomi open first: a reused window is not a new one).
+     His window is opened the way he opens it, never through an agent: he clicks Settings in the
+     Xiaomi's Lantern menu folder, or start `python3 tools/acc.py --dir ~/lantern-acceptance-8a
+     run -- lantern open --phone 20e9318 com.android.settings` in the background (it runs until
+     that window closes); then he clicks that window so it holds the PC focus. `test-screen
+     20e9318 on`. Read the phone's focused display with `python3 tools/acc.py --dir
+     ~/lantern-acceptance-8a run -- sh -c "adb -s 20e9318 shell dumpsys window | grep -m1 -o
+     'mTopFocusedDisplayId=[0-9]*'"` (a read only; it prints `mTopFocusedDisplayId=N`, `N` his
+     window's display), run `mcp open_app '{"serial": "20e9318", "package":
+     "dev.lantern.companion"}'` (it prints the test window's id `<B>`) and read it again 3 s
+     later. Expect the same `N` and KWin's active window still his; a different `N` (the agent's
+     display) is the finding. Record both numbers. With no Lantern window of the Xiaomi focused
+     (item 48 run from a terminal), `N` may stay the agent's display: expected.
+   - **Typing check, by hand** (right after the line above, his window still focused): `mcp
+     type_text '{"window": <B>, "text": "r1 his focus"}'` (the test screen's field has the focus
+     already), then `test-text 20e9318 'r1 his focus'` and the `mTopFocusedDisplayId` read
+     again. Expect `type_text: ok`, `SEEN: the test screen's last text is 'r1 his focus'` and
+     `N` (his window's display: the phone's focus is back with his window). `NOT SEEN` is the
+     finding (fix round 5 (b)). Then `mcp close_window '{"window": <B>}'`, `test-screen 20e9318
+     off`, and his Settings window closed (he closes it, or stop the background `acc.py run`).
    - The agent's window comes up covered by his window: the agent's `screenshot` of it and the
      window's first frames must still work while it is covered (no blank or stale picture from
      render throttling of hidden surfaces). Record either result.
@@ -2861,7 +2879,7 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
 | `tools/build.py` | Targets: `helper`, `companion`, `all`, `install` (also the Lantern launcher `dev.lantern.Lantern.desktop`), `uninstall` (runs `lantern undo-setup` best effort, removes the launcher). |
 | `tools/acc.py` | The device-acceptance run sheet's helper ("Plan 5 + Plan 6 device acceptance" and "Plan 7 device acceptance"): `--dir <backup dir>` (outside the repository) then a subcommand (`--help` lists them). Records each phone's on/off choice and settings and his PC files once, checks them during the session, and puts them back; it never writes a phone setting while a session is live there, and reads every write back. Plan 7's `saved-pins` reads KDE Wallet only as counts (the collection's `Locked`, then `SearchItems` paths, never a secret) and `journal pin` lanternd's saved-PIN lines. Plan 8a's `a11y` (`--record`/`--compare`: `accessibility_enabled`, bound services and the two rotation keys), `procs`, `mcp` (one agent call through `lantern mcp`, result words and counts only; `open_app` ids go to `opened.txt`), `test-screen`, `test-text`, `holder`/`kill-holder` (R1b's holder by the pid its own shell printed, never another), `locked` (logind's `LockedHint`, read only), `windows-save`/`windows-new` and `suite-state` serve the "Plan 8a device acceptance" sheet (backup directory `~/lantern-acceptance-8a`). Self-tests: `python3 -m unittest tools/test_acc.py`. |
 | `tools/key_probe.py` | Ctrl-shortcut probe for Windows App (field finding 3): types four encodings of Ctrl+Backspace through the helper jar's `KeyProbe` into the focused remote field, then `--readout "<line>"` judges which work. Needs `--serial`; never runs on its own. |
-| `tools/device_test.py` | On-device acceptance suite, items 1–49 (see its docstring; 44–49 are Plan 8a's agent items through `lantern mcp`, 48 on the real desktop; each checks `accessibility_enabled` and the rotation keys at its end; 49 kills only its own holder, by the pid its own shell printed; 44 and 49 `SKIP … (cannot judge: …)` with an accessibility service on, not a pass; a later run's cleanup closes only exact recorded agent window ids and deletes item 44's dump file; the list below dates from items 1–26; 38–42 are Plan 6's notification items, 39 runs only when named in `--only`, 42 and 43 need `--manual`, 43 is Plan 7's saved PIN on the Motorola; `--restore-permissions` puts back the companion's `POST_NOTIFICATIONS` after a run): `--manual` adds the manual items (8, 14, 21, 24–27, 33, 42, 43: replugs, PIN, clicks; each wait for Sahaj prints `>>>` and lasts up to `LANTERN_MANUAL_WAIT`, default 3600 s; the suite never uses `adb reconnect`), `--only N…` (numbers or names), `--nested` (headless KWin for a locked desktop; items 20 and 26 still need the real session bus), `--state`. The preflight pins `LANTERN_SERIAL` (restored afterwards), so other phones may stay plugged in, except for items 24–26: they lift it and refuse to run while another phone is attached (run them as their own pass). |
+| `tools/device_test.py` | On-device acceptance suite, items 1–50 (see its docstring; 44–50 are Plan 8a's agent items through `lantern mcp`, 48 and 50 on the real desktop; each checks `accessibility_enabled` and the rotation keys at its end; 49 kills only its own holder, by the pid its own shell printed; 44 and 49 `SKIP … (cannot judge: …)` with an accessibility service on, not a pass; a later run's cleanup closes only exact recorded agent window ids and deletes item 44's dump file; the list below dates from items 1–26; 38–42 are Plan 6's notification items, 39 runs only when named in `--only`, 42 and 43 need `--manual`, 43 is Plan 7's saved PIN on the Motorola; `--restore-permissions` puts back the companion's `POST_NOTIFICATIONS` after a run): `--manual` adds the manual items (8, 14, 21, 24–27, 33, 42, 43: replugs, PIN, clicks; each wait for Sahaj prints `>>>` and lasts up to `LANTERN_MANUAL_WAIT`, default 3600 s; the suite never uses `adb reconnect`), `--only N…` (numbers or names), `--nested` (headless KWin for a locked desktop; items 20 and 26 still need the real session bus), `--state`. The preflight pins `LANTERN_SERIAL` (restored afterwards), so other phones may stay plugged in, except for items 24–26: they lift it and refuse to run while another phone is attached (run them as their own pass). |
 
 ## Environment facts
 - Phone: Xiaomi 11T Pro, serial `20e9318`, Android 17 / SDK 37, LineageOS 24, swipe keyguard, USB

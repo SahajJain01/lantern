@@ -1183,7 +1183,10 @@ handled the agent window's first `opened` (a window whose process lanternd spawn
 an `open_app`, or an agent's open reopened after the unlock), and again when the agent window's first `blur` follows its own
 `focus` (the map-time enter/leave); lanternd then counts his window as focused again. The second
 is not sent when another window's `focus` came in between, when he gave the agent window input,
-or when either window is released. Neither is sent while an agent action runs on that phone: the
+or when either window is released. His window's own `focus` does not count as another window's:
+at the map KWin's script makes his window active again, so his window's leave and enter reach
+lanternd on its own connection and may come before the agent window's enter and leave (design
+amendment 20); the agent window's leave still gives his window the phone's focus back then. Neither is sent while an agent action runs on that phone: the
 action's own restore gives his window the phone's focus at its end. The agent window's own `focus` is forwarded as before (without
 the script, the agent's window keeps the PC focus and his typing there needs the phone's focus).
 No PC (KWin) focus is moved. With none of his Lantern windows of that phone focused, nothing is

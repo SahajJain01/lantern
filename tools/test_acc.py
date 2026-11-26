@@ -3820,7 +3820,7 @@ class Plan8aSheetTests(unittest.TestCase):
              "--only", "44", "45", "46", "47", "49")
         settle_x()
         acc_("run", "--log", "item48.log", "--", "python3", "-u", "tools/device_test.py",
-             "--only", "48")
+             "--only", "48", "50")
         settle_x()
         acc_("a11y", X, "--compare")
         acc_("windows-save", "r1")

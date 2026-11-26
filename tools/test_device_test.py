@@ -3558,6 +3558,7 @@ AGENT_ITEMS = {
     47: "his_input_pauses_the_agent",
     48: "agent_open_takes_no_focus",
     49: "ui_automation_in_use_by_another_tool",
+    50: "agent_types_while_his_window_is_focused",
 }
 
 
@@ -3658,7 +3659,7 @@ class AgentItemsTests(unittest.TestCase):
             self.assertNotIn(name, dt.STEPS, "an automatic item has no steps for Sahaj")
             self.assertIn(name, dt.default_items(manual=False, pair=False))
             self.assertTrue(callable(getattr(dt.Suite, name)))
-        self.assertEqual(len(dt.ITEMS), 49)
+        self.assertEqual(len(dt.ITEMS), 50)
         for name in dt.MANUAL:  # the manual ones keep their steps
             self.assertIn(name, dt.STEPS)
         suite = dt.Suite.__new__(dt.Suite)
@@ -3670,6 +3671,8 @@ class AgentItemsTests(unittest.TestCase):
         for over, item, want in (
                 (dict(NESTED=object(), desktop_locked=lambda: False), 48, "--nested"),
                 (dict(NESTED=None, desktop_locked=lambda: True), 48, "unlock"),
+                (dict(NESTED=object(), desktop_locked=lambda: False), 50, "--nested"),
+                (dict(NESTED=None, desktop_locked=lambda: True), 50, "unlock"),
                 (dict(NESTED=None, desktop_locked=lambda: True), 47, "--nested")):
             with patched(dt, **quiet, **over), self.assertRaises(dt.Fail) as cm:
                 getattr(suite, AGENT_ITEMS[item])()
@@ -3678,6 +3681,7 @@ class AgentItemsTests(unittest.TestCase):
         self.assertEqual(touched, [], "a refusal touched something first")
         self.assertIn("47", dt.LOCKED_WARNING)
         self.assertIn("48", dt.LOCKED_WARNING)
+        self.assertIn("50", dt.LOCKED_WARNING)
 
     def test_item_44_reads_a11y_setting_without_writing(self):
         src = (HERE / "device_test.py").read_text()
@@ -3731,10 +3735,13 @@ class AgentItemsTests(unittest.TestCase):
             self.assertIn("agent_window_steps(lambda: mcp, wins)", body, name)
             screen = "test_activity(False)" in body
             self.assertEqual(screen, name in ("agent_types_into_test_screen",
-                                              "his_input_pauses_the_agent"), name)
+                                              "his_input_pauses_the_agent",
+                                              "agent_types_while_his_window_is_focused"), name)
             self.assertEqual("stop_holders" in body,
                              name == "ui_automation_in_use_by_another_tool", name)
-            self.assertEqual("his.kill()" in body, name == "his_input_pauses_the_agent", name)
+            self.assertEqual("his.kill()" in body, name in ("his_input_pauses_the_agent",
+                                                            "agent_types_while_his_window_is_focused"),
+                             name)
             # Nothing is started before the try.
             first = node.body.index(tries[0]) if tries[0] in node.body else None
             self.assertIsNotNone(first, name)
@@ -3753,7 +3760,8 @@ class AgentItemsTests(unittest.TestCase):
         final, _ = _method_source("final_cleanup")
         self.assertIn("stop_agent_windows()", final)
         self.assertIn("stop_holders()", final)
-        for name in ("agent_types_into_test_screen", "his_input_pauses_the_agent"):
+        for name in ("agent_types_into_test_screen", "his_input_pauses_the_agent",
+                     "agent_types_while_his_window_is_focused"):
             self.assertIn(f'"{name}"', final)
 
     def test_pure_helpers(self):
@@ -3861,6 +3869,18 @@ class FakeAgentWorld:
         # below the fold) until the same scrolls happened.
         self.unlaid = set()
         self.scrolls_to_show = 0
+        # Item 50: the phone's focused display (his window's is HIS_DISPLAY), and what reads it
+        # after the agent's open and after the type (None: always his window's).
+        self.top_reads = None
+        self.ime_token = 54
+
+    HIS_DISPLAY = 54
+
+    def top_focused(self):
+        self.calls.append(("top focused",))
+        if self.top_reads is not None:
+            return self.top_reads(self)
+        return self.HIS_DISPLAY if self.active == "lantern." + dt.SETTINGS else 0
 
     def _offscreen_ids(self):
         return {f"1:{i}" for i, t in enumerate(self.texts) if t in self.offscreen}
@@ -4009,17 +4029,26 @@ class FakeAgentWorld:
                 world.calls.append(("his window", pkg, phone, debug_input))
                 world.his = self
                 self.t0 = time.time()
-                world.paused_until = time.monotonic() + 0.4
+                if debug_input:  # his steps (item 47) pause the agent; item 50's window has none
+                    world.paused_until = time.monotonic() + 0.4
                 self.p = types.SimpleNamespace(poll=lambda: None)
 
             def find(self, event, after=None):
-                return [(0, {})] if event == "opened" else []
+                opened = {"phone_display": str(world.HIS_DISPLAY)}
+                return [(0, opened)] if event == "opened" else []
 
             def lines(self):
                 return []
 
             def kill(self):
                 world.calls.append(("his kill",))
+
+        def kwin_on(pkg, js, name, serial=None, **subst):
+            if js is dt.ACTIVATE:
+                world.calls.append(("activate", pkg))
+                world.active = "lantern." + pkg
+                return ["activated"]
+            return ["count=1"]
 
         def status():
             return {"serial": "20e9318", "companion": "ready", "state": "ready",
@@ -4036,7 +4065,10 @@ class FakeAgentWorld:
                  proc_cmdlines=lambda: {},
                  desktop_locked=lambda: False, NESTED=None, SERIAL="20e9318",
                  active_class=lambda: self.active,
-                 kwin_on=lambda *a, **k: ["count=1"],
+                 kwin_on=kwin_on, app_id_of=lambda pkg, serial=None: "lantern." + pkg,
+                 top_focused_display=lambda serial=None: self.top_focused(),
+                 ime_token_display=lambda serial=None: self.ime_token,
+                 HOLD_WAIT=0.6, HOLD_FOR=0.3, HOLD_EVERY=0.05,
                  debug_steps_sent=lambda w: [w.t0 + 0.05 * i for i in range(4)],
                  A11Y_SETTLE=0.1, A11Y_DURING=1.0, UI_RELEASED_AFTER=0.05, HIS_QUIET=0.6,
                  A11Y_ORIGINAL=None, LAST_TREE_READ=None, HOLDER_PIDS=set(), HOLDERS=[],
@@ -4303,6 +4335,149 @@ class AgentFlowTests(unittest.TestCase):
         world, error, _ = self.run_item(48, world, active_class=lambda: next(reads))
         self.assertIn("took the keyboard focus", str(error))
         self.assertEqual(world.windows, {})
+
+    def test_item_50_flow_judges_both_focus_checks_and_the_text(self):
+        """Fix 5 (c): his window opened as he does, made KWin's active one; (a) the phone's
+        focused display is his window's again after the agent's open and holds; (b) the agent's
+        text reaches the test screen; his focus is back after the type; cleanup closes his window
+        and the agent's and disables the test screen."""
+        world, error, out = self.run_item(50)
+        self.assertIsNone(error)
+        self.assertIn(("his window", dt.SETTINGS, "20e9318", None), world.calls)
+        self.assertIn(("activate", dt.SETTINGS), world.calls)
+        names = [c[1] for c in world.calls if c[0] == "mcp"]
+        self.assertEqual(names[names.index("open_app"):],
+                         ["open_app", "read_tree", "tap", "type_text", "list_windows",
+                          "close_window"])
+        # His window is activated before the agent's open, and the open comes after the phone's
+        # focus reads his window's display.
+        first_open = world.calls.index(("mcp", "open_app", {"serial": "20e9318",
+                                                            "package": dt.COMPANION}))
+        self.assertLess(world.calls.index(("activate", dt.SETTINGS)), first_open)
+        self.assertLess(world.calls.index(("top focused",)), first_open)
+        self.assertIn("(a) the phone's focus is his window's", out)
+        self.assertIn(f"(b) LanternTest: text={dt.TEXT_50}", out)
+        self.assertIn(("his kill",), world.calls)
+        self.assertEqual(world.calls[-1], ("test screen", False))
+        self.assertEqual(world.windows, {})
+
+    def test_item_50_fails_when_the_phones_focus_stays_on_the_agents_display(self):
+        world = FakeAgentWorld()
+        opened = lambda w: any(c[:2] == ("mcp", "open_app") for c in w.calls)  # noqa: E731
+        world.top_reads = lambda w: 61 if opened(w) else w.HIS_DISPLAY
+        world, error, _ = self.run_item(50, world)
+        self.assertIn("(a) the phone's focused display back on his window's (54)", str(error))
+        self.assertNotIn(("mcp", "tap"), [c[:2] for c in world.calls])
+        self.assertIn(("his kill",), world.calls)
+        self.assertEqual(world.windows, {})
+        # Back on his, then moved during the hold: fails too, naming the display.
+        world = FakeAgentWorld()
+        reads = {"n": 0}
+
+        def moves_later(w):
+            if not opened(w):
+                return w.HIS_DISPLAY
+            reads["n"] += 1
+            return w.HIS_DISPLAY if reads["n"] < 3 else 61
+        world.top_reads = moves_later
+        _, error, _ = self.run_item(50, world)
+        self.assertIn("(a) the phone's focused display moved to 61", str(error))
+
+    def test_item_50_fails_when_the_text_never_arrives_and_lists_the_keyboard_lines(self):
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def lost(name, args):
+            if name != "type_text":
+                return real(name, args)
+            world.calls.append(("mcp", name, dict(args)))
+            world.logcat += [
+                ("LanternCompanion", "ime created display=61"),
+                ("LanternCompanion", "ime op=commit dropped len=16: typed for display 61, "
+                                     "the keyboard is on display 54"),
+                ("LanternCompanion", "something else " + args["text"]),
+            ]
+            return True, {"op": "done", "win": args["window"], "w": 721, "h": 1447}
+        world.mcp_call = lost
+        world.ime_token = 54
+        world, error, out = self.run_item(50, world, wait_until=_fast_wait)
+        self.assertIn("(b) the agent's text never reached", str(error))
+        self.assertIn("keyboard: +0 ms ime created display=61", out)
+        self.assertIn("keyboard: +0 ms ime op=commit dropped len=16: typed for display 61, the "
+                      "keyboard is on display 54", out)
+        self.assertIn("keyboard bound to display 54 (his window's 54)", out)
+        self.assertNotIn(dt.TEXT_50, out)
+        self.assertNotIn("something else", out)
+        self.assertIn(("his kill",), world.calls)
+        self.assertEqual(world.calls[-1], ("test screen", False))
+
+    def test_item_50_refuses_a_settings_window_already_open_and_a_reused_one(self):
+        world = FakeAgentWorld()
+        world.windows = {3: dt.SETTINGS}
+        world, error, _ = self.run_item(50, world)
+        self.assertIn("must be a new one", str(error))
+        self.assertFalse([c for c in world.calls if c[0] in ("his window", "mcp start")])
+        world = FakeAgentWorld()
+        world.windows = {4: dt.COMPANION}
+        world, error, _ = self.run_item(50, world)
+        self.assertIn("reused a window", str(error))
+        self.assertEqual(world.windows, {4: dt.COMPANION}, "closed a window it did not open")
+
+    def test_item_50_judges_kwin_and_the_restore_after_the_type(self):
+        # The agent's window took KWin's focus.
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def steals(name, args):
+            r = real(name, args)
+            if name == "open_app":
+                world.active = "lantern." + dt.COMPANION
+            return r
+        world.mcp_call = steals
+        _, error, _ = self.run_item(50, world)
+        self.assertIn("took the keyboard focus", str(error))
+        # The phone's focus stays on the agent's display after the type.
+        world = FakeAgentWorld()
+        typed = lambda w: any(c[:2] == ("mcp", "type_text") for c in w.calls)  # noqa: E731
+        world.top_reads = lambda w: 61 if typed(w) else w.HIS_DISPLAY
+        _, error, _ = self.run_item(50, world, wait_until=_fast_wait)
+        self.assertIn("after the type", str(error))
+        # A log line holding the text fails.
+        world = FakeAgentWorld()
+        real2 = world.mcp_call
+
+        def leaks(name, args):
+            r = real2(name, args)
+            if name == "type_text":
+                world.logcat.append(("lantern", "commit " + args["text"]))
+            return r
+        world.mcp_call = leaks
+        _, error, _ = self.run_item(50, world)
+        self.assertIn("hold the typed text", str(error))
+
+    def test_item_50_pure_readers(self):
+        self.assertEqual(dt.top_focused_of("x\n  mTopFocusedDisplayId=57\n"), 57)
+        self.assertIsNone(dt.top_focused_of("nothing"))
+        self.assertIsNone(dt.top_focused_of(None))
+        self.assertEqual(dt.ime_token_of("  mCurTokenDisplayId=54 mCurToken=x"), 54)
+        self.assertEqual(dt.ime_token_of("curTokenDisplayId=-1"), -1)
+        self.assertIsNone(dt.ime_token_of("mCurToken=x"))
+        lines = [(100.0, "ime created display=61; no helper link: the keyboard is given back"),
+                 (100.25, "ime destroyed"),
+                 (100.5, "ime op=commit ok=false len=4"),
+                 (100.5, "ime op=commit dropped len=4: typed for display 61, the keyboard is "
+                         "on display 54"),
+                 (100.6, "ime dropped: the Lantern keyboard is not selected"),
+                 (100.7, "ime op=commit ok=true len=4 secret"),
+                 (100.8, "text=secret"),
+                 (99.0, "ime destroyed")]
+        self.assertEqual(dt.ime_lines(lines, 100), [
+            "+0 ms ime created display=61",
+            "+250 ms ime destroyed",
+            "+500 ms ime op=commit ok=false len=4",
+            "+500 ms ime op=commit dropped len=4: typed for display 61, the keyboard is on "
+            "display 54",
+            "+600 ms ime dropped: the Lantern keyboard is not selected"])
 
     def test_item_49_flow_and_cleanup(self):
         world, error, _ = self.run_item(49)

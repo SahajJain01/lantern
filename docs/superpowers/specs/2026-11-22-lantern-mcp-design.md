@@ -424,3 +424,30 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     agent window he never gave input (he switches to another program) also restores, and lanternd
     then counts his window as focused (it only hides that app's phone notifications until a
     window's next `focus`/`blur`).
+20. **His own map-time enter keeps the hand-back armed; what the agent's typing needs is open
+    (W34's re-run on `f47bbcd`, fix round 5; Sahaj approved the round).** (a) At the agent
+    window's map KWin activates it and Lantern's script activates his window again, so his
+    window sends a `blur` and a `focus` and the agent window a `focus` and a `blur`, on two
+    connections: lanternd may read his two before the agent window's two. 19's rule "another
+    window's `focus` disarms the hand-back" then dropped the hand-back on his own enter, the agent
+    window's enter was forwarded last (the phone's focus on the agent's display) and its leave
+    cleared lanternd's focused window, which stayed unset while his window kept KWin's focus (no
+    new enter): every later agent action had no restore and every later open no focus-back. On
+    the device the phone's focus moved in exactly the runs whose journal shows `restore=""` (3 of
+    6). Now a `focus` from the hand-back's own target (his window) leaves it armed; any other
+    window's `focus`, his input in the agent window or a release still disarm it. All six
+    interleavings end with his window's `focus` last and his window counted focused. Cost: when
+    no agent-window enter/leave ever comes, the hand-back stays armed until that window's first
+    leave (19's known cost without the script, now also with it). (b) An agent's `type_text`
+    into its own window did not arrive while his Settings window was focused (0 of 4), with the
+    same lanternd frames as item 46 in three of them: the loss is on the phone, between
+    `setFocusedTask` on a Lantern display (`OWN_FOCUS`) and the Lantern keyboard's binding to
+    that display's editor. Not decided from code: device item 50 (below) prints the keyboard's
+    own lines (`ime created display=…`, `ime op=commit dropped … typed for display A, the keyboard
+    is on display B`, `ok=`), the focused display and the display Android bound the keyboard to,
+    which name the cause (the keyboard slow to follow, never following `setFocusedTask`, a stale
+    display check in the keyboard, or a dead input connection). (c) Device item 50
+    `agent_types_while_his_window_is_focused` opens his Settings window as he does (`lantern open
+    --phone`), makes it KWin-active and checks (a) and (b) and his focus after the type; the run
+    sheet's hand lines open his window from his menu or a clean-environment shell, never through
+    an agent.

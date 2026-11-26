@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41, 44-49
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41, 44-50
     python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33, 42-43 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
@@ -53,16 +53,17 @@ Items (49; 33 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-
                                            47 his_input_pauses_the_agent (lantern mcp)
                                            48 agent_open_takes_no_focus (real desktop, unlocked)
                                            49 ui_automation_in_use_by_another_tool (lantern mcp)
+                                           50 agent_types_while_his_window_is_focused (real desktop, unlocked)
 A full automatic run prints `33/33 PASS` when everything passes.
 
-Plan 8a items 44-49 (automatic, SERIAL) act as an AI agent: each runs `lantern mcp` on pipes
+Plan 8a items 44-50 (automatic, SERIAL) act as an AI agent: each runs `lantern mcp` on pipes
 (`McpClient`, argument vector `lantern mcp`, JSON-RPC 2.0 by line), opens its windows only through
 `open_app` and closes them in its cleanup (the final cleanup stops any `lantern open` an agent
 item caused that still runs). Tree texts and pictures stay in memory: nothing an agent reads is
-printed or logged. Each of 44-49 reads `accessibility_enabled`, `accelerometer_rotation` and
+printed or logged. Each of 44-50 reads `accessibility_enabled`, `accelerometer_rotation` and
 `user_rotation` before it starts and, once Lantern's UiAutomation is released, fails if any of
 them differs from its before value at its end (Android writes the rotation keys back itself at
-each detach; the suite and the helper write none of them). 44, 45 and 47-49 refuse to start
+each detach; the suite and the helper write none of them). 44, 45 and 47-50 refuse to start
 while Settings already has a Lantern window on the phone (its cleanup would close a window he
 opened). 44 reads Settings' tree (at least 50 elements, some with text, not truncated); within
 1 s after the read `accessibility_enabled` reads 1, 3 s after it the value it had before (the
@@ -87,7 +88,12 @@ holders it started, by their printed pid. 44 and 49 print `SKIP <n> <name> (cann
 when `accessibility_enabled` already reads 1 (one of his accessibility services is on): their
 check can't see Lantern's attach and release then. That is not a pass (the summary then reads
 fewer than N/N PASS): Sahaj decides (switch the service off for a re-run, or accept it as
-unjudged).
+unjudged). 50 (real desktop, unlocked) opens "his" Settings window as he does (`lantern open
+--phone`), makes it KWin's active window and checks that after an agent opens the test screen
+the phone's focused display is his window's again within 5 s and stays there 2 s (fix 5 (a)),
+that the agent's typed text reaches its own window's test screen while his window is focused
+(fix 5 (b); on a failure it prints the keyboard's own log lines, numbers only), and that his
+window has the phone's focus again within 3 s of the type.
 Backstops: each agent item records in the suite's state file, before acting, what it owes (item
 44's dump file; the Settings/companion windows it opens: the ids its `open_app` answered or that
 came since its before-list, with lanternd's MainPID). The
@@ -2467,6 +2473,11 @@ const w = workspace.activeWindow || workspace.activeClient;
 print(TAG + " active=" + (w ? w.resourceClass : ""));
 """
 
+# Item 50: makes "his" window KWin's active one without the cursor (as a click would).
+ACTIVATE = FIND + """
+for (const w of wins) { workspace.activeWindow = w; print(TAG + " activated"); }
+"""
+
 
 def kwin_on(pkg, js, name, serial=None, **subst):
     """Runs `js` on the windows of `pkg` on `serial` (default SERIAL): CLASS is its app_id
@@ -2499,6 +2510,12 @@ TARGETS = ("Battery", "Storage")
 SCROLLS_45 = 6
 SCROLL_NOTCHES_45 = 3
 TEXT_46 = "lantern agent 46 ✓"
+TEXT_50 = "lantern agent 50"
+# Item 50: how long the phone's focused display must read his window's display after the agent
+# window's map (the move-back is allowed this long first), and how often it is read.
+HOLD_WAIT = 5.0
+HOLD_FOR = 2.0
+HOLD_EVERY = 0.5
 # Item 47: "his" window's input, one step every 2 s (the window's DEBUG_STEP).
 HIS_STEPS = "scroll:0.5,0.5,-1;scroll:0.5,0.5,1;scroll:0.5,0.5,-1;scroll:0.5,0.5,1"
 HIS_QUIET = 4.0  # s after his last step: lanternd's 3 s pause is over
@@ -2841,6 +2858,49 @@ def focused_app_display0(text):
 
 def display0_focus():
     return focused_app_display0(adb("shell", "dumpsys", "window", "displays", timeout=30))
+
+
+def top_focused_of(dump):
+    """`mTopFocusedDisplayId` of a `dumpsys window` text (the phone's focused display, where
+    keys and the Lantern keyboard go), or None."""
+    m = re.search(r"mTopFocusedDisplayId=(\d+)", dump or "")
+    return int(m.group(1)) if m else None
+
+
+def top_focused_display(serial=None):
+    return top_focused_of(adb("shell", "dumpsys", "window", timeout=30, serial=serial))
+
+
+def ime_token_of(dump):
+    """The display Android's input method manager has bound the keyboard to, from a `dumpsys
+    input_method` text (`mCurTokenDisplayId=`/`curTokenDisplayId=`), or None. Numbers only."""
+    m = re.search(r"\b(?:mCurTokenDisplayId|curTokenDisplayId)=(-?\d+)", dump or "")
+    return int(m.group(1)) if m else None
+
+
+def ime_token_display(serial=None):
+    return ime_token_of(adb("shell", "dumpsys", "input_method", timeout=30, serial=serial))
+
+
+# The companion's and the helper's keyboard lines (ids, lengths and display numbers only; never
+# the text: `ime op=<op> ok=<bool> len=<n>`, `ime op=<op> dropped len=<n>: typed for display <a>,
+# the keyboard is on display <b>`, `ime created display=<n>…`, `ime destroyed`, and the helper's
+# `ime dropped: …` / `ime: …`).
+IME_LINE = re.compile(r"^(?:ime (?:op=\w+ (?:ok=\w+ len=\d+|dropped len=\d+: typed for display "
+                      r"-?\d+, the keyboard is on display -?\d+)|created display=-?\d+|destroyed)"
+                      r"|ime dropped: [\w ]+|ime: [\w ,()]+)")
+
+
+def ime_lines(lines, since):
+    """`+<ms> <line>` for each keyboard line in `lines` ((epoch, message), logcat_since's) at or
+    after phone time `since`, the time relative to it. Only lines IME_LINE matches whole: their
+    text is never in them."""
+    out = []
+    for at, msg in lines:
+        m = IME_LINE.match(msg)
+        if at >= since and m and m.end() == len(msg.split(";")[0]):
+            out.append(f"+{round((at - since) * 1000)} ms {msg.split(';')[0]}")
+    return out
 
 
 def lantern_open_pids(procs, pkg, serial=None):
@@ -6219,6 +6279,111 @@ class Suite:
                 cleanup(ok, ("stop the uiautomator holder it started", stop_holders),
                         *agent_window_steps(lambda: mcp, wins))
 
+    def agent_types_while_his_window_is_focused(self):
+        """Item 50 (automatic, SERIAL, real desktop unlocked; refuses --nested, a locked desktop
+        and a Settings window already open): "his" Settings window (`lantern open --phone
+        SERIAL`, as he opens it) is made KWin's active window; the phone's focused display
+        (`mTopFocusedDisplayId`) reads his window's display. An agent opens the companion's test
+        screen: KWin's active window stays his, and within HOLD_WAIT s of KWin listing the agent's
+        window the phone's focused display is his again and stays so for HOLD_FOR s (design
+        amendments 19, 20). Then the agent taps the test screen's field and types TEXT_50: the
+        test screen logs it within 10 s (else the failure lists the keyboard's own log lines, the
+        focused display and the display Android bound the keyboard to: numbers only), the
+        phone's focused display is his again within 3 s of the answer and KWin's still his; no
+        helper or companion line holds the text. Cleanup closes his window and the agent's and
+        disables the test screen."""
+        check(not NESTED, "item 50 needs the real desktop (KWin's active window): run it "
+                          "without --nested")
+        check(not desktop_locked(), "item 50 needs the real desktop unlocked: unlock it")
+        mcp = None
+        his = None
+        wins = []
+        ok = False
+        try:
+            wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (his "
+                                                  "window must be a new one): close it and run "
+                                                  "again")
+            companion_ready_with_test_screen()
+            kept = settings_before()  # F2
+            his = Window(SETTINGS, "agent-50-his", phone=SERIAL)
+            opened, _ = wait_until("his window opened", 15,
+                                   lambda: abort_if(his.p.poll() is not None, "his window exited")
+                                   or his.find("opened"))
+            his_display = int(opened[-1][1].get("phone_display", -1))
+            check(his_display >= 0, "his window's log names no phone_display")
+            his_class = app_id_of(SETTINGS)
+            wait_until("KWin lists his window", 10,
+                       lambda: (d := kwin_on(SETTINGS, FIND, "lantern_count")) and "count=1" in d[0],
+                       interval=0.3)
+            kwin_on(SETTINGS, ACTIVATE, "lantern_activate")
+            wait_until("his window KWin's active one", 5, lambda: active_class() == his_class,
+                       interval=0.3)
+            wait_until(f"the phone's focused display on his window's ({his_display})", 5,
+                       lambda: top_focused_display() == his_display, interval=0.3)
+            note(f"his window: display {his_display}, KWin's active window, the phone's focus")
+            wait_after_synthetic_steps()  # item 47's input pauses agents on the phone
+            mcp = McpClient("agent-50")
+            mcp.start()
+            win, reused = agent_open(mcp, COMPANION, wins, "50")
+            check(not reused, "open_app reused a window (a companion window was already open)")
+            check(test_activity_listed(), "the test screen was disabled again after it was "
+                                          "enabled (a new companion link resets it); run again")
+            wait_until("KWin lists the agent's window", 10,
+                       lambda: (d := kwin_on(COMPANION, FIND, "lantern_count"))
+                       and "count=1" in d[0], interval=0.3)
+            check(active_class() == his_class, "the agent's window took the keyboard focus "
+                                               "(KWin's active window is not his)")
+            _, secs = wait_until(f"(a) the phone's focused display back on his window's "
+                                 f"({his_display}) after the agent's open", HOLD_WAIT, lambda: top_focused_display() == his_display,
+                                 interval=HOLD_EVERY)
+            end = time.monotonic() + HOLD_FOR
+            while time.monotonic() < end:
+                time.sleep(HOLD_EVERY)
+                now = top_focused_display()
+                check(now == his_display, f"(a) the phone's focused display moved to {now} after "
+                                          f"the agent's open (his window's is {his_display})")
+            note(f"(a) the phone's focus is his window's {secs:.1f} s after the agent's window "
+                 f"mapped and held {HOLD_FOR:g} s; KWin's active window is his")
+
+            def field():
+                got, tree = read_tree(mcp, win)
+                return got and editable_element(tree)
+            target, _ = wait_until("the test screen's editable field", 10, field, interval=0.5)
+            since = phone_now()
+            tool_ok(mcp, "tap", window=win, element=target)
+            tool_ok(mcp, "type_text", window=win, text=TEXT_50)
+            want = f"text={TEXT_50}"
+            try:
+                _, secs = wait_until("the test screen logs the typed text", 10,
+                                     lambda: want in [m for _, m in
+                                                      logcat_since(since, ["LanternTest"])],
+                                     interval=0.5)
+            except Fail:
+                for line in ime_lines(logcat_since(since, ["lantern", "LanternCompanion"]), since):
+                    note(f"keyboard: {line}")
+                note(f"focused display {top_focused_display()}, keyboard bound to display "
+                     f"{ime_token_display()} (his window's {his_display})")
+                raise Fail("(b) the agent's text never reached its window's test screen while "
+                           "his window was focused (the keyboard lines are above)")
+            note(f"(b) LanternTest: {want} after {secs:.1f} s")
+            _, secs = wait_until(f"the phone's focused display back on his window's "
+                                 f"({his_display}) after the type", 3,
+                                 lambda: top_focused_display() == his_display, interval=0.3)
+            check(active_class() == his_class, "KWin's active window is not his after the "
+                                               "agent typed")
+            note(f"his window has the phone's focus again {secs:.1f} s after the type")
+            leaked = [m for _, m in logcat_since(since, ["lantern", "LanternCompanion"])
+                      if TEXT_50 in m or "agent 50" in m]
+            check(not leaked, f"{len(leaked)} helper/companion log line(s) hold the typed text")
+            check_settings_kept(kept)
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, ("close his window", lambda: his and his.kill()),
+                        *agent_window_steps(lambda: mcp, wins),
+                        ("disable the test screen", lambda: test_activity(False)))
+
 
 ITEMS = [
     "session_starts_on_plug",
@@ -6270,11 +6435,13 @@ ITEMS = [
     "his_input_pauses_the_agent",
     "agent_open_takes_no_focus",
     "ui_automation_in_use_by_another_tool",
+    "agent_types_while_his_window_is_focused",
 ]
 # Plan 8a: the items that act as an AI agent through `lantern mcp` (all automatic).
 AGENT_ITEMS = {"agent_reads_settings_tree", "agent_taps_and_goes_back",
                "agent_types_into_test_screen", "his_input_pauses_the_agent",
-               "agent_open_takes_no_focus", "ui_automation_in_use_by_another_tool"}
+               "agent_open_takes_no_focus", "ui_automation_in_use_by_another_tool",
+               "agent_types_while_his_window_is_focused"}
 # Run only when named in --only: they undo something the default run must not (39 removes and
 # re-sets up SERIAL).
 EXPLICIT = {"remove_takes_access_back"}
@@ -6625,8 +6792,9 @@ def manual_numbers():
 
 LOCKED_WARNING = ("WARNING: the Plasma session is locked; windows get no frames, so the window "
                   "items (4-6, 12, 13, 17, 22, 28-32) cannot pass, and items 40-42 get no "
-                  "notification popups (42 refuses); item 43 refuses, and so do 48 and 47 (47 "
-                  "not with --nested). Unlock it or use --nested (40-43 and 48 refuse --nested).")
+                  "notification popups (42 refuses); item 43 refuses, and so do 48, 50 and 47 "
+                  "(47 not with --nested). Unlock it or use --nested (40-43, 48 and 50 refuse "
+                  "--nested).")
 
 
 class _Quiet:
@@ -6765,7 +6933,7 @@ def final_cleanup(items, previous, running=False):
             "clipboard_setting_off", "unlock_prompt", "swipe_phone_never_prompts",
             "phone_notification_shows", "notification_click_opens_its_app",
             "notification_real_click", "saved_pin_unlocks", "agent_types_into_test_screen",
-            "his_input_pauses_the_agent"} & set(items):
+            "his_input_pauses_the_agent", "agent_types_while_his_window_is_focused"} & set(items):
             # The test screen is never left enabled; the suite's own test notifications are
             # cancelled first (only possible while it is enabled).
             left = final_notif_cleanup(POSTED.get(SERIAL, set()),
