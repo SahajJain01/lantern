@@ -464,7 +464,12 @@ app and work in the agent's window: a resize you make there is not remembered) a
 each element's class, text, description, resource id, bounds and flags, from Android's
 accessibility API) and take its screenshot (`screenshot`, a PNG of what the window shows), and
 tap, long-press, swipe, scroll, press keys and type text in that window (`tap`, `long_press`,
-`swipe`, `scroll`, `press_key`, `type_text`). Coordinates are the window's pixels; an element
+`swipe`, `scroll`, `press_key`, `type_text`). `type_text` adds the text to the end of the field
+the agent tapped: Lantern sets the field's text on the phone directly (through the same
+accessibility connection as the tree), not through the Lantern keyboard, so it moves no focus
+on the phone or the PC and works while you type in another window; an app that ignores this
+answers `not_applied`, and with no text field focused the agent is told to tap one first. In a
+password field the text replaces what is there. Coordinates are the window's pixels; an element
 from the last tree read can be named instead of a point (elements the window doesn't show, such
 as list rows scrolled out of view, are marked `offscreen` and must be scrolled into view first).
 Apps that draw their own content (games, maps, some web views) have little or no tree: the agent

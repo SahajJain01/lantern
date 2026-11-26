@@ -307,7 +307,16 @@ today's acceptance records its results on its own branches, not here.
   made his display the top one first), and new item 50 prints the timeline that names it (fix
   round 5 round 1: its log read starts before his window opens and includes Android's
   `InputMethodManagerService` bind lines); (c) item 50 `agent_types_while_his_window_is_focused` (real desktop,
-  unlocked; run with 48) and the rewritten hand lines in R1's notes. Item 45 is to be re-run
+  unlocked; run with 48) and the rewritten hand lines in R1's notes. Fix round 6 (Sahaj's
+  decision on (b), 26 Nov: option 1): an agent's `type_text` no longer uses the keyboard. lanternd
+  sends the helper one `ui_type`; the helper sets the focused field's text through its
+  UiAutomation connection (the one `read_tree` uses: read + append by `ACTION_SET_TEXT`, cursor to
+  the end, read back), answering `done`, `not_applied`, `no_field` ("tap a text field first") or
+  `ui_in_use`; no `focus`/`ime` frame, no restore, no keyboard needed; his pause and the phone's
+  lock still refuse it (design amendment 21). Items 46 and 50 (b) now check the text came that
+  way (the helper's `ui: type win=<win> done`, no keyboard commit; 50: the focused display the
+  same right before and after the type); item 50's keyboard diagnostics are gone. Still open on
+  the device: his own typing after switching between his Lantern windows (R6). Item 45 is to be re-run
   (plus 44–50 as a regression), then R1b–R9 with Sahaj). Self-test
   leak, found 26 Nov while gating fix round 2: under `env -i` the self-tests' fake tools had an
   empty `#!` (no `sys.executable`), so `acc run -- …` fell through PATH to the PC's real `systemctl
@@ -628,24 +637,23 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      first agent open and unloads it at every stop, and the suite restarts lanternd at its start and
      end (LANTERN_SERIAL is pinned, then put back), so the lanternd running afterwards has had no
      agent open. After R10's Quit the same command must print `false`.
-   - **Item 50: his focused window while an agent opens and types (fix rounds 4 and 5, design
-     amendments 19 and 20).** Item 50 opens "his" Settings window the way he does (`lantern open
-     --phone 20e9318`, started by the suite, which `acc.py run` starts with the clean
+   - **Item 50: his focused window while an agent opens and types (fix rounds 4, 5 and 6, design
+     amendments 19, 20 and 21).** Item 50 opens "his" Settings window the way he does (`lantern
+     open --phone 20e9318`, started by the suite, which `acc.py run` starts with the clean
      environment: no agent marker, no activation token), makes it KWin's active window, and
      checks (a) that the phone's top focused display (`mTopFocusedDisplayId`) is his window's
      again within 5 s of an agent's `open_app` of the test screen and stays there 2 s, (b) that
-     the agent's `tap` + `type_text` into its own test window arrives (`LanternTest: text=`, as
-     item 46) while his window is focused, and that his window has the phone's focus again within
-     3 s after it, KWin's active window his throughout. An (a) failure no longer stops it: (b)
-     runs too and the failure names both. Copy its `(a)` and `(b)` notes and its five `timeline:
-     +N ms <step>: focused display D` lines (ms from a phone clock read taken before his window
-     opened). On `FAIL 50 … (b) …` also copy the merged block it printed after them: every
-     `timeline:` and `keyboard: +N ms …` line (the Lantern keyboard's `ime …` lines and Android's
-     `InputMethodManagerService` refused-bind / `startInputOrWindowGainedFocus` lines since before
-     his window opened, the last 40, numbers and component names only), or its `keyboard: no
-     keyboard or InputMethodManagerService line …` line. They are fix round 5's device experiment
-     for (b); `.superpowers/sdd/2026-11-23-lantern-mcp-a/accept-fix5-report.md` ("Fix round 1")
-     maps each outcome to its cause.
+     after the agent's `tap` (his window has the phone's focus again within 3 s: the tap's
+     restore) its `type_text` into its own test window arrives (`LanternTest: text=`, as item 46)
+     through UI automation (the helper's `ui: type win=<B> done`, no keyboard commit) and moves
+     nothing (the focused display the same right before and right after the type), KWin's active
+     window his throughout. An (a) failure no longer stops it: (b) runs too and the failure names
+     both. Copy its `(a)` and `(b)` notes, its `through UI automation` note and its five
+     `timeline: +N ms <step>: focused display D` lines (ms from a phone clock read taken before
+     his window opened). On `FAIL 50 … (b) …` also copy the merged block it printed after them:
+     every `timeline:` and `helper: +N ms ui: type win=…` line (the helper's type outcomes since
+     before his window opened, numbers and outcome words only), or its `helper: no \`ui: type
+     win=…\` line` line.
    - **The same by hand** (only if item 50 can't run, e.g. no KDE scripting; no lanternd restart
      in between, no Settings window of the Xiaomi open first: a reused window is not a new one).
      His window is opened the way he opens it, never through an agent: he clicks Settings in the
@@ -664,8 +672,9 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      type_text '{"window": <B>, "text": "r1 his focus"}'` (the test screen's field has the focus
      already), then `test-text 20e9318 'r1 his focus'` and the `mTopFocusedDisplayId` read
      again. Expect `type_text: ok`, `SEEN: the test screen's last text is 'r1 his focus'` and
-     `N` (his window's display: the phone's focus is back with his window). `NOT SEEN` is the
-     finding (fix round 5 (b)). Then `mcp close_window '{"window": <B>}'`, `test-screen 20e9318
+     `N` unchanged (his window's display: since fix round 6 the agent's text is set through UI
+     automation and moves nothing). `NOT SEEN`, a `not_applied`/`no_field` answer or another `N`
+     is the finding. Then `mcp close_window '{"window": <B>}'`, `test-screen 20e9318
      off`, and his Settings window closed (he closes it, or stop the background `acc.py run`).
    - The agent's window comes up covered by his window: the agent's `screenshot` of it and the
      window's first frames must still work while it is covered (no blank or stale picture from
@@ -3527,13 +3536,15 @@ winning over the agent's. The plan's numbering, as built:
    `docs/protocol.md` "Refused keys", and anything outside 1..=316. HOME is refused because a
    Lantern display has no home and where Android sends it is unverified; Sahaj's answer is asked
    at R9 (recommended: keep the refusal).
-10. **Typing:** one `ime commit` per `type_text`; when the phone's last focused Lantern window
-    (last `focus` or pointer down on that phone) is another one, lanternd first sends `focus` and
-    waits `IME_SETTLE` 300 ms. Refused `keyboard_unavailable` when the companion isn't ready or the
-    keyboard is off in Lantern settings, `locked` while the phone's lock stretch is open.
+10. **Typing** (design amendment 21, fix round 6): one `ui_type` to the helper per `type_text`;
+    the helper sets the input-focused field's text through its UiAutomation connection (its text
+    plus the new text, cursor at the end, read back): `done`, `not_applied`, `no_field` (tap a
+    field first) or `ui_in_use`. No `focus`/`ime` frame and no restore; the keyboard is not
+    needed. Refused `user_active` while he uses the phone and `locked` while its lock stretch is
+    open.
 11. **His window keeps the phone's focus:** when an agent action on window A ends, lanternd sends
-    `focus` for the window B of the same phone that has his PC focus at that moment (after a
-    `type`, `IME_SETTLE` after the commit), so his next typing in B lands (acceptance R6); if his
+    `focus` for the window B of the same phone that has his PC focus at that moment (a `type`
+    moves nothing, so none follows it: amendment 21), so his next typing in B lands (acceptance R6); if his
     own input came after the action's last frame, the restore is dropped.
     Whatever ended the action (stopped by him, the restore dropped), his key, `ime` or scroll from
     B while the phone's last focused window is another one first sends `focus` for B (after any

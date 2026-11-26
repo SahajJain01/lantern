@@ -462,3 +462,34 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     --phone`), makes it KWin-active and checks (a) and (b) and his focus after the type; the run
     sheet's hand lines open his window from his menu or a clean-environment shell, never through
     an agent.
+21. **An agent's `type_text` sets the field's text through UI automation, never the keyboard
+    (Sahaj's decision, 26 Nov, option 1 of the clarify on fix 5 (b); fix round 6).** For agents
+    this replaces the keyboard parts of 4 (the 300 ms before the restore), 10 (the keyboard-off
+    refusal) and 20 (b); his own typing is unchanged until R6 runs on the device. lanternd sends the window's phone's helper one
+    `ui_type{id, win, text}` on stream 0; the helper, on the connection and queue `read_tree`
+    uses (same attach, 2 s idle detach, fresh-attach window poll, in-use cool-down; no second
+    UiAutomation), takes the node with input focus (`findFocus(FOCUS_INPUT)` on each window root
+    of that display, the first editable one) and sets its text to its current text (nothing of a
+    hint, `isShowingHintText`) plus the new text (`ACTION_SET_TEXT`), puts the cursor at the end
+    (`ACTION_SET_SELECTION`) and reads the field back. It answers `ui_type_result`: `done` only
+    when the field now ends with the new text; `not_applied` otherwise; `no_field` ("tap a text
+    field first") when no text field has input focus, with no keyboard fallback; `ui_in_use`
+    while another tool holds UI automation; `no_content`, `session_ended`, `busy`,
+    `ui_unavailable` as a read. No `focus` or `ime` frame is sent, no action restore runs and
+    nothing on the phone or the PC moves; the Lantern keyboard is not needed. His pause
+    (`user_active`, 3 s), the phone's lock (`locked`) and the 64 KiB limit still refuse it.
+    lanternd waits for it as for a tree read (10 s, then `timeout`); it is not an "action" in 5's
+    sense (it neither waits for nor blocks a tap on that phone). A password field is never read
+    (9): its text is set to the new text alone and judged by the set action's answer. Nothing of
+    the text is logged by lanternd, `lantern mcp` or the helper (`UiText`; the helper logs the
+    window, the outcome and the time). No element id parameter: the field is the one the agent's
+    tap focused (an element id would need the helper to find a snapshot index in a tree that
+    may have changed since). Costs: the field's text is replaced by read + append, so an app
+    that changes it in between loses that change; some apps ignore `ACTION_SET_TEXT` or rewrite
+    the text (`not_applied`); composing (an input method's suggestions) and key events per
+    character don't happen; typing needs UI automation free (`ui_in_use` while uiautomator or a
+    UI test holds it, and the connection is held for 2 s after a type, as after a read). Device
+    items 46 and 50 (b) check that the text arrives this way: the helper's `ui: type win=<win>
+    done`, no keyboard commit, and (50) the phone's focused display the same right before and
+    after the type; 20 (b)'s keyboard diagnostics are dropped from item 50. His own typing after
+    switching between his Lantern windows (R6) is still the open device check.
