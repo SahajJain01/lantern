@@ -316,8 +316,10 @@ today's acceptance records its results on its own branches, not here.
   lock still refuse it (design amendment 21). Fix 6 round 1: Android's accessibility set moves
   the phone's focus to the agent's window for the moment of the type, so a waiting type is the
   phone's one agent action and lanternd hands the focus back to his window after its result (the
-  per-action restore); his input on that phone cancels a waiting type (`user_active`) and the
-  helper sets nothing for a type that waited over 1 s in its queue (`stale`, retryable); empty
+  per-action restore); his input on that phone cancels a waiting type, which still holds the
+  phone until the helper's real answer and its restore (fix 6 round 2), and the helper sets
+  nothing past 1 s from the type's receipt, checked again right before the set (`stale`,
+  retryable); empty
   text is refused `bad_request`. Items 46 and 50 (b) now check the text came that way (the
   helper's `ui: type win=<win> done`, no keyboard commit; 50: the focused display his window's
   again within 3 s after the type); item 50's keyboard diagnostics are gone. Still open on
@@ -3547,11 +3549,14 @@ winning over the agent's. The plan's numbering, as built:
 10. **Typing** (design amendment 21, fix round 6): one `ui_type` to the helper per `type_text`;
     the helper sets the input-focused field's text through its UiAutomation connection (its text
     plus the new text, cursor at the end, read back): `done`, `not_applied`, `no_field` (tap a
-    field first), `ui_in_use` or `stale` (it waited over 1 s in the helper's queue; nothing set,
-    retry). No `focus`/`ime` frame before it; the keyboard is not needed. The set may move the
+    field first), `ui_in_use` or `stale` (over 1 s past its receipt right before the set; nothing
+    set, retry). No `focus`/`ime` frame before it; the keyboard is not needed. The set may move the
     phone's focus to the agent's window, so a waiting type is the phone's one agent action and is
     followed by the same restore as an action (11). Refused `user_active` while he uses the phone
-    (and answered `user_active` when his input comes before the helper's answer), `busy` while
+    (his input after the send cancels it but keeps it as the phone's one action until the
+    helper's real answer, then the restore; the helper sets nothing past 1 s from its receipt,
+    checked again right before the set; a late result after the timeout or a gone agent still
+    restores), `busy` while
     another action on that phone runs, `locked` while its lock stretch is open, `bad_request` for
     empty text.
 11. **His window keeps the phone's focus:** when an agent action on window A ends, lanternd sends

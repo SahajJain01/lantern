@@ -1147,9 +1147,13 @@ never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
   `opened` sends no focus-back), lanternd counts the phone's focus on the type's window from the
   send, and after the `ui_type_result` (any outcome) it sends `focus` for his PC-focused Lantern
   window of that phone, as an action's restore. His input on that phone while the type waits
-  answers it `user_active` (`retry_ms`) before his frame is forwarded, and the helper's later
-  result is dropped. It waits like a tree read (`TREE_LIMIT`, then `timeout`; a late result is
-  dropped by its id, phone and window).
+  marks it cancelled before his frame is forwarded, but it keeps waiting and keeps the phone
+  (fix 6 round 2): the helper's result gives the agent the real outcome (`done`/`not_applied`
+  when the set happened, never `user_active`; any other code as it is), then the restore. It
+  waits like a tree read (`TREE_LIMIT`, then `timeout`, as do the session's end, the window's
+  release and the agent leaving). A result after the timeout or after its agent left answers no
+  one (matched by its id, phone and window, kept until then or the session's or window's end),
+  but still sends the restore unless another agent action runs on that phone.
 - His window keeps the phone's focus: when an agent action on window A ends and the PC-focused
   Lantern window of the same phone is another window B (read at the action's end), lanternd sends
   `focus` for B. His own input after the action's last frame drops the restore (his input
@@ -1281,9 +1285,11 @@ ALL_APPS 284, RECENT_APPS 312, and anything outside 1..=316. `lantern mcp`'s `pr
 - It goes into the same queue, on the same thread and UiAutomation connection as `ui_tree` (the
   attach, the 4-request queue and `busy`, the 10 s stale drop, the fresh-attach window poll, the
   2 s idle detach after the last request, the in-use cool-down; never a second connection). A
-  type that waited longer than 1 s (`TYPE_STALE_MS`) from its receipt before it could run sets
-  nothing and is answered `stale` "the type waited too long behind other UI requests; nothing was
-  set" (lanternd checked his pause when it sent the type; he may be using the phone by then).
+  type more than 1 s (`TYPE_STALE_MS`, monotonic) past its receipt, checked before it runs and
+  again right before `ACTION_SET_TEXT` (after the attach, a fresh attach's window poll and the
+  field search), sets nothing and is answered `stale` "the type waited too long behind other UI
+  requests; nothing was set" (lanternd checked his pause when it sent the type; he may be using
+  the phone by then). So every set starts within 1 s of the type's receipt.
 - The field: in the windows of that window's display (system order), the root's
   `findFocus(FOCUS_INPUT)`, the first that is editable; none → `no_field` "no text field has
   input focus in this window; tap a text field first" (nothing is typed anywhere else, no key
@@ -1295,7 +1301,7 @@ ALL_APPS 284, RECENT_APPS 312, and anything outside 1..=316. `lantern mcp`'s `pr
   the set action is refused). A password field is never read: it is set to `text` alone (what it
   held is replaced) and judged by the set action's answer.
 - Privacy: the text goes only into the field. The helper logs `router: ui_type id=… win=…
-  display=…`, `ui: type win=<win> <done|no_field|not_applied|session_ended|no window|failed
+  display=…`, `ui: type win=<win> <done|no_field|not_applied|stale|session_ended|no window|failed
   (<class>)> [ms=<n>]` and `ui: type win=<win> stale after waiting <n> ms`; lanternd logs ids, the window, the phone and the code.
 
 ### Old peers

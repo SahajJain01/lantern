@@ -487,21 +487,31 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     result (`done`, `not_applied` or an error) it sends `focus` for his PC-focused window of that
     phone, the per-action restore of 14/19. His pause (`user_active`, 3 s), the phone's lock
     (`locked`), empty text (`bad_request`, never sent to the helper, which treats it as a
-    protocol error) and the 64 KiB limit refuse it before it is sent. *(Fix 6 round 1: his input
-    between the send and the set.)* His pause is checked when lanternd sends the type, and the
-    type can wait behind reads in the helper's queue, so two layers stop a set after his input:
-    lanternd answers a waiting type `user_active` (with `retry_ms`) the moment his input on that
-    phone arrives, before his frame is forwarded, and drops the helper's later result (no
-    restore; his frame already carries the `focus` for his window); the helper sets nothing for a
-    type that waited longer than 1 s from its receipt before it could run and answers `stale`
-    ("the type waited too long behind other UI requests; nothing was set"), which lanternd passes
-    on with `retry_ms` 500 for the agent to try again, as after `user_active`. What is left: a
-    set already running (at most one, under 1 s after its receipt) when his input arrives still
-    completes; lanternd's own answer to the agent is then `user_active`, and if the set moved the
-    phone's focus after his first frame, his next key, `ime` or scroll from his window does not
-    send `focus` again (lanternd counted the phone's focus as his). lanternd waits for a type as
-    for a tree read (10 s, then `timeout`). A password field is never read
-    (9): its text is set to the new text alone and judged by the set action's answer. Nothing of
+    protocol error) and the 64 KiB limit refuse it before it is sent. *(Fix 6 rounds 1 and 2: his
+    input between the send and the set.)* His pause is checked when lanternd sends the type, and
+    the type can wait behind reads in the helper's queue and then in the attach and a fresh
+    attach's window poll (up to 2 s), so two layers stop a late set. The helper checks the type
+    against 1 s (`TYPE_STALE_MS`, monotonic, from its receipt) before it runs and again right
+    before `ACTION_SET_TEXT`; past it, it sets nothing and answers `stale` ("the type waited too
+    long behind other UI requests; nothing was set"), which lanternd passes on with `retry_ms`
+    500 for the agent to try again. So every set starts within 1 s of the type's receipt. His
+    input on that phone while the type waits marks it cancelled in lanternd, before his frame
+    is forwarded, but keeps it waiting: it stays the phone's one agent action (no other agent
+    action runs on that phone until the helper answers), and when the helper's result comes the
+    agent gets the real outcome (`done` or `not_applied` when the set happened, never
+    `user_active`; `stale`, `no_field` and the rest as they are), then lanternd sends `focus` for
+    his PC-focused window of that phone. That restore runs after his frames, so a set that moved
+    the phone's focus after his input gives it back, and lanternd's count of the phone's focus
+    is right again. What is left: a set that starts (within 1 s of its receipt) just after his
+    input reaches the phone still happens, and in the moment between the set and the restore his
+    key could land in the agent's field. A cancelled type the helper never answers goes the
+    usual ways: its deadline (`timeout`), its phone's session ending, its window closing, or its
+    agent leaving. After its deadline or its agent leaving, the type no longer holds the phone,
+    but lanternd keeps its id, phone and window until the helper's result, its session or its
+    window ends: a late result answers no one, and still sends the restore for his PC-focused
+    window unless another agent action is running on that phone (that action's own restore
+    comes at its end). lanternd waits for a type as for a tree read (10 s, then `timeout`). A
+    password field is never read (9): its text is set to the new text alone and judged by the set action's answer. Nothing of
     the text is logged by lanternd, `lantern mcp` or the helper (`UiText`; the helper logs the
     window, the outcome and the time). No element id parameter: the field is the one the agent's
     tap focused (an element id would need the helper to find a snapshot index in a tree that
@@ -511,7 +521,7 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     character don't happen; typing needs UI automation free (`ui_in_use` while uiautomator or a
     UI test holds it, and the connection is held for 2 s after a type, as after a read); a
     read+append can also lose characters he typed into that field in between, which the two
-    layers above keep to a set already running when his input arrives. Device
+    layers above keep to a set that starts within 1 s of the type's receipt. Device
     items 46 and 50 (b) check that the text arrives this way: the helper's `ui: type win=<win>
     done`, no keyboard commit, and (50) the phone's focused display his window's again within 3 s
     after the type (lanternd's restore; the read right after the type is a diagnostic, as is the
