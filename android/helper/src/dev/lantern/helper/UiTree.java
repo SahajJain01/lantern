@@ -35,7 +35,9 @@ import java.util.function.Consumer;
  * (nothing when it shows its hint) plus the new text is set ({@link Node#setText}), the cursor put
  * at the end, and the field read back: {@code done} only when it now ends with the new text, else
  * {@code not_applied}. A password field is never read: it is set to the new text alone and
- * judged by the set action's answer.
+ * judged by the set action's answer. A type that waited longer than {@link #TYPE_STALE_MS} from its
+ * receipt before it could run sets nothing and is answered {@code stale} (he may be using the
+ * phone by now; lanternd checked his pause only when it sent the type).
  *
  * <p>Privacy: the tree's text goes only into the reply's {@code nodes} string; a typed text only
  * into the field. Logs and error strings carry ids, counts, sizes and exception class names, never
@@ -52,6 +54,12 @@ final class UiTree {
     static final long WALK_LIMIT_MS = 3000;
     /** A read that waited longer than this (lanternd's TREE_LIMIT) is answered busy unread. */
     static final long STALE_MS = 10_000;
+    /**
+     * A type that waited longer than this from its receipt before it could run sets nothing and
+     * is answered {@code stale} (retryable): lanternd checked his pause when it sent the type,
+     * and he may be using the phone by now (fix 6 round 1, design amendment 21).
+     */
+    static final long TYPE_STALE_MS = 1_000;
     /** For this long after an in-use answer, reads are answered {@code ui_in_use} without connecting. */
     static final long IN_USE_COOL_DOWN_MS = 1000;
     /** Most nodes in one reply (lantern_proto::MAX_UI_NODES). */
@@ -291,6 +299,11 @@ final class UiTree {
                 // lanternd has already answered it timeout: reading it only keeps us attached.
                 log.accept("ui: " + r.what() + " win=" + r.win + " dropped after waiting " + (clock.now() - r.at) + " ms");
                 fail(r, "busy", "waited too long behind other reads");
+            } else if (r.text != null && clock.now() - r.at > TYPE_STALE_MS) {
+                // lanternd checked his pause when it sent the type; after this long he may be
+                // using the phone: set nothing, the agent tries again (TYPE_STALE_MS).
+                log.accept("ui: type win=" + r.win + " stale after waiting " + (clock.now() - r.at) + " ms");
+                fail(r, "stale", STALE_TYPE);
             } else if (r.text == null) {
                 read(r);
             } else {
@@ -519,6 +532,8 @@ final class UiTree {
 
     /** {@code no_field}'s error. */
     static final String NO_FIELD = "no text field has input focus in this window; tap a text field first";
+    /** {@code stale}'s error (a type that waited over {@link #TYPE_STALE_MS}). */
+    static final String STALE_TYPE = "the type waited too long behind other UI requests; nothing was set";
     /** {@code not_applied}'s error. */
     static final String NOT_APPLIED = "the field did not take the text (the app may not accept it this way)";
 

@@ -1448,6 +1448,52 @@ public final class UiTreeTest {
         check(typeLine, "the type is logged by window: " + r.logs);
     }
 
+    /**
+     * Fix 6 round 1 (Important 2): a type that waited longer than {@link UiTree#TYPE_STALE_MS}
+     * (1 s) from its receipt before it could run sets nothing: it is answered {@code stale}
+     * (retryable), with no window list asked for it. One that waited less still runs; a read
+     * keeps its 10 s.
+     */
+    static void type_that_waited_over_a_second_is_stale_and_sets_nothing() throws Exception {
+        Rig r = new Rig();
+        FakeNode root = withField(r.src, "cfeFn", "");
+        r.src.put(5, root);
+        CountDownLatch release = new CountDownLatch(1);
+        r.src.blockWindows = release;
+        r.tree.request(1, 3, 5, 720, 1440);
+        check(r.src.inWindows.await(5, TimeUnit.SECONDS), "read started");
+        r.tree.type(2, 3, 5, SECRET);
+        r.tree.request(3, 3, 5, 720, 1440);
+        r.clock.set(1_001); // the read ahead held the queue just over a second
+        release.countDown();
+        r.exec.idle();
+        eq(3, r.sent.size(), "all answered");
+        Msg stale = r.sent.get(1);
+        eq("ui_type_result", stale.t, "t");
+        eq(2L, stale.num("id"), "id");
+        eq("stale", stale.str("code"), "code");
+        eq("the type waited too long behind other UI requests; nothing was set", stale.str("error"), "error");
+        check(root.focus.sets.isEmpty(), "nothing set");
+        eq(2, r.src.windowCalls.size(), "no window list for the stale type");
+        check(!r.sent.get(2).fields().containsKey("code"), "the read behind it still runs");
+        check(!r.allText().contains("5813"), "nothing of the text in a reply or log");
+        eq(1_000L, UiTree.TYPE_STALE_MS, "TYPE_STALE_MS");
+        // Waited exactly the limit: still runs.
+        Rig q = new Rig();
+        FakeNode field = withField(q.src, "cfeFn", "");
+        q.src.put(5, field);
+        CountDownLatch go = new CountDownLatch(1);
+        q.src.blockWindows = go;
+        q.tree.request(1, 3, 5, 720, 1440);
+        check(q.src.inWindows.await(5, TimeUnit.SECONDS), "read started");
+        q.tree.type(2, 3, 5, "x");
+        q.clock.set(1_000);
+        go.countDown();
+        q.exec.idle();
+        check(!q.sent.get(1).fields().containsKey("code"), "typed: " + q.sent.get(1).fields());
+        eq(java.util.Arrays.asList("x"), field.focus.sets, "set");
+    }
+
     static String stripComments(String src) {
         String s = src.replaceAll("(?s)/\\*.*?\\*/", "");
         return s.replaceAll("//[^\n]*", "");
@@ -1527,6 +1573,7 @@ public final class UiTreeTest {
             {"type_while_ui_automation_is_held_is_ui_in_use", (Case) UiTreeTest::type_while_ui_automation_is_held_is_ui_in_use},
             {"type_and_reads_share_one_connection_and_its_idle_detach", (Case) UiTreeTest::type_and_reads_share_one_connection_and_its_idle_detach},
             {"type_failure_detaches_and_says_the_class_only", (Case) UiTreeTest::type_failure_detaches_and_says_the_class_only},
+            {"type_that_waited_over_a_second_is_stale_and_sets_nothing", (Case) UiTreeTest::type_that_waited_over_a_second_is_stale_and_sets_nothing},
             {"close_answers_waiting_types_and_logs_no_text", (Case) UiTreeTest::close_answers_waiting_types_and_logs_no_text},
         };
         int failed = 0;
