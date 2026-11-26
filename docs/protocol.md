@@ -1186,7 +1186,9 @@ process exits. A call whose `seen` is the current generation is held until the l
 20 s pass (the script's watchdog is 30 s; then it forgets the list and asks again). Strings both
 ways, because a KWin script's numbers have no fixed D-Bus type.
 
-The script remembers the window that had focus (a window still being added never counts). When
+The script remembers the window that had focus (an agent's window being added never counts; any
+other window activated while it is added does, such as his window that took the focus by
+mapping). When
 KWin adds a window that it made active and whose pid is listed, the script activates that
 previous window in the same call, so no key reaches the agent's window; any other window is
 left alone. A load that fails (no KWin, refused) logs one warning for lanternd's run, and agents'

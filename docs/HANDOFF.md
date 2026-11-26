@@ -328,9 +328,13 @@ today's acceptance records its results on its own branches, not here.
   included, so with the script already loaded (item 48 then 50 in one lanternd run) an agent's
   window handed the focus to the window he had before his (run 1); now only an agent's window
   being added is skipped (reproduced and fixed with scratch windows). Runs 2–4's later
-  re-activation (0.5–2.5 s after the hand-back) of the window he had before is not reproduced
-  by KWin, the script or scratch windows; it is decided by re-running item 50 hands-off with a
-  pointer-logging watcher (item 50 notes below). A late type result with no restore now counts
+  re-activation of the window he had before (1.02 s and 1.16 s after the hand-back in the two
+  watched runs) has a probable cause outside Lantern (fix 7 round 1): the suite makes his
+  window active by script, which is no input, so KWin's last input stays with the app he last
+  touched, and that app can still get an xdg-activation token and activate itself (a scratch
+  client did, 3 of 3; after a real click into the other window it was refused, 3 of 3). What
+  makes the app ask ~1 s later is unknown. Decided on the device by item 50's three hands-off
+  arms with an input watcher (item 50 notes below). A late type result with no restore now counts
   the phone's focus on its window (re-review Minor). Re-run 47, 48 and 50, then 44–49 as a
   regression. Still open on
   the device: his own typing after switching between his Lantern windows (R6). Item 45 is to be re-run
@@ -657,7 +661,8 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
    - **Item 50: his focused window while an agent opens and types (fix rounds 4, 5 and 6, design
      amendments 19, 20 and 21).** Item 50 opens "his" Settings window the way he does (`lantern
      open --phone 20e9318`, started by the suite, which `acc.py run` starts with the clean
-     environment: no agent marker, no activation token), makes it KWin's active window, and
+     environment: no agent marker, no activation token), makes it KWin's active window (by
+     script; with `--manual` by his click on its title bar, fix 7 round 1), and
      checks (a) that the phone's top focused display (`mTopFocusedDisplayId`) is his window's
      again within 5 s of an agent's `open_app` of the test screen and stays there 2 s, (b) that
      after the agent's `tap` (his window has the phone's focus again within 3 s: the tap's
@@ -673,27 +678,39 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      every `timeline:` and `helper: +N ms ui: type win=…` line (the helper's type outcomes since
      before his window opened, numbers and outcome words only), or its `helper: no \`ui: type
      win=…\` line` line.
-   - **Item 50 after fix round 7 (amendment 22): hands off, with a watcher.** Ask Sahaj not to
-     touch the keyboard or mouse from the start of the `--only 48 50` run until it prints its
-     summary (no click, no Alt+Tab). In a second terminal in the worktree, just before that
-     run, start `bash .superpowers/sdd/2026-11-23-lantern-mcp-a/kwin_watch_cursor.sh 120`
-     (read-only: one scratch KWin script that prints every active-window change with
-     `pointer-inside`/`pointer-outside` for the window activated, every window added/removed,
-     and every pointer move; it unloads itself and prints `watcher loaded after unload:
-     false`). Copy its lines from item 50's start to its end, and lanternd's journal lines of
-     that time with `agent action started` (their `restore="…"`) and `Lantern's KWin script
-     loaded`/`unloaded`. What they mean:
-     (1) `act lantern.dev.lantern.companion…` then at once `act lantern.com.android.settings…`
-     and no other `act` until the item ends, item 50 passes: fixed (run 1's cause), and runs
-     2–4's later re-activation was input of his. (2) A later `act <his previous window>` with
-     `pointer` lines just before it and `pointer-inside`: a click (his, or something moving the
-     pointer); record it and re-run hands-off. (3) A later `act <his previous window>` with no
-     `pointer` line since the agent's window was added (`pointer-outside` or the pointer still):
-     not a click; something activates that window by itself. Then re-run once with a non-Chromium
-     window (a Konsole) active before the run instead of Chrome/Conduit, and report both runs to
-     the implementer (the program that re-activates is the next suspect). (4) The hand-back
-     line goes to another window than his Settings window: the fix is not installed (check the
-     install's sha) or a new case; report the lines.
+   - **Item 50 after fix round 7 (amendment 22): three hands-off arms, with an input watcher.**
+     Run it in runs 2–4's order: `python3 tools/device_test.py --only 50` on its own (the suite
+     restarts lanternd with `LANTERN_SERIAL` at the start; Lantern's KWin script then loads at
+     the agent's open, after his window mapped), 2–3 runs per arm. Sahaj touches neither keyboard
+     nor mouse from the run's start to its summary, except arm 3's one click. Just before each
+     run, in a second terminal in the worktree, start `bash
+     .superpowers/sdd/2026-11-23-lantern-mcp-a/kwin_watch_input.sh 150` (read-only: one scratch
+     KWin script printing every `act <class> desktop=… pid=…`, `added`/`removed` and `attention
+     <class> true|false`, plus `input_watch.py`'s `input` line for any user input, keyboard
+     included, after ≥ 100 ms without any; it unloads its script and prints `watcher loaded after
+     unload: false`). `input` cannot tell a key from a click or a pointer move or whose it was,
+     and a program's activation request is no input. Copy the watcher's lines from item 50's
+     start to its end and lanternd's journal lines of that time with `agent action started`
+     (their `restore="…"`) and `Lantern's KWin script loaded`/`unloaded`.
+     Arms: (1) as before: his PC focus in the app he was using (Conduit or Chrome), the suite
+     activates his Settings window by script. (2) Just before the run he clicks once inside a
+     passive scratch `konsole --separate` (it never asks for activation), so it is both the
+     active window and the holder of KWin's last input; then hands off. (3) `--only 50 --manual`:
+     the suite resets KWin's focus to no window and prints `>>> Click the title bar of your new
+     Settings window …`; he clicks that title bar once (not its content: that taps the phone),
+     then hands off; his window then holds KWin's last input as in real use.
+     Each run reads as: (R0) `act …companion…`, at once `act …settings…`, no other `act` until
+     the item ends, item passes. (R1) a later `act <a window>` with no `input` line since the
+     `quiet` before it: a program activated it, nobody touched the desktop. (R2) a later `act`
+     after an `input` line: undecided, re-run that arm. (R4) the hand-back goes to another
+     window than his Settings window: the fix is not installed (check the sha) or a new case.
+     Outcome: arm 3 R0 while arm 1 R1 (arm 2 R0 expected too) = an artefact of the scripted
+     activation (his window holds no input, the app he last touched activates itself; design
+     amendment 22): real use is fine; item 50 is accepted on arm 3 (`--manual`) and the result
+     goes into amendment 22. R1 in arm 2 (the Konsole or another window re-activated with no
+     input) or in arm 3, or R1 in every arm: a KWin/Lantern/suite path, a product bug: send the
+     lines back for another round. Arm 1 R0 proves nothing about the cause (the app did not ask
+     that time); arm 3 still decides.
    - **The same by hand** (only if item 50 can't run, e.g. no KDE scripting; no lanternd restart
      in between, no Settings window of the Xiaomi open first: a reused window is not a new one).
      His window is opened the way he opens it, never through an agent: he clicks Settings in the

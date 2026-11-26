@@ -546,18 +546,28 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     `test_a_second_agent_window_never_hands_focus_to_the_first`; the fake KWin now sends no
     `windowActivated` for the window already active, as KWin's `setActiveWindow` does.
     *Not explained by this, and open:* in runs 2-4 the script was loaded after his window mapped
-    and handed the focus back to his window within a millisecond; 0.5-2.5 s later (1.02 s and
-    1.16 s in the two runs W34 watched) the window he had before (`dev.conduit`, `google-chrome`)
-    became active again. KWin 6.6.7's source has no delayed activation on these paths (the
-    script hands back inside `addWaylandWindow`; `activateNextWindow` runs only for a removed,
-    minimised, hidden or rule-refused active window and would pick the agent's window first;
-    the ping timer only marks a window unresponsive), and scratch windows (softbuffer and
-    wgpu/Vulkan clients, Lantern's script, his scratch window mapped before the load) never
-    showed it with the pointer still (9 runs, 3-3.3 s each). Re-activations of the window in use
-    were seen in the spike only while someone was using the desktop (the active window changed
-    from Chrome to Conduit mid-run). A click (or Alt+Tab) of his own is his choice and Lantern
-    must not undo it, so nothing in Lantern re-activates anything later; device item 50 is
-    re-run hands-off with a pointer-logging watcher to decide it (HANDOFF, item 50 notes).
+    and handed the focus back to his window within a millisecond; 1.02 s and 1.16 s later (the
+    two runs W34 watched) the window he had before (`dev.conduit`, `google-chrome`) became active
+    again. KWin 6.6.7's source has no delayed activation on these paths (the script hands back
+    inside `addWaylandWindow`; `activateNextWindow` runs only for a removed, minimised, hidden or
+    rule-refused active window and would pick the agent's window first; the ping timer only
+    marks a window unresponsive), and scratch windows never showed it with the pointer still
+    (9 runs). *Probable cause (fix 7 round 1), outside Lantern:* item 50 made his window active
+    by script, which is no input, so KWin's last input (`lastInteractionSerial`) stayed with
+    the app he last touched. KWin grants an xdg-activation token to a client whose serial is at
+    least that one (`requestToken`) and then lets it activate (`mayActivate`; the token check
+    comes before every focus-stealing level but Extreme, so the `kwinrulesrc` Chrome rule at
+    level 3 does not stop it). A scratch client that had the last click got a token and
+    activated itself after another window was activated by script (3 of 3); after a real click
+    into that other window its request was refused (`not-granted-666`, attention only; 3 of 3).
+    What makes Conduit or Chrome ask about 1 s after the agent's window maps is unknown; the
+    spike's own unexplained re-activations of the app last touched (Chrome, Conduit) fit the
+    same cause. In real use his window has his input (he clicked or typed in it), and then no
+    other app can take the focus this way. Nothing in Lantern re-activates anything later.
+    Device item 50 decides it with three hands-off arms (the suite's activation, a passive
+    Konsole holding the last input, and `--manual`: his own click on his window's title bar)
+    and an input watcher (HANDOFF, item 50 notes); if only the scripted arm fails, item 50 is
+    accepted by hand and the result recorded here.
     *The phone's focus with no Lantern window focused (19, kept):* when his PC focus is in
     another program, lanternd restores nothing after an agent action, and the phone's focus may
     stay on the agent's display until he focuses one of his Lantern windows, whose own `focus`
