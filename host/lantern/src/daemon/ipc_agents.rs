@@ -1183,7 +1183,15 @@ impl Hub {
                     );
                     self.focus_back(serial, back).await
                 }
-                None => Ok(()),
+                // No restore (another action runs, or no other window of his has the PC
+                // focus): the set may have left the phone's focus on `win`, so his next key,
+                // `ime` or scroll in his window sends its `focus` first (14). A running action's
+                // later restore is newer and wins (`agents_done`). (Fix 7 part C.)
+                None => {
+                    self.focused_on_phone
+                        .insert(serial.to_owned(), (win, Instant::now()));
+                    Ok(())
+                }
             };
         };
         let reply = match failed {

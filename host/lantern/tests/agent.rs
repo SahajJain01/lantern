@@ -1880,6 +1880,55 @@ async fn a_type_result_after_its_timeout_or_its_agent_left_still_restores_his_fo
     helper.assert_quiet(Duration::from_millis(200)).await;
     daemon.shutdown().await;
 }
+
+/// Fix 7 part C (re-review 2 Minor 1): a late type result while another agent action runs on
+/// that phone sends no restore (that action owns the phone), but lanternd now counts the
+/// phone's focus on the late type's window: here the running action is a long press in his
+/// PC-focused window, so it restores nothing, and his next key still goes after `focus` for
+/// his window.
+#[tokio::test]
+async fn a_late_type_result_during_another_action_makes_his_next_key_refocus() {
+    let limits = limits_with(|l| {
+        l.user_pause = Duration::from_millis(100);
+        l.tree = Duration::from_millis(300);
+    });
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(limits).await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(type_text(w2, "x")).await;
+    let (rid, _) = ui_type_of(&mut helper, w2).await;
+    assert_eq!(err_code(agent.reply(id).await).0, code::TIMEOUT);
+    let press = AgentCall::LongPress {
+        win: w1,
+        x: 1,
+        y: 1,
+        ms: 600,
+        size: None,
+    };
+    let id = agent.call(press).await;
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Down)
+    );
+    helper.send(type_result(rid, w2, None));
+    // No restore while the press runs: its up is the next frame.
+    assert_eq!(
+        ptr(&helper.next().await).map(|p| p.0),
+        Some(PointerAction::Up)
+    );
+    assert_eq!(agent.reply(id).await, done(w1, 720, 1440));
+    helper.assert_quiet(Duration::from_millis(150)).await;
+    // The late set may have left the phone's focus on w2: his key goes after w1's `focus`.
+    refocused_then(&mut c1, &mut helper, his_key(w1, KeyAction::Down)).await;
+    his_frame(&mut c1, &mut helper, his_key(w1, KeyAction::Up)).await;
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
 /// Fix 6 round 1 (Important 2): the helper's `stale` (a type that waited over 1 s in its UI
 /// queue sets nothing) reaches the agent as `stale` with a `retry_ms`, like `user_active`.
 #[tokio::test]
