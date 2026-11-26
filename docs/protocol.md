@@ -1010,7 +1010,7 @@ to any existing message or golden.
 | `ui_tree` | `id: u64`, `win: u32` | lanternd → helper, stream 0 |
 | `ui_tree_result` | `id`, `win`, `w`, `h` (the display's size); `nodes: string` (the node list as JSON, below) and optional `truncated: true`; or, on failure, no `nodes` and `error: string`, `code: string` | helper → lanternd, stream 0 |
 | `ui_type` | `id: u64`, `win: u32`, `text: string` (1 byte to `MAX_IME_TEXT` 64 KiB of UTF-8) | lanternd → helper, stream 0 |
-| `ui_type_result` | `id`, `win`; on success nothing else (`done`); on failure `error: string`, `code: string` (`no_field`, `not_applied`, `ui_in_use`, `no_content`, `no_window`, `busy`, `session_ended`, `ui_unavailable`) | helper → lanternd, stream 0 |
+| `ui_type_result` | `id`, `win`; on success nothing else (`done`); on failure `error: string`, `code: string` (`no_field`, `not_applied`, `ui_in_use`, `no_content`, `no_window`, `busy`, `stale`, `session_ended`, `ui_unavailable`) | helper → lanternd, stream 0 |
 | `shot` | `id: u64` | lanternd → window, on the window's stream |
 | `shot_result` | `id`, `w`, `h` (the frame's size, the captured video size), `scale` (1, 2 or 4; absent = 1) and `png: string` (base64); or, on failure, no `png` and `error`, `code` (`no_picture`, `busy`, `encode_failed`, `too_large`) | window → lanternd, on the window's stream |
 
@@ -1034,8 +1034,8 @@ window's size when lanternd answers).
 
 Error codes (`err.code`): `not_connected`, `no_phone`, `no_window`, `not_opened`, `user_active`
 (with `retry_ms`), `busy`, `too_many`, `timeout`, `stale_tree`, `outside`, `ui_in_use`,
-`ui_unavailable`, `no_content`, `locked`, `refused_key`, `no_field`, `not_applied`,
-`session_ended`, `window_closed`, `open_failed`, `not_on_phone`, `too_large`, `bad_request`
+`ui_unavailable`, `no_content`, `locked`, `refused_key`, `no_field`, `not_applied`, `stale`
+(with `retry_ms`), `session_ended`, `window_closed`, `open_failed`, `not_on_phone`, `too_large`, `bad_request`
 (`keyboard_unavailable` is no longer sent: `type` needs no keyboard since amendment 21).
 `msg` is for people and never quotes screen or typed text.
 
@@ -1137,11 +1137,19 @@ never a hang (a known minor issue). Keycodes: 1..=316 (`MAX_KEYCODE`).
   `opened` (`not_opened` before). Never display 0.
 - `type` (design amendment 21) sends the helper one `ui_type{id, win, text}` (at most
   `MAX_IME_TEXT`) and answers with its `ui_type_result`: `done {win, w, h}` (the window's current
-  size), or the helper's code. No `focus` or `ime` frame, no restore; the Lantern keyboard is not
-  needed. Refused `user_active` while he uses the phone, `locked` while its lock stretch is open,
-  `bad_request` over the size limit; nothing is sent then. It is not an action for "one action at
-  a time" (it neither waits for nor blocks one) and waits like a tree read (`TREE_LIMIT`, then
-  `timeout`; a late result is dropped by its id, phone and window).
+  size), or the helper's code (`stale` gets `retry_ms` 500). No `focus` or `ime` frame goes
+  before it; the Lantern keyboard is not needed. Refused `user_active` while he uses the phone,
+  `busy` while another agent action (or type) on that phone waits for its answer, `locked` while
+  its lock stretch is open, `bad_request` for empty text or over the size limit; nothing is sent
+  then. Android's accessibility set moves the phone's focus to the agent's window, so the phone's
+  focus may move there for the moment of the type and lanternd hands it back: a waiting type is
+  the phone's one agent action (taps and other types are refused `busy`, an agent window's
+  `opened` sends no focus-back), lanternd counts the phone's focus on the type's window from the
+  send, and after the `ui_type_result` (any outcome) it sends `focus` for his PC-focused Lantern
+  window of that phone, as an action's restore. His input on that phone while the type waits
+  answers it `user_active` (`retry_ms`) before his frame is forwarded, and the helper's later
+  result is dropped. It waits like a tree read (`TREE_LIMIT`, then `timeout`; a late result is
+  dropped by its id, phone and window).
 - His window keeps the phone's focus: when an agent action on window A ends and the PC-focused
   Lantern window of the same phone is another window B (read at the action's end), lanternd sends
   `focus` for B. His own input after the action's last frame drops the restore (his input
@@ -1272,7 +1280,10 @@ ALL_APPS 284, RECENT_APPS 312, and anything outside 1..=316. `lantern mcp`'s `pr
   answered at once `ui_type_result{code: "no_window", error: "window not open"}`.
 - It goes into the same queue, on the same thread and UiAutomation connection as `ui_tree` (the
   attach, the 4-request queue and `busy`, the 10 s stale drop, the fresh-attach window poll, the
-  2 s idle detach after the last request, the in-use cool-down; never a second connection).
+  2 s idle detach after the last request, the in-use cool-down; never a second connection). A
+  type that waited longer than 1 s (`TYPE_STALE_MS`) from its receipt before it could run sets
+  nothing and is answered `stale` "the type waited too long behind other UI requests; nothing was
+  set" (lanternd checked his pause when it sent the type; he may be using the phone by then).
 - The field: in the windows of that window's display (system order), the root's
   `findFocus(FOCUS_INPUT)`, the first that is editable; none → `no_field` "no text field has
   input focus in this window; tap a text field first" (nothing is typed anywhere else, no key
@@ -1284,8 +1295,8 @@ ALL_APPS 284, RECENT_APPS 312, and anything outside 1..=316. `lantern mcp`'s `pr
   the set action is refused). A password field is never read: it is set to `text` alone (what it
   held is replaced) and judged by the set action's answer.
 - Privacy: the text goes only into the field. The helper logs `router: ui_type id=… win=…
-  display=…` and `ui: type win=<win> <done|no_field|not_applied|session_ended|no window|failed
-  (<class>)> [ms=<n>]`; lanternd logs ids, the window, the phone and the code.
+  display=…`, `ui: type win=<win> <done|no_field|not_applied|session_ended|no window|failed
+  (<class>)> [ms=<n>]` and `ui: type win=<win> stale after waiting <n> ms`; lanternd logs ids, the window, the phone and the code.
 
 ### Old peers
 

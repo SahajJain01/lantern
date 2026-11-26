@@ -466,8 +466,13 @@ accessibility API) and take its screenshot (`screenshot`, a PNG of what the wind
 tap, long-press, swipe, scroll, press keys and type text in that window (`tap`, `long_press`,
 `swipe`, `scroll`, `press_key`, `type_text`). `type_text` adds the text to the end of the field
 the agent tapped: Lantern sets the field's text on the phone directly (through the same
-accessibility connection as the tree), not through the Lantern keyboard, so it moves no focus
-on the phone or the PC and works while you type in another window; an app that ignores this
+accessibility connection as the tree), not through the Lantern keyboard, so it works while you
+type in another program on the PC. It never takes the PC's keyboard focus; the phone's own focus
+may move to the agent's window for the moment of the type, and Lantern hands it back to your
+Lantern window of that phone right after. Like the other actions it waits while you use that
+phone (3 s after your last input in any of that phone's windows), and input of yours on that
+phone before the text was set cancels it (the agent is told to retry; a set the phone had
+already started still completes); an app that ignores this
 answers `not_applied`, and with no text field focused the agent is told to tap one first. In a
 password field the text replaces what is there. Coordinates are the window's pixels; an element
 from the last tree read can be named instead of a point (elements the window doesn't show, such
@@ -492,7 +497,7 @@ then works from the screenshot.
   300 ms to follow, so the first character or two right then may be lost.
 - Act while you are using that phone: any input of yours in any window of a phone pauses agent
   actions on that phone for 3 s (the agent is told to retry); a gesture it was making is stopped
-  at once and its touch lifted. A mouse button or key you hold down counts as using the phone for
+  at once and its touch lifted, and text it was waiting to type is cancelled (unless the phone was already setting it). A mouse button or key you hold down counts as using the phone for
   as long as you hold it, even with the mouse still, and the 3 s run from when you let go.
   Reads (trees, screenshots, lists) keep working. (Only your mouse passing over a window without
   a button pressed is not input: it may spoil an agent's long press or swipe, never your own.)

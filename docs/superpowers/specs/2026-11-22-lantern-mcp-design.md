@@ -475,11 +475,32 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     when the field now ends with the new text; `not_applied` otherwise; `no_field` ("tap a text
     field first") when no text field has input focus, with no keyboard fallback; `ui_in_use`
     while another tool holds UI automation; `no_content`, `session_ended`, `busy`,
-    `ui_unavailable` as a read. No `focus` or `ime` frame is sent, no action restore runs and
-    nothing on the phone or the PC moves; the Lantern keyboard is not needed. His pause
-    (`user_active`, 3 s), the phone's lock (`locked`) and the 64 KiB limit still refuse it.
-    lanternd waits for it as for a tree read (10 s, then `timeout`); it is not an "action" in 5's
-    sense (it neither waits for nor blocks a tap on that phone). A password field is never read
+    `ui_unavailable` as a read. No `focus` or `ime` frame goes before it and the Lantern keyboard
+    is not needed. *(Fix 6 round 1.)* The set does move the phone's focus: Android's
+    `performAccessibilityAction` moves focus to the target window for every action but the
+    accessibility-focus ones (AOSP `AbstractAccessibilityServiceConnection`), so the phone's
+    focus may move to the agent's window for the moment of the type, and lanternd hands it back:
+    a waiting type is the phone's one agent action (5: a tap or a second type is refused `busy`,
+    a type is refused `busy` while a gesture runs, and an agent window's open sends no focus-back
+    while it waits, 19), lanternd counts the phone's focus on the agent's window from the send
+    (his key, `ime` or scroll then sends `focus` for his window first, 14), and after the type's
+    result (`done`, `not_applied` or an error) it sends `focus` for his PC-focused window of that
+    phone, the per-action restore of 14/19. His pause (`user_active`, 3 s), the phone's lock
+    (`locked`), empty text (`bad_request`, never sent to the helper, which treats it as a
+    protocol error) and the 64 KiB limit refuse it before it is sent. *(Fix 6 round 1: his input
+    between the send and the set.)* His pause is checked when lanternd sends the type, and the
+    type can wait behind reads in the helper's queue, so two layers stop a set after his input:
+    lanternd answers a waiting type `user_active` (with `retry_ms`) the moment his input on that
+    phone arrives, before his frame is forwarded, and drops the helper's later result (no
+    restore; his frame already carries the `focus` for his window); the helper sets nothing for a
+    type that waited longer than 1 s from its receipt before it could run and answers `stale`
+    ("the type waited too long behind other UI requests; nothing was set"), which lanternd passes
+    on with `retry_ms` 500 for the agent to try again, as after `user_active`. What is left: a
+    set already running (at most one, under 1 s after its receipt) when his input arrives still
+    completes; lanternd's own answer to the agent is then `user_active`, and if the set moved the
+    phone's focus after his first frame, his next key, `ime` or scroll from his window does not
+    send `focus` again (lanternd counted the phone's focus as his). lanternd waits for a type as
+    for a tree read (10 s, then `timeout`). A password field is never read
     (9): its text is set to the new text alone and judged by the set action's answer. Nothing of
     the text is logged by lanternd, `lantern mcp` or the helper (`UiText`; the helper logs the
     window, the outcome and the time). No element id parameter: the field is the one the agent's
@@ -488,8 +509,11 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     that changes it in between loses that change; some apps ignore `ACTION_SET_TEXT` or rewrite
     the text (`not_applied`); composing (an input method's suggestions) and key events per
     character don't happen; typing needs UI automation free (`ui_in_use` while uiautomator or a
-    UI test holds it, and the connection is held for 2 s after a type, as after a read). Device
+    UI test holds it, and the connection is held for 2 s after a type, as after a read); a
+    read+append can also lose characters he typed into that field in between, which the two
+    layers above keep to a set already running when his input arrives. Device
     items 46 and 50 (b) check that the text arrives this way: the helper's `ui: type win=<win>
-    done`, no keyboard commit, and (50) the phone's focused display the same right before and
-    after the type; 20 (b)'s keyboard diagnostics are dropped from item 50. His own typing after
+    done`, no keyboard commit, and (50) the phone's focused display his window's again within 3 s
+    after the type (lanternd's restore; the read right after the type is a diagnostic, as is the
+    one before it); 20 (b)'s keyboard diagnostics are dropped from item 50. His own typing after
     switching between his Lantern windows (R6) is still the open device check.
