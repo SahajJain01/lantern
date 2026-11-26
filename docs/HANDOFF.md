@@ -679,12 +679,16 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      before his window opened, numbers and outcome words only), or its `helper: no \`ui: type
      win=…\` line` line.
    - **Item 50 after fix round 7 (amendment 22): three hands-off arms, with an input watcher.**
-     Run it in runs 2–4's order: `python3 tools/device_test.py --only 50` on its own (the suite
-     restarts lanternd with `LANTERN_SERIAL` at the start; Lantern's KWin script then loads at
-     the agent's open, after his window mapped), 2–3 runs per arm. Sahaj touches neither keyboard
-     nor mouse from the run's start to its summary, except arm 3's one click. Just before each
-     run, in a second terminal in the worktree, start `bash
-     .superpowers/sdd/2026-11-23-lantern-mcp-a/kwin_watch_input.sh 150` (read-only: one scratch
+     Run it in runs 2–4's order, item 50 on its own (the suite restarts lanternd with
+     `LANTERN_SERIAL` at the start; Lantern's KWin script then loads at the agent's open, after his
+     window mapped), 2–3 runs per arm, each through the sheet's logged form: `python3 tools/acc.py
+     --dir ~/lantern-acceptance-8a run --log item50-armN-K.log -- python3 -u tools/device_test.py
+     --only 50` (arm 3: `--only 50 --manual` in place of the last two words). Sahaj touches
+     neither keyboard nor mouse from the run's start to its summary, except arm 3's one click. Just
+     before each run, in a second terminal in the worktree, start `bash
+     .superpowers/sdd/2026-11-23-lantern-mcp-a/kwin_watch_input.sh 150` for arms 1 and 2 and with
+     `900` in place of `150` for arm 3 (its click waits for him; if the watcher ends before the item's
+     summary, that arm-3 run can't be read: run it again) (read-only: one scratch
      KWin script printing every `act <class> desktop=… pid=…`, `added`/`removed` and `attention
      <class> true|false`, plus `input_watch.py`'s `input` line for any user input, keyboard
      included, after ≥ 100 ms without any; it unloads its script and prints `watcher loaded after
@@ -707,10 +711,13 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      Outcome: arm 3 R0 while arm 1 R1 (arm 2 R0 expected too) = an artefact of the scripted
      activation (his window holds no input, the app he last touched activates itself; design
      amendment 22): real use is fine; item 50 is accepted on arm 3 (`--only 50 --manual`) and the result
-     goes into amendment 22. R1 in arm 2 (the Konsole or another window re-activated with no
-     input) or in arm 3, or R1 in every arm: a KWin/Lantern/suite path, a product bug: send the
-     lines back for another round. Arm 1 R0 proves nothing about the cause (the app did not ask
-     that time); arm 3 still decides.
+     goes into amendment 22, but only if the same session also shows the app asking: arm 1 R1 at
+     least once, or an `attention <its class> true` line from Conduit/Chrome in arm 2 or 3 (asked
+     and refused). Without either, arm 3 R0 shows nothing (the app did not ask that session): run
+     arm 1 again until it reproduces or report all arms R0 as they are. R1 in arm 2 (the Konsole
+     or another window re-activated with no input) or in arm 3, or R1 in every arm: a
+     KWin/Lantern/suite path, a product bug: send the lines back for another round. Arm 1 R0
+     alone proves nothing about the cause (the app did not ask that time).
    - **The same by hand** (only if item 50 can't run, e.g. no KDE scripting; no lanternd restart
      in between, no Settings window of the Xiaomi open first: a reused window is not a new one).
      His window is opened the way he opens it, never through an agent: he clicks Settings in the
