@@ -90,7 +90,9 @@ when `accessibility_enabled` already reads 1 (one of his accessibility services 
 check can't see Lantern's attach and release then. That is not a pass (the summary then reads
 fewer than N/N PASS): Sahaj decides (switch the service off for a re-run, or accept it as
 unjudged). 50 (real desktop, unlocked) opens "his" Settings window as he does (`lantern open
---phone`), makes it KWin's active window and checks that after an agent opens the test screen
+--phone`), makes it KWin's active window (by script; with --manual by his own click on its title
+bar after KWin's focus is reset to no window, so his window holds KWin's last input as in real
+use: a scripted activation is no input) and checks that after an agent opens the test screen
 the phone's focused display is his window's again within 5 s and stays there 2 s (fix 5 (a)),
 that the agent's typed text reaches its own window's test screen while his window is focused,
 through UI automation (design amendment 21: the focused display his window's again within 3 s
@@ -2489,10 +2491,41 @@ const w = workspace.activeWindow || workspace.activeClient;
 print(TAG + " active=" + (w ? w.resourceClass : ""));
 """
 
-# Item 50: makes "his" window KWin's active one without the cursor (as a click would).
+# Item 50 (automatic): makes "his" window KWin's active one by script. Unlike his click this is
+# no input: KWin's last input (its last interaction serial) stays with the window he used
+# before, and that app can still get an xdg-activation token with its own last input serial and
+# activate itself (KWin 6.6 `requestToken`/`mayActivate`; fix 7 round 1, scratch spike 3 of 3).
+# --manual runs item 50 by hand instead (UNFOCUS, then his click).
 ACTIVATE = FIND + """
 for (const w of wins) { workspace.activeWindow = w; print(TAG + " activated"); }
 """
+
+# Item 50 by hand (--manual): leaves KWin with no active window (activateWindow(null) resets the
+# focus), so only his own click (or key) can make his window the active one again, and his window
+# then holds KWin's last input.
+UNFOCUS = """
+workspace.activeWindow = null;
+const w = workspace.activeWindow || workspace.activeClient;
+print(TAG + " active=" + (w ? w.resourceClass : ""));
+"""
+
+
+def his_click_activates(his_class):
+    """Item 50 by hand (--manual): resets KWin's focus to no window (UNFOCUS), asks Sahaj to click
+    his new Settings window's title bar and waits (MANUAL_WAIT) until his window is KWin's active
+    one. Fails at once if his window is still active after the reset (his click would make no
+    observable change). Another window activated meanwhile doesn't matter: only his input makes
+    his window active (Lantern's window asks for no activation)."""
+    lines = kwin(UNFOCUS, "lantern_unfocus")
+    check(lines and lines[0] != f"active={his_class}",
+          "his window is still KWin's active one after the focus reset (no window should be)")
+    ask(f"Click the title bar of your new Settings window ({SERIAL}) once now, not its content "
+        f"(a click there taps the phone); then leave the keyboard and mouse alone until item 50 "
+        f"ends.")
+    _, secs = wait_until("his click: his window KWin's active one", MANUAL_WAIT,
+                         lambda: active_class() == his_class, interval=0.3)
+    note(f"his window is KWin's active one by his click after {secs:.1f} s (it holds KWin's "
+         f"last input)")
 
 
 def kwin_on(pkg, js, name, serial=None, **subst):
@@ -6319,7 +6352,8 @@ class Suite:
     def agent_types_while_his_window_is_focused(self):
         """Item 50 (automatic, SERIAL, real desktop unlocked; refuses --nested, a locked desktop
         and a Settings window already open): "his" Settings window (`lantern open --phone
-        SERIAL`, as he opens it) is made KWin's active window; the phone's focused display
+        SERIAL`, as he opens it) is made KWin's active window (ACTIVATE; with --manual by his
+        click, `his_click_activates`); the phone's focused display
         (`mTopFocusedDisplayId`) reads his window's display. An agent opens the companion's test
         screen: KWin's active window stays his, and (a) within HOLD_WAIT s of KWin listing the
         agent's window the phone's focused display is his again and stays so for HOLD_FOR s
@@ -6373,7 +6407,10 @@ class Suite:
             wait_until("KWin lists his window", 10,
                        lambda: (d := kwin_on(SETTINGS, FIND, "lantern_count")) and "count=1" in d[0],
                        interval=0.3)
-            kwin_on(SETTINGS, ACTIVATE, "lantern_activate")
+            if MANUAL_RUN:
+                his_click_activates(his_class)
+            else:
+                kwin_on(SETTINGS, ACTIVATE, "lantern_activate")
             wait_until("his window KWin's active one", 5, lambda: active_class() == his_class,
                        interval=0.3)
             wait_until(f"the phone's focused display on his window's ({his_display})", 5,
@@ -7108,7 +7145,9 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manual", action="store_true",
                     help=f"also run items {manual_numbers()} (31-32 with --pair; USB "
-                         "unplug/replug, typing the PIN, clicking Connect or a notification)")
+                         "unplug/replug, typing the PIN, clicking Connect or a notification); "
+                         "item 50 then waits for his click on his window instead of "
+                         "activating it by script")
     ap.add_argument("--restore-permissions", action="store_true",
                     help="revoke the companion's POST_NOTIFICATIONS where the suite granted it "
                          "(phones attached and disconnected in the tray, or lanternd not "

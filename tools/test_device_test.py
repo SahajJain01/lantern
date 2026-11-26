@@ -4561,6 +4561,71 @@ class AgentFlowTests(unittest.TestCase):
         self.assertIn("reused a window", str(error))
         self.assertEqual(world.windows, {4: dt.COMPANION}, "closed a window it did not open")
 
+    def by_hand_world(self, after_reset="", clicks_after=2):
+        """Item 50 with --manual: KWin's focus reset leaves `after_reset` active; his click makes
+        his window active after `clicks_after` reads of the active window (None: never)."""
+        world = FakeAgentWorld()
+        reads = []
+
+        def kwin(js, name):
+            world.calls.append(("kwin", name))
+            if js is dt.UNFOCUS:
+                world.active = after_reset
+                reads.clear()
+            return [f"active={world.active}"]
+
+        def active_class():
+            if any(c == ("kwin", "lantern_unfocus") for c in world.calls):
+                reads.append(1)
+                if clicks_after is not None and len(reads) > clicks_after:
+                    world.active = "lantern." + dt.SETTINGS
+            return world.active
+        return world, dict(kwin=kwin, active_class=active_class, MANUAL_RUN=True, MANUAL_WAIT=0.5)
+
+    def test_item_50_by_hand_waits_for_his_click_instead_of_activating_his_window(self):
+        """Fix 7 round 1: with --manual the suite does not make his window active by script
+        (no input, so KWin's last input stays with the window he used before, which may then
+        activate itself); it resets KWin's focus to no window, asks for his click on his
+        window's title bar and waits until his window is KWin's active one."""
+        world, extra = self.by_hand_world()
+        world, error, out = self.run_item(50, world, **extra)
+        self.assertIsNone(error)
+        self.assertNotIn(("activate", dt.SETTINGS), world.calls)
+        reset = world.calls.index(("kwin", "lantern_unfocus"))
+        first_open = world.calls.index(("mcp", "open_app", {"serial": "20e9318",
+                                                            "package": dt.COMPANION}))
+        self.assertLess(reset, first_open)
+        self.assertLess(world.calls.index(("his window", dt.SETTINGS, "20e9318", None)), reset)
+        self.assertIn(">>> Click the title bar of your new Settings window", out)
+        self.assertIn("his window is KWin's active one by his click", out)
+        self.assertLess(out.index(">>> Click the title bar"), out.index("by his click"))
+        self.assertIn(f"(b) LanternTest: text={dt.TEXT_50}", out)
+
+    def test_item_50_automatic_activates_by_script_and_asks_nothing(self):
+        world, error, out = self.run_item(50)
+        self.assertIsNone(error)
+        self.assertIn(("activate", dt.SETTINGS), world.calls)
+        self.assertNotIn(">>>", out)
+
+    def test_item_50_by_hand_fails_when_his_window_stays_active_or_he_never_clicks(self):
+        # The reset left his window active: no edge his click could make.
+        world, extra = self.by_hand_world(after_reset="lantern." + dt.SETTINGS)
+        world, error, out = self.run_item(50, world, **extra)
+        self.assertIn("still KWin's active one after the focus reset", str(error))
+        self.assertNotIn(">>>", out)
+        self.assertFalse([c for c in world.calls if c[:2] == ("mcp", "open_app")])
+        self.assertEqual(world.windows, {})
+        # Another window took the focus after the reset: still waits for his click, passes.
+        world, extra = self.by_hand_world(after_reset="org.kde.konsole")
+        world, error, _ = self.run_item(50, world, **extra)
+        self.assertIsNone(error)
+        # He never clicks: fails on the wait, opens no agent window.
+        world, extra = self.by_hand_world(clicks_after=None)
+        world, error, _ = self.run_item(50, world, **extra)
+        self.assertIn("his click", str(error))
+        self.assertFalse([c for c in world.calls if c[:2] == ("mcp", "open_app")])
+        self.assertIn(("his kill",), world.calls)
+
     def test_item_50_judges_kwin_and_the_restore_after_the_type(self):
         # The agent's window took KWin's focus.
         world = FakeAgentWorld()
