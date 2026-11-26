@@ -32,7 +32,7 @@ public final class UiTreeTest {
     // Fakes
 
     /** One element; children are fetched through {@link #child} so the fake can count and hook. */
-    static final class FakeNode implements UiTree.Node {
+    static class FakeNode implements UiTree.Node {
         final FakeSource src;
         String cls;
         CharSequence text;
@@ -43,6 +43,19 @@ public final class UiTreeTest {
         final List<FakeNode> kids = new ArrayList<>();
         /** Only for a long chain: the next node, created on demand (100000 nodes held at once is fine too). */
         FakeNode next;
+        /** What {@link #inputFocus} answers on this (root) node: the window's input-focused node. */
+        FakeNode focus;
+        /** The field shows its hint: {@link #text} is the hint (as Android's getText then is). */
+        boolean hint;
+        /** Every text {@link #setText} was asked to set, in order. */
+        final List<String> sets = new ArrayList<>();
+        /** The last selection asked for, or null. */
+        int[] selection;
+        /** setText answers false (the action was refused). */
+        boolean refuseSet;
+        /** setText answers true but the field keeps its text (an app that ignores it). */
+        boolean ignoreSet;
+        int refreshes;
 
         FakeNode(FakeSource src, String cls) {
             this.src = src;
@@ -104,6 +117,45 @@ public final class UiTreeTest {
         public void recycle() {
             src.recycled.incrementAndGet();
         }
+
+        @Override
+        public UiTree.Node inputFocus() {
+            src.focusCalls.incrementAndGet();
+            if (focus != null) {
+                src.fetched.incrementAndGet();
+            }
+            return focus;
+        }
+
+        @Override
+        public boolean showingHint() {
+            return hint;
+        }
+
+        @Override
+        public boolean setText(String t) {
+            sets.add(t);
+            if (refuseSet) {
+                return false;
+            }
+            if (!ignoreSet) {
+                text = t;
+                hint = t.isEmpty();
+            }
+            return true;
+        }
+
+        @Override
+        public boolean setSelection(int start, int end) {
+            selection = new int[] {start, end};
+            return true;
+        }
+
+        @Override
+        public boolean refresh() {
+            refreshes++;
+            return true;
+        }
     }
 
     static final class FakeWin implements UiTree.Win {
@@ -131,6 +183,7 @@ public final class UiTreeTest {
         final AtomicInteger fetched = new AtomicInteger();
         final AtomicInteger recycled = new AtomicInteger();
         final AtomicInteger passwordTextReads = new AtomicInteger();
+        final AtomicInteger focusCalls = new AtomicInteger();
         final Map<Integer, List<UiTree.Win>> displays = new HashMap<>();
         /** Thrown by the next connects (then cleared when {@link #connectFailOnce}). */
         volatile Exception connectFailure;
@@ -468,6 +521,15 @@ public final class UiTreeTest {
                 }
             };
             tree = new UiTree(src, sent::add, c, exec, logs::add);
+        }
+
+        /** Asks win 3 on {@code display} to get {@code text} typed and waits for the worker to finish. */
+        Msg type(long id, int display, String text) throws Exception {
+            int before = sent.size();
+            tree.type(id, 3, display, text);
+            exec.idle();
+            eq(before + 1, sent.size(), "one reply");
+            return sent.get(before);
         }
 
         /** Requests a read of {@code display} as win 3 (720x1440) and waits for the worker to finish. */
@@ -1191,6 +1253,201 @@ public final class UiTreeTest {
         check(counted, "the count line: " + r.logs);
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Fix 6 (design amendment 21): an agent's type_text sets the focused field's text.
+
+    /** A root whose input focus is an EditText with {@code text} (flags {@code flags}). */
+    static FakeNode withField(FakeSource s, String flags, CharSequence text) {
+        FakeNode root = node(s, "android.widget.FrameLayout", "n", 0, 0, 720, 1440);
+        FakeNode field = node(s, "android.widget.EditText", flags, 24, 96, 696, 160);
+        field.text = text;
+        root.add(field);
+        root.focus = field;
+        return root;
+    }
+
+    static void type_sets_the_focused_field_on_the_windows_display() throws Exception {
+        Rig r = new Rig();
+        FakeNode other = withField(r.src, "cfeFn", "other");
+        r.src.put(4, other);
+        FakeNode root = withField(r.src, "cfeFn", "Hello ");
+        r.src.put(5, root);
+        Msg m = r.type(43, 5, "Lantern test");
+        eq("ui_type_result", m.t, "t");
+        eq(43L, m.num("id"), "id");
+        eq(3L, m.num("win"), "win");
+        eq(2, m.fields().size(), "id and win only: done");
+        eq(java.util.Arrays.asList("Hello Lantern test"), root.focus.sets, "current text + the new text");
+        eq("[18, 18]", java.util.Arrays.toString(root.focus.selection), "cursor at the end");
+        check(root.focus.refreshes >= 1, "read back");
+        check(other.focus.sets.isEmpty(), "another display's field untouched");
+        eq(java.util.Arrays.asList(5), new ArrayList<>(r.src.windowCalls), "only the window's display");
+        eq(r.src.fetched.get(), r.src.recycled.get(), "every node recycled");
+        eq(Collections.singletonList(1), new ArrayList<>(r.src.connects), "connect(1) once");
+    }
+
+    static void type_skips_a_window_without_a_focused_field() throws Exception {
+        Rig r = new Rig();
+        FakeNode bare = node(r.src, "android.widget.FrameLayout", "n", 0, 0, 720, 1440);
+        FakeNode root = withField(r.src, "cfeFn", "");
+        r.src.put(5, bare, root);
+        Msg m = r.type(1, 5, "x");
+        check(!m.fields().containsKey("code"), "done: " + m.fields());
+        eq(java.util.Arrays.asList("x"), root.focus.sets, "the second window's field");
+    }
+
+    static void type_without_a_focused_text_field_is_no_field() throws Exception {
+        Rig r = new Rig();
+        FakeNode none = node(r.src, "android.widget.FrameLayout", "n", 0, 0, 720, 1440);
+        r.src.put(5, none);
+        Msg m = r.type(1, 5, "x");
+        eq("ui_type_result", m.t, "t");
+        eq("no_field", m.str("code"), "code");
+        eq("no text field has input focus in this window; tap a text field first", m.str("error"), "error");
+        // A focused element that is not editable (a button) is not a field either.
+        FakeNode button = withField(r.src, "cfFn", null);
+        r.src.put(6, button);
+        Msg b = r.type(2, 6, "x");
+        eq("no_field", b.str("code"), "a focused button");
+        check(button.focus.sets.isEmpty(), "nothing set on the button");
+        eq(r.src.fetched.get(), r.src.recycled.get(), "every node recycled");
+    }
+
+    static void type_keeps_nothing_of_a_hint() throws Exception {
+        Rig r = new Rig();
+        FakeNode root = withField(r.src, "cfeFn", "Search settings");
+        root.focus.hint = true;
+        r.src.put(5, root);
+        Msg m = r.type(1, 5, "wifi");
+        check(!m.fields().containsKey("code"), "done: " + m.fields());
+        eq(java.util.Arrays.asList("wifi"), root.focus.sets, "the hint is not kept");
+    }
+
+    static void type_read_back_mismatch_is_not_applied() throws Exception {
+        Rig r = new Rig();
+        FakeNode root = withField(r.src, "cfeFn", "abc");
+        root.focus.ignoreSet = true;
+        r.src.put(5, root);
+        Msg m = r.type(1, 5, "x");
+        eq("not_applied", m.str("code"), "ignored set");
+        eq("the field did not take the text (the app may not accept it this way)", m.str("error"), "error");
+        // The action refused outright: not_applied too, and no read-back claims otherwise.
+        FakeNode refused = withField(r.src, "cfeFn", "abc");
+        refused.focus.refuseSet = true;
+        r.src.put(6, refused);
+        eq("not_applied", r.type(2, 6, "x").str("code"), "refused set");
+        check(refused.focus.selection == null, "no cursor move after a refused set");
+        // An app that rewrites the text (here: upper case) did not take it as given.
+        FakeNode rewrites = new FakeNode(r.src, "android.widget.EditText") {
+            @Override
+            public boolean setText(String t) {
+                return super.setText(t.toUpperCase(java.util.Locale.ROOT));
+            }
+        };
+        rewrites.flags = "cfeFn";
+        rewrites.text = "";
+        FakeNode root3 = node(r.src, "android.widget.FrameLayout", "n", 0, 0, 720, 1440);
+        root3.add(rewrites);
+        root3.focus = rewrites;
+        r.src.put(7, root3);
+        eq("not_applied", r.type(3, 7, "x").str("code"), "rewritten text");
+    }
+
+    static void type_into_a_password_field_replaces_it_and_never_reads_it() throws Exception {
+        Rig r = new Rig();
+        FakeNode root = withField(r.src, "cfeFnp", SECRET);
+        r.src.put(5, root);
+        Msg m = r.type(1, 5, "pw-" + SECRET);
+        check(!m.fields().containsKey("code"), "done: " + m.fields());
+        eq(java.util.Arrays.asList("pw-" + SECRET), root.focus.sets, "set to the text alone");
+        eq(0, r.src.passwordTextReads.get(), "a password field's text is never read");
+        check(!r.allText().contains("5813"), "nothing of the text in a reply or log");
+        // A refused set is still not_applied.
+        root.focus.refuseSet = true;
+        eq("not_applied", r.type(2, 5, "x").str("code"), "refused");
+        eq(0, r.src.passwordTextReads.get(), "still never read");
+    }
+
+    static void type_while_ui_automation_is_held_is_ui_in_use() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, withField(r.src, "cfeFn", ""));
+        r.src.connectFailure = new UiTree.InUseException();
+        Msg m = r.type(1, 5, "x");
+        eq("ui_type_result", m.t, "t");
+        eq("ui_in_use", m.str("code"), "code");
+        eq("UI automation is in use by another tool", m.str("error"), "error");
+        // Within the cool-down a read and a type are answered the same without connecting.
+        eq("ui_in_use", r.type(2, 5, "x").str("code"), "cool-down");
+        eq(1, r.src.connects.size(), "one connect");
+    }
+
+    static void type_and_reads_share_one_connection_and_its_idle_detach() throws Exception {
+        Rig r = new Rig();
+        FakeNode root = withField(r.src, "cfeFn", "");
+        r.src.put(5, root);
+        r.read(1, 5);
+        r.type(2, 5, "x");
+        r.read(3, 5);
+        eq(1, r.src.connects.size(), "one connection for both");
+        r.exec.advanceTo(1_999);
+        eq(0, r.src.disconnects.get(), "attached until the idle detach");
+        r.exec.advanceTo(2_000);
+        eq(1, r.src.disconnects.get(), "idle detach 2 s after the last request");
+        // A fresh attach polls the window list for a type too.
+        r.src.emptyWindowCalls = r.src.windowCalls.size() + 2;
+        Msg m = r.type(4, 5, "y");
+        check(!m.fields().containsKey("code"), "typed after the poll: " + m.fields());
+        eq(2, r.src.connects.size(), "connected afresh");
+    }
+
+    static void type_failure_detaches_and_says_the_class_only() throws Exception {
+        Rig r = new Rig();
+        FakeNode root = new FakeNode(r.src, "android.widget.FrameLayout") {
+            @Override
+            public UiTree.Node inputFocus() {
+                throw new IllegalStateException(SECRET);
+            }
+        };
+        r.src.put(5, root);
+        Msg m = r.type(1, 5, "x");
+        eq("ui_unavailable", m.str("code"), "code");
+        eq("UI automation unavailable (java.lang.IllegalStateException)", m.str("error"), "class only");
+        eq(1, r.src.disconnects.get(), "detached");
+        check(!r.allText().contains("5813"), "no message in a reply or log");
+    }
+
+    static void close_answers_waiting_types_and_logs_no_text() throws Exception {
+        Rig r = new Rig();
+        r.src.put(5, withField(r.src, "cfeFn", SECRET));
+        CountDownLatch release = new CountDownLatch(1);
+        r.src.blockWindows = release;
+        r.tree.type(1, 3, 5, SECRET);
+        check(r.src.inWindows.await(5, TimeUnit.SECONDS), "type started");
+        r.tree.type(2, 3, 5, SECRET);
+        r.tree.close();
+        Msg ended = r.sent.get(0);
+        eq("ui_type_result", ended.t, "t");
+        eq(2L, ended.num("id"), "id");
+        eq("session_ended", ended.str("code"), "code");
+        release.countDown();
+        r.exec.idle();
+        int before = r.sent.size();
+        r.tree.type(9, 3, 5, SECRET);
+        eq(before + 1, r.sent.size(), "answered at once after close");
+        eq("session_ended", r.sent.get(before).str("code"), "code after close");
+        for (int i = 0; i < 6; i++) {
+            r.tree.request(10 + i, 3, 5, 720, 1440);
+        }
+        check(!r.allText().contains("5813"), "nothing of the text in a reply or log: " + r.logs);
+        boolean typeLine = false;
+        synchronized (r.logs) {
+            for (String l : r.logs) {
+                typeLine |= l.startsWith("ui: type win=3 ");
+            }
+        }
+        check(typeLine, "the type is logged by window: " + r.logs);
+    }
+
     static String stripComments(String src) {
         String s = src.replaceAll("(?s)/\\*.*?\\*/", "");
         return s.replaceAll("//[^\n]*", "");
@@ -1261,6 +1518,16 @@ public final class UiTreeTest {
             {"json_writer_escapes", (Case) UiTreeTest::json_writer_escapes},
             {"tree_logs_counts_only", (Case) UiTreeTest::tree_logs_counts_only},
             {"source_never_touches_settings", (Case) UiTreeTest::source_never_touches_settings},
+            {"type_sets_the_focused_field_on_the_windows_display", (Case) UiTreeTest::type_sets_the_focused_field_on_the_windows_display},
+            {"type_skips_a_window_without_a_focused_field", (Case) UiTreeTest::type_skips_a_window_without_a_focused_field},
+            {"type_without_a_focused_text_field_is_no_field", (Case) UiTreeTest::type_without_a_focused_text_field_is_no_field},
+            {"type_keeps_nothing_of_a_hint", (Case) UiTreeTest::type_keeps_nothing_of_a_hint},
+            {"type_read_back_mismatch_is_not_applied", (Case) UiTreeTest::type_read_back_mismatch_is_not_applied},
+            {"type_into_a_password_field_replaces_it_and_never_reads_it", (Case) UiTreeTest::type_into_a_password_field_replaces_it_and_never_reads_it},
+            {"type_while_ui_automation_is_held_is_ui_in_use", (Case) UiTreeTest::type_while_ui_automation_is_held_is_ui_in_use},
+            {"type_and_reads_share_one_connection_and_its_idle_detach", (Case) UiTreeTest::type_and_reads_share_one_connection_and_its_idle_detach},
+            {"type_failure_detaches_and_says_the_class_only", (Case) UiTreeTest::type_failure_detaches_and_says_the_class_only},
+            {"close_answers_waiting_types_and_logs_no_text", (Case) UiTreeTest::close_answers_waiting_types_and_logs_no_text},
         };
         int failed = 0;
         for (Object[] c : cases) {

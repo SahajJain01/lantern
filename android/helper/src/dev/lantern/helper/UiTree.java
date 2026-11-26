@@ -10,12 +10,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
- * Reads a Lantern window's element tree for lanternd's {@code ui_tree} (Plan 8a, Task 2). Pure
+ * Reads a Lantern window's element tree for lanternd's {@code ui_tree} (Plan 8a, Task 2), and sets
+ * the text of its input-focused field for lanternd's {@code ui_type} (an agent's
+ * {@code type_text}, design amendment 21: through this UiAutomation connection, never the
+ * keyboard, never moving a focus). Pure
  * Java: the UiAutomation lives behind {@link Source} ({@link DeviceUiSource} on the phone), so the
  * queue, the idle detach, the walk and its caps run in host-JVM tests.
  *
- * <p>Reads run one at a time on {@code exec} (one thread, {@code lantern-ui}). {@link #request}
- * never blocks: at most {@link #QUEUE} reads wait, more are answered {@code busy} at once. The
+ * <p>Reads and types ("requests") run one at a time on {@code exec} (one thread,
+ * {@code lantern-ui}), in one queue on one connection. {@link #request} and {@link #type} never
+ * block: at most {@link #QUEUE} requests wait, more are answered {@code busy} at once. The
  * source is connected on the first read with {@link #CONNECT_FLAGS} only, never retried by itself
  * when that fails, and detached {@link #IDLE_DETACH_MS} after the last read, at {@link #close}, or
  * after any throw while reading (the next read connects afresh). A read that connected itself and
@@ -26,9 +30,16 @@ import java.util.function.Consumer;
  * {@link #IN_USE_COOL_DOWN_MS}, reads are answered {@code ui_in_use} without connecting. Only the
  * requested display's windows are asked for.
  *
- * <p>Privacy: the tree's text goes only into the reply's {@code nodes} string. Logs and error
- * strings carry ids, counts, sizes and exception class names, never a text and never an
- * exception's message. A password field's text is never read.
+ * <p>A type finds the node with input focus ({@link Node#inputFocus}) in the windows of the
+ * window's display, first one that is editable; none is {@code no_field}. The field's text
+ * (nothing when it shows its hint) plus the new text is set ({@link Node#setText}), the cursor put
+ * at the end, and the field read back: {@code done} only when it now ends with the new text, else
+ * {@code not_applied}. A password field is never read: it is set to the new text alone and
+ * judged by the set action's answer.
+ *
+ * <p>Privacy: the tree's text goes only into the reply's {@code nodes} string; a typed text only
+ * into the field. Logs and error strings carry ids, counts, sizes and exception class names, never
+ * a text and never an exception's message. A password field's text is never read.
  */
 final class UiTree {
     /** Detach this long after the last read ends (spike S9 ruling). */
@@ -118,8 +129,24 @@ final class UiTree {
         Node child(int i);
 
         void recycle();
+
+        /** On a window's root: the node with input focus in that window, or null. */
+        Node inputFocus();
+
+        /** The field shows its hint (its {@link #text} is then the hint, not a text). */
+        boolean showingHint();
+
+        /** {@code ACTION_SET_TEXT}; false when the node refused it. */
+        boolean setText(String text);
+
+        /** {@code ACTION_SET_SELECTION}; false when the node refused it. */
+        boolean setSelection(int start, int end);
+
+        /** Re-reads the node from the app; false when it is gone. */
+        boolean refresh();
     }
 
+    /** One tree read, or one type when {@link #text} is set. Never printed (it may hold a text). */
     private static final class Req {
         final long id;
         final int win;
@@ -127,14 +154,21 @@ final class UiTree {
         final int w;
         final int h;
         final long at;
+        /** The text to type; null for a tree read. */
+        final String text;
 
-        Req(long id, int win, int display, int w, int h, long at) {
+        Req(long id, int win, int display, int w, int h, long at, String text) {
             this.id = id;
             this.win = win;
             this.display = display;
             this.w = w;
             this.h = h;
             this.at = at;
+            this.text = text;
+        }
+
+        String what() {
+            return text == null ? "tree" : "type";
         }
     }
 
@@ -165,7 +199,19 @@ final class UiTree {
 
     /** Queues one read (any thread, never blocks). The answer goes through {@code send}. */
     void request(long id, int win, int display, int w, int h) {
-        Req r = new Req(id, win, display, w, h, clock.now());
+        queue(new Req(id, win, display, w, h, clock.now(), null));
+    }
+
+    /**
+     * Queues one type of {@code text} into the input-focused field on window {@code win}'s
+     * {@code display} (any thread, never blocks). The answer, {@code ui_type_result}, goes
+     * through {@code send}. The text is never logged.
+     */
+    void type(long id, int win, int display, String text) {
+        queue(new Req(id, win, display, 0, 0, clock.now(), text));
+    }
+
+    private void queue(Req r) {
         String refused = null;
         synchronized (lock) {
             if (closed) {
@@ -178,8 +224,8 @@ final class UiTree {
         }
         if (refused != null) {
             if (refused.equals("busy")) {
-                log.accept("ui: tree win=" + win + " refused, " + QUEUE + " reads waiting");
-                fail(r, "busy", "too many tree reads waiting");
+                log.accept("ui: " + r.what() + " win=" + r.win + " refused, " + QUEUE + " requests waiting");
+                fail(r, "busy", r.text == null ? "too many tree reads waiting" : "too many UI requests waiting");
             } else {
                 fail(r, "session_ended", "session ended");
             }
@@ -243,10 +289,12 @@ final class UiTree {
         try {
             if (clock.now() - r.at > STALE_MS) {
                 // lanternd has already answered it timeout: reading it only keeps us attached.
-                log.accept("ui: tree win=" + r.win + " dropped after waiting " + (clock.now() - r.at) + " ms");
+                log.accept("ui: " + r.what() + " win=" + r.win + " dropped after waiting " + (clock.now() - r.at) + " ms");
                 fail(r, "busy", "waited too long behind other reads");
-            } else {
+            } else if (r.text == null) {
                 read(r);
+            } else {
+                type(r);
             }
         } finally {
             boolean detachNow = false;
@@ -316,13 +364,16 @@ final class UiTree {
         }
     }
 
-    /** One read on exec, {@code busy} held. */
-    private void read(Req r) {
+    /**
+     * On exec, {@code busy} held: connects unless attached. Returns whether it was attached
+     * already, or null when the request has been answered (in use, cool-down, connect failure).
+     * {@code connectedAt[0]} gets the connect's time.
+     */
+    private Boolean attach(Req r, long[] connectedAt) {
         boolean wasConnected;
         synchronized (lock) {
             wasConnected = connected;
         }
-        long connectedAt = 0;
         if (!wasConnected) {
             if (refusedOnce && clock.now() - refusedAt < IN_USE_COOL_DOWN_MS) {
                 // Refused moments ago: answer the same without connecting, so a polling agent
@@ -330,7 +381,7 @@ final class UiTree {
                 log.accept("ui: in use by another tool (refused less than " + IN_USE_COOL_DOWN_MS
                     + " ms ago, not connecting)");
                 fail(r, "ui_in_use", "UI automation is in use by another tool");
-                return;
+                return null;
             }
             try {
                 source.connect(CONNECT_FLAGS);
@@ -347,7 +398,7 @@ final class UiTree {
                 refusedOnce = true;
                 refusedAt = clock.now();
                 fail(r, "ui_in_use", "UI automation is in use by another tool");
-                return;
+                return null;
             } catch (Throwable e) {
                 // Any other failure may come after the system registered us (the platform's connect
                 // registers first, then waits for the bind and throws on its timeout): disconnect
@@ -355,27 +406,49 @@ final class UiTree {
                 log.accept("ui: connect failed (" + e.getClass().getName() + ")");
                 disconnectFailed();
                 fail(r, "ui_unavailable", "UI automation unavailable (" + e.getClass().getName() + ")");
-                return;
+                return null;
             }
             synchronized (lock) {
                 connected = true;
             }
-            connectedAt = clock.now();
+            connectedAt[0] = clock.now();
             log.accept("ui: attached");
+        }
+        return wasConnected;
+    }
+
+    /**
+     * On exec: the windows of {@code r}'s display, polled after a fresh attach; null when the
+     * request has been answered (none, or close() cut the poll short).
+     */
+    private List<Win> windowsFor(Req r, boolean wasConnected, long connectedAt) throws Exception {
+        List<Win> ws = source.windows(r.display);
+        if (!wasConnected && (ws == null || ws.isEmpty())) {
+            ws = pollWindows(r.display, connectedAt);
+        }
+        if (ws == null || ws.isEmpty()) {
+            if (isClosed()) {
+                fail(r, "session_ended", "session ended"); // close() cut the poll short
+                return null;
+            }
+            fail(r, "no_content", "no window on this display yet");
+            return null;
+        }
+        return ws;
+    }
+
+    /** One read on exec, {@code busy} held. */
+    private void read(Req r) {
+        long[] connectedAt = {0};
+        Boolean wasConnected = attach(r, connectedAt);
+        if (wasConnected == null) {
+            return;
         }
         long t0 = clock.now();
         Walk walk = new Walk();
         try {
-            List<Win> ws = source.windows(r.display);
-            if (!wasConnected && (ws == null || ws.isEmpty())) {
-                ws = pollWindows(r.display, connectedAt);
-            }
-            if (ws == null || ws.isEmpty()) {
-                if (isClosed()) {
-                    fail(r, "session_ended", "session ended"); // close() cut the poll short
-                    return;
-                }
-                fail(r, "no_content", "no window on this display yet");
+            List<Win> ws = windowsFor(r, wasConnected, connectedAt[0]);
+            if (ws == null) {
                 return;
             }
             walk.t0 = clock.now(); // the budget covers the walk, not windows()
@@ -444,7 +517,123 @@ final class UiTree {
         }
     }
 
+    /** {@code no_field}'s error. */
+    static final String NO_FIELD = "no text field has input focus in this window; tap a text field first";
+    /** {@code not_applied}'s error. */
+    static final String NOT_APPLIED = "the field did not take the text (the app may not accept it this way)";
+
+    /**
+     * One type on exec, {@code busy} held: the editable input-focused node of the display's
+     * windows (in the system's order) gets its text (nothing of a hint) plus {@code r.text}, the
+     * cursor at the end; read back, it must end with {@code r.text}. A password field is set to
+     * {@code r.text} alone, never read, and judged by the set action's answer. Logs the window,
+     * the outcome and the time only.
+     */
+    private void type(Req r) {
+        long[] connectedAt = {0};
+        Boolean wasConnected = attach(r, connectedAt);
+        if (wasConnected == null) {
+            return;
+        }
+        long t0 = clock.now();
+        String outcome;
+        Node field = null;
+        try {
+            List<Win> ws = windowsFor(r, wasConnected, connectedAt[0]);
+            if (ws == null) {
+                log.accept("ui: type win=" + r.win + " no window ms=" + (clock.now() - t0));
+                return;
+            }
+            for (Win w : ws) {
+                Node root = w.root();
+                if (root == null) {
+                    continue;
+                }
+                Node f;
+                try {
+                    f = root.inputFocus();
+                } finally {
+                    root.recycle();
+                }
+                if (f == null) {
+                    continue;
+                }
+                String flags = f.flags();
+                if (flags != null && flags.indexOf('e') >= 0) {
+                    field = f;
+                    break;
+                }
+                f.recycle();
+            }
+            if (field == null) {
+                outcome = "no_field";
+                fail(r, "no_field", NO_FIELD);
+            } else if (isClosed()) {
+                outcome = "session_ended";
+                fail(r, "session_ended", "session ended");
+            } else if (setInto(field, r.text)) {
+                outcome = "done";
+                send.accept(Msg.of("ui_type_result").put("id", r.id).put("win", r.win));
+            } else {
+                outcome = "not_applied";
+                fail(r, "not_applied", NOT_APPLIED);
+            }
+        } catch (Throwable e) {
+            synchronized (lock) {
+                connected = false;
+            }
+            log.accept("ui: type win=" + r.win + " failed (" + e.getClass().getName() + ")");
+            recycleQuietly(field);
+            disconnect();
+            fail(r, "ui_unavailable", "UI automation unavailable (" + e.getClass().getName() + ")");
+            return;
+        }
+        recycleQuietly(field);
+        log.accept("ui: type win=" + r.win + " " + outcome + " ms=" + (clock.now() - t0));
+    }
+
+    /** Sets {@code add} into {@code field} as {@link #type} says; true when it took it. */
+    private static boolean setInto(Node field, String add) {
+        String flags = field.flags();
+        boolean password = flags != null && flags.indexOf('p') >= 0;
+        String want;
+        if (password) {
+            want = add;
+        } else {
+            CharSequence now = field.showingHint() ? null : field.text();
+            want = (now == null ? "" : now.toString()) + add;
+        }
+        if (!field.setText(want)) {
+            return false;
+        }
+        field.setSelection(want.length(), want.length());
+        if (password) {
+            return true;
+        }
+        if (!field.refresh() || field.showingHint()) {
+            return false;
+        }
+        CharSequence after = field.text();
+        return after != null && after.toString().endsWith(add);
+    }
+
+    private static void recycleQuietly(Node n) {
+        if (n == null) {
+            return;
+        }
+        try {
+            n.recycle();
+        } catch (RuntimeException e) {
+            // the connection is gone; nothing left to free
+        }
+    }
+
     private void fail(Req r, String code, String error) {
+        if (r.text != null) {
+            send.accept(Msg.of("ui_type_result").put("id", r.id).put("win", r.win)
+                .put("error", error).put("code", code));
+            return;
+        }
         send.accept(Msg.of("ui_tree_result").put("id", r.id).put("win", r.win).put("w", r.w).put("h", r.h)
             .put("error", error).put("code", code));
     }

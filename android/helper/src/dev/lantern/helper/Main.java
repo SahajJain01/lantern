@@ -221,8 +221,9 @@ public final class Main {
                 CompanionLink l = companionRef[0];
                 return l != null && l.alive();
             }, router::displayOpen, DeviceTrampoline::start, notifOpenExec, Droid::log);
-            // Element trees (Plan 8a): read through UiAutomation on lantern-ui, one at a time,
-            // attached only while reads come in (detached 2 s after the last one).
+            // Element trees (Plan 8a) and agents' type_text (amendment 21): through UiAutomation on
+            // lantern-ui, one at a time, attached only while requests come in (detached 2 s after
+            // the last one).
             java.util.concurrent.ScheduledExecutorService uiExec =
                 java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
                     Thread t = new Thread(r, "lantern-ui");
@@ -305,6 +306,12 @@ public final class Main {
                 @Override
                 public void uiTree(long id, int win, int display, int w, int h) {
                     uiTree.request(id, win, display, w, h);
+                }
+
+                @Override
+                public void uiType(long id, int win, int display, String text) {
+                    // An agent's type_text (amendment 21): the same connection and queue.
+                    uiTree.type(id, win, display, text);
                 }
             });
             router.setLabels((pkg, user) -> {

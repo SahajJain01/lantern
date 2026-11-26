@@ -355,6 +355,11 @@ pub mod code {
     pub const NO_PICTURE: &str = "no_picture";
     /// The window could not encode its picture (window -> lanternd `shot_result.code`).
     pub const ENCODE_FAILED: &str = "encode_failed";
+    /// `type_text`: no text field has input focus in the window (helper -> lanternd
+    /// `ui_type_result.code`, design amendment 21).
+    pub const NO_FIELD: &str = "no_field";
+    /// `type_text`: the field did not take the text (the app ignored the set, or changed it).
+    pub const NOT_APPLIED: &str = "not_applied";
 }
 
 #[cfg(test)]

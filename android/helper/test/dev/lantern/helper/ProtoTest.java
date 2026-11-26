@@ -254,6 +254,32 @@ public final class ProtoTest {
             frameBytes(Proto.KIND_CONTROL, 0, encodeEscaped(built))), "frame bytes");
     }
 
+    /** lanternd's {@code ui_type} request decodes on the helper (design amendment 21). */
+    static void goldenUiTypeMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_ui_type");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("ui_type", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "ui_type is a known type");
+        check(Msg.TYPES.contains("ui_type_result"), "ui_type_result is a known type");
+        eq(43L, m.num("id"), "id");
+        eq(3L, m.num("win"), "win");
+        eq("vi\u1ec7 \u2713", m.str("text"), "text");
+        eq(3, m.fields().size(), "id, win and text only");
+    }
+
+    /** The helper's ui_type_result (as UiTree builds it) is byte-identical to Rust's. */
+    static void goldenUiTypeResultMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_ui_type_result");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        Msg built = Msg.of("ui_type_result").put("id", 43L).put("win", 3)
+            .put("error", "the field did not take the text").put("code", "not_applied");
+        check(Arrays.equals(Files.readAllBytes(golden("control_ui_type_result")),
+            frameBytes(Proto.KIND_CONTROL, 0, encodeEscaped(built))), "frame bytes");
+    }
+
     static void goldenNotifRemovedMatchesRust() throws Exception {
         Proto.Frame f = readOnly("control_notif_removed");
         eq(Proto.KIND_CONTROL, f.kind, "kind");
@@ -549,6 +575,8 @@ public final class ProtoTest {
             {"goldenBlurIsHostOnly", (Case) ProtoTest::goldenBlurIsHostOnly},
             {"goldenUiTreeMatchesRust", (Case) ProtoTest::goldenUiTreeMatchesRust},
             {"goldenUiTreeResultMatchesRust", (Case) ProtoTest::goldenUiTreeResultMatchesRust},
+            {"goldenUiTypeMatchesRust", (Case) ProtoTest::goldenUiTypeMatchesRust},
+            {"goldenUiTypeResultMatchesRust", (Case) ProtoTest::goldenUiTypeResultMatchesRust},
             {"validNotifKeyMatchesRust", (Case) ProtoTest::validNotifKeyMatchesRust},
             {"linkTypesAddLinkOnly", (Case) ProtoTest::linkTypesAddLinkOnly},
             {"newTypesAndLimits", (Case) ProtoTest::newTypesAndLimits},

@@ -454,6 +454,27 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
+    /// Daemon -> helper, stream 0: an agent's `type_text` (design amendment 21). The helper sets
+    /// the text of the field that has input focus on window `win`'s display, through its
+    /// UiAutomation connection (never the keyboard, never moving a focus): the field's text plus
+    /// `text` (at most [`MAX_IME_TEXT`] bytes). `id` is lanternd's request id, echoed by the
+    /// [`Control::UiTypeResult`]. The text is never logged; [`UiText`]'s `Debug` prints its size.
+    UiType {
+        id: u64,
+        win: u32,
+        text: UiText,
+    },
+    /// Helper -> daemon, stream 0: the answer to the [`Control::UiType`] with this `id`. Without
+    /// `error` and `code` the field now ends with the text (`done`); else `code` says why
+    /// (`no_field`, `not_applied`, `ui_in_use`, ...). Each optional field is absent when `None`.
+    UiTypeResult {
+        id: u64,
+        win: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
     /// Host-only (daemon -> window, on the window's stream): take a screenshot of the current
     /// picture. `id` is lanternd's request id, echoed by the [`Control::ShotResult`].
     Shot {
@@ -2296,6 +2317,20 @@ mod tests {
         ] {
             assert_eq!(Control::decode(&c.encode()).unwrap(), c);
         }
+        // Amendment 21: `ui_type_result` without error and code is `done`.
+        let done = Control::UiTypeResult {
+            id: 43,
+            win: 3,
+            error: None,
+            code: None,
+        };
+        let s = String::from_utf8(done.encode()).unwrap();
+        assert_eq!(s, r#"{"t":"ui_type_result","id":43,"win":3}"#);
+        assert_eq!(Control::decode(s.as_bytes()).unwrap(), done);
+        assert_eq!(
+            (code::NO_FIELD, code::NOT_APPLIED),
+            ("no_field", "not_applied")
+        );
 
         let tap = serde_json::to_string(&AgentCall::Tap {
             win: 3,
@@ -2374,6 +2409,11 @@ mod tests {
                     win: 3,
                     text: UiText::new(SECRET.into()),
                 },
+            },
+            Control::UiType {
+                id: 43,
+                win: 3,
+                text: UiText::new(SECRET.into()),
             },
             Control::UiTreeResult {
                 id: 41,

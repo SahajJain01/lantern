@@ -1362,6 +1362,124 @@ public final class RouterTest {
         }
     }
 
+    /** Extras that record each ui_type as "id win display" and keep its texts apart. */
+    static Router.Extras uiTypeRecording(List<String> got, List<String> texts) {
+        return new Router.Extras() {
+            @Override
+            public void ime(int display, String op, String text) {
+            }
+
+            @Override
+            public void clip(String text) {
+            }
+
+            @Override
+            public void uiType(long id, int win, int display, String text) {
+                texts.add(text);
+                got.add(id + " " + win + " " + display);
+            }
+        };
+    }
+
+    static void ui_type_for_a_live_window_calls_extras() throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        List<String> texts = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(uiTypeRecording(got, texts)))) {
+            r.hello();
+            r.open(32);
+            r.send(0, "{\"t\":\"ui_type\",\"id\":43,\"win\":32,\"text\":\"zq7-agent-secret-5813 \u2713\"}");
+            Rig.await("ui_type reaches extras", 2000, () -> got.size() == 1);
+            eq("43 32 42", got.get(0), "id, win and the window's display");
+            check("zq7-agent-secret-5813 \u2713".equals(texts.get(0)), "the text reaches extras whole");
+            r.open(33);
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            for (Proto.Frame f = r.frame(); f != null; f = r.frame()) {
+                String p = new String(f.payload, java.nio.charset.StandardCharsets.UTF_8);
+                check(!p.contains("ui_type_result"), "the router answered a live window itself");
+            }
+            synchronized (r.logs) {
+                check(r.logs.contains("router: ui_type id=43 win=32 display=42"), "logged: " + r.logs);
+                for (String l : r.logs) {
+                    check(!l.contains("5813"), "a log line carries the text");
+                }
+            }
+        }
+    }
+
+    static void ui_type_for_unknown_window_answers_no_window() throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        List<String> texts = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(uiTypeRecording(got, texts)))) {
+            r.hello();
+            r.send(0, "{\"t\":\"ui_type\",\"id\":7,\"win\":9,\"text\":\"x\"}"); // never opened
+            Msg m = r.control(0);
+            eq("ui_type_result", m.t, "t");
+            eq(7L, m.num("id"), "id");
+            eq(9L, m.num("win"), "win");
+            eq("no_window", m.str("code"), "code");
+            eq("window not open", m.str("error"), "error");
+            eq(4, m.fields().size(), "id, win, error, code");
+            check(got.isEmpty(), "extras never called");
+            synchronized (r.logs) {
+                check(r.logs.contains("router: ui_type for unknown or closing win=9, answered no_window"), "logged: " + r.logs);
+            }
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
+    static void ui_type_bad_fields_are_a_protocol_error_without_the_value() throws Exception {
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < Proto.MAX_IME_TEXT / 4 + 1; i++) {
+            big.append("5813");
+        }
+        String[][] frames = {
+            {"0", "{\"t\":\"ui_type\",\"id\":-5813,\"win\":1,\"text\":\"x\"}"},
+            {"0", "{\"t\":\"ui_type\",\"id\":\"zq7-agent-secret-5813\",\"win\":1,\"text\":\"x\"}"},
+            {"0", "{\"t\":\"ui_type\",\"id\":1,\"win\":0,\"text\":\"x\"}"},
+            {"0", "{\"t\":\"ui_type\",\"id\":1,\"win\":58130000000,\"text\":\"x\"}"},
+            {"0", "{\"t\":\"ui_type\",\"id\":1,\"win\":1}"},
+            {"0", "{\"t\":\"ui_type\",\"id\":1,\"win\":1,\"text\":5813}"},
+            {"0", "{\"t\":\"ui_type\",\"id\":1,\"win\":1,\"text\":\"\"}"},
+            {"0", "{\"t\":\"ui_type\",\"id\":1,\"win\":1,\"text\":\"" + big + "\"}"},
+            {"1", "{\"t\":\"ui_type\",\"id\":1,\"win\":1,\"text\":\"zq7-agent-secret-5813\"}"},
+        };
+        for (String[] frame : frames) {
+            List<String> got = Collections.synchronizedList(new ArrayList<>());
+            List<String> texts = Collections.synchronizedList(new ArrayList<>());
+            try (Rig r = new Rig(rt -> rt.setExtras(uiTypeRecording(got, texts)))) {
+                r.hello();
+                r.open(1);
+                r.send(Integer.parseInt(frame[0]), frame[1]);
+                Msg e = r.control(0);
+                String what = "frame " + frame[1].length() + " chars on stream " + frame[0];
+                eq("error", e.t, "error for " + what);
+                eq("bad ui_type", e.str("msg"), "msg for " + what);
+                r.awaitExit(2000);
+                check(got.isEmpty(), "nothing reached extras");
+                synchronized (r.logs) {
+                    for (String l : r.logs) {
+                        check(!l.contains("5813"), "log carries the value");
+                    }
+                }
+            }
+        }
+    }
+
+    static void ui_type_result_from_the_host_is_a_protocol_error() throws Exception {
+        for (int stream : new int[] {0, 1}) {
+            try (Rig r = new Rig()) {
+                r.hello();
+                r.open(1);
+                r.send(stream, "{\"t\":\"ui_type_result\",\"id\":1,\"win\":1}");
+                Msg e = r.control(0);
+                eq("error", e.t, "ui_type_result on stream " + stream);
+                r.awaitExit(2000);
+            }
+        }
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -1428,6 +1546,10 @@ public final class RouterTest {
             {"notifOpenOnWindowStreamIsProtocolError", (Case) RouterTest::notifOpenOnWindowStreamIsProtocolError},
             {"notifOpenDefaultExtrasIgnore", (Case) RouterTest::notifOpenDefaultExtrasIgnore},
             {"ui_tree_for_a_live_window_calls_extras", (Case) RouterTest::ui_tree_for_a_live_window_calls_extras},
+            {"ui_type_for_a_live_window_calls_extras", (Case) RouterTest::ui_type_for_a_live_window_calls_extras},
+            {"ui_type_for_unknown_window_answers_no_window", (Case) RouterTest::ui_type_for_unknown_window_answers_no_window},
+            {"ui_type_bad_fields_are_a_protocol_error_without_the_value", (Case) RouterTest::ui_type_bad_fields_are_a_protocol_error_without_the_value},
+            {"ui_type_result_from_the_host_is_a_protocol_error", (Case) RouterTest::ui_type_result_from_the_host_is_a_protocol_error},
             {"ui_tree_for_unknown_window_answers_no_window", (Case) RouterTest::ui_tree_for_unknown_window_answers_no_window},
             {"ui_tree_on_a_window_stream_is_a_protocol_error", (Case) RouterTest::ui_tree_on_a_window_stream_is_a_protocol_error},
             {"ui_tree_bad_id_is_a_protocol_error_without_the_value", (Case) RouterTest::ui_tree_bad_id_is_a_protocol_error_without_the_value},

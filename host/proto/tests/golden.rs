@@ -91,6 +91,16 @@
 //!                                           error: Some("no picture yet"), code: Some("no_picture") }
 //!                     payload = {"t":"shot_result","id":42,"w":720,"h":1440,"scale":1,"error":"no picture yet","code":"no_picture"}
 //!                     (host-only: window -> lanternd. No golden holds a PNG.)
+//! control_ui_type.bin : kind=Control(1), stream=0,
+//!                     Control::UiType { id: 43, win: 3, text: "việ ✓" }
+//!                     payload = {"t":"ui_type","id":43,"win":3,"text":"việ ✓"}
+//!                     (lanternd -> helper; raw UTF-8, no \u escapes; design amendment 21)
+//! control_ui_type_result.bin : kind=Control(1), stream=0,
+//!                     Control::UiTypeResult { id: 43, win: 3,
+//!                                             error: Some("the field did not take the text"),
+//!                                             code: Some("not_applied") }
+//!                     payload = {"t":"ui_type_result","id":43,"win":3,"error":"the field did not take the text","code":"not_applied"}
+//!                     (helper -> lanternd; `done` is the same without error and code)
 //! input_pointer.bin : kind=Input(3), stream=1,
 //!                     InputEvent::Pointer { action: Move(2), id: 7, x: 0.25, y: 0.75, buttons: 1, pressure: 0.5 }
 //! input_key.bin     : kind=Input(3), stream=1,
@@ -239,6 +249,14 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
             frame_bytes(Kind::Control, 3, shot().encode()),
         ),
         (
+            "control_ui_type",
+            frame_bytes(Kind::Control, 0, ui_type().encode()),
+        ),
+        (
+            "control_ui_type_result",
+            frame_bytes(Kind::Control, 0, ui_type_result().encode()),
+        ),
+        (
             "control_shot_result_err",
             frame_bytes(Kind::Control, 3, shot_result_err().encode()),
         ),
@@ -285,6 +303,23 @@ fn ui_tree_result() -> Control {
         truncated: true,
         error: None,
         code: None,
+    }
+}
+
+fn ui_type() -> Control {
+    Control::UiType {
+        id: 43,
+        win: 3,
+        text: UiText::new("việ ✓".into()),
+    }
+}
+
+fn ui_type_result() -> Control {
+    Control::UiTypeResult {
+        id: 43,
+        win: 3,
+        error: Some("the field did not take the text".into()),
+        code: Some(code::NOT_APPLIED.into()),
     }
 }
 
@@ -627,6 +662,27 @@ fn golden_files_decode() {
                     nodes[1].t.as_ref().unwrap().expose(),
                     "Lantern test ✓ \"q\""
                 );
+            }
+            "control_ui_type" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    r#"{"t":"ui_type","id":43,"win":3,"text":"việ ✓"}"#.as_bytes()
+                );
+                let c = Control::decode(&f.payload).unwrap();
+                assert_eq!(c, ui_type());
+                let Control::UiType { text, .. } = c else {
+                    unreachable!()
+                };
+                assert_eq!(text.expose(), "việ ✓");
+            }
+            "control_ui_type_result" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"ui_type_result","id":43,"win":3,"error":"the field did not take the text","code":"not_applied"}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), ui_type_result());
             }
             "control_shot" => {
                 assert_eq!(f.stream, 3);

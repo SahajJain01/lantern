@@ -3,6 +3,7 @@ package dev.lantern.helper;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiAutomation;
 import android.graphics.Rect;
+import android.os.Bundle;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.SparseArray;
@@ -27,7 +28,9 @@ import java.util.List;
  * <p>Connecting registers the phone's one UiAutomation; the system itself flips
  * {@code accessibility_enabled} while it is registered and puts it back on disconnect or process
  * death (S9 #4). Lantern writes no phone setting here. Only the asked display's windows are
- * returned. Exceptions are passed up unchanged: {@link UiTree} reports and logs their class only.
+ * returned. An agent's {@code type_text} (amendment 21) sets a field's text through the same
+ * connection ({@code ACTION_SET_TEXT}, {@code ACTION_SET_SELECTION}): no key event, no keyboard,
+ * no focus change. Exceptions are passed up unchanged: {@link UiTree} reports and logs their class only.
  */
 final class DeviceUiSource implements UiTree.Source {
     private final HandlerThread thread = new HandlerThread("lantern-uiautomation");
@@ -279,6 +282,39 @@ final class DeviceUiSource implements UiTree.Source {
         @SuppressWarnings("deprecation")
         public void recycle() {
             n.recycle();
+        }
+
+        @Override
+        public UiTree.Node inputFocus() {
+            // Within this node's own window: the view with input focus there, whether or not
+            // the window or its display has the phone's focus (Lantern displays are OWN_FOCUS).
+            AccessibilityNodeInfo f = n.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            return f == null ? null : new DeviceNode(f);
+        }
+
+        @Override
+        public boolean showingHint() {
+            return n.isShowingHintText();
+        }
+
+        @Override
+        public boolean setText(String text) {
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            return n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        }
+
+        @Override
+        public boolean setSelection(int start, int end) {
+            Bundle args = new Bundle();
+            args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start);
+            args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, end);
+            return n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args);
+        }
+
+        @Override
+        public boolean refresh() {
+            return n.refresh();
         }
     }
 }
