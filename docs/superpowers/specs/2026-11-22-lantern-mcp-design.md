@@ -442,11 +442,22 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     into its own window did not arrive while his Settings window was focused (0 of 4), with the
     same lanternd frames as item 46 in three of them: the loss is on the phone, between
     `setFocusedTask` on a Lantern display (`OWN_FOCUS`) and the Lantern keyboard's binding to
-    that display's editor. Not decided from code: device item 50 (below) prints the keyboard's
-    own lines (`ime created display=…`, `ime op=commit dropped … typed for display A, the keyboard
-    is on display B`, `ok=`), the focused display and the display Android bound the keyboard to,
-    which name the cause (the keyboard slow to follow, never following `setFocusedTask`, a stale
-    display check in the keyboard, or a dead input connection). (c) Device item 50
+    that display's editor. Leading hypothesis (fix round 5's review): Android binds the keyboard
+    only to a client on the top-focused display, and lanternd's focus-back at the agent window's
+    `opened` (19) makes his display top before the launched activity's window gains focus, so
+    its first bind is refused and the keyboard stays with his window; under `OWN_FOCUS` a later
+    `setFocusedTask` to the agent's display brings that window no new focus gain, so it never
+    binds and every commit is dropped (`typed for display A, the keyboard is on display H`). The
+    other candidates: the keyboard slow to follow, never following `setFocusedTask` after a
+    first bind, a stale display check in the keyboard, a dead input connection. Not decided from
+    code: device item 50 (below) reads the phone's log from before his window opens (the
+    keyboard's own `ime …` lines and Android's `InputMethodManagerService` refused-bind and
+    `startInputOrWindowGainedFocus` lines, whole-line matches with numbers and component names
+    only) and times the focused display after his window is active, after the agent's open,
+    after the tap, before the type and after it; on a (b) failure it prints that timeline. The
+    fix is a design decision once the device names the cause (no product change in this round).
+    Android 17's `dumpsys input_method` has no keyboard-token display field (spike S5), so item
+    50 doesn't read one. (c) Device item 50
     `agent_types_while_his_window_is_focused` opens his Settings window as he does (`lantern open
     --phone`), makes it KWin-active and checks (a) and (b) and his focus after the type; the run
     sheet's hand lines open his window from his menu or a clean-environment shell, never through

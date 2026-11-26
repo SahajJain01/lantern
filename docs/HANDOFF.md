@@ -302,8 +302,11 @@ today's acceptance records its results on its own branches, not here.
   (a) his window's own map-time enter no longer disarms the agent window's hand-back (the four
   map-time frames come on two connections in any order; lanternd lost his focused window in
   exactly the failing runs, journal `restore=""`; amendment 20); (b) BLOCKED on a device
-  experiment: the loss is on the phone (keyboard binding after `setFocusedTask`), and new item 50
-  prints what names it; (c) item 50 `agent_types_while_his_window_is_focused` (real desktop,
+  experiment: the loss is on the phone (keyboard binding after `setFocusedTask`; leading
+  hypothesis: the agent window's first keyboard bind is refused because lanternd's focus-back
+  made his display the top one first), and new item 50 prints the timeline that names it (fix
+  round 5 round 1: its log read starts before his window opens and includes Android's
+  `InputMethodManagerService` bind lines); (c) item 50 `agent_types_while_his_window_is_focused` (real desktop,
   unlocked; run with 48) and the rewritten hand lines in R1's notes. Item 45 is to be re-run
   (plus 44–50 as a regression), then R1b–R9 with Sahaj). Self-test
   leak, found 26 Nov while gating fix round 2: under `env -i` the self-tests' fake tools had an
@@ -564,7 +567,10 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
 
    Then install the Plan 8a build and run the agent items (each line is a separate run; settle
    after each). Tell him first: "While the next two runs go (a few minutes), please don't open
-   Settings or Lantern's test screen on the Xiaomi by hand." (The suite closes any such window
+   Settings or Lantern's test screen on the Xiaomi by hand, and during the second one (items 48
+   and 50) please don't type or click anywhere on the desktop." (Items 48 and 50 make a Lantern
+   window KWin's active one: his keys would go into the phone's Settings and pause the agent,
+   failing the item. The suite closes any such window
    that an item opened and that wasn't there before the item, so a window he opened during an
    item would be closed under him; and items 44, 45 and 47–50 refuse to start while Settings
    already has a Lantern window on the Xiaomi.)
@@ -630,10 +636,16 @@ R1. **Records, install, the suite's agent items** (Xiaomi; restarts lanternd).
      again within 5 s of an agent's `open_app` of the test screen and stays there 2 s, (b) that
      the agent's `tap` + `type_text` into its own test window arrives (`LanternTest: text=`, as
      item 46) while his window is focused, and that his window has the phone's focus again within
-     3 s after it, KWin's active window his throughout. Copy its `(a)` and `(b)` notes. On `FAIL
-     50 … (b) …` also copy every `keyboard: +N ms …` line and the `focused display …, keyboard
-     bound to display …` line it printed (numbers only): they are fix round 5's device experiment
-     for (b) (which display the Lantern keyboard was on when the commit came).
+     3 s after it, KWin's active window his throughout. An (a) failure no longer stops it: (b)
+     runs too and the failure names both. Copy its `(a)` and `(b)` notes and its five `timeline:
+     +N ms <step>: focused display D` lines (ms from a phone clock read taken before his window
+     opened). On `FAIL 50 … (b) …` also copy the merged block it printed after them: every
+     `timeline:` and `keyboard: +N ms …` line (the Lantern keyboard's `ime …` lines and Android's
+     `InputMethodManagerService` refused-bind / `startInputOrWindowGainedFocus` lines since before
+     his window opened, the last 40, numbers and component names only), or its `keyboard: no
+     keyboard or InputMethodManagerService line …` line. They are fix round 5's device experiment
+     for (b); `.superpowers/sdd/2026-11-23-lantern-mcp-a/accept-fix5-report.md` ("Fix round 1")
+     maps each outcome to its cause.
    - **The same by hand** (only if item 50 can't run, e.g. no KDE scripting; no lanternd restart
      in between, no Settings window of the Xiaomi open first: a reused window is not a new one).
      His window is opened the way he opens it, never through an agent: he clicks Settings in the
