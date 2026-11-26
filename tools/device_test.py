@@ -74,7 +74,8 @@ at all: it scrolls them into view first), waits for another page, presses back, 
 screenshot (PNG header only) and checks display 0's focused app is unchanged (read before the
 scrolls). 46 types into the
 companion's test screen (enabled once the companion is ready on the current link, disabled in
-cleanup) and reads it back from the test screen's log line. 47 has "his" Settings window scroll
+cleanup) and reads it back from the test screen's log line; the text must come through UI
+automation (the helper's `ui: type … done`, no keyboard commit; design amendment 21). 47 has "his" Settings window scroll
 (LANTERN_DEBUG_INPUT steps); once his first step is seen (plus 0.5 s for its frame to reach
 lanternd) an agent's tap on the test screen is refused `user_active` and its read_tree works; 4
 s after his last step the tap goes through (refuses a locked desktop without --nested). 48 (real
@@ -91,9 +92,10 @@ fewer than N/N PASS): Sahaj decides (switch the service off for a re-run, or acc
 unjudged). 50 (real desktop, unlocked) opens "his" Settings window as he does (`lantern open
 --phone`), makes it KWin's active window and checks that after an agent opens the test screen
 the phone's focused display is his window's again within 5 s and stays there 2 s (fix 5 (a)),
-that the agent's typed text reaches its own window's test screen while his window is focused
-(fix 5 (b); on a failure it prints the keyboard's own log lines, numbers only), and that his
-window has the phone's focus again within 3 s of the type.
+that the agent's typed text reaches its own window's test screen while his window is focused,
+through UI automation and moving nothing (design amendment 21: the focused display the same
+right before and after the type, the helper's `ui: type … done`, no keyboard commit; on a failure
+it prints the timeline and the helper's type lines, numbers only).
 Backstops: each agent item records in the suite's state file, before acting, what it owes (item
 44's dump file; the Settings/companion windows it opens: the ids its `open_app` answered or that
 came since its before-list, with lanternd's MainPID). The
@@ -2885,50 +2887,52 @@ def top_focused_display(serial=None):
     return top_focused_of(adb("shell", "dumpsys", "window", timeout=30, serial=serial))
 
 
-# The companion's and the helper's keyboard lines (ids, lengths and display numbers only; never
-# the text: `ime op=<op> ok=<bool> len=<n>`, `ime op=<op> dropped len=<n>: typed for display <a>,
-# the keyboard is on display <b>`, `ime created display=<n>…`, `ime destroyed`, and the helper's
-# `ime dropped: …` / `ime: …`, the companion's `ime: cannot tell this keyboard's display`
-# included).
-IME_LINE = re.compile(r"^(?:ime (?:op=\w+ (?:ok=\w+ len=\d+|dropped len=\d+: typed for display "
-                      r"-?\d+, the keyboard is on display -?\d+)|created display=-?\d+|destroyed)"
-                      r"|ime dropped: [\w ]+|ime: [\w ,()']+)")
-# Android's InputMethodManagerService lines about a refused or started bind (item 50): the
-# display-mismatch refusal, the non-focused-client refusal (a client object name, uid and pid)
-# and `startInputOrWindowGainedFocus…` lines made of `key=<number>` fields only. Whole lines only:
-# anything else on such a line (an editor's hint or label) never matches.
-IMMS_TAG = "InputMethodManagerService"
-IMMS_LINE = re.compile(r"^(?:startInputOrWindowGainedFocus\w*: display ID mismatch\.?"
-                       r"|Focus gain on non-focused client [\w.$@]+ \(uid=\d+ pid=\d+\)"
-                       r"|startInputOrWindowGainedFocus\w*:?(?: \w+=-?\d+,?)+)$")
+# The helper's outcome line of an agent's `type_text` (design amendment 21: the text is set
+# through UI automation): the window id, an outcome word or an exception's class, and a time;
+# never the text. Whole lines only.
+UI_TYPE_LINE = re.compile(r"^ui: type win=(\d+) (done|no_field|not_applied|session_ended"
+                          r"|no window|failed \([\w.$]+\))(?: ms=\d+)?$")
+# The companion's keyboard commit lines (`ime op=commit ok=… len=…`, `ime op=commit dropped …`):
+# an agent's `type_text` must cause none (amendment 21: the keyboard takes no part).
+KEYBOARD_COMMIT = re.compile(r"^ime op=commit ")
 
 
-def keyboard_line(msg):
-    """The text-free part of a keyboard or InputMethodManagerService line (up to the first `;`)
-    when the whole of it is one IME_LINE/IMMS_LINE knows, else None."""
-    head = msg.split(";")[0].rstrip()
-    m = IME_LINE.match(head)
-    if m and m.end() == len(head):
-        return head
-    return head if IMMS_LINE.match(head) else None
+def ui_type_outcomes(lines, win):
+    """The outcomes of the helper's whole `ui: type` lines for window `win` in `lines`
+    ((epoch, message), logcat_since's), in order."""
+    out = []
+    for _, msg in lines:
+        m = UI_TYPE_LINE.match(msg)
+        if m and int(m.group(1)) == win:
+            out.append(m.group(2))
+    return out
 
 
-def _keyboard(lines, since):
-    return [(at, k) for at, msg in lines if at >= since and (k := keyboard_line(msg))]
+def keyboard_commits(lines):
+    """How many of `lines` ((epoch, message)) are the companion's keyboard commits."""
+    return sum(1 for _, msg in lines if KEYBOARD_COMMIT.match(msg))
 
 
-def ime_lines(lines, since):
-    """`+<ms> <line>` for each keyboard line in `lines` ((epoch, message), logcat_since's) at or
-    after phone time `since`, the time relative to it. Only lines IME_LINE/IMMS_LINE match whole:
-    their text is never in them."""
-    return [f"+{round((at - since) * 1000)} ms {k}" for at, k in _keyboard(lines, since)]
+def through_ui_automation(since, win):
+    """Fails unless window `win`'s last `ui: type` line of the helper since phone time `since`
+    says `done` and the companion logged no keyboard commit since then (amendment 21)."""
+    outcomes = ui_type_outcomes(logcat_since(since, ["lantern"]), win)
+    check(outcomes[-1:] == ["done"], f"the helper logged no `ui: type win={win} done` (its type "
+                                     f"lines for that window: {outcomes}): the text did not come "
+                                     f"through UI automation")
+    commits = keyboard_commits(logcat_since(since, ["LanternCompanion"]))
+    check(not commits, f"the Lantern keyboard committed {commits} time(s) during the agent's "
+                       f"type: the text went through the keyboard")
+    note(f"through UI automation: `ui: type win={win} done`, no keyboard commit")
 
 
 def timeline_lines(marks, lines, since, tail=40):
     """Item 50's timeline: every mark ((phone time, text): its focused-display reads) and the last
-    `tail` keyboard lines of `lines` at or after `since`, in time order, ms from `since`."""
+    `tail` whole `ui: type` lines of the helper in `lines` at or after `since`, in time order, ms
+    from `since`. Nothing else of the log is printed."""
     events = [(at, "timeline", text) for at, text in marks]
-    events += [(at, "keyboard", k) for at, k in _keyboard(lines, since)[-tail:]]
+    helper = [(at, msg) for at, msg in lines if at >= since and UI_TYPE_LINE.match(msg)]
+    events += [(at, "helper", msg) for at, msg in helper[-tail:]]
     events.sort(key=lambda e: e[0])
     return [f"{kind}: +{round((at - since) * 1000)} ms {text}" for at, kind, text in events]
 
@@ -6112,8 +6116,10 @@ class Suite:
     def agent_types_into_test_screen(self):
         """Item 46 (automatic, SERIAL): with the companion ready on the current link and its
         test screen enabled, an agent opens it, taps its editable field (from the tree) and types
-        TEXT_46; the test screen logs it within 10 s, and no line of the helper's or the
-        companion's log holds it. Cleanup disables the test screen."""
+        TEXT_46; the test screen logs it within 10 s; it came through UI automation (design
+        amendment 21): the helper logged `ui: type win=<its window> done` and the Lantern keyboard
+        committed nothing; no line of the helper's or the companion's log holds it. Cleanup
+        disables the test screen."""
         mcp = None
         wins = []
         ok = False
@@ -6139,6 +6145,7 @@ class Suite:
                                  lambda: want in [m for _, m in logcat_since(since, ["LanternTest"])],
                                  interval=0.5)
             note(f"LanternTest: {want} after {secs:.1f} s")
+            through_ui_automation(since, win)
             leaked = [m for _, m in logcat_since(since, ["lantern", "LanternCompanion"])
                       if TEXT_46 in m or "agent 46" in m]
             check(not leaked, f"{len(leaked)} helper/companion log line(s) hold the typed text")
@@ -6317,15 +6324,18 @@ class Suite:
         screen: KWin's active window stays his, and (a) within HOLD_WAIT s of KWin listing the
         agent's window the phone's focused display is his again and stays so for HOLD_FOR s
         (design amendments 19, 20). Then, whether (a) held or not (both are reported), (b) the
-        agent taps the test screen's field and types TEXT_50: the test screen logs it within
-        10 s, the phone's focused display is his again within 3 s of the answer and KWin's still
-        his; no helper or companion line holds the text. The phone's clock (ms) is read before
-        his window opens: the log is read from there, and the focused display is read and timed
-        after his window is active, after the agent's open, after the tap, immediately before the
-        type and after the type (after the type's own restore). On a (b) failure the timeline is
-        printed with the keyboard's lines and Android's input method manager's bind lines since
-        that read (whole-line matches only: numbers and component names, never text; the last
-        40). Cleanup closes his window and the agent's and disables the test screen."""
+        agent taps the test screen's field (the phone's focused display is his again within 3 s:
+        the tap's restore) and types TEXT_50 (design amendment 21: through UI automation, moving
+        nothing): the focused display reads the same right after the type as right before it, the
+        test screen logs the text within 10 s, the helper logged `ui: type win=<the agent's
+        window> done` and the Lantern keyboard committed nothing since before the type; KWin's
+        active window is still his; no helper or companion line holds the text. The phone's clock
+        (ms) is read before his window opens: the log is read from there, and the focused display
+        is read and timed after his window is active, after the agent's open, after the tap,
+        immediately before the type and right after it. On a (b) failure the timeline is printed
+        with the helper's `ui: type` lines (whole-line matches only: a window id, an outcome and a
+        time, never text; the last 40). Cleanup closes his window and the agent's and disables
+        the test screen."""
         check(not NESTED, "item 50 needs the real desktop (KWin's active window): run it "
                           "without --nested")
         check(not desktop_locked(), "item 50 needs the real desktop unlocked: unlock it")
@@ -6338,9 +6348,11 @@ class Suite:
 
         def mark(label):
             at = phone_now_ms()
-            text = f"{label}: focused display {top_focused_display()}"
+            display = top_focused_display()
+            text = f"{label}: focused display {display}"
             marks.append((at, text))
             note(f"timeline: +{round((at - since) * 1000)} ms {text}")
+            return at, display
         try:
             wait_ready(15)
             check(not settings_windows(status()), "Settings already has a Lantern window (his "
@@ -6348,7 +6360,7 @@ class Suite:
                                                   "again")
             companion_ready_with_test_screen()
             kept = settings_before()  # F2
-            since = phone_now_ms()  # before his window: its keyboard bind is in the log read
+            since = phone_now_ms()  # before his window: the log is read from here
             his = Window(SETTINGS, "agent-50-his", phone=SERIAL)
             opened, _ = wait_until("his window opened", 15,
                                    lambda: abort_if(his.p.poll() is not None, "his window exited")
@@ -6403,37 +6415,39 @@ class Suite:
             target, _ = wait_until("the test screen's editable field", 10, field, interval=0.5)
             tool_ok(mcp, "tap", window=win, element=target)
             mark("after the tap")
-            mark("before the type")
+            try:
+                wait_until(f"the phone's focused display back on his window's ({his_display}) "
+                           f"after the tap", 3, lambda: top_focused_display() == his_display,
+                           interval=0.3)
+            except Fail as e:
+                failures.append(str(e))
+            type_at, before = mark("before the type")
             tool_ok(mcp, "type_text", window=win, text=TEXT_50)
-            mark("after the type (after its restore)")
+            _, after = mark("right after the type")
+            if after != before:
+                failures.append(f"(b) the type moved the phone's focused display from {before} to "
+                                f"{after} (amendment 21: it moves nothing)")
             want = f"text={TEXT_50}"
-            typed = False
             try:
                 _, secs = wait_until("the test screen logs the typed text", 10,
                                      lambda: want in [m for _, m in
                                                       logcat_since(since, ["LanternTest"])],
                                      interval=0.5)
                 note(f"(b) LanternTest: {want} after {secs:.1f} s")
-                typed = True
+                try:
+                    through_ui_automation(type_at, win)
+                except Fail as e:
+                    failures.append(f"(b) {e}")
             except Fail:
-                lines = logcat_since(since, ["lantern", "LanternCompanion", IMMS_TAG])
-                if not _keyboard(lines, since):
-                    note("keyboard: no keyboard or InputMethodManagerService line since the read "
-                         "before his window")
+                lines = logcat_since(since, ["lantern"])
+                if not ui_type_outcomes(lines, win):
+                    note(f"helper: no `ui: type win={win}` line since the read before his window")
                 for line in timeline_lines(marks, lines, since):
                     note(line)
                 failures.append("(b) the agent's text never reached its window's test screen "
                                 f"while his window was focused (his window's display is "
-                                f"{his_display}; the timeline and keyboard lines are above)")
-            if typed:
-                try:
-                    _, secs = wait_until(f"the phone's focused display back on his window's "
-                                         f"({his_display}) after the type", 3,
-                                         lambda: top_focused_display() == his_display,
-                                         interval=0.3)
-                    note(f"his window has the phone's focus again {secs:.1f} s after the type")
-                except Fail as e:
-                    failures.append(str(e))
+                                f"{his_display}; the timeline and the helper's type lines are "
+                                f"above)")
             check(active_class() == his_class, "KWin's active window is not his after the "
                                                "agent typed")
             leaked = [m for _, m in logcat_since(since, ["lantern", "LanternCompanion"])

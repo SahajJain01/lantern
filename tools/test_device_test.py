@@ -3957,7 +3957,10 @@ class FakeAgentWorld:
             if name == "press_key":
                 self.page = "top"
             if name == "type_text":
+                # Amendment 21: the helper sets the field through UI automation and logs the
+                # outcome by window; the keyboard commits nothing.
                 self.logcat.append(("LanternTest", f"text={args['text']}"))
+                self.logcat.append(("lantern", f"ui: type win={win} done ms=3"))
             return True, {"op": "done", "win": win, "w": 721, "h": 1447}
         if name == "screenshot":
             import base64
@@ -4276,17 +4279,18 @@ class AgentFlowTests(unittest.TestCase):
         self.assertEqual(world.windows, {})
 
     def test_item_46_types_and_disables_the_screen(self):
-        world, error, _ = self.run_item(46)
+        world, error, out = self.run_item(46)
         self.assertIsNone(error)
         types_ = [c for c in world.calls if c[:2] == ("mcp", "type_text")]
         self.assertEqual(types_[0][2]["text"], dt.TEXT_46)
         self.assertEqual([c for c in world.calls if c[0] == "test screen"],
                          [("test screen", True), ("test screen", False)])
+        self.assertIn("through UI automation: `ui: type win=7 done`, no keyboard commit", out)
         # A failure still disables the screen and closes the window.
         world = FakeAgentWorld()
-        world.refuse["type_text"] = {"error": "keyboard_unavailable", "message": "m"}
+        world.refuse["type_text"] = {"error": "no_field", "message": "m"}
         world, error, _ = self.run_item(46, world)
-        self.assertIn("keyboard_unavailable", str(error))
+        self.assertIn("no_field", str(error))
         self.assertEqual(world.calls[-1], ("test screen", False))
         self.assertEqual(world.windows, {})
         # The typed text in the helper's log fails.
@@ -4294,6 +4298,37 @@ class AgentFlowTests(unittest.TestCase):
         world.logcat.append(("LanternCompanion", f"ime {dt.TEXT_46}"))
         _, error, _ = self.run_item(46, world)
         self.assertIn("hold the typed text", str(error))
+
+    def test_item_46_needs_the_text_through_ui_automation(self):
+        """Fix 6 (amendment 21): the text must come through UI automation: the helper's
+        `ui: type win=<win> done` line, and no keyboard commit by the companion."""
+        # The text arrives but the helper logged no done type for that window.
+        world = FakeAgentWorld()
+        real = world.mcp_call
+
+        def no_line(name, args):
+            r = real(name, args)
+            if name == "type_text":
+                world.logcat[:] = [e for e in world.logcat if not e[1].startswith("ui: type")]
+                world.logcat.append(("lantern", "ui: type win=99 done ms=3"))
+            return r
+        world.mcp_call = no_line
+        world, error, _ = self.run_item(46, world)
+        self.assertIn("did not come through UI automation", str(error))
+        self.assertEqual(world.calls[-1], ("test screen", False))
+        self.assertEqual(world.windows, {})
+        # The keyboard committed during the type.
+        world = FakeAgentWorld()
+        real2 = world.mcp_call
+
+        def commits(name, args):
+            r = real2(name, args)
+            if name == "type_text":
+                world.logcat.append(("LanternCompanion", "ime op=commit ok=true len=18"))
+            return r
+        world.mcp_call = commits
+        _, error, _ = self.run_item(46, world)
+        self.assertIn("went through the keyboard", str(error))
 
     def test_item_47_tap_refused_during_his_input_then_through(self):
         world, error, _ = self.run_item(47)
@@ -4373,8 +4408,8 @@ class AgentFlowTests(unittest.TestCase):
     def test_item_50_reads_the_log_from_before_his_window_and_records_the_timeline(self):
         """Fix 5 round 1 (Important 2): the phone's clock (ms) is read before his window opens
         (the log is read from there), and the focused display is read and timed after his window
-        is active, after the agent's open, after the tap, immediately before the type and after
-        the type (that last one after the type's own restore)."""
+        is active, after the agent's open, after the tap, immediately before the type and right
+        after it (fix 6: the type has no restore; the tap's is waited for before the type)."""
         world, error, out = self.run_item(50)
         self.assertIsNone(error)
         self.assertLess(world.calls.index(("phone now",)),
@@ -4386,7 +4421,7 @@ class AgentFlowTests(unittest.TestCase):
             "after the agent's open: focused display 54",
             "after the tap: focused display 54",
             "before the type: focused display 54",
-            "after the type (after its restore): focused display 54"])
+            "right after the type: focused display 54"])
         # Phone times in ms from the read before his window (the fake clock moves 250 ms a read).
         ms = [int(re.match(r"timeline: \+(\d+) ms", m).group(1)) for m in marks]
         self.assertEqual(ms, sorted(ms))
@@ -4395,6 +4430,7 @@ class AgentFlowTests(unittest.TestCase):
         calls = [c[:2] if c[0] == "mcp" else c for c in world.calls]
         tap, typ = calls.index(("mcp", "tap")), calls.index(("mcp", "type_text"))
         self.assertEqual(calls[tap + 1:typ], [("phone now",), ("top focused",),
+                                              ("top focused",),
                                               ("phone now",), ("top focused",)])
         self.assertEqual(calls[typ + 1:typ + 3], [("phone now",), ("top focused",)])
 
@@ -4438,25 +4474,19 @@ class AgentFlowTests(unittest.TestCase):
         world, error, out = self.run_item(50, world, wait_until=_fast_wait)
         self.assertIn("(a) the phone's focused display back on his window's (54)", str(error))
         self.assertIn("(b) the agent's text never reached", str(error))
-        self.assertIn("keyboard: no keyboard or InputMethodManagerService line", out)
+        self.assertIn("helper: no `ui: type win=7` line since the read before his window", out)
         self.assertIn(("his kill",), world.calls)
         self.assertEqual(world.calls[-1], ("test screen", False))
 
-    def test_item_50_fails_when_the_text_never_arrives_and_lists_the_keyboard_lines(self):
-        """Fix 5 round 1 (Important 2): on a (b) failure the keyboard's lines AND Android's input
-        method manager's refused-bind lines since before his window opened are printed (whole-line
-        matches only: numbers and component names), merged with the focused-display marks, ms
-        from the read before his window; never the text, never a keyboard-token read."""
+    def test_item_50_fails_when_the_text_never_arrives_and_prints_the_helpers_type_lines(self):
+        """Fix 6: on a (b) failure the helper's whole `ui: type` lines since before his window
+        are printed (a window id, an outcome, a time), merged with the focused-display marks, ms
+        from the read before his window; never the text, nothing else of the log."""
         world = FakeAgentWorld()
         real = world.mcp_call
         world.logcat += [
             ("LanternCompanion", "ime created display=54", 100.1),
-            ("InputMethodManagerService",
-             "startInputOrWindowGainedFocusInternal: display ID mismatch.", 101.3),
-            ("InputMethodManagerService",
-             "Focus gain on non-focused client android.view.IInputMethodClient$Stub$Proxy@1a2b3c "
-             "(uid=10123 pid=4567)", 101.31),
-            ("InputMethodManagerService", "startInputOrWindowGainedFocus: hintText=secret", 101.32),
+            ("lantern", "ui: attached", 100.2),
         ]
 
         def lost(name, args):
@@ -4464,43 +4494,30 @@ class AgentFlowTests(unittest.TestCase):
                 return real(name, args)
             world.calls.append(("mcp", name, dict(args)))
             world.logcat += [
-                ("LanternCompanion", "ime: cannot tell this keyboard's display; applying ime "
-                                     "without the display check", 102.5),
-                ("LanternCompanion", "ime op=commit dropped len=16: typed for display 61, "
-                                     "the keyboard is on display 54", 102.6),
-                ("LanternCompanion", "something else " + args["text"], 102.7),
+                ("lantern", f"ui: type win={args['window']} not_applied ms=12", 102.5),
+                ("lantern", "ui: type win=7 done " + args["text"], 102.6),
+                ("lantern", "something else " + args["text"], 102.7),
             ]
             return True, {"op": "done", "win": args["window"], "w": 721, "h": 1447}
         world.mcp_call = lost
         world, error, out = self.run_item(50, world, wait_until=_fast_wait)
         self.assertIn("(b) the agent's text never reached", str(error))
-        self.assertIn("keyboard: +100 ms ime created display=54", out)
-        self.assertIn("keyboard: +1300 ms startInputOrWindowGainedFocusInternal: display ID "
-                      "mismatch.", out)
-        self.assertIn("keyboard: +1310 ms Focus gain on non-focused client "
-                      "android.view.IInputMethodClient$Stub$Proxy@1a2b3c (uid=10123 pid=4567)",
-                      out)
-        self.assertIn("keyboard: +2500 ms ime: cannot tell this keyboard's display", out)
-        self.assertIn("keyboard: +2600 ms ime op=commit dropped len=16: typed for display 61, the "
-                      "keyboard is on display 54", out)
-        # After the five marks as they were read, the merged block: the five marks and the five
-        # keyboard lines in one time order.
-        kb = [line.strip() for line in out.splitlines()
-              if line.strip().startswith(("keyboard:", "timeline:"))]
-        block = kb[5:]
-        self.assertEqual(len(block), 10, kb)
+        self.assertIn("helper: +2500 ms ui: type win=7 not_applied ms=12", out)
+        lines = [line.strip() for line in out.splitlines()
+                 if line.strip().startswith(("helper:", "timeline:"))]
+        # After the five marks as they were read, the merged block: five marks and one line.
+        block = lines[5:]
+        self.assertEqual(len(block), 6, lines)
         at = [int(re.match(r"\w+: \+(\d+) ms", line).group(1)) for line in block]
         self.assertEqual(at, sorted(at))
         self.assertNotIn(dt.TEXT_50, out)
         self.assertNotIn("something else", out)
-        self.assertNotIn("hintText", out)
-        self.assertNotIn("secret", out)
-        self.assertNotIn("keyboard bound to display", out)
-        self.assertNotIn(("adb", "shell", "dumpsys", "input_method"), world.calls)
+        self.assertNotIn("ime created", out)
+        self.assertNotIn("ui: attached", out)
         self.assertIn(("his kill",), world.calls)
         self.assertEqual(world.calls[-1], ("test screen", False))
 
-    def test_item_50_reads_the_log_with_the_imms_tag(self):
+    def test_item_50_reads_the_helpers_log_from_before_his_window(self):
         seen = []
         world = FakeAgentWorld()
         real = world.mcp_call
@@ -4517,9 +4534,8 @@ class AgentFlowTests(unittest.TestCase):
             return []
         _, error, _ = self.run_item(50, world, wait_until=_fast_wait, logcat_since=logcat)
         self.assertIn("(b)", str(error))
-        # The keyboard read starts at the clock read before his window (the fake's first: 100.0).
-        self.assertIn((100.0, ("lantern", "LanternCompanion", "InputMethodManagerService")),
-                      seen)
+        # The helper's read starts at the clock read before his window (the fake's first: 100.0).
+        self.assertIn((100.0, ("lantern",)), seen)
 
     def test_item_50_refuses_a_settings_window_already_open_and_a_reused_one(self):
         world = FakeAgentWorld()
@@ -4546,12 +4562,31 @@ class AgentFlowTests(unittest.TestCase):
         world.mcp_call = steals
         _, error, _ = self.run_item(50, world)
         self.assertIn("took the keyboard focus", str(error))
-        # The phone's focus stays on the agent's display after the type.
+        # The type moved the phone's focused display (fix 6: it must move nothing).
         world = FakeAgentWorld()
         typed = lambda w: any(c[:2] == ("mcp", "type_text") for c in w.calls)  # noqa: E731
         world.top_reads = lambda w: 61 if typed(w) else w.HIS_DISPLAY
         _, error, _ = self.run_item(50, world, wait_until=_fast_wait)
-        self.assertIn("after the type", str(error))
+        self.assertIn("the type moved the phone's focused display from 54 to 61", str(error))
+        # The tap's restore never came: reported, and the item goes on to the type.
+        world = FakeAgentWorld()
+        tapped = lambda w: any(c[:2] == ("mcp", "tap") for c in w.calls)  # noqa: E731
+        world.top_reads = lambda w: 61 if tapped(w) else w.HIS_DISPLAY
+        world, error, _ = self.run_item(50, world, wait_until=_fast_wait)
+        self.assertIn("back on his window's (54) after the tap", str(error))
+        self.assertIn(("mcp", "type_text"), [c[:2] for c in world.calls])
+        # The text came, but not through UI automation (the keyboard committed it).
+        world = FakeAgentWorld()
+        real3 = world.mcp_call
+
+        def keyboard(name, args):
+            r = real3(name, args)
+            if name == "type_text":
+                world.logcat.append(("LanternCompanion", "ime op=commit ok=true len=16"))
+            return r
+        world.mcp_call = keyboard
+        _, error, _ = self.run_item(50, world)
+        self.assertIn("(b) the Lantern keyboard committed 1 time(s)", str(error))
         # A log line holding the text fails.
         world = FakeAgentWorld()
         real2 = world.mcp_call
@@ -4576,37 +4611,30 @@ class AgentFlowTests(unittest.TestCase):
         self.assertEqual(dt.phone_ms_of("1794057546123\n"), 1794057546.123)
         self.assertIsNone(dt.phone_ms_of("17940575463N"))
         self.assertIsNone(dt.phone_ms_of(""))
-        lines = [(100.0, "ime created display=61; no helper link: the keyboard is given back"),
-                 (100.25, "ime destroyed"),
-                 (100.5, "ime op=commit ok=false len=4"),
-                 (100.5, "ime op=commit dropped len=4: typed for display 61, the keyboard is "
+        # Fix 6: the keyboard-line readers are gone (agents' typing takes no keyboard).
+        for gone in ("IME_LINE", "IMMS_LINE", "IMMS_TAG", "keyboard_line", "ime_lines"):
+            self.assertFalse(hasattr(dt, gone), gone)
+        lines = [(100.0, "ui: type win=7 done ms=3"),
+                 (100.1, "ui: type win=8 done ms=3"),
+                 (100.2, "ui: type win=7 not_applied ms=12"),
+                 (100.3, "ui: type win=7 no_field"),
+                 (100.35, "ui: type win=7 failed (java.lang.IllegalStateException)"),
+                 (100.4, "ui: type win=7 done secret"),
+                 (100.5, "ui: type win=7 done ms=3 secret"),
+                 (100.6, "ime op=commit ok=true len=4"),
+                 (100.7, "ime op=commit dropped len=4: typed for display 61, the keyboard is "
                          "on display 54"),
-                 (100.6, "ime dropped: the Lantern keyboard is not selected"),
-                 (100.65, "ime: cannot tell this keyboard's display; applying ime without the "
-                          "display check"),
-                 (100.7, "ime op=commit ok=true len=4 secret"),
-                 (100.8, "text=secret"),
-                 (100.9, "startInputOrWindowGainedFocusInternal: display ID mismatch."),
-                 (100.91, "startInputOrWindowGainedFocus: displayId=61 uid=10123"),
-                 (100.92, "startInputOrWindowGainedFocus: hintText=secret"),
-                 (100.93, "Focus gain on non-focused client a.b$C@1f (uid=1 pid=2) secret"),
-                 (99.0, "ime destroyed")]
-        self.assertEqual(dt.ime_lines(lines, 100), [
-            "+0 ms ime created display=61",
-            "+250 ms ime destroyed",
-            "+500 ms ime op=commit ok=false len=4",
-            "+500 ms ime op=commit dropped len=4: typed for display 61, the keyboard is on "
-            "display 54",
-            "+600 ms ime dropped: the Lantern keyboard is not selected",
-            "+650 ms ime: cannot tell this keyboard's display",
-            "+900 ms startInputOrWindowGainedFocusInternal: display ID mismatch.",
-            "+910 ms startInputOrWindowGainedFocus: displayId=61 uid=10123"])
-        # The merged timeline keeps every mark and the last `tail` keyboard lines, in time order.
-        marks = [(100.3, "after the tap: focused display 61")]
+                 (100.8, "ime created display=61"),
+                 (99.0, "ui: type win=7 session_ended ms=1")]
+        self.assertEqual(dt.ui_type_outcomes(lines, 7),
+                         ["done", "not_applied", "no_field",
+                          "failed (java.lang.IllegalStateException)", "session_ended"])
+        self.assertEqual(dt.keyboard_commits(lines), 2)
+        marks = [(100.25, "after the tap: focused display 61")]
         self.assertEqual(dt.timeline_lines(marks, lines, 100, tail=2), [
-            "timeline: +300 ms after the tap: focused display 61",
-            "keyboard: +900 ms startInputOrWindowGainedFocusInternal: display ID mismatch.",
-            "keyboard: +910 ms startInputOrWindowGainedFocus: displayId=61 uid=10123"])
+            "timeline: +250 ms after the tap: focused display 61",
+            "helper: +300 ms ui: type win=7 no_field",
+            "helper: +350 ms ui: type win=7 failed (java.lang.IllegalStateException)"])
 
     def test_item_49_flow_and_cleanup(self):
         world, error, _ = self.run_item(49)
