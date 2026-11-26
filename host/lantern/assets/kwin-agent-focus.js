@@ -75,10 +75,13 @@ function lanternAgentFocus(ws, call, newTimer) {
             });
     }
 
-    // The window that had focus before a new one: a window still being added (KWin activates
-    // it before `windowAdded`) never counts.
+    // The window that had focus before an agent's new one. KWin activates every new window
+    // before `windowAdded`: an agent's window being added never counts (its own activation is
+    // the one handed back), but any other new window does: his Lantern window that took the
+    // focus by mapping is the window he has, and KWin sends no second `windowActivated` when it
+    // is activated again (fix 7).
     ws.windowActivated.connect(function (window) {
-        if (window && !state.known[window.internalId]) {
+        if (window && !state.known[window.internalId] && state.pids[String(window.pid)]) {
             return;
         }
         state.last = window;

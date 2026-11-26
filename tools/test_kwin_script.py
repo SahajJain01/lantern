@@ -70,7 +70,8 @@ const ws = {
   get activeWindow() { return view(this._active); },
   set activeWindow(w) { log.push("set:" + (w ? w.internalId : "null")); activate(real(w)); },
 };
-function activate(w) { ws._active = w; ws.windowActivated.emit(view(w)); }
+// KWin's setActiveWindow returns early (no windowActivated) for the window already active.
+function activate(w) { if (ws._active === w) return; ws._active = w; ws.windowActivated.emit(view(w)); }
 function win(id, pid) { const w = { internalId: id, pid: pid }; everyWindow[id] = w; return w; }
 function add(w) { windows.push(w); activate(w); ws.windowAdded.emit(view(w)); }
 function remove(w) { windows.splice(windows.indexOf(w), 1); ws.windowRemoved.emit(view(w)); }
@@ -171,6 +172,25 @@ class KwinScriptTest(unittest.TestCase):
         out = self.run_steps([["load"], ["answer", "1", "4242"], ["add", "other", 7],
                               ["click", "his"], ["add", "agent", 4242], ["active", "after"]])
         self.assertEqual(out["after"], "his")
+
+    def test_his_window_that_mapped_after_the_load_gets_focus_back(self):
+        # Fix 7 (item 50 run 1): his new Lantern window took focus by mapping (KWin activates
+        # it before windowAdded) after the script was loaded; making it active again is a no-op
+        # for KWin (no windowActivated). The agent's window hands focus to it, not to the window
+        # he had before it.
+        out = self.run_steps([["load"], ["answer", "1", "4242"], ["add", "mine", 5000],
+                              ["click", "mine"], ["add", "agent", 4242], ["active", "after"]])
+        self.assertEqual(out["after"], "mine")
+        self.assertEqual(out["log"], ["set:mine"])
+
+    def test_a_second_agent_window_never_hands_focus_to_the_first(self):
+        # An agent window activated while it was being added is never the hand-back target,
+        # also when its pid is listed only for that open.
+        out = self.run_steps([["load"], ["answer", "1", "4242"], ["add", "agent", 4242],
+                              ["answer", "2", "4242,4243"], ["add", "agent2", 4243],
+                              ["active", "after"]])
+        self.assertEqual(out["after"], "his")
+        self.assertEqual(out["log"], ["set:his", "set:his"])
 
     def test_no_previous_window_leaves_focus(self):
         out = self.run_steps([["load"], ["answer", "1", "4242"], ["remove", "his"],
