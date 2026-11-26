@@ -307,11 +307,11 @@ pub(super) struct Apps {
     pub(super) synced: bool,
 }
 
-/// Why an open spawned by the run loop cannot happen.
 /// `retry_ms` of a `stale` type (the helper's UI queue was busy; nothing was set): try again
 /// soon.
 const STALE_RETRY_MS: u64 = 500;
 
+/// Why an open spawned by the run loop cannot happen.
 pub(super) const NO_OPENER: &str = "Lantern can't open windows here";
 /// `open_app` failed while the phone's PIN lock was in the way.
 pub(super) const OPEN_LOCKED: &str =
