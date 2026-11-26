@@ -507,6 +507,17 @@ async fn errors_and_logs_carry_no_pin() {
     ] {
         seen.push(format!("{e:?} {e}"));
     }
+    // Bus GUIDs as zbus traces them in each handshake (`Reading OK <32 hex digits>`, random per
+    // private bus) that hold PIN digits by chance ("8642": about 0.35% of runs with 8 buses),
+    // and a scratch path (its pid).
+    for guid in [
+        "0123456789abcdef8642fedcba987654",
+        "0123456789abcdef864209fedcba9876",
+    ] {
+        tracing::trace!(target: "zbus::connection::handshake::common", "Reading OK {guid}");
+    }
+    let scratch = std::env::temp_dir().join(format!("lantern-bus-{}-0", std::process::id()));
+    tracing::trace!("listening on unix:dir={}", scratch.display());
     // Each line without its timestamp (whose microseconds can spell any four digits); only a
     // token shaped like one is removed, so a line starting with the PIN is still caught.
     assert_eq!(
@@ -517,7 +528,23 @@ async fn errors_and_logs_carry_no_pin() {
         common::capture::strip_timestamp("2026-11-23T10:00:00.864209Z  INFO x"),
         " INFO x"
     );
-    let text = capture.log.without_timestamps();
+    // Bus GUIDs and the pid masked (their random digits spell anything); a PIN in a line
+    // around them is still seen.
+    assert_eq!(
+        common::capture::mask_bus_noise(
+            "Reading OK 0123456789abcdef8642fedcba987654\nguid=0123456789abcdef8642fedcba987654,x"
+        ),
+        "Reading OK <guid>\nguid=<guid>,x"
+    );
+    assert_eq!(
+        common::capture::mask_bus_noise("pin 86420975 beside 0123456789abcdef0123456789abcdef"),
+        "pin 86420975 beside <guid>"
+    );
+    let text = common::capture::mask_bus_noise(&capture.log.without_timestamps());
+    assert!(
+        text.contains("Reading OK <guid>") && text.contains("lantern-bus-<pid>-"),
+        "the crafted GUID and scratch path lines were captured and masked"
+    );
     assert!(
         text.contains("zbus"),
         "the capture saw zbus's own trace lines"
@@ -527,9 +554,14 @@ async fn errors_and_logs_carry_no_pin() {
         "the capture saw the client's own lines"
     );
     let seen = seen.join("\n");
-    for needle in [PIN, "8642"] {
-        assert!(!text.contains(needle), "the log carries the PIN");
-        assert!(!seen.contains(needle), "an error or Debug carries the PIN");
+    // The PIN, a 6-digit fragment of it and its bytes as a Debug list (`ay`); a 4-digit
+    // fragment matched other random numbers by chance.
+    for needle in [PIN, "864209", "56, 54, 52, 50, 48, 57"] {
+        assert!(!text.contains(needle), "the log carries {needle:?}");
+        assert!(
+            !seen.contains(needle),
+            "an error or Debug carries {needle:?}"
+        );
     }
     assert!(seen.contains("Pin(<redacted>)"), "the success case ran");
     assert!(seen.contains("wallet locked"), "the failure cases ran");
