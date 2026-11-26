@@ -80,7 +80,8 @@ pub const CLICK_SESSION_GONE: &str = "session ended or replaced";
 /// (the helper's own text for a hello with notifications off).
 pub const NOTIFS_OFF: &str = "notifications off in Lantern settings";
 
-/// How long lanternd waits for a helper's `ui_tree_result` (Decision 17).
+/// How long lanternd waits for a helper's `ui_tree_result` (Decision 17), and for its
+/// `ui_type_result` (an agent's `type_text`, design amendment 21: same UiAutomation queue).
 pub const TREE_LIMIT: Duration = Duration::from_secs(10);
 /// How long lanternd waits for a window's `shot_result`.
 pub const SHOT_LIMIT: Duration = Duration::from_secs(5);
@@ -90,8 +91,6 @@ pub const OPEN_LIMIT: Duration = Duration::from_secs(20);
 pub const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 /// Agent actions on a phone wait this long after Sahaj's last input in any of its windows.
 pub const USER_PAUSE: Duration = Duration::from_secs(3);
-/// How long a commit waits after a `focus` moved the phone's keyboard to its window.
-pub const IME_SETTLE: Duration = Duration::from_millis(300);
 /// Agent connections open at once.
 pub const MAX_AGENTS: usize = 16;
 /// Requests one agent connection may have waiting at once.
@@ -109,7 +108,6 @@ pub struct AgentLimits {
     pub open: Duration,
     pub close: Duration,
     pub user_pause: Duration,
-    pub ime_settle: Duration,
     pub max_agents: usize,
     pub max_inflight: usize,
     /// Tests only: every action's deadline is this, instead of its gesture's length plus
@@ -125,7 +123,6 @@ impl Default for AgentLimits {
             open: OPEN_LIMIT,
             close: CLOSE_LIMIT,
             user_pause: USER_PAUSE,
-            ime_settle: IME_SETTLE,
             max_agents: MAX_AGENTS,
             max_inflight: MAX_INFLIGHT,
             act_deadline: None,
@@ -1834,8 +1831,13 @@ impl Hub {
                     self.agents_shot_result(cid, win, stream, id, (w, h, scale), png, failed);
                     return Ok(());
                 }
-                // Tree reads go between lanternd and helpers only.
-                Ok(Control::UiTree { .. } | Control::UiTreeResult { .. }) => {
+                // Tree reads and agents' typing go between lanternd and helpers only.
+                Ok(
+                    Control::UiTree { .. }
+                    | Control::UiTreeResult { .. }
+                    | Control::UiType { .. }
+                    | Control::UiTypeResult { .. },
+                ) => {
                     tracing::debug!(
                         cid,
                         win,
@@ -2235,6 +2237,15 @@ impl Hub {
                     let failed = (error.is_some() || code.is_some()).then_some((error, code));
                     self.agents_tree_result(serial, id, win, w, h, nodes, truncated, failed);
                 }
+                Ok(Control::UiTypeResult {
+                    id,
+                    win,
+                    error,
+                    code,
+                }) => {
+                    let failed = (error.is_some() || code.is_some()).then_some((error, code));
+                    self.agents_type_result(serial, id, win, failed);
+                }
                 // Host-only types never come from a helper (never formatted: type and size).
                 Ok(
                     Control::Agent
@@ -2242,7 +2253,8 @@ impl Hub {
                     | Control::AgentReply { .. }
                     | Control::Shot { .. }
                     | Control::ShotResult { .. }
-                    | Control::UiTree { .. },
+                    | Control::UiTree { .. }
+                    | Control::UiType { .. },
                 ) => tracing::debug!(
                     serial,
                     t = control_type(&frame.payload),
@@ -2381,6 +2393,8 @@ impl Hub {
                     | Control::NotifOpen { .. }
                     | Control::UiTree { .. }
                     | Control::UiTreeResult { .. }
+                    | Control::UiType { .. }
+                    | Control::UiTypeResult { .. }
                     | Control::Agent
                     | Control::AgentCall { .. }
                     | Control::AgentReply { .. }

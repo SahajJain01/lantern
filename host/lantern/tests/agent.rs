@@ -32,7 +32,6 @@ fn limits_are_decision_17s() {
     assert_eq!(l.open, Duration::from_secs(20));
     assert_eq!(l.close, Duration::from_secs(5));
     assert_eq!(l.user_pause, Duration::from_secs(3));
-    assert_eq!(l.ime_settle, Duration::from_millis(300));
     assert_eq!((l.max_agents, l.max_inflight), (16, 8));
     assert_eq!(ipc::OPEN_LIMIT, l.open);
     assert_eq!(ipc::MAX_AGENTS, 16);
@@ -751,15 +750,14 @@ async fn agent_paths_log_no_text() {
         panic!("no tree");
     };
     assert!(nodes[0].t.as_ref().is_some_and(|t| t.expose() == SECRET));
-    assert_eq!(
-        agent.ask(type_text(win, SECRET)).await,
-        done(win, 1280, 800)
-    );
-    assert!(helper
-        .drain()
-        .await
-        .iter()
-        .any(|f| f.stream == win && is_commit(f, SECRET)));
+    // Amendment 21: the typed secret goes to the helper in `ui_type`; a refusal whose msg holds
+    // it is logged by code only.
+    let id = agent.call(type_text(win, SECRET)).await;
+    let (rid, typed) = ui_type_of(&mut helper, win).await;
+    assert!(typed == SECRET, "the helper did not get the typed text");
+    let msg = format!("Lantern test {SECRET}");
+    helper.send(type_result(rid, win, Some((code::NOT_APPLIED, &msg))));
+    assert_eq!(err_code(agent.reply(id).await).0, code::NOT_APPLIED);
     assert!(matches!(
         recv(&mut client).await.map(|f| decode(&f)),
         Some(Control::Opened { .. })
@@ -819,9 +817,6 @@ const THREE: &str = "com.example.three";
 /// A pid that is none of this test's fake windows (they are all this process's connections):
 /// an agent's spawn that hasn't connected yet.
 const OTHER_PID: u32 = u32::MAX - 1;
-/// How far apart two frames sent by one task with a delay between them may arrive closer than
-/// that delay (each is timestamped when the test reads it, not when lanternd sent it).
-const JITTER: Duration = Duration::from_millis(30);
 /// A 1×1 PNG, base64.
 const PNG_1X1: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -830,9 +825,31 @@ fn is_focus(f: &Frame) -> bool {
     f.kind == Kind::Control && matches!(decode(f), Control::Focus { .. })
 }
 
-fn is_commit(f: &Frame, text: &str) -> bool {
-    f.kind == Kind::Control
-        && matches!(decode(f), Control::Ime { op: ImeOp::Commit, text: ref t } if t == text)
+/// The `ui_type` the helper got next (amendment 21): its id and text. It must be on stream 0
+/// and name `win`.
+async fn ui_type_of(helper: &mut FakeHelper, win: u32) -> (u64, String) {
+    let f = helper.next_not_bye().await;
+    assert_eq!(f.stream, 0, "ui_type goes on stream 0");
+    match decode(&f) {
+        Control::UiType { id, win: got, text } => {
+            assert_eq!(got, win);
+            (id, text.expose().to_owned())
+        }
+        _ => panic!("helper got something else than ui_type"),
+    }
+}
+
+/// The helper's `ui_type_result`: `done` without `failed`, else `(code, msg)`.
+fn type_result(id: u64, win: u32, failed: Option<(&str, &str)>) -> Frame {
+    control(
+        0,
+        Control::UiTypeResult {
+            id,
+            win,
+            error: failed.map(|(_, msg)| msg.to_owned()),
+            code: failed.map(|(code, _)| code.to_owned()),
+        },
+    )
 }
 
 fn tap(win: u32, x: i32, y: i32) -> AgentCall {
@@ -1611,49 +1628,120 @@ async fn sync(agent: &mut FakeAgent, helper: &mut FakeHelper, win: u32) {
     assert!(agent.reply(id).await.is_ok());
 }
 
+/// Amendment 21: `type_text` is one `ui_type` to the helper on stream 0 (the field's text set
+/// through UiAutomation). While his window w1 holds the PC focus nothing else goes to the phone:
+/// no `focus`, no `ime`, no restore, and lanternd's view of the phone's focus stays his (a later
+/// tap on w2 still gives w1 the phone's focus back). The keyboard is not needed (no companion).
 #[tokio::test]
-async fn type_after_a_tap_waits_for_the_keyboard() {
-    let (daemon, mut helper, (_c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
-    let settle = AgentLimits::default().ime_settle;
+async fn type_sets_the_field_through_the_helper_with_no_focus_ime_or_restore() {
+    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
-    helper.send(companion_ready(None));
-    sync(&mut agent, &mut helper, w2).await;
-    let id = agent.call(tap(w2, 1, 1)).await;
-    assert_eq!(
-        ptr(&helper.next().await).map(|p| p.0),
-        Some(PointerAction::Down)
-    );
-    let down_at = Instant::now();
-    helper.next().await;
+    let focus = Control::Focus {
+        activation_token: None,
+    };
+    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
+    let id = agent.call(type_text(w2, "Lantern test")).await;
+    let (rid, typed) = ui_type_of(&mut helper, w2).await;
+    assert_eq!(typed, "Lantern test");
+    helper.assert_quiet(Duration::from_millis(400)).await;
+    helper.send(type_result(rid, w2, None));
     assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
-    let id = agent.call(type_text(w2, "x")).await;
-    let commit = helper.next().await;
-    assert!(
-        is_commit(&commit, "x") && commit.stream == w2,
-        "commit first, on w2"
-    );
-    assert!(
-        down_at.elapsed() + JITTER >= settle,
-        "the commit came {:?} after the tap's down",
-        down_at.elapsed()
-    );
-    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
-    // Typing in w1 after a tap in w2: focus w1 first, then the commit after the settle.
+    // No restore (or anything else) after it either.
+    helper.assert_quiet(Duration::from_millis(600)).await;
+    // Taps are unchanged: down, up, then w1's focus back.
     assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
-    helper.next().await;
-    helper.next().await;
-    let id = agent.call(type_text(w1, "y")).await;
-    let focus = helper.next().await;
-    assert!(is_focus(&focus) && focus.stream == w1, "focus on w1 first");
-    let focused_at = Instant::now();
-    let commit = helper.next().await;
-    assert!(is_commit(&commit, "y") && commit.stream == w1);
+    let mut frames = Vec::new();
+    for _ in 0..3 {
+        frames.push(helper.next().await);
+    }
+    assert_eq!(ptr(&frames[0]).map(|p| p.0), Some(PointerAction::Down));
+    assert_eq!(ptr(&frames[1]).map(|p| p.0), Some(PointerAction::Up));
     assert!(
-        focused_at.elapsed() + JITTER >= settle,
-        "commit before the settle"
+        is_focus(&frames[2]) && frames[2].stream == w1,
+        "the tap's restore"
     );
-    assert_eq!(agent.reply(id).await, done(w1, 720, 1440));
     helper.assert_quiet(Duration::from_millis(100)).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn type_answers_from_the_helper_pass_through() {
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    for (code, msg) in [
+        (
+            code::NO_FIELD,
+            "no text field has input focus in this window; tap a text field first",
+        ),
+        (code::NOT_APPLIED, "the field did not take the text"),
+        (code::UI_IN_USE, "UI automation is in use by another tool"),
+        (code::NO_CONTENT, "no window on this display yet"),
+    ] {
+        let id = agent.call(type_text(w1, "x")).await;
+        let (rid, _) = ui_type_of(&mut helper, w1).await;
+        helper.send(type_result(rid, w1, Some((code, msg))));
+        assert_eq!(err_code(agent.reply(id).await), (code.into(), msg.into()));
+    }
+    // An error without a code is ui_unavailable.
+    let id = agent.call(type_text(w1, "x")).await;
+    let (rid, _) = ui_type_of(&mut helper, w1).await;
+    let failed = Control::UiTypeResult {
+        id: rid,
+        win: w1,
+        error: Some("broken".into()),
+        code: None,
+    };
+    helper.send(control(0, failed));
+    assert_eq!(err_code(agent.reply(id).await).0, code::UI_UNAVAILABLE);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn type_timeout_then_late_reply_is_dropped() {
+    let limits = limits_with(|l| l.tree = Duration::from_millis(300));
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(limits).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(type_text(w1, "x")).await;
+    let (late, _) = ui_type_of(&mut helper, w1).await;
+    let (code, msg) = err_code(agent.reply(id).await);
+    assert_eq!(code, code::TIMEOUT);
+    assert!(
+        msg.starts_with("the phone did not set the text within"),
+        "{msg}"
+    );
+    helper.send(type_result(late, w1, None));
+    let id = agent.call(type_text(w1, "y")).await;
+    let (rid, _) = ui_type_of(&mut helper, w1).await;
+    assert_ne!(rid, late);
+    helper.send(type_result(rid, w1, Some((code::NOT_APPLIED, "m"))));
+    // Its own answer, not the late `done`.
+    assert_eq!(err_code(agent.reply(id).await).0, code::NOT_APPLIED);
+    // A result for another window of that id is not its answer either.
+    let id = agent.call(type_text(w1, "z")).await;
+    let (rid, _) = ui_type_of(&mut helper, w1).await;
+    helper.send(type_result(rid, w1 + 1, None));
+    helper.send(type_result(rid, w1, Some((code::NO_FIELD, "m"))));
+    assert_eq!(err_code(agent.reply(id).await).0, code::NO_FIELD);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn window_close_and_session_end_answer_a_waiting_type() {
+    let (daemon, mut helper, (c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(type_text(w1, "x")).await;
+    ui_type_of(&mut helper, w1).await;
+    drop(c1);
+    assert_eq!(err_code(agent.reply(id).await).0, code::WINDOW_CLOSED);
+    daemon.shutdown().await;
+    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+    let mut agent = FakeAgent::connect(&daemon.sock).await;
+    let id = agent.call(type_text(w1, "x")).await;
+    ui_type_of(&mut helper, w1).await;
+    let started = Instant::now();
+    helper.die();
+    assert_eq!(err_code(agent.reply(id).await).0, code::SESSION_ENDED);
+    assert!(started.elapsed() < Duration::from_secs(1), "not at once");
     daemon.shutdown().await;
 }
 
@@ -1692,43 +1780,6 @@ async fn phone_wide_keys_are_refused() {
             })
         );
     }
-    daemon.shutdown().await;
-}
-
-#[tokio::test]
-async fn type_focuses_then_commits_and_restores_his_focus() {
-    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
-    let settle = AgentLimits::default().ime_settle;
-    let mut agent = FakeAgent::connect(&daemon.sock).await;
-    helper.send(companion_ready(None));
-    sync(&mut agent, &mut helper, w2).await;
-    let focus = Control::Focus {
-        activation_token: None,
-    };
-    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
-    let id = agent.call(type_text(w2, "Lantern test")).await;
-    let first = helper.next().await;
-    assert!(is_focus(&first) && first.stream == w2, "focus on w2 first");
-    let focused_at = Instant::now();
-    let commit = helper.next().await;
-    assert!(is_commit(&commit, "Lantern test") && commit.stream == w2);
-    assert!(
-        focused_at.elapsed() + JITTER >= settle,
-        "commit before the settle"
-    );
-    let committed_at = Instant::now();
-    let restore = helper.next().await;
-    assert!(
-        is_focus(&restore) && restore.stream == w1,
-        "his window's focus back"
-    );
-    assert!(
-        committed_at.elapsed() + JITTER >= settle,
-        "restore {:?} after the commit",
-        committed_at.elapsed()
-    );
-    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
-    helper.assert_quiet(Duration::from_millis(100)).await;
     daemon.shutdown().await;
 }
 
@@ -2059,10 +2110,10 @@ async fn agent_open_with_his_focused_window_on_another_phone_sends_no_focus() {
     daemon.shutdown().await;
 }
 
-/// Fix 4 round 1 (M1): an agent window's `opened` while another agent's `type_text` runs on
-/// that phone sends no focus-back (it would move the phone's focus off the typed-into window
-/// before the commit, and the companion would drop the text): the commit lands, and the
-/// type's own restore gives his window the phone's focus at its end.
+/// Fix 4 round 1 (M1): an agent window's `opened` while another agent's action runs on that
+/// phone sends no focus-back (it would cut into the action): the action's own restore gives his
+/// window the phone's focus at its end. (Amendment 21: `type_text` is no action any more; a
+/// long press stands in for it.)
 #[tokio::test]
 async fn agent_open_sends_no_focus_back_while_an_action_runs() {
     let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
@@ -2072,17 +2123,25 @@ async fn agent_open_sends_no_focus_back_while_an_action_runs() {
         activation_token: None,
     };
     his_frame(&mut c1, &mut helper, control(w1, focus)).await;
-    let mut typer = FakeAgent::connect(&daemon.sock).await;
-    helper.send(companion_ready(None));
-    sync(&mut typer, &mut helper, w2).await;
+    let mut presser = FakeAgent::connect(&daemon.sock).await;
     let mut opener = FakeAgent::connect(&daemon.sock).await;
     let open_id = opener.call(open_app(THREE, None)).await;
     opens_until(&opens, 1).await;
     let (mut ca, wa) = start_window(&daemon.sock, &mut helper, THREE, 0).await;
-    let id = typer.call(type_text(w2, "Lantern test")).await;
-    let first = helper.next().await;
-    assert!(is_focus(&first) && first.stream == w2, "focus on w2 first");
-    // The agent's window opens during the type's keyboard settle.
+    let press = AgentCall::LongPress {
+        win: w2,
+        x: 10,
+        y: 10,
+        ms: 800,
+        size: None,
+    };
+    let id = presser.call(press).await;
+    let down = helper.next().await;
+    assert!(
+        ptr(&down).map(|p| p.0) == Some(PointerAction::Down) && down.stream == w2,
+        "the press's down first"
+    );
+    // The agent's window opens while the press is held.
     helper.send(opened(wa, 720, 1440));
     assert_eq!(recv(&mut ca).await, Some(opened(wa, 720, 1440)));
     assert_eq!(
@@ -2094,17 +2153,17 @@ async fn agent_open_sends_no_focus_back_while_an_action_runs() {
     );
     let next = helper.next().await;
     assert!(
-        is_commit(&next, "Lantern test") && next.stream == w2,
-        "the focus-back cut into the type (focus: {}, stream {})",
+        ptr(&next).map(|p| p.0) == Some(PointerAction::Up) && next.stream == w2,
+        "the focus-back cut into the press (focus: {}, stream {})",
         is_focus(&next),
         next.stream
     );
     let restore = helper.next().await;
     assert!(
         is_focus(&restore) && restore.stream == w1,
-        "the type's restore"
+        "the press's restore"
     );
-    assert_eq!(typer.reply(id).await, done(w2, 720, 1440));
+    assert_eq!(presser.reply(id).await, done(w2, 720, 1440));
     helper.assert_quiet(Duration::from_millis(100)).await;
     daemon.shutdown().await;
 }
@@ -2282,31 +2341,47 @@ async fn his_input_in_the_agent_window_disarms_the_hand_back() {
     daemon.shutdown().await;
 }
 
+/// Amendment 21: `type_text` needs no Lantern keyboard; his pause, the phone's lock and the size
+/// limit still refuse it, with nothing sent to the helper.
 #[tokio::test]
-async fn type_is_refused_while_locked_or_without_the_keyboard() {
-    let (daemon, mut helper, (_c1, w1), _two) = two_windows(AgentLimits::default()).await;
+async fn type_is_refused_while_he_is_active_or_locked_and_needs_no_keyboard() {
+    let pause = Duration::from_millis(600);
+    let limits = limits_with(|l| l.user_pause = pause);
+    let (daemon, mut helper, (mut c1, w1), _two) = two_windows(limits).await;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
-    // No companion state yet.
-    assert_eq!(
-        err_code(agent.ask(type_text(w1, "x")).await).0,
-        code::KEYBOARD_UNAVAILABLE
-    );
+    // No companion state at all (and then the keyboard switched off): typing still works.
+    let id = agent.call(type_text(w1, "x")).await;
+    let (rid, _) = ui_type_of(&mut helper, w1).await;
+    helper.send(type_result(rid, w1, None));
+    assert_eq!(agent.reply(id).await, done(w1, 720, 1440));
     helper.send(companion_ready(Some("keyboard off in Lantern settings")));
     sync(&mut agent, &mut helper, w1).await;
-    assert_eq!(
-        err_code(agent.ask(type_text(w1, "x")).await).0,
-        code::KEYBOARD_UNAVAILABLE
-    );
-    helper.send(companion_ready(None));
-    sync(&mut agent, &mut helper, w1).await;
+    let id = agent.call(type_text(w1, "x")).await;
+    let (rid, _) = ui_type_of(&mut helper, w1).await;
+    helper.send(type_result(rid, w1, None));
+    assert_eq!(agent.reply(id).await, done(w1, 720, 1440));
     let long = "a".repeat(MAX_IME_TEXT + 1);
     assert_eq!(
         err_code(agent.ask(type_text(w1, &long)).await).0,
         code::BAD_REQUEST
     );
     helper.assert_quiet(Duration::from_millis(100)).await;
-    assert_eq!(agent.ask(type_text(w1, "x")).await, done(w1, 720, 1440));
-    helper.drain().await;
+    // His input in his window: refused with the time left, nothing sent.
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+    his_frame(&mut c1, &mut helper, his(w1, PointerAction::Up)).await;
+    let refused = agent.ask(type_text(w1, "x")).await;
+    let Err(AgentError {
+        code: c,
+        retry_ms: Some(retry),
+        ..
+    }) = refused
+    else {
+        panic!("not refused with a retry");
+    };
+    assert_eq!(c, code::USER_ACTIVE);
+    assert!(retry <= pause.as_millis() as u64, "{retry}");
+    helper.assert_quiet(Duration::from_millis(100)).await;
+    tokio::time::sleep(pause).await;
     helper.send(control(
         0,
         Control::Locked {
@@ -2383,6 +2458,7 @@ async fn host_only_agent_frames_never_reach_a_helper() {
         }
     }
     assert!(seen.len() > 8, "too few frames seen: {}", seen.len());
+    let mut typed = false;
     for f in &seen {
         match f.kind {
             Kind::Input => {}
@@ -2390,13 +2466,15 @@ async fn host_only_agent_frames_never_reach_a_helper() {
                 let json: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
                 let t = json["t"].as_str().unwrap().to_owned();
                 assert!(
-                    ["open", "focus", "close", "ime", "ui_tree"].contains(&t.as_str()),
+                    ["open", "focus", "close", "ui_tree", "ui_type"].contains(&t.as_str()),
                     "the helper got {t}"
                 );
+                typed |= t == "ui_type";
             }
             Kind::Video => panic!("the helper got video"),
         }
     }
+    assert!(typed, "type_text sent no ui_type");
     daemon.shutdown().await;
 }
 
@@ -2593,47 +2671,6 @@ async fn oversize_screenshot_is_too_large() {
         agent.ask(list_windows()).await.is_ok(),
         "the agent was dropped"
     );
-    daemon.shutdown().await;
-}
-
-/// Fix round 3, A-N1 (I-C): a type is finished at its commit; his input during the settle before
-/// the restore only drops the restore, and the agent gets `Done`. Final wave S1/D1: the phone's
-/// focus is still on w2 then, so lanternd sends `focus` for w1 before his key (his window keeps
-/// the PC focus and sends no new one).
-#[tokio::test]
-async fn his_input_during_the_restore_wait_after_a_commit_is_done_not_user_active() {
-    let (daemon, mut helper, (mut c1, w1), (_c2, w2)) = two_windows(AgentLimits::default()).await;
-    let mut agent = FakeAgent::connect(&daemon.sock).await;
-    helper.send(companion_ready(None));
-    sync(&mut agent, &mut helper, w2).await;
-    let focus = Control::Focus {
-        activation_token: None,
-    };
-    his_frame(&mut c1, &mut helper, control(w1, focus)).await;
-    let id = agent.call(type_text(w2, "Lantern test")).await;
-    let first = helper.next().await;
-    assert!(is_focus(&first) && first.stream == w2, "focus on w2 first");
-    let commit = helper.next().await;
-    assert!(is_commit(&commit, "Lantern test") && commit.stream == w2);
-    // His key on w1 within the settle after the commit (before the restore is due).
-    let key = input(
-        w1,
-        InputEvent::Key {
-            action: KeyAction::Down,
-            keycode: 29,
-            meta: 0,
-            repeat: 0,
-        },
-    );
-    refocused_then(&mut c1, &mut helper, key).await;
-    // A PC-focus change after his input does not bring the dropped restore back.
-    let again = Control::Focus {
-        activation_token: None,
-    };
-    his_frame(&mut c1, &mut helper, control(w1, again)).await;
-    assert_eq!(agent.reply(id).await, done(w2, 720, 1440));
-    // No restore focus for that action afterwards.
-    helper.assert_quiet(Duration::from_millis(600)).await;
     daemon.shutdown().await;
 }
 

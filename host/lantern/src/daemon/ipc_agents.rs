@@ -17,8 +17,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use lantern_proto::{
-    code, AgentApp, AgentCall, AgentPhone, AgentWindow, ImeOp, KeyAction, PointerAction, ShotPng,
-    UiText, UiTreeJson, MAX_SHOT_PNG,
+    code, AgentApp, AgentCall, AgentPhone, AgentWindow, KeyAction, PointerAction, ShotPng, UiText,
+    UiTreeJson, MAX_SHOT_PNG,
 };
 
 use super::super::agent_input::{self, Gesture, UserActivity};
@@ -89,6 +89,9 @@ pub(super) enum Wait {
     Tree { serial: String, win: u32 },
     /// `screenshot`: window `win`'s `shot_result`.
     Shot { win: u32 },
+    /// `type_text`: phone `serial`'s helper's `ui_type_result` for window `win` (design
+    /// amendment 21: the helper sets the field's text through UiAutomation).
+    Type { serial: String, win: u32 },
     /// An input action's task ([`act`]) on window `win` of phone `serial`.
     Act {
         serial: String,
@@ -384,9 +387,6 @@ fn error(code: &str, msg: impl Into<String>) -> AgentError {
     AgentError::new(code, msg)
 }
 
-/// The companion's msg when Sahaj switched the Lantern keyboard off.
-const KEYBOARD_OFF: &str = "keyboard off in Lantern settings";
-
 /// `ui_unavailable` for a node list Lantern can't use (the reason quotes nothing of it).
 fn unusable_tree(why: lantern_proto::UiTreeError) -> AgentError {
     let msg = format!("the phone sent a tree Lantern can't use ({why})");
@@ -394,7 +394,7 @@ fn unusable_tree(why: lantern_proto::UiTreeError) -> AgentError {
 }
 
 /// A checked action: its phone, window, the window's size, that session's helper queue, its
-/// frames, whether it moves the phone's focus to the window, and whether it types.
+/// frames and whether it moves the phone's focus to the window.
 pub(super) struct Planned {
     serial: String,
     win: u32,
@@ -402,7 +402,6 @@ pub(super) struct Planned {
     helper: mpsc::Sender<Frame>,
     steps: Vec<ActStep>,
     moves_focus: bool,
-    typing: bool,
 }
 
 impl Hub {
@@ -458,6 +457,9 @@ impl Hub {
                         "the window did not take the screenshot within {}",
                         span(l.shot)
                     )
+                }
+                Wait::Type { .. } => {
+                    format!("the phone did not set the text within {}", span(l.tree))
                 }
                 Wait::Act { .. } => "the action did not finish in time".to_owned(),
             };
@@ -719,6 +721,7 @@ impl Hub {
             AgentCall::CloseWindow { win } => return self.agent_close(cid, id, win).await,
             AgentCall::ReadTree { win } => return self.agent_read_tree(cid, id, win).await,
             AgentCall::Screenshot { win } => return self.agent_screenshot(cid, id, win).await,
+            AgentCall::Type { win, text } => return self.agent_type(cid, id, win, text).await,
             call => return self.agent_act(cid, id, call).await,
         }
         Ok(())
@@ -1018,6 +1021,104 @@ impl Hub {
         // A window that cannot take it is dropped and released: that answers `window_closed`.
         self.send_to_client(owner, control(win, Control::Shot { id: rid }))
             .await
+    }
+
+    /// `type_text` (design amendment 21): `ui_type{id: rid, win, text}` to the window's phone's
+    /// helper on stream 0, which sets the text of the field with input focus on that window's
+    /// display through its UiAutomation connection; answered by its `ui_type_result` with that
+    /// id ([`Self::agents_type_result`]). No `focus` or `ime` frame and no restore: nothing on
+    /// the phone moves. Refused like an action while he uses the phone (Decision 8) and while
+    /// its lock is in the way. The text is never logged or formatted.
+    async fn agent_type(
+        &mut self,
+        cid: u64,
+        id: u64,
+        win: u32,
+        text: UiText,
+    ) -> Result<(), HelperWedged> {
+        let serial = match self.opened_window(win) {
+            Ok(serial) => serial,
+            Err(e) => {
+                self.reply_now(cid, id, Err(e));
+                return Ok(());
+            }
+        };
+        let Some((helper, locked)) = self
+            .link(&serial)
+            .map(|link| (link.helper.clone(), link.locked))
+        else {
+            let msg = format!("phone {serial} is not connected");
+            self.reply_now(cid, id, Err(error(code::NOT_CONNECTED, msg)));
+            return Ok(());
+        };
+        if let Err(e) = self.paused(&serial) {
+            self.reply_now(cid, id, Err(e));
+            return Ok(());
+        }
+        if locked {
+            let msg =
+                format!("phone {serial} is locked; agents can't type while its lock is in the way");
+            self.reply_now(cid, id, Err(error(code::LOCKED, msg)));
+            return Ok(());
+        }
+        if text.len() > MAX_IME_TEXT {
+            let msg = format!("text is over {MAX_IME_TEXT} bytes");
+            self.reply_now(cid, id, Err(error(code::BAD_REQUEST, msg)));
+            return Ok(());
+        }
+        let limit = self.agent_limits.tree;
+        let wait = Wait::Type {
+            serial: serial.clone(),
+            win,
+        };
+        let rid = self.wait_for(cid, id, limit, wait);
+        tracing::info!(cid, id, rid, win, serial, "agent type: asking the phone");
+        self.flush_owed(&serial).await?;
+        to_helper(
+            &serial,
+            &helper,
+            control(0, Control::UiType { id: rid, win, text }),
+        )
+        .await
+    }
+
+    /// A `ui_type_result` from phone `serial`'s helper: credited only to the waiting
+    /// `type_text` with that `id` on that phone and window; `done` (with the window's current
+    /// size) when it carries no error, else its code (`ui_unavailable` when it has none).
+    /// Logged by id, serial and code only.
+    pub(super) fn agents_type_result(
+        &mut self,
+        serial: &str,
+        id: u64,
+        win: u32,
+        failed: Option<(Option<String>, Option<String>)>,
+    ) {
+        let ours = self.agents.pending.get(&id).is_some_and(
+            |p| matches!(&p.wait, Wait::Type { serial: s, win: w } if s == serial && *w == win),
+        );
+        if !ours {
+            tracing::debug!(id, serial, win, "type result for no waiting type; dropped");
+            return;
+        }
+        let reply = match failed {
+            None => {
+                let (w, h) = self.agents.sizes.get(&win).copied().unwrap_or((0, 0));
+                Ok(AgentResult::Done { win, w, h })
+            }
+            Some((msg, code)) => {
+                let code = code.unwrap_or_else(|| code::UI_UNAVAILABLE.to_owned());
+                let msg = msg.unwrap_or_else(|| "the phone could not set the text".to_owned());
+                Err(error(&code, msg))
+            }
+        };
+        tracing::info!(
+            id,
+            serial,
+            win,
+            code = reply.as_ref().err().map_or("", |e| e.code.as_str()),
+            "agent type: the phone answered"
+        );
+        self.answer(id, reply);
     }
 
     /// A `ui_tree_result` from phone `serial`'s helper: credited only to the waiting tree read
@@ -1414,7 +1515,6 @@ impl Hub {
             helper,
             mut steps,
             moves_focus,
-            typing,
         } = planned;
         let l = self.agent_limits;
         let now = Instant::now();
@@ -1423,17 +1523,12 @@ impl Hub {
         let restore = self.restore_target(&serial, win);
         let last = steps.last().map_or(Duration::ZERO, |s| s.after);
         steps.push(ActStep {
-            after: if typing { last + l.ime_settle } else { last },
+            after: last,
             frame: None,
             down: None,
             key: None,
         });
-        let length = steps.last().map_or(Duration::ZERO, |s| s.after);
-        let limit = l.act_deadline.unwrap_or(if typing {
-            ACT_MARGIN + 2 * l.ime_settle
-        } else {
-            length + ACT_MARGIN
-        });
+        let limit = l.act_deadline.unwrap_or(last + ACT_MARGIN);
         if moves_focus {
             self.focused_on_phone.insert(serial.clone(), (win, now));
         }
@@ -1517,7 +1612,6 @@ impl Hub {
             helper: link.helper.clone(),
             steps: Vec::new(),
             moves_focus: false,
-            typing: false,
         };
         let (gesture, at) = match *call {
             AgentCall::Tap { x, y, .. } => (Gesture::Tap, (x, y)),
@@ -1532,10 +1626,6 @@ impl Hub {
                     return Err(error(code::REFUSED_KEY, msg));
                 }
                 planned.steps = self.input_steps(win, agent_input::key_steps(keycode));
-                return Ok(planned);
-            }
-            AgentCall::Type { ref text, .. } => {
-                self.type_steps(link, &mut planned, text)?;
                 return Ok(planned);
             }
             _ => return Err(error(code::BAD_REQUEST, "not an action")),
@@ -1574,68 +1664,6 @@ impl Hub {
             .collect()
     }
 
-    /// `type`: refused while the phone's lock is in the way or its keyboard is not ready; the
-    /// commit goes after a `focus` (and the settle) unless the phone's focus is already on this
-    /// window, waiting out the settle of the event that put it there. The text is never logged
-    /// or formatted (`Control::Ime`'s derived `Debug` would print it).
-    fn type_steps(
-        &self,
-        link: &Link,
-        planned: &mut Planned,
-        text: &UiText,
-    ) -> Result<(), AgentError> {
-        if link.locked {
-            let msg = format!(
-                "phone {} is locked; agents can't type while its lock is in the way",
-                link.serial
-            );
-            return Err(error(code::LOCKED, msg));
-        }
-        match &link.companion {
-            Some((CompanionState::Ready, msg)) if msg.as_deref() != Some(KEYBOARD_OFF) => {}
-            Some((_, Some(msg))) => return Err(error(code::KEYBOARD_UNAVAILABLE, msg.clone())),
-            _ => {
-                let msg = "the Lantern keyboard is not ready on this phone";
-                return Err(error(code::KEYBOARD_UNAVAILABLE, msg));
-            }
-        }
-        if text.len() > MAX_IME_TEXT {
-            let msg = format!("text is over {MAX_IME_TEXT} bytes");
-            return Err(error(code::BAD_REQUEST, msg));
-        }
-        let win = planned.win;
-        let settle = self.agent_limits.ime_settle;
-        let now = Instant::now();
-        let commit_after = match self.focused_on_phone.get(&planned.serial) {
-            Some(&(on, at)) if on == win => (at + settle).saturating_duration_since(now),
-            _ => {
-                let focus = Control::Focus {
-                    activation_token: None,
-                };
-                planned.steps.push(ActStep {
-                    after: Duration::ZERO,
-                    frame: Some(control(win, focus)),
-                    down: None,
-                    key: None,
-                });
-                planned.moves_focus = true;
-                settle
-            }
-        };
-        let commit = Control::Ime {
-            op: ImeOp::Commit,
-            text: text.expose().to_owned(),
-        };
-        planned.steps.push(ActStep {
-            after: commit_after,
-            frame: Some(control(win, commit)),
-            down: None,
-            key: None,
-        });
-        planned.typing = true;
-        Ok(())
-    }
-
     /// Phone `serial`'s session is ending (before its windows are released): its waiting
     /// requests are answered (`close` as closed, the rest `session_ended`) and its apps go.
     pub(super) fn agents_session_down(&mut self, serial: &str) {
@@ -1648,6 +1676,7 @@ impl Hub {
                 Wait::Shot { win } if on_phone(win) => ended.push(*rid),
                 Wait::Open { serial: s, .. }
                 | Wait::Tree { serial: s, .. }
+                | Wait::Type { serial: s, .. }
                 | Wait::Act { serial: s, .. }
                     if s == serial =>
                 {
@@ -1671,7 +1700,7 @@ impl Hub {
     }
 
     /// Window `win` is being released: its size goes; a waiting `close` is answered closed, a
-    /// waiting `open`, tree read, screenshot or action `window_closed` (an action's task is
+    /// waiting `open`, tree read, screenshot, type or action `window_closed` (an action's task is
     /// stopped by [`Self::answer`]).
     pub(super) fn agents_release(&mut self, win: u32) {
         self.agents.sizes.remove(&win);
@@ -1687,6 +1716,7 @@ impl Hub {
                 Wait::Open { win: Some(w), .. }
                 | Wait::Shot { win: w }
                 | Wait::Tree { win: w, .. }
+                | Wait::Type { win: w, .. }
                 | Wait::Act { win: w, .. }
                     if *w == win =>
                 {
@@ -1765,8 +1795,8 @@ impl Hub {
             return Ok(());
         };
         self.agents.handback.insert(win, back);
-        // An action running on the phone (a `type` between its `focus` and its commit) is
-        // not cut into: its own restore gives his window the phone's focus at its end.
+        // An action running on the phone (a gesture between its `focus` and its end) is not
+        // cut into: its own restore gives his window the phone's focus at its end.
         if self.phone_acting(serial) {
             tracing::debug!(
                 win,

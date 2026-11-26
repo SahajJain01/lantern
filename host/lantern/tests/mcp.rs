@@ -205,6 +205,13 @@ impl Mcp {
     }
 }
 
+/// The window id of a `done` tool result.
+fn text_of_done(result: &Value) -> u32 {
+    let body = text(result);
+    assert_eq!(body["op"], "done", "{body}");
+    body["win"].as_u64().unwrap() as u32
+}
+
 /// The first text item of a tool result, parsed.
 fn text(result: &Value) -> Value {
     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -565,18 +572,29 @@ async fn debug_log_has_no_tree_or_typed_text() {
     helper.send(two_nodes(rid, w));
     let tree = text(&mcp.result(&id).await);
     assert_eq!(tree["elements"][1]["text"], "Lantern test");
-    // The typed text reaches the helper: a focus, then the commit.
-    let r = mcp
-        .tool("type_text", json!({"window": w, "text": SECRET}))
+    // The typed text reaches the helper as one `ui_type` (amendment 21): no focus, no ime.
+    let id = mcp
+        .call("type_text", json!({"window": w, "text": SECRET}))
         .await;
-    assert_eq!(r["isError"], false, "{r}");
-    let focus = helper.next().await;
-    assert!(matches!(decode(&focus), Control::Focus { .. }));
-    let commit = helper.next().await;
+    let f = helper.next_not_bye().await;
+    let Control::UiType { id: rid, win, text } = decode(&f) else {
+        panic!("the helper got something else than ui_type");
+    };
     assert!(
-        matches!(decode(&commit), Control::Ime { text, .. } if text == SECRET),
+        win == w && text.expose() == SECRET,
         "the helper did not get the typed text"
     );
+    let done = Control::UiTypeResult {
+        id: rid,
+        win: w,
+        error: None,
+        code: None,
+    };
+    helper.send(control(0, done));
+    let r = mcp.result(&id).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(text_of_done(&r), w);
+    helper.assert_quiet(Duration::from_millis(300)).await;
     drop(mcp);
     let err = scratch.stderr();
     assert!(

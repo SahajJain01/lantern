@@ -11,7 +11,7 @@ use lantern_proto::{code, AgentCall, AgentError, AgentResult, UiNode, UiText, MA
 use serde_json::{json, Map, Value};
 
 use crate::daemon::agent_input::{video_size, MS_ERROR, TAP_MS};
-use crate::daemon::ipc::{CLOSE_LIMIT, IME_SETTLE, OPEN_LIMIT, SHOT_LIMIT, TREE_LIMIT};
+use crate::daemon::ipc::{CLOSE_LIMIT, OPEN_LIMIT, SHOT_LIMIT, TREE_LIMIT};
 
 /// `lantern mcp` waits for lanternd this much longer than lanternd's own limit for the call.
 pub const MCP_MARGIN: Duration = Duration::from_secs(5);
@@ -277,8 +277,11 @@ pub fn list() -> Value {
         ),
         tool(
             "type_text",
-            "Type text into the window's focused field (tap the field \
-              first) through the Lantern keyboard.",
+            "Add text to the end of the window's focused text field (tap the field \
+              first). The phone sets the field's text directly; nothing else on the phone or \
+              the PC moves. In a password field the text replaces what is there. Refused \
+              no_field when no text field has input focus, not_applied when the app did not \
+              take the text, ui_in_use while another tool holds the phone's UI automation.",
             json!({"window": window,
                     "text": {"type": "string", "description": "the text to type"}}),
             &["window", "text"]
@@ -636,13 +639,13 @@ pub fn names_window(call: &AgentCall) -> bool {
 pub fn limit(call: &AgentCall) -> Duration {
     let ms = |ms: u64| Duration::from_millis(ms) + Duration::from_secs(1);
     let lanternd = match call {
-        AgentCall::ReadTree { .. } => TREE_LIMIT,
+        // `type_text` waits in the helper's UiAutomation queue as a tree read does.
+        AgentCall::ReadTree { .. } | AgentCall::Type { .. } => TREE_LIMIT,
         AgentCall::Screenshot { .. } => SHOT_LIMIT,
         AgentCall::OpenApp { .. } => OPEN_LIMIT,
         AgentCall::CloseWindow { .. } => CLOSE_LIMIT,
         AgentCall::Tap { .. } => ms(TAP_MS),
         AgentCall::LongPress { ms: m, .. } | AgentCall::Swipe { ms: m, .. } => ms(u64::from(*m)),
-        AgentCall::Type { .. } => OTHER_LIMIT + 2 * IME_SETTLE,
         _ => OTHER_LIMIT,
     };
     lanternd + MCP_MARGIN
@@ -832,6 +835,19 @@ mod tests {
         assert_eq!(required("swipe"), ["window", "from", "to"]);
         assert_eq!(required("list_phones"), Vec::<String>::new());
         assert_eq!(required("type_text"), ["window", "text"]);
+        // Amendment 21: the text is set in the focused field, not typed on a keyboard.
+        let typing = tools.iter().find(|t| t["name"] == "type_text").unwrap();
+        let d = typing["description"].as_str().unwrap();
+        assert!(!d.contains("keyboard"), "{d}");
+        for word in [
+            "tap the field first",
+            "no_field",
+            "not_applied",
+            "ui_in_use",
+            "password",
+        ] {
+            assert!(d.contains(word), "{word}: {d}");
+        }
     }
 
     #[test]
@@ -1457,12 +1473,13 @@ mod tests {
             }),
             s(8)
         );
+        // Amendment 21: the helper sets the text through UiAutomation, as a tree read waits.
         assert_eq!(
             limit(&AgentCall::Type {
                 win: 1,
                 text: UiText::new("x".into())
             }),
-            Duration::from_millis(7600)
+            s(15)
         );
         assert_eq!(limit(&AgentCall::ListPhones), s(7));
         assert!(names_window(&AgentCall::Key { win: 1, keycode: 4 }));
