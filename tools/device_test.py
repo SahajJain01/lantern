@@ -2661,6 +2661,10 @@ LIMIT_MSG = "the phone's limit of audio rules is reached"
 AUDIO_ON_WAIT = 5  # s: a new window's sound and mic read `on`
 MIX_WAIT = 5  # s: the phone lists a window's two rules
 CHILD_WAIT = 3  # s: a capture starts or ends, a window's children end
+SETTINGS_POLL = 2.0  # s: lanternd's settings-file poll (settings.rs)
+# m2, item 57: after a settings.toml edit, two polls (the poll's own delay can run late) and then
+# the capture's end: about 7 s
+MIC_OFF_WAIT = 2 * SETTINGS_POLL + CHILD_WAIT
 KILL_MIX_WAIT = 2  # s: the rules are gone after the helper's kill -9
 OPEN_WAIT = 20  # s: `lantern open` logs `opened`
 TONE_GRACE = 10  # s beyond a tone's length for its `done` line
@@ -7369,8 +7373,9 @@ class Suite:
 
     def window_audio_settings_off(self):
         """Item 57: while the app records (its capture shown fed only by the test source first,
-        mic_routed), `pc_microphone = false` written to settings.toml ends
-        the capture within 3 s (status mic: "PC microphone turned off in Lantern settings").
+        mic_routed), `pc_microphone = false` written to settings.toml ends the capture within
+        about 7 s, two settings polls and 3 s (status mic: "PC microphone turned off in Lantern
+        settings").
         Then, with `app_sound = false` and `pc_microphone = false`, a reopened window reads sound
         and mic `off` ("off in Lantern settings"), the phone lists no more audio mixes, and the
         app's playback (amplitude 0: nothing heard on the phone) is not routed to the remote
@@ -7396,9 +7401,9 @@ class Suite:
                 mic_off = {"pc_microphone": "false"}
                 owe_settings(saved, settings_bytes(saved, mic_off))  # M7, N2: before the edit
                 write_settings(saved, mic_off)
-                wait_until("the capture ends after pc_microphone = false", CHILD_WAIT,
+                wait_until("the capture ends after pc_microphone = false", MIC_OFF_WAIT,
                            lambda: not children_of(pw_cat_children(), "record"), interval=0.2)
-                wait_until("status says the PC microphone was turned off", CHILD_WAIT,
+                wait_until("status says the PC microphone was turned off", MIC_OFF_WAIT,
                            lambda: halves(window_audio(win))[1][1] == MIC_SETTING_OFF,
                            interval=0.2)
                 note("pc_microphone = false: the capture ended, status says why")

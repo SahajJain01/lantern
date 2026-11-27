@@ -8355,6 +8355,22 @@ class AudioCleanupOrderTests(unittest.TestCase):
             world.mic_links = True
             self.assertTrue(dt.mic_routed(1))
 
+    def test_item_57_gives_the_capture_end_two_polls_and_child_wait(self):
+        """m2: after the settings.toml edit the capture's end gets two settings-file polls plus
+        CHILD_WAIT (about 7 s), not CHILD_WAIT alone (the poll alone can take 2 s)."""
+        self.assertEqual(dt.SETTINGS_POLL, 2.0)
+        self.assertEqual(dt.MIC_OFF_WAIT, 2 * dt.SETTINGS_POLL + dt.CHILD_WAIT)
+        self.assertEqual(dt.MIC_OFF_WAIT, 7.0)
+        world = FakeAudioWorld()
+        waits = {}
+
+        def wait(what, timeout, fn, interval=0.1):
+            waits.setdefault(what, timeout)
+            return _fast_wait(what, timeout, fn, interval)
+        self.assertIsNone(world.run(57, wait_until=wait))
+        self.assertEqual(waits["the capture ends after pc_microphone = false"], dt.MIC_OFF_WAIT)
+        self.assertEqual(waits["status says the PC microphone was turned off"], dt.MIC_OFF_WAIT)
+
     def test_not_running_needs_no_lantern_daemon_in_proc(self):
         """N3: MainPID 0 (or gone) is "not running" only when /proc lists no `lantern daemon`
         of this user; otherwise lanternd can't be shown off the seams and the modules stay."""
