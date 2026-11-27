@@ -298,7 +298,17 @@ def lantern(argv):
                 if (rec(w, s) or {}).get("off"):
                     ph["off"] = True
                 phones.append(ph)
-        print(json.dumps({"phones": phones} if phones else {}))
+        report = {"phones": phones} if phones else {}
+        if w.get("windows"):  # window audio: a window's audio words follow its phone's tick
+            wins = []
+            for win in w["windows"]:
+                win = dict(win)
+                now = w["phones"].get(win.get("phone"), {}).get("audio_now") or {}
+                if "win_audio" in now:
+                    win["audio"] = now["win_audio"]
+                wins.append(win)
+            report["windows"] = wins
+        print(json.dumps(report))
         return 0
     if cmd == "connect":
         s = argv[1]
@@ -310,6 +320,11 @@ def lantern(argv):
             return 0
         set_rec(w, s, off=True, live=False)
         end(w, s)
+    elif cmd == "open":  # his own open (window audio W5): a window of that app and user
+        user = int(argv[argv.index("--user") + 1]) if "--user" in argv else 0
+        phone = argv[argv.index("--phone") + 1] if "--phone" in argv else None
+        wins = w.setdefault("windows", [])
+        wins.append({"id": len(wins) + 1, "pkg": argv[-1], "user": user, "phone": phone})
     elif cmd == "undo-setup":
         n = sum(p["attached"] for p in w["phones"].values())
         sys.stderr.write("Error: several phones connected (a, b); pass --serial <serial>\n"
@@ -483,6 +498,12 @@ def phone(name, argv):
             return 0
         return 1
     if name == "ls":
+        if argv[:1] == ["-d"]:  # window audio: the helper's cap file
+            if p.get("cap") and argv[1] == "/data/local/tmp/lantern-test-audio-cap":
+                print(argv[1])
+                return 0
+            sys.stderr.write("ls: " + argv[1] + ": No such file or directory\n")
+            return 1
         if argv[0].startswith("/proc/"):  # procs: the helper's /proc/<pid>/task entries
             for i in range(p.get("threads", 21)):
                 print(i + 1)
@@ -516,6 +537,39 @@ def phone(name, argv):
                 for f in ("1", "0"):
                     print(' User "Owner" (id=0, flags=0x13) (current): trusted=0, '
                           f"trustManaged=0, deviceLocked={f}, strongAuthRequired=0")
+            return 0
+        if argv[:1] == ["audio"]:  # window audio: each read is the next tick of the phone
+            seq = p.get("audio_seq") or []
+            if seq:
+                p["audio_now"] = seq.pop(0)
+                save(w)
+            now = p.get("audio_now") or {"mode": "MODE_NORMAL"}
+            if now.get("fails"):
+                sys.stderr.write("Can't find service: audio\n")
+                return 1
+            print("Audio event log: ...")
+            print("Actual mode = " + now["mode"])
+            print("1 AudioMix, reg:")
+            return 0
+        if argv[:1] == ["media.audio_policy"]:
+            now = p.get("audio_now") or {}
+            if now.get("routes_fail"):
+                sys.stderr.write("Can't find service: media.audio_policy\n")
+                return 1
+            print("AudioPolicyManager Dump:")
+            print(" Outputs (" + str(len(now.get("outs", [])) + 1) + "):")
+            n = 0
+            for dev in now.get("outs", []) + ["AUDIO_DEVICE_OUT_TELEPHONY_TX"]:
+                n += 1
+                active = dev != "AUDIO_DEVICE_OUT_TELEPHONY_TX"
+                print("  " + str(n) + ". Port ID " + str(10 + n) + "; \"primary\"")
+                print("   Devices: {" + dev + ", @:}")
+                print("   Global active count: " + ("1" if active else "0"))
+            print(" Inputs (" + str(len(now.get("ins", []))) + "):")
+            for i, dev in enumerate(now.get("ins", [])):
+                print("  " + str(i + 1) + ". Port ID " + str(40 + i) + ":")
+                print("   Devices: {" + dev + ", @:}")
+            print("Total Effects CPU: 0.000000 MIPS")
             return 0
         if argv[:1] == ["accessibility"]:
             if p.get("a11y_fails"):
@@ -553,6 +607,11 @@ def phone(name, argv):
         save(w)
         print("Broadcasting: Intent { act=dev.lantern.companion.TEST_ACTIVITY }")
         print("Broadcast completed: result=1")
+        return 0
+    if name == "pm" and argv[:2] == ["list", "packages"]:  # window audio: the test apps
+        for pkg in p.get("packages", []):
+            if not argv[2:] or argv[2] in pkg:
+                print("package:" + pkg)
         return 0
     if name == "pm":  # query-activities of the companion's launcher entries
         print("1 activities found:")
@@ -670,6 +729,13 @@ def suite(argv):
     phone (recording the original), leaves the other phones' live flag cleared, and puts
     lanternd back serving as before; --restore-permissions revokes as the suite does."""
     w = load()
+    if argv[-2:] in (["tools/build.py", "all"], ["tools/build.py", "testaudio"]):
+        print("BUILT build/x")
+        return 0
+    if "tools/audio_leak.py" in argv:  # window audio W6: the leak measurement (PC only)
+        print("tone=1000 leak_without=-40.0 leak_with=-70.0 reduction=30.0 floor=-80.0")
+        print(w.get("leak", "PASS"))
+        return {"PASS": 0, "FAIL": 1, "NO_LEAK": 5}.get(w.get("leak", "PASS"), 3)
     if argv[-2:] == ["tools/build.py", "install"]:  # restarts lanternd, enables the unit
         lanternd_stop(w)
         lanternd_start(w)
@@ -799,16 +865,74 @@ def loginctl(argv):
     return 1
 
 
+def pactl(argv):
+    """PipeWire's pulse server as `pactl` answers the window-audio reads: the default sink and
+    source, the module list, the streams' long lists and the short source list. `rig` holds
+    what a run of the suite's audio rig left; Sahaj's own nodes are always there."""
+    w = load()
+    pa = w.get("pactl", {})
+    if pa.get("fails"):
+        sys.stderr.write("Connection failure: Connection refused\n")
+        return 1
+    rig = pa.get("rig", {})
+    if argv[:1] == ["get-default-sink"]:
+        print(pa.get("sink", "alsa_output.pci-0000_00_1f.3.analog-stereo"))
+        return 0
+    if argv[:1] == ["get-default-source"]:
+        print(pa.get("source", "alsa_input.pci-0000_00_1f.3.analog-stereo"))
+        return 0
+    if argv == ["list", "short", "modules"]:
+        print("536870912\tlibpipewire-module-protocol-pulse\t")
+        print("4\tmodule-null-sink\tsink_name=lantern-test-sinkhole")  # not a test node
+        for i, kind in enumerate(rig.get("modules", [])):
+            print(str(20 + i) + "\tmodule-pipe-" + kind + "\t" + kind + "_name=lantern-test-"
+                  + kind + " file=/run/user/1000/lantern-test-audio/" + kind + ".fifo")
+        return 0
+    if argv in (["list", "sink-inputs"], ["list", "source-outputs"]):
+        kind = "sound" if argv[1] == "sink-inputs" else "mic"
+        print("Sink Input #77\n\tProperties:\n\t\tnode.name = \"Firefox\"")
+        for n in rig.get(kind, []):
+            print("Sink Input #" + str(80 + n) + "\n\tProperties:\n\t\tmedia.name = \"x\"")
+            print("\t\tnode.name = \"lantern-" + kind + "-" + str(n) + "\"")
+        return 0
+    if argv == ["list", "short", "sources"]:
+        print("50\talsa_input.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tIDLE")
+        if rig.get("echo"):
+            print("51\tlantern.echo-cancel.source\tPipeWire\tfloat32le 1ch 48000Hz\tIDLE")
+        return 0
+    sys.stderr.write("fake pactl: not modelled\n")
+    return 1
+
+
+def pgrep(argv):
+    """`pgrep -af <pattern>`: the world's next answer (a matching process or none)."""
+    w = load()
+    seq = w.get("pgrep_seq") or []
+    hit = seq.pop(0) if seq else w.get("pgrep_default", False)
+    save(w)
+    if hit == "fails":
+        return 2
+    if hit == "self":  # only the process that asks (acc itself, in-process here)
+        print(str(os.getpid()) + " python3 tools/acc.py wait-free --serial X -- python3 x.py")
+        return 0
+    if hit:
+        print("31337 python3 /home/x/.hermes/scripts/tcs_login.py")
+        return 0
+    return 1
+
+
 def main(tool):
     argv = sys.argv[1:]
     log(tool, argv)
     if tool.startswith("phone:"):
         sys.exit(phone(tool[6:], argv))
     sys.exit({"adb": adb, "lantern": lantern, "systemctl": systemctl, "journalctl": journalctl,
-              "python3": suite, "busctl": busctl, "loginctl": loginctl}[tool](argv))
+              "python3": suite, "busctl": busctl, "loginctl": loginctl, "pactl": pactl,
+              "pgrep": pgrep}[tool](argv))
 '''
 
-INPROC = ("adb", "lantern", "systemctl", "journalctl", "busctl", "python3", "loginctl")
+INPROC = ("adb", "lantern", "systemctl", "journalctl", "busctl", "python3", "loginctl", "pactl",
+          "pgrep")
 PHONE_TOOLS = ("settings", "ime", "pgrep", "ls", "cat", "dumpsys", "getprop", "pidof", "input",
                "am", "pm", "logcat")
 
@@ -845,7 +969,8 @@ class World:
             d.mkdir(parents=True)
         (self.bin / "fakeworld.py").write_text(FAKEWORLD)
         for tool, where in [(t, self.bin) for t in ("adb", "lantern", "systemctl", "journalctl",
-                                                     "python3", "busctl", "loginctl")] + \
+                                                     "python3", "busctl", "loginctl", "pactl",
+                                                     "pgrep")] + \
                 [(f"phone:{t}", self.phone_bin) for t in PHONE_TOOLS]:
             f = where / tool.split(":")[-1]
             f.write_text(f"#!{PYTHON}\nimport sys\nsys.path.insert(0, {str(self.bin)!r})"
@@ -982,7 +1107,7 @@ class World:
 TRIP_TOOLS = ("adb", "lantern", "systemctl", "journalctl", "busctl", "loginctl", "python3",
               "python", "notify-send", "kdialog", "gdbus", "dbus-send", "qdbus", "qdbus6",
               "secret-tool", "kwallet-query", "kbuildsycoca6", "kwriteconfig6", "kreadconfig6",
-              "scrcpy", "pkill")
+              "scrcpy", "pkill", "pactl", "pgrep", "pw-cat", "pw-link", "pipewire")
 TRIP = ""  # the tripwire's directory (setUpModule makes it)
 TRIP_EXIT = 97
 _module_patches = []
@@ -4801,6 +4926,652 @@ class Plan8bSheetTests(unittest.TestCase):
             for s in (X, M):  # R2: found unlocked, ends unlocked
                 self.assertEqual(last[f"phone-lock {s} --compare"][1].strip(),
                                  f"{s} AS FOUND: PHONE UNLOCKED")
+
+
+# ---- Window audio (docs/HANDOFF.md, "Window audio device acceptance") ---------------------------
+
+CALL_APP = "com.example.callapp"  # a stand-in for his call app (its real name never in the repo)
+SINK = "alsa_output.usb-Example_Headset_9f3c-00.analog-stereo"
+SOURCE = "alsa_input.usb-Example_Headset_9f3c-00.mono-fallback"
+TEST_APP = "dev.lantern.test.audio"
+
+
+def audio_tick(mode="MODE_NORMAL", ins=(), outs=(), sound="on", mic="on", rec=False, echo="on",
+         **kw):
+    """One read of the phone's audio state and its call window's audio words."""
+    au = {"sound": {"state": sound}, "mic": {"state": mic}}
+    if rec:
+        au["recording"] = True
+    if echo is not None:
+        au["echo"] = echo
+    return dict({"mode": mode, "ins": list(ins), "outs": list(outs), "win_audio": au}, **kw)
+
+
+IN_SUB, OUT_SUB = "AUDIO_DEVICE_IN_REMOTE_SUBMIX", "AUDIO_DEVICE_OUT_REMOTE_SUBMIX"
+CALL = audio_tick("MODE_IN_COMMUNICATION", [IN_SUB], [OUT_SUB], rec=True)
+
+
+def audio_world(ticks=(), windows=None, **w_extra):
+    """Both phones attached, the Motorola's call window open (user 10) and its audio ticks."""
+    w = World(two_phones())
+
+    def setup(d):
+        d["phones"][M]["audio_seq"] = list(ticks)
+        d["windows"] = windows if windows is not None else [
+            {"id": 3, "pkg": CALL_APP, "user": 10, "phone": M},
+            {"id": 4, "pkg": CALL_APP, "user": 0, "phone": M},  # the same app in user 0
+            {"id": 5, "pkg": "com.example.other", "user": 10, "phone": M}]
+        d["pactl"] = {"sink": SINK, "source": SOURCE}
+        d.update(w_extra)
+    w.update(setup)
+    return w
+
+
+class WindowAudioTests(unittest.TestCase):
+    """acc.py audio-defaults, audio-watch, wait-free, audio-leftovers (Task 7)."""
+
+    def setUp(self):
+        for name, v in (("WATCH_EVERY", 0.0), ("CALL_TAIL", 0.0), ("FREE_EVERY", 0.0)):
+            p = mock.patch.object(acc, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def pkg_file(self, w, name="call-app.txt", text=CALL_APP + "\n"):
+        w.dir.mkdir(parents=True, exist_ok=True)
+        (w.dir / name).write_text(text)
+        return name
+
+    def test_audio_defaults_same_and_differ(self):
+        with audio_world() as w:
+            rc, out = w.acc("audio-defaults", "check")
+            self.assertEqual(rc, 2)
+            self.assertIn("REFUSED: the audio defaults were not recorded", out)
+            rc, out = w.acc("audio-defaults", "record")
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(out.startswith("RECORDED: the default sink and source"), out)
+            self.assertEqual(json.loads((w.dir / "audio-defaults.json").read_text()),
+                             {"sink": SINK, "source": SOURCE})
+            rc, out = w.acc("audio-defaults", "record")  # step 1's record is never overwritten
+            self.assertEqual(rc, 2)
+            self.assertIn("recorded already", out)
+            self.assertEqual(w.acc("audio-defaults", "check"), (0, "defaults same\n"))
+            w.update(lambda d: d["pactl"].update(source="lantern-test-source"))
+            rc, out = w.acc("audio-defaults", "check")
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.splitlines()[0], "defaults differ (source)")
+            w.update(lambda d: d["pactl"].update(sink="lantern-test-sink"))
+            rc, out = w.acc("audio-defaults", "check")
+            self.assertEqual((rc, out.splitlines()[0]), (1, "defaults differ (sink, source)"))
+            for name in (SINK, SOURCE, "lantern-test-sink", "lantern-test-source"):
+                self.assertNotIn(name, out)
+            w.update(lambda d: d["pactl"].update(fails=True))  # unreadable is the bad outcome
+            rc, out = w.acc("audio-defaults", "check")
+            self.assertEqual(rc, 2)
+            self.assertTrue(out.startswith("UNKNOWN: pactl get-default-sink"), out)
+            self.assertEqual(writes(w.calls()), [])
+
+    def watch(self, w, secs="60"):
+        self.pkg_file(w)
+        return w.acc("audio-watch", "--serial", M, "--package-file", "call-app.txt", "--user",
+                     "10", "--secs", secs)
+
+    def test_audio_watch_verdicts(self):
+        before = audio_tick()
+        after = audio_tick(rec=False)
+        # a call: mode in communication, only the remote submix in and out, recording
+        with audio_world([before, before, CALL, CALL, after, after]) as w:
+            rc, out = self.watch(w)
+            self.assertEqual(rc, 0, out)
+            lines = out.splitlines()
+            self.assertEqual(lines[-3:], ["CALL_SEEN yes", "ONLY_SUBMIX yes",
+                                          "RECORDING_SEEN yes"])
+            rows = [l for l in lines if l.startswith("t=")]
+            self.assertEqual(len(rows), 3, out)  # only on change: before, the call, after
+            self.assertRegex(rows[0], r"^t=\d+ mode=MODE_NORMAL inputs=- outputs=- sound=on "
+                                      r"mic=on recording=false echo=on$")
+            self.assertRegex(rows[1], rf"^t=\d+ mode=MODE_IN_COMMUNICATION inputs={IN_SUB} "
+                                      rf"outputs={OUT_SUB} sound=on mic=on recording=true "
+                                      r"echo=on$")
+            self.assertEqual(writes(w.calls()), [])
+        # the same call with the phone's speaker playing too
+        speaker = audio_tick("MODE_IN_COMMUNICATION", [IN_SUB], [OUT_SUB, "AUDIO_DEVICE_OUT_SPEAKER"],
+                       rec=True)
+        with audio_world([before, CALL, speaker, CALL, after]) as w:
+            rc, out = self.watch(w)
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.splitlines()[-3:], ["CALL_SEEN yes", "ONLY_SUBMIX no",
+                                                     "RECORDING_SEEN yes"])
+        # the phone's own microphone as an input during the call
+        mic = audio_tick("MODE_IN_COMMUNICATION", ["AUDIO_DEVICE_IN_BUILTIN_MIC"], [OUT_SUB],
+                   rec=True)
+        with audio_world([before, mic, after]) as w:
+            self.assertIn("ONLY_SUBMIX no", self.watch(w)[1])
+        # no call before --secs: CALL_SEEN no (and nothing else can be judged)
+        with audio_world([before]) as w:
+            rc, out = self.watch(w, secs="0.2")
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.splitlines()[-3:], ["CALL_SEEN no", "ONLY_SUBMIX no",
+                                                     "RECORDING_SEEN no"])
+        # a call in which the app never recorded (a work-profile app's recording not seen)
+        quiet = audio_tick("MODE_IN_COMMUNICATION", [IN_SUB], [OUT_SUB], rec=False)
+        with audio_world([before, quiet, after]) as w:
+            rc, out = self.watch(w)
+            self.assertEqual((rc, out.splitlines()[-1]), (1, "RECORDING_SEEN no"))
+        # an unreadable read during the call: never counted as seen, and exit 2
+        blind = dict(CALL, routes_fail=True)
+        with audio_world([before, CALL, blind, after]) as w:
+            rc, out = self.watch(w)
+            self.assertEqual(rc, 2)
+            self.assertIn("ONLY_SUBMIX no", out)
+            self.assertIn("inputs=? outputs=?", out)
+            self.assertIn("UNREAD: 1 facts could not be read", out)
+        # the window closed (or not open): its words are `none`
+        with audio_world([before], windows=[]) as w:
+            self.assertIn("sound=none mic=none recording=false echo=none",
+                          self.watch(w, secs="0.1")[1])
+
+    def test_audio_watch_reads_the_package_from_the_file_only(self):
+        with audio_world([audio_tick(), CALL, audio_tick()]) as w:
+            rc, out = self.watch(w)
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn(CALL_APP, out)
+            for c in w.calls():
+                self.assertNotIn(CALL_APP, " ".join(c["argv"]), c)
+            # the right window: user 10 on the Motorola, not user 0's or another app's
+            self.assertIn("recording=true", out)
+            ap = acc.parser()
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ap.parse_args(["audio-watch", "--serial", M, "--user", "10", "--secs", "1"])
+            self.pkg_file(w, "bad.txt", "com.example.a com.example.b\n")
+            rc, out = w.acc("audio-watch", "--serial", M, "--package-file", "bad.txt",
+                            "--user", "10", "--secs", "1")
+            self.assertEqual(rc, 2)
+            self.assertIn("REFUSED: the package file does not hold one package name", out)
+            outside = w.root / "elsewhere.txt"
+            outside.write_text(CALL_APP)
+            rc, out = w.acc("audio-watch", "--serial", M, "--package-file", str(outside),
+                            "--user", "10", "--secs", "1")
+            self.assertEqual(rc, 2)
+            self.assertIn("must name a file in the backup directory", out)
+
+    def test_audio_watch_reads_no_stdin(self):
+        """No input() and no stdin read in the tool's audio commands, and its children get
+        /dev/null as stdin (a real child, run's own runner)."""
+        src = (HERE / "acc.py").read_text()
+        body = src[src.index("# ---- Window audio"):src.index("# ---- main")]
+        self.assertNotIn("input(", body)
+        self.assertNotIn("sys.stdin", body)
+        d = Path(tempfile.mkdtemp(prefix="acc-stdin-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "adb").write_text("#!/bin/sh\nif read x; then echo GOT; else echo EOF; fi\n")
+        (d / "adb").chmod(0o755)
+        r, wfd = os.pipe()  # this process's stdin holds a line a child could read
+        os.write(wfd, b"typed\n")
+        os.close(wfd)
+        saved = os.dup(0)
+        os.dup2(r, 0)
+        try:
+            with mock.patch.dict(os.environ, {"PATH": safe_path(d)}):
+                got = acc.run("adb", "devices")[1]
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+            os.close(r)
+        self.assertEqual(got, "EOF\n")
+
+    def busy_file(self, w, **cond):
+        w.dir.mkdir(parents=True, exist_ok=True)
+        (w.dir / "busy.json").write_text(json.dumps(cond))
+
+    def wait_free(self, w, *extra):
+        ran = []
+        with mock.patch.object(acc, "exec_command", lambda argv: ran.append(argv) or 0):
+            rc, out = w.acc("wait-free", "--serial", M, *extra, "--", "python3", "-u",
+                            "tools/device_test.py", "--only", "55")
+        return rc, out, ran
+
+    def mode_reads(self, w):
+        return sum(1 for c in w.calls() if c["tool"] == "phone:dumpsys" and c["argv"] == ["audio"])
+
+    def test_wait_free_waits_for_two_free_reads(self):
+        with audio_world(pgrep_seq=[True, False, True, False, False]) as w:
+            self.busy_file(w, pattern="[t]cs_(mail|login)\\.py")
+            rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(ran, [["python3", "-u", "tools/device_test.py", "--only", "55"]])
+            pg = [c["argv"] for c in w.calls() if c["tool"] == "pgrep"]
+            self.assertEqual(pg, [["-af", "[t]cs_(mail|login)\\.py"]] * 5)
+            self.assertEqual(self.mode_reads(w), 5)
+            words = [l.split(" ", 1)[1] for l in out.splitlines() if l.startswith("t=")]
+            self.assertEqual(words, ["BUSY: a matching process runs", "FREE",
+                                     "BUSY: a matching process runs", "FREE"])
+            self.assertRegex(out.splitlines()[-1], r"^FREE twice \d+ s apart: running the "
+                                                   r"command$")
+            self.assertNotIn("tcs", out)  # never the pattern or a process
+            self.assertEqual(writes(w.calls()), [])
+        # its own command line matching the pattern is not a TCS run
+        with audio_world(pgrep_seq=["self", "self"]) as w:
+            self.busy_file(w, pattern="wait-free")
+            rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+            self.assertEqual((rc, len(ran), self.mode_reads(w)), (0, 1, 2), out)
+        # a lock file whose process runs (this test's own pid), then gone
+        with audio_world() as w:
+            lock = w.root / "tcs_login.lock"
+            lock.write_text(f"{os.getpid()} 1700000000\n")
+            self.busy_file(w, lock_file=str(lock))
+            n = {"reads": 0}
+            real = acc.busy_why
+
+            def why(serial, busy):
+                n["reads"] += 1
+                if n["reads"] == 3:
+                    lock.unlink()  # the TCS run ends
+                return real(serial, busy)
+            with mock.patch.object(acc, "busy_why", why):
+                rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+            self.assertEqual((rc, len(ran), n["reads"]), (0, 1, 4))
+            self.assertIn("BUSY: the lock file's process runs", out)
+        # a dead pid in the lock file is free
+        with audio_world() as w:
+            dead = subprocess.Popen(["true"])
+            dead.wait()
+            lock = w.root / "tcs_login.lock"
+            lock.write_text(f"{dead.pid} 1700000000\n")
+            self.busy_file(w, lock_file=str(lock))
+            rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+            self.assertEqual((rc, len(ran), self.mode_reads(w)), (0, 1, 2))
+
+    def test_wait_free_waits_for_normal_mode(self):
+        call = {"mode": "MODE_IN_COMMUNICATION"}
+        normal = {"mode": "MODE_NORMAL"}
+        with audio_world([call, normal, call, call, normal, normal]) as w:
+            rc, out, ran = self.wait_free(w)
+            self.assertEqual((rc, len(ran)), (0, 1), out)
+            self.assertEqual(self.mode_reads(w), 6)
+            self.assertIn("BUSY: the phone's audio mode is MODE_IN_COMMUNICATION", out)
+        # never free within --secs: nothing run
+        with audio_world([call]) as w:
+            rc, out, ran = self.wait_free(w, "--secs", "0.05")
+            self.assertEqual((rc, ran), (1, []))
+            self.assertIn("STILL BUSY after 0 s: nothing run", out)
+
+    def test_wait_free_unreadable_is_busy(self):
+        bad = {"mode": "MODE_NORMAL", "fails": True}
+        normal = {"mode": "MODE_NORMAL"}
+        with audio_world([normal, bad, normal, bad, normal, normal]) as w:
+            rc, out, ran = self.wait_free(w)
+            self.assertEqual((rc, len(ran), self.mode_reads(w)), (0, 1, 6), out)
+            self.assertIn("BUSY: the phone's audio mode can't be read", out)
+        with audio_world(pgrep_seq=["fails", False, False]) as w:  # pgrep can't tell
+            self.busy_file(w, pattern="x")
+            rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+            self.assertEqual((rc, len(ran)), (0, 1))
+            self.assertIn("BUSY: pgrep could not tell", out)
+        with audio_world() as w:  # a busy file that can't be read: refused, nothing run
+            w.dir.mkdir(parents=True)
+            (w.dir / "busy.json").write_text("{not json")
+            rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+            self.assertEqual((rc, ran), (2, []))
+            self.assertIn("UNKNOWN: the busy file can't be read", out)
+            rc, out, ran = self.wait_free(w, "--busy", "missing.json")
+            self.assertEqual((rc, ran), (2, []))
+        with audio_world() as w:  # a lock file holding no pid is busy
+            lock = w.root / "x.lock"
+            lock.write_text("garbage\n")
+            self.busy_file(w, lock_file=str(lock))
+            rc, out, ran = self.wait_free(w, "--busy", "busy.json", "--secs", "0.05")
+            self.assertEqual((rc, ran), (1, []))
+            self.assertIn("BUSY: the lock file holds no pid", out)
+        with audio_world() as w:  # the phone gone from adb: busy, never free
+            w.update(lambda d: d["phones"][M].update(attached=False))
+            rc, out, ran = self.wait_free(w, "--secs", "0.05")
+            self.assertEqual((rc, ran), (1, []))
+
+    def test_wait_free_runs_the_command_in_its_place_with_the_clean_environment(self):
+        got = {}
+
+        def execvpe(f, argv, env):
+            got.update(f=f, argv=argv, env=env)
+            raise OSError(2, "gone")
+        with mock.patch.object(acc.os, "execvpe", execvpe), \
+                mock.patch.dict(os.environ, {"LANTERN_SERIAL": "Q"}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(acc.exec_command(["python3", "x.py"]), 2)
+        self.assertEqual((got["f"], got["argv"]), ("python3", ["python3", "x.py"]))
+        self.assertNotIn("LANTERN_SERIAL", got["env"])
+        self.assertEqual(out.getvalue(), "NOT RUN: python3: FileNotFoundError\n")
+
+    def test_audio_leftovers_counts(self):
+        fifo = Path(acc.RUNTIME_DIR) / "lantern-test-audio"
+        with audio_world() as w:
+            rc, out = w.acc("audio-leftovers", "--serial", M)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.splitlines(), [
+                "test modules: 0", "seam variables: 0", "test apps: 0", "cap file: absent",
+                "FIFO directory: absent", "lantern streams: 0", "none left"])
+            self.assertEqual(writes(w.calls()), [])
+
+            def leave(d):
+                d["pactl"]["rig"] = {"modules": ["sink", "source"], "sound": [3], "mic": [3],
+                                     "echo": True}
+                d["env"]["LANTERN_DEBUG_AUDIO_SINK"] = "lantern-test-sink"
+                d["env"]["LANTERN_SERIAL"] = M  # not a seam of this rig
+                d["phones"][M]["packages"] = [TEST_APP, "dev.lantern.test.audio.b",
+                                              "dev.lantern.companion"]
+                d["phones"][M]["cap"] = True
+            w.update(leave)
+            fifo.mkdir()
+            try:
+                rc, out = w.acc("audio-leftovers", "--serial", M)
+            finally:
+                fifo.rmdir()
+            self.assertEqual(rc, 1, out)
+            lines = out.splitlines()
+            self.assertEqual(lines[:6], [
+                "test modules: 2", "seam variables: 1", "test apps: 2", "cap file: present",
+                "FIFO directory: present", "lantern streams: 3"])
+            self.assertEqual(lines[6], "left; remove with:")
+            self.assertEqual(lines[7:11], [
+                "  pactl unload-module 20; pactl unload-module 21",
+                "  systemctl --user unset-environment LANTERN_DEBUG_AUDIO_SINK "
+                "LANTERN_DEBUG_AUDIO_SOURCE, then systemctl --user restart lanternd (closes "
+                "every Lantern window)",
+                f"  adb -s {M} uninstall {TEST_APP}",
+                f"  adb -s {M} uninstall dev.lantern.test.audio.b"])
+            self.assertEqual(lines[11], f"  adb -s {M} shell rm -f "
+                                        "/data/local/tmp/lantern-test-audio-cap")
+            self.assertEqual(lines[12], f"  rm -r {fifo}")
+            self.assertIn("lanternd's own players", lines[13])
+            self.assertNotIn("none left", out)
+            self.assertEqual(writes(w.calls()), [])
+            # an unreadable fact is never \"none\"
+            w.update(lambda d: d["pactl"].update(fails=True))
+            rc, out = w.acc("audio-leftovers", "--serial", M)
+            self.assertEqual(rc, 2)
+            self.assertIn("test modules: UNKNOWN (pactl list: exit 1)", out)
+            self.assertIn("UNKNOWN: test modules, lantern streams could not be read", out)
+            self.assertNotIn("none left", out)
+            w.update(lambda d: (d["pactl"].update(fails=False),
+                                d["phones"][M].update(attached=False)))
+            rc, out = w.acc("audio-leftovers", "--serial", M)
+            self.assertEqual(rc, 2)
+            self.assertIn("test apps: UNKNOWN", out)
+            self.assertIn("cap file: UNKNOWN", out)
+
+    def test_audio_leftovers_counts_only_the_test_nodes(self):
+        """A module of his named like the test nodes but not one of them is not counted."""
+        listing = ("4\tmodule-null-sink\tsink_name=lantern-test-sinkhole\n"
+                   "5\tmodule-pipe-sink\tsink_name=my-lantern-test-sink-2\n"
+                   "6\tmodule-pipe-source\tsource_name=lantern-test-source file=/x\n")
+        self.assertEqual([m.group(0) for l in listing.splitlines()
+                          if (m := acc.TEST_NODE.search(l.split("\t")[2]))],
+                         ["lantern-test-source"])
+
+    def test_audio_commands_print_no_names(self):
+        phone_name = "edge 50 pro"
+        with audio_world([audio_tick(), CALL, audio_tick()], pgrep_seq=[True, False, False]) as w:
+            w.update(lambda d: d["pactl"].update(rig={"sound": [3]}))
+            self.busy_file(w, pattern="[t]cs_login")
+            outs = [w.acc("audio-defaults", "record")[1], w.acc("audio-defaults", "check")[1],
+                    self.watch(w)[1], self.wait_free(w, "--busy", "busy.json")[1],
+                    w.acc("audio-leftovers", "--serial", M)[1]]
+            w.update(lambda d: d["pactl"].update(sink="alsa_output.usb-Other_Dock_77",
+                                                 source="bluez_input.AA_BB"))
+            outs.append(w.acc("audio-defaults", "check")[1])
+            text = "\n".join(outs)
+            for name in (CALL_APP, "com.example.other", SINK, SOURCE, phone_name, "tcs",
+                         "Other_Dock", "bluez_input",
+                         "Firefox", "AudioMix", "Port ID", "Actual mode"):
+                self.assertNotIn(name, text)
+            self.assertNotIn("Traceback", text)
+
+    def test_audio_commands_through_the_real_runner(self):
+        """A missing and a hung pactl through acc's own child runner (a real child on a scratch
+        PATH, the tripwire after it): a word, never a traceback, nothing recorded."""
+        d = Path(tempfile.mkdtemp(prefix="acc-pactl-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        home = d / "home"
+        (home / "acc").mkdir(parents=True)
+        env = {"PATH": safe_path(d), "HOME": str(home)}
+        (d / "pactl").write_text("#!/bin/sh\nexit 127\n")
+        (d / "pactl").chmod(0o755)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), \
+                mock.patch.object(acc, "env_problems", lambda: []):
+            self.assertEqual(acc.main(["--dir", str(home / "acc"), "audio-defaults", "record"]),
+                             2)
+        self.assertEqual(out.getvalue(), "UNKNOWN: pactl get-default-sink: exit 127\n")
+        self.assertFalse((home / "acc" / "audio-defaults.json").exists())
+        (d / "pactl").write_text("#!/bin/sh\nexec sleep 5\n")
+        with mock.patch.dict(os.environ, env):
+            code, _, err = acc.run("pactl", "get-default-sink", timeout=0.5)
+        self.assertIsNone(code)
+        self.assertIn("timed out", err)
+        (d / "pactl").unlink()  # missing: the tripwire answers (exit 97), never the PC's pactl
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(acc.run("pactl", "info")[0], TRIP_EXIT)
+        hits = trip_hits()
+        self.assertEqual(hits[-1], ["pactl", "info"])
+        (Path(TRIP) / "hits.log").write_text("".join(
+            "\x1f".join(h) + "\n" for h in hits[:-1]))
+
+
+PREFIX_WA = "python3 tools/acc.py --dir ~/lantern-acceptance-audio "
+WAIT_FREE_WA = PREFIX_WA + "wait-free --serial ZD222LMDFV --busy busy.json -- "
+
+
+def wa_sheet():
+    text = (HERE.parent / "docs/HANDOFF.md").read_text()
+    return text[text.index("### Window audio device acceptance"):
+                text.index("### Plan 8b device acceptance")]
+
+
+def wa_steps(sheet):
+    parts = re.split(r"(?m)^(W\d)\. ", sheet)
+    return {parts[i]: parts[i + 1] for i in range(1, len(parts), 2)}
+
+
+def wa_lines(text):
+    return [l.strip() for b in plan8a_blocks(text) for l in b.splitlines() if l.strip()]
+
+
+def wa_argv(line):
+    return shlex.split(line[len(PREFIX_WA):])
+
+
+class WindowAudioSheetTests(unittest.TestCase):
+    """The window audio run sheet in HANDOFF (§9 of the acceptance rules) and its runs in the
+    fake world, Motorola only (the Xiaomi off-limits)."""
+
+    def setUp(self):
+        for name, v in (("WATCH_EVERY", 0.0), ("CALL_TAIL", 0.0), ("FREE_EVERY", 0.0)):
+            p = mock.patch.object(acc, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_every_command_parses_uses_its_own_directory_and_goes_through_the_tool(self):
+        lines = wa_lines(wa_sheet())
+        self.assertGreater(len(lines), 30)
+        ap = acc.parser()
+        for l in lines:
+            self.assertTrue(l.startswith(PREFIX_WA), l)
+            argv = wa_argv(l)
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    a = ap.parse_args(argv)
+                except SystemExit:
+                    self.fail(f"the sheet's `{l}` does not parse")
+            if argv[0] == "wait-free":
+                inner = a.argv[1:] if a.argv[:1] == ["--"] else a.argv
+                self.assertTrue(inner[:3] == ["python3", "tools/acc.py", "--dir"]
+                                or inner[:2] == ["sh", "-c"], l)
+                if inner[0] == "python3":
+                    self.assertEqual(inner[3], "~/lantern-acceptance-audio", l)
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        ap.parse_args(inner[4:])
+            for bad in ("journalctl", "kill-server", "start-server", "adb reconnect", "reboot",
+                        "bt-call", "scopin", "mcp open_app", "lantern-acceptance-8",
+                        "~/lantern-acceptance ", "pactl load-module", "set-default"):
+                self.assertNotIn(bad, l)
+        # no package of his anywhere in the sheet (the call app only from call-app.txt)
+        self.assertEqual(re.findall(r"\b(?:com|org|net)\.[a-z]\w*\.\w+", wa_sheet()), [])
+
+    def test_every_motorola_session_change_goes_through_wait_free(self):
+        steps = wa_steps(wa_sheet())
+        self.assertEqual(list(steps), [f"W{i}" for i in range(10)])
+        for w_, text in steps.items():
+            for l in wa_lines(text):
+                touches = ("build.py install" in l or "lantern open" in l
+                           or "systemctl --user start" in l
+                           or "device_test.py" in l and "ZD222LMDFV" in l)
+                if touches:
+                    self.assertTrue(l.startswith(WAIT_FREE_WA), (w_, l))
+        w4 = wa_lines(steps["W4"])
+        self.assertTrue(any("LANTERN_SERIAL=ZD222LMDFV" in l and "--only 55 56 57 58 59 60" in l
+                            for l in w4), w4)
+        # W3 (the Xiaomi) is kept but not run; no other step names the Xiaomi but W7's connect
+        for w_, text in steps.items():
+            if w_ not in ("W3", "W7"):
+                self.assertNotIn("20e9318", " ".join(wa_lines(text)), w_)
+        self.assertEqual([l for l in wa_lines(steps["W7"]) if "20e9318" in l],
+                         [PREFIX_WA + "connect 20e9318"])
+        w1, w7 = wa_lines(steps["W1"]), wa_lines(steps["W7"])
+        self.assertIn(PREFIX_WA + "audio-defaults record", w1)
+        self.assertIn(PREFIX_WA + "audio-defaults check", w7)
+        self.assertIn(PREFIX_WA + "audio-leftovers --serial ZD222LMDFV", w7)
+        self.assertIn(PREFIX_WA + "toml", w7)
+
+    def test_the_sheet_states_its_costs_rules_and_unverified_facts(self):
+        sheet = " ".join(wa_sheet().split())
+        for words in ("not run in this acceptance (Xiaomi off-limits)",
+                      "the Motorola only; the Xiaomi is off-limits",
+                      "Each of items 55–60 restarts lanternd at its start and at its end",
+                      "every Lantern window closes (his work window on the Motorola too)",
+                      "If you stop before the end", "The approval gate",
+                      "No PIN is typed by this sheet", "Is the Motorola free for about 10 minutes?",
+                      "External prerequisite, his word on a clarify card, not scripted here",
+                      "`bt-call-mode on` and Bluetooth on", "`acc.py` never runs it",
+                      "Lantern's code never reads, starts, stops or deletes any of it",
+                      "`RECORDING_SEEN no`: stop, do not accept",
+                      "B3 and \"open the PC microphone while the window is open\"",
+                      "Android answers `-1` for any failed registration, not only for no room",
+                      "`setLooper` on the audio policy included", "PASS:** `echo_cancel` stays on",
+                      "FAIL** or **CANNOT_START:** a one-line follow-up commit",
+                      "**NO_LEAK** or no measurement: the default stays open",
+                      "linked only to the suite's test sink and source",
+                      "`rec` (his OBS recorder", "never typed into an argument",
+                      "nothing in the repository names its contents"):
+            self.assertIn(words, sheet)
+        self.assertFalse("@@" in (HERE.parent / "docs/HANDOFF.md").read_text(),
+                         "a placeholder is left in HANDOFF")
+
+    def test_readme_and_design_say_what_the_build_changed(self):
+        readme = " ".join((HERE.parent / "README.md").read_text().split())
+        for words in ("## Window audio", "has no effect at all",
+                      "A change applies the next time a microphone opens, not to one already open",
+                      "**Its default depends on a measurement still to be made at this PC**",
+                      "FAIL or CANNOT_START sets the default off", "NO_LEAK or no measurement",
+                      "Five windows per phone have PC audio", "A system app's sound stays on the phone",
+                      "The phone's volume keys do nothing",
+                      "restarts lanternd at its start and at its end",
+                      "A failed PC player or microphone is restarted at most once a minute",
+                      "What is never logged"):
+            self.assertIn(words, readme)
+        design = (HERE.parent / "docs/superpowers/specs/"
+                  "2026-11-27-lantern-window-audio-design.md").read_text()
+        amend = design[design.index("## Amendments from the build"):]
+        self.assertEqual(re.findall(r"(?m)^(\d+)\. ", amend), [str(i) for i in range(1, 10)])
+
+    # The sheet end to end in the fake world, its own lines in its order (W3 skipped: not run).
+    def run_sheet(self, w, xiaomi_yes):
+        steps = wa_steps(wa_sheet())
+        log = []
+        w.dir = w.home / "lantern-acceptance-audio"
+
+        def acc_(argv):
+            rc, out = w.acc(*argv)
+            log.append((" ".join(argv), rc, out))
+            return rc, out
+
+        def exec_command(argv):
+            if argv[:2] == ["python3", "tools/acc.py"]:
+                return acc.main(["--dir", str(w.dir), *argv[4:]])
+            r = subprocess.run(argv, env={"HOME": str(w.home), "PATH": safe_path(w.bin),
+                                          "FAKE_WORLD": str(w.world)},
+                               capture_output=True, text=True, timeout=30)
+            return r.returncode
+        p = mock.patch.object(acc, "exec_command", exec_command)
+        p.start()
+        self.addCleanup(p.stop)
+        found = {}
+        for step in ("W1", "W2", "W4", "W5", "W6", "W7"):
+            for l in wa_lines(steps[step]):
+                argv = wa_argv(l)
+                if argv == ["connect", X] and not (xiaomi_yes and found.get(X) == "ready"):
+                    continue  # only when W1 listed it ready and he said yes at W0
+                if argv[:1] == ["wait-down"]:
+                    w.quit()  # THE OPERATOR CLICKS QUIT
+                if argv[:1] == ["audio-watch"]:  # HE MAKES THE TEAMS TEST CALL
+                    w.update(lambda d: d["phones"][M].update(audio_seq=[
+                        audio_tick(), CALL, CALL, audio_tick()]))
+                rc, out = acc_(argv)
+                if step == "W1" and argv == ["phones"]:
+                    found = {s: st for s, st in re.findall(r"(?m)^(\S+)\s+(\w+)", out)}
+                    found = {s: ("ready" if re.search(rf"{s}\b.*\bready\b", out) else "other")
+                             for s in (X, M)}
+            if step == "W1":  # the operator's file tool, from its notes
+                (w.dir / "call-app.txt").write_text(CALL_APP + "\n")
+                (w.dir / "busy.json").write_text(json.dumps({
+                    "lock_file": str(w.home / ".hermes/state/tcs_login.lock"),
+                    "pattern": "[t]cs_(mail|login|timesheet)\\.py|[b]ridge_run\\.py"}))
+        return log
+
+    def check(self, w, log):
+        last = {}
+        for cmd, rc, out in log:
+            last[cmd] = (rc, out)
+            self.assertNotIn("Traceback", out, cmd)
+            self.assertNotIn(CALL_APP, out, cmd)
+            self.assertFalse(out.startswith(("UNKNOWN", "REFUSED", "BAD ENV")), (cmd, out))
+        self.assertEqual(last["choices"][0], 0, last["choices"][1])
+        self.assertIn(f"{M}: AS FOUND", last["choices"][1])
+        self.assertEqual(last["unit"][0], 0, last["unit"][1])
+        self.assertEqual(last["audio-defaults check"], (0, "defaults same\n"))
+        self.assertEqual(last[f"audio-leftovers --serial {M}"][1].splitlines()[-1], "none left")
+        self.assertEqual(last["toml"][0], 0)
+        watch = [o for c, r, o in log if c.startswith("audio-watch")][0]
+        self.assertEqual(watch.splitlines()[-3:], ["CALL_SEEN yes", "ONLY_SUBMIX yes",
+                                                   "RECORDING_SEEN yes"])
+        for c in w.calls():
+            if CALL_APP in " ".join(c["argv"]):  # only his own open, from the file
+                self.assertEqual((c["tool"], c["argv"][0]), ("lantern", "open"), c)
+            if c["tool"].startswith("adb"):
+                self.assertNotIn(X, c["argv"], c)  # nothing on the Xiaomi
+        return last
+
+    def test_the_sheet_xiaomi_live_motorola_waiting_ends_as_found(self):
+        with World(two_phones()) as w:
+            w.record(X, live=True)
+            w.fake("start", X)
+            w.record(M)
+            log = self.run_sheet(w, xiaomi_yes=True)
+            last = self.check(w, log)
+            self.assertIn(f"{M}: AS FOUND: step 1 waiting", last["choices"][1])
+            self.assertTrue(w.flags(X)["live"])  # his W0 yes: reconnected at W7
+            self.assertIn(f"connect {X}", [c for c, r, o in log])
+
+    def test_the_sheet_both_live_ends_as_found(self):
+        with World(two_phones()) as w:
+            for s in (X, M):
+                w.record(s, live=True)
+                w.fake("start", s)
+            log = self.run_sheet(w, xiaomi_yes=False)
+            last = self.check(w, log)
+            self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+            # no word from him: the Xiaomi stays disconnected, never connected by the sheet
+            self.assertNotIn(f"connect {X}", [c for c, r, o in log])
+            self.assertFalse(w.flags(X)["live"])
 
 
 A11Y_DUMP_FOR_TESTS = None  # set below from the fake world's dump

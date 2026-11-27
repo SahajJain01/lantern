@@ -410,8 +410,12 @@ impl SettingsHandle {
         let settings = update(path, key, f)?;
         let value = key.get(&settings);
         tracing::info!(key = key.name(), value, "setting changed");
-        count_mic_off(&self.mic_offs, &self.tx.borrow(), &settings);
-        self.tx.send_replace(settings);
+        // Counted inside the publish, against the value replaced (R6: a poll publish can't land
+        // between a separate read and the replace).
+        self.tx.send_modify(|current| {
+            count_mic_off(&self.mic_offs, current, &settings);
+            *current = settings;
+        });
         // The file parsed, so any earlier error is gone.
         self.error.send_if_modified(|error| error.take().is_some());
         Ok(value)
@@ -994,5 +998,45 @@ mod tests {
         let fixed = SettingsHandle::fixed(Settings::default());
         fixed.set(Key::PcMicrophone, false).unwrap();
         assert_eq!(fixed.mic_offs().load(Ordering::SeqCst), 1);
+    }
+
+    /// R6 (Task 5 re-review A-N1): a file write counts its `pc_microphone` off edge inside the
+    /// publish (`send_modify`, against the value it replaces), as the poll and fixed paths do.
+    /// A separate `borrow()` then `send_replace` lets a poll publish land between the two and
+    /// leaves a published on→off uncounted. That window is a few instructions wide, so no
+    /// stress test hits it reliably: the body of `write_key` is checked instead, and the count
+    /// on the file path once more by behaviour.
+    #[test]
+    fn write_key_counts_the_off_edge_inside_the_publish() {
+        let src = include_str!("settings.rs");
+        let start = src.find("    fn write_key(").expect("write_key");
+        let len = src[start..].find("\n    }\n").expect("write_key's end");
+        let body = &src[start..start + len];
+        assert!(
+            !body.contains("send_replace"),
+            "write_key publishes in two steps"
+        );
+        assert!(
+            !body.contains(".borrow()"),
+            "write_key reads the watch outside the publish"
+        );
+        let file_path = &body[body.find("update(path").expect("the file path")..];
+        let publish = file_path
+            .find("send_modify")
+            .expect("a send_modify on the file path");
+        assert!(
+            file_path[publish..].contains("count_mic_off"),
+            "the off edge is not counted inside the publish"
+        );
+        // And by behaviour: on the file path an off edge counts against the value replaced,
+        // also when that value came from a publish write_key did not make.
+        let path = scratch().join("lantern").join("settings.toml");
+        let handle = SettingsHandle::new(Some(path));
+        let offs = handle.mic_offs();
+        handle.set(Key::PcMicrophone, false).unwrap();
+        handle.tx.send_modify(|s| s.pc_microphone = true); // as a poll publish would
+        handle.set(Key::PcMicrophone, false).unwrap();
+        assert_eq!(offs.load(Ordering::SeqCst), 2);
+        assert!(!handle.get().pc_microphone);
     }
 }

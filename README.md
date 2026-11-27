@@ -234,6 +234,9 @@ switchboard:
 - **Sync clipboard**, **Type with the Lantern keyboard (from the next connection)**,
   **Connect phones when plugged in** (autoconnect) and **Show phone notifications**: check items
   over the settings file below.
+- **Play window apps' sound on this PC (new windows)**, **Use this PC's microphone in window
+  apps (on: new windows; off: at once)** and **Remove echo from the microphone**: check items
+  over the three audio keys below (see [Window audio](#window-audio)).
 - **Start Lantern at login**: whether `lanternd.service` is enabled (`systemctl --user
   enable|disable`); not stored in the settings file.
 - **Open settings folder**: `~/.config/lantern/` (the file is created with its defaults).
@@ -253,7 +256,15 @@ clipboard_sync = true     # copy text between the PC and the phone; applies at o
 lantern_keyboard = true   # type through the Lantern keyboard; applies at the next connection
 autoconnect = false       # connect a phone as soon as it is plugged in (false: Lantern asks)
 notifications = true      # show a connected phone's notifications; off closes them at once
+app_sound = true          # window apps play on this PC; applies to windows opened afterwards
+pc_microphone = true      # window apps record this PC's microphone; on: new windows, off: at once
+echo_cancel = true        # remove echo from the PC microphone; applies at the next capture start
 ```
+
+A hand edit is read within one 2 s poll: two edits inside one poll are one change, so a
+`pc_microphone = false` undone (set back to `true`) within those 2 s has no effect at all. To be
+sure the PC microphone is off, untick the tray row (it applies at once) or leave the file at
+`false` for more than 2 s.
 
 With `lantern_keyboard = false` the session changes only stay-awake: the phone's keyboard settings
 are left alone and PC text can't be typed into phone apps (keys and shortcuts still work).
@@ -612,6 +623,62 @@ then works from the screenshot.
   ones are halved, up to twice); one action at a time per phone (a second one is `busy`); at most
   16 agents connected at once, each with at most 8 requests waiting.
 
+## Window audio
+
+While an app is open in a Lantern window, **everything that app plays comes out of the PC, and
+the PC's microphone is that app's microphone**, over Lantern's own USB link (no Bluetooth, no
+root, no phone setting). Each window is its own entry in KDE's volume applet, named "‹app› —
+‹phone›", with its own slider and mute. The phone itself stays silent for that app; every other
+app on the phone is left alone.
+
+- **What plays where.** The window's app plays through the PC's default output (a headset you
+  plug in mid-call is followed). The PC's default input feeds the app **only while the app is
+  recording**: KDE's microphone indicator shows it like any PC program's. When the app is not
+  recording, the PC microphone is closed. A default input that is a monitor of an output is
+  never recorded (the status says so).
+- **Three settings** (tray rows, keys in `settings.toml`, all on by default):
+  - **Play window apps' sound on this PC** (`app_sound`): applies to windows opened afterwards;
+    an open window keeps what it has.
+  - **Use this PC's microphone in window apps** (`pc_microphone`): on applies to windows opened
+    afterwards; **off applies at once**: every PC microphone Lantern has open closes, and no
+    window that was open then gets it again until you reopen it (its app records silence
+    meanwhile). A hand edit undone within the 2 s poll has no effect (see above).
+  - **Remove echo from the microphone** (`echo_cancel`): runs PipeWire's echo canceller between
+    the PC microphone and the app while any window records, with everything the PC plays as its
+    reference. It makes no output device, never becomes your default input and moves no other
+    program; it is gone when the last microphone closes. A change applies the next time a
+    microphone opens, not to one already open. When the canceller can't start, the plain
+    default input is used and the window's status reads `echo: unavailable`. **Its default
+    depends on a measurement still to be made at this PC** (`tools/audio_leak.py measure`, with
+    earphones plugged in and out of the ears): PASS (it lowers this PC's headphone-to-microphone
+    leak by at least 15 dB) keeps it on; FAIL or CANNOT_START sets the default off; NO_LEAK or no
+    measurement leaves the question open (decided by Sahaj).
+- **Limits you will meet:**
+  - **Five windows per phone have PC audio** (the phone takes ten audio rules, two per app). A
+    sixth window opens and works, but its sound plays on the phone and it uses the phone's
+    microphone; `lantern status` says "the phone's limit of audio rules is reached".
+  - **A system app's sound stays on the phone** (Settings and other apps that run as the
+    system): a rule for them would take the system's own sounds too.
+  - **The app's own speaker / earpiece / Bluetooth picker does nothing** while its window is
+    open: its sound and microphone are Lantern's.
+  - **The phone's volume keys do nothing** for a window app; KDE's slider for that window does.
+  - **A window an AI agent opened stays on the phone's speaker and microphone** until you close
+    it and open the app again yourself.
+  - **A failed PC player or microphone is restarted at most once a minute** per window; in
+    between, that window's sound or microphone is missing and the status says why.
+  - An app that was already recording when its window opened switches to the PC microphone
+    within about a second. Sound keeps playing while a window is minimised. Bluetooth
+    headphones on the phone get nothing from window apps while their windows are open.
+- **What `lantern status` shows:** each window's `audio`: `sound` and `mic` (`on`, `off`,
+  `unavailable` or `pending`, with why), `recording` while its PC microphone is open, and `echo`
+  then.
+- **What is never logged:** no sound or microphone sample and no level that could tell when
+  someone speaks, neither on the phone nor in lanternd's journal; only window ids, states,
+  reasons and counts. The phone keeps no setting changed and nothing is journaled: the audio
+  rules live in Lantern's helper process and Android removes them within a second when it ends
+  (window closed, cable pulled, Lantern stopped or crashed); the app then uses the phone's own
+  speaker and microphone again.
+
 ## What it does to your phone
 
 While a phone is connected (see [Phones](#phones-connect-autoconnect): you connect it, or it
@@ -671,6 +738,11 @@ even if no window is open:
   notification's title, text, package, profile user and post time, keeps them in memory only
   while the link is up, and writes no title or text to disk or to its log (logcat gets the
   package, the user and sizes; see [Phone notifications](#phone-notifications)).
+- **Window audio rules** (while `app_sound` or `pc_microphone` is on, the default): for each
+  open window of an app (not a system app, not an agent's window) the helper registers two
+  Android audio rules for that app's uid: one hands Lantern everything the app plays, one makes
+  Lantern its microphone. No setting is written and nothing is journaled; the rules live in the
+  helper process, end with the window, and Android drops them within a second if the helper dies.
 - **The clipboard is shared while a session runs** (unless `clipboard_sync = false`): a text
   copied on the PC becomes the phone's clipboard, and the other way round (never sensitive or
   password-manager clips).
@@ -782,7 +854,22 @@ only it, by the pid its own shell printed). Each of 44–49 also checks that
 refuse to start while Settings already has a Lantern window on the phone (close it first); 44
 and 49 print `SKIP … (cannot judge: …)` when one of your accessibility services is on, which is
 not a pass. If a run is killed, the next run's cleanup deletes item 44's dump file and closes
-only the exact agent windows it recorded (same lanternd run only). Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
+only the exact agent windows it recorded (same lanternd run only). Items 51–54 are Plan 8b's agent tools. Items 55–60 are window audio, on a throwaway test app
+(`dev.lantern.test.audio`, and `dev.lantern.test.audio.b` for 60) that `build.py testaudio` builds
+and the items install and remove: 55 a window's sound reaches the PC, 56 the PC microphone only
+while the app records, 57 the audio settings off, 58 an agent's window gets no audio, 59 a killed
+helper leaves no audio rule, 60 the rule limit is reported (through the helper's test-only cap
+file, so no six real apps are needed). They never play to your speakers or record your
+microphone: the suite loads a test sink and a test source into PipeWire and restarts lanternd
+pointed at them (the two test seams `LANTERN_DEBUG_AUDIO_SINK`/`_SOURCE`), and before any tone or
+capture each item checks that lanternd runs with both seams and that the window's player and
+capture are linked only to the test sink and source, refusing otherwise. Each of 55–60 restarts
+lanternd at its start and at its end, which closes every Lantern window and restarts the phone's
+session (on the Motorola, his call-audio session too). They refuse during a call (the phone's
+audio mode not normal), on a locked phone, and with `app_sound` or `pc_microphone` off. Their
+cleanup removes the cap file before lanternd restarts, puts `settings.toml` back (item 57 keeps
+its original in the suite's state file), unloads the test modules only once lanternd runs without
+the seams, and uninstalls the test apps. Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
 exactly two phones attached (`LANTERN_OTHER_SERIAL`, else the only other one) and puts both phones, both records
 and the settings back afterwards. Manual items print every step up front, never read the
 keyboard, and wait on what the suite can see (adb, `lantern status`, the lanternd journal,
@@ -879,7 +966,8 @@ shows it is needed.
 
 **Plan 4: integration (later)**
 - Drag and drop files from the PC to the phone, through Android share with a Downloads fallback.
-- Phone audio on the PC (one stream).
+- Phone audio on the PC for apps without a window (notification sounds, background music);
+  window apps already play on the PC (see [Window audio](#window-audio)).
 - Gamepads, following whichever Lantern window is active.
 - Pausing a window's encoder while it is minimised.
 - A latency harness, with a target of no more than 5 ms glass-to-glass behind scrcpy.

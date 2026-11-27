@@ -195,6 +195,46 @@ An app open in a Lantern window plays through the PC and records the PC's microp
   only (dropped as a disconnect; it never reaches the helper). The helper's audio frames,
   `audio_state` and `recording` are never forwarded to the window client.
 
+### lanternd's side: the settings and what `status` shows (host-only)
+
+- **The open's halves** are decided once per window, when lanternd forwards its `open`: `sound`
+  from the `app_sound` setting, `mic` from `pc_microphone` (both in `settings.toml`, default
+  `true`; tray rows 18 and 19). A window an agent opened (its `lantern open` process is one
+  lanternd spawned for an agent) gets `sound:false, mic:false` whatever the settings say, and so
+  does every window of a lanternd without its audio part. A change of `app_sound` or of
+  `pc_microphone` to on applies to windows opened afterwards; an open window keeps its halves.
+- **`pc_microphone` off applies at once:** every running PC capture ends, and every window that
+  was open at that moment (also one not yet `opened`) is blocked: a later `recording{on:true}`
+  from it starts nothing until it is reopened (its app then records the silence the helper
+  feeds). lanternd counts each on→off edge of the setting before publishing it, so an off and an
+  on in quick succession (the tray, or a hand edit and a tray click) still end the captures. Two
+  hand edits of `settings.toml` inside one 2 s file poll are one change for lanternd: an off
+  undone within the poll is never seen and has no effect.
+- **`echo_cancel`** (tray row 20, default `true`) is read when a capture starts: a change applies
+  at the next capture start, never to a running one. With it on, the capture records the echo
+  canceller's source (`lantern.echo-cancel.source`, started with the first capture that wants it
+  and ended with the last); when the canceller can't start, the plain default input
+  (`echo: "unavailable"`).
+- **The capture** follows the PC's default input (read with `pactl get-default-source` at each
+  start; no `--target`). An empty or unreadable default, or one ending in `.monitor`, refuses the
+  capture. A player or capture that fails is restarted at most once per window and direction per
+  minute.
+- **`status_report.windows[].audio`** is the helper's `audio_state` with lanternd's own word laid
+  over it: a half decided off is `off` with msg `"off in Lantern settings"` or `"opened by an
+  agent"`; a microphone blocked by `pc_microphone` is `unavailable` with `"PC microphone turned
+  off in Lantern settings"`; a PC player or capture that failed or was refused is `unavailable`
+  with `"the PC player stopped; Lantern restarts it within a minute"`, `"the PC microphone
+  stopped; Lantern restarts it within a minute"`, `"the PC's default input could not be read"` or
+  `"the PC's default input is a monitor of an output; Lantern does not record it"`; otherwise the
+  helper's half (`pending` until its first `audio_state`). `recording` is `true` only while the
+  window's PC capture runs, and `echo` is present only then.
+- **Test seams** (lanternd's environment, tests and the device suite only):
+  `LANTERN_DEBUG_AUDIO_SINK` (the player's `--target`), `LANTERN_DEBUG_AUDIO_SOURCE` (replaces
+  the default-input read; with it set the echo canceller never starts and `echo` is `off`),
+  `LANTERN_AUDIO_TOOLS` (the directory holding `pw-cat`, `pipewire` and `pactl`). On the phone,
+  `/data/local/tmp/lantern-test-audio-cap` holding `1`..`5` caps the number of app uids with
+  rules (read once per helper session); the cap refuses like Android's own `-1`.
+
 ## Text, clipboard, catalogue rules
 
 - Size limits, in UTF-8 bytes of the JSON string value (before escaping), the same constants on

@@ -2,7 +2,8 @@
 
 Date: 2026-11-27 · Owner: Sahaj · Status: his decisions of 2026-11-27 are in "Decisions"; the
 phone side is proven by spike S10 (`docs/spikes/RESULTS.md`); the calls under "Planner's calls" are
-his to overturn. Plan: `../plans/2026-11-27-lantern-window-audio.md`.
+his to overturn. Plan: `../plans/2026-11-27-lantern-window-audio.md`. The build changed a few
+things: "Amendments from the build" at the end wins over the text above it.
 
 Builds on the main design (`2026-11-07-lantern-design.md` §2 goal 9, §3, §4, §8.6), the roadmap
 draft's section C (`2026-11-18-lantern-roadmap-draft.md`) and `docs/protocol.md`.
@@ -345,3 +346,53 @@ open.
 - The rest of roadmap C (sound of apps without a window), and whether its decisions 5 to 7 still
   need asking once this is in use.
 - A per-app switch, in the settings window (roadmap G).
+
+## Amendments from the build (win over the text above)
+
+Each is what the build (Tasks 1–7 of the plan and their review rounds) had to change or settle
+beyond this design, with its reason. Where one differs from a section above, the amendment holds.
+
+1. **Device items 55–60, not 57–62.** Plan 8c was not built before this plan, so the six device
+   items follow Plan 8b's 51–54 (pre-flight ruling A12): 55 `window_sound_reaches_the_pc`, 56
+   `window_microphone_only_while_recording`, 57 `window_audio_settings_off`, 58
+   `agent_window_gets_no_audio`, 59 `helper_kill_leaves_no_audio_rule`, 60
+   `audio_rule_limit_is_reported`.
+2. **lanternd forks every audio child on one spawner thread that lives as long as lanternd.**
+   Linux's parent-death signal follows the *thread* that forked, and tokio's worker threads come
+   and go, so a player forked on one could be killed about 10 s later while lanternd lived (Task 2
+   review A1, probe-confirmed). Starts only queue a request to that thread; when the thread can't
+   be created every start fails as a `Failed` player or capture ("the audio spawner is gone"),
+   never a panic. A child whose parent changed between fork and `prctl` exits at once. Cost: forks
+   are serialized.
+3. **"The microphone setting off" is counted, not only read** (Task 5 fix round G1, ruling R6).
+   lanternd's settings count every on→off edge of `pc_microphone` inside the same publish that
+   makes it visible, on every path (tray write, file poll, tests), and the hub treats an edge it
+   has not seen as an off. So an off quickly followed by an on still ends every capture and blocks
+   every window open at that moment (including a window whose `open` is not answered yet, D8).
+   What remains: two hand edits of `settings.toml` inside one 2 s file poll are one change, so an
+   off undone within the poll never reaches lanternd and has no effect (the README says so; the
+   tray applies at once).
+4. **`echo_cancel` is read only when a capture starts** (Task 2 review A5): a change never
+   restarts a running capture. This is "the third applies the next time a microphone opens"
+   above, made exact: a call already recording keeps its capture as it started.
+5. **`lantern status` lays lanternd's own word over the helper's** (Task 5): a half decided off says
+   `off` with "off in Lantern settings" or "opened by an agent"; a microphone blocked by the
+   setting says `unavailable` "PC microphone turned off in Lantern settings"; a failed or refused
+   PC player or capture says `unavailable` with its reason (stopped and restarted within a minute,
+   the default input unreadable or a monitor); `pending` until the helper's first `audio_state`.
+   `recording` is the PC capture's state ("started or starting", ruling S1), not the helper's
+   last `recording` message, and `echo` is shown only while it records.
+6. **"The phone's limit of audio rules is reached" is reported for any refused registration.**
+   Android's `registerAudioPolicy` answers `-1` for every failure, not only for "no room" (Task 1
+   review M6, ruling R2); the helper can't tell them apart, so a `-1` for another reason also
+   reads as the limit. The window still opens with the phone's own speaker and microphone.
+7. **The test cap is read once per helper session, and a cap file that can't be read is no cap**
+   (pre-flight D2): only a `DeviceAudio` that can't be built makes the session's audio
+   "unavailable". Audio never fails a session start.
+8. **Closing audio at session end is bounded, not instant** (Task 4 fix round, its re-review
+   A-N1): queued audio work ends before the audio looper quits, in at most twice the close limit
+   (about 4 s), and a window that closes while it is still opening gets no rule at all.
+9. **The device items restart lanternd at their start and their end** (Task 6). To point lanternd
+   at the test sink and source, each of 55–60 restarts it with the two test seams and again
+   without them, which closes every Lantern window and restarts each served phone's session. The
+   acceptance run sheet counts that cost and runs the items only while the Motorola is free.

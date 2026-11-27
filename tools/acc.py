@@ -197,7 +197,7 @@ def run(*argv, timeout=30):
     """(exit code, stdout, stderr); the code is None when argv could not run in time."""
     try:
         r = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout,
-                           env=clean_env())
+                           env=clean_env(), stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, "", " ".join(str(e).split())
     return r.returncode, r.stdout.replace("\r", ""), r.stderr.replace("\r", "")
@@ -2649,6 +2649,408 @@ def cmd_mcp(a):
     return 0
 
 
+# ---- Window audio: the PC's defaults, a call watch, the Motorola free, leftovers -----------------
+
+AUDIO_DEFAULTS = "audio-defaults.json"  # step W1's default sink and source (names stay in the file)
+# The suite's window-audio rig (tools/device_test.py, items 55-60): its test apps, the helper's cap
+# seam, its PipeWire test nodes, lanternd's two test seams and its FIFO directory.
+TEST_APPS = ("dev.lantern.test.audio", "dev.lantern.test.audio.b")
+AUDIO_CAP_FILE = "/data/local/tmp/lantern-test-audio-cap"
+AUDIO_SEAMS = ("LANTERN_DEBUG_AUDIO_SINK", "LANTERN_DEBUG_AUDIO_SOURCE")
+AUDIO_FIFO_DIR = "lantern-test-audio"  # under the user's runtime directory
+TEST_NODE = re.compile(r"(?<![\w-])lantern-test-(sink|source)(?![\w-])")
+# lanternd's own streams: a window's player and capture (node.name lantern-sound-<win> and
+# lantern-mic-<win>) and the echo canceller's source.
+LANTERN_STREAM = re.compile(r'^\s*node\.name = "(lantern-(?:sound|mic)-\d+)"\s*$', re.M)
+EC_SOURCE = "lantern.echo-cancel.source"
+NORMAL = "MODE_NORMAL"
+# Android's audio modes that are not a call: everything else (MODE_IN_COMMUNICATION, MODE_IN_CALL,
+# ...) counts as one.
+NOT_A_CALL = (NORMAL, "MODE_RINGTONE")
+SUBMIX_IN, SUBMIX_OUT = "AUDIO_DEVICE_IN_REMOTE_SUBMIX", "AUDIO_DEVICE_OUT_REMOTE_SUBMIX"
+WATCH_EVERY = 2.0  # s between two reads of audio-watch
+CALL_TAIL = 20.0  # s audio-watch goes on after the mode went back to normal after a call
+FREE_EVERY = 5.0  # s between two reads of wait-free
+HALF_STATES = ("pending", "on", "off", "unavailable")
+ECHO_STATES = ("on", "off", "unavailable")
+
+
+def pactl_read(*args):
+    """`pactl ARGS`' output; Unknown when pactl is missing, fails or hangs (its name only)."""
+    code, out, err = run("pactl", *args, timeout=15)
+    if code != 0:
+        raise Unknown(f"pactl {args[0]}: {'not run' if code is None else f'exit {code}'}")
+    return out
+
+
+def audio_defaults_now():
+    """{"sink", "source"}: the PC's default sink and source names (never printed)."""
+    now = {}
+    for key in ("sink", "source"):
+        name = pactl_read(f"get-default-{key}").strip()
+        if not name or len(name.split()) != 1:
+            raise Unknown(f"pactl get-default-{key} printed no name")
+        now[key] = name
+    return now
+
+
+def cmd_audio_defaults(a):
+    """W1 `record`: the PC's default sink and source into the backup directory, once. `check`:
+    the same now (`defaults same`) or not (`defaults differ (sink, source)`), names never
+    printed."""
+    f = path(AUDIO_DEFAULTS)
+    if a.what == "record":
+        if f.exists():
+            raise Refused(f"the audio defaults were recorded already ({f}); not overwritten")
+        now = audio_defaults_now()
+        DIR.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(now) + "\n")
+        print(f"RECORDED: the default sink and source (names in {f})")
+        return 0
+    try:
+        was = read_json(f)
+    except FileNotFoundError:
+        raise Refused("the audio defaults were not recorded: run `audio-defaults record` (W1)")
+    if not isinstance(was, dict) or not all(isinstance(was.get(k), str) for k in ("sink", "source")):
+        raise Unknown(f"{AUDIO_DEFAULTS} in {DIR} is not a W1 record")
+    now = audio_defaults_now()
+    differ = [k for k in ("sink", "source") if was[k] != now[k]]
+    if not differ:
+        print("defaults same")
+        return 0
+    print(f"defaults differ ({', '.join(differ)})")
+    print(f"  put the default {' and '.join(differ)} back in KDE's audio settings (or the "
+          "volume applet); the recorded names are in " + str(f))
+    return 1
+
+
+def audio_mode(serial):
+    """`dumpsys audio`'s `Actual mode`, or Unknown."""
+    text = shell_read(serial, "dumpsys audio", "dumpsys audio")
+    m = re.search(r"Actual mode = (MODE_\w+)", text)
+    if not m:
+        raise Unknown(f"{serial}: dumpsys audio has no `Actual mode` line")
+    return m.group(1)
+
+
+def audio_routes(serial):
+    """(input devices in use, devices of the outputs that play) from `dumpsys
+    media.audio_policy` (spike S10's reading: the `Inputs (` section's AUDIO_DEVICE_IN_ names,
+    the AUDIO_DEVICE_OUT_ names of each output port whose `Global active count` is not 0), or
+    Unknown."""
+    d = shell_read(serial, "dumpsys media.audio_policy", "dumpsys media.audio_policy")
+    i, o = d.find("\n Inputs ("), d.find("\n Outputs (")
+    if i < 0 or o < 0 or o > i:
+        raise Unknown(f"{serial}: dumpsys media.audio_policy has no Outputs/Inputs sections")
+    end = d.find("Total Effects CPU", i)
+    ins, outs = d[i:end if end > 0 else len(d)], d[o:i]
+    active = []
+    for block in re.split(r"\n  \d+\. Port ID", outs)[1:]:
+        if re.search(r"Global active count: [1-9]", block):
+            active += re.findall(r"AUDIO_DEVICE_OUT_\w+", block.split("Global active count")[0])
+    return (tuple(sorted(set(re.findall(r"AUDIO_DEVICE_IN_\w+", ins)))),
+            tuple(sorted(set(active))))
+
+
+def package_file(name):
+    """The one package name in NAME, a file in the backup directory (never printed)."""
+    f = Path(name).expanduser()
+    f = (f if f.is_absolute() else DIR / f).resolve()
+    if DIR not in f.parents:
+        raise Refused("--package-file must name a file in the backup directory")
+    try:
+        pkg = f.read_text().strip()
+    except OSError as e:
+        raise Refused(f"the package file can't be read ({type(e).__name__})")
+    if not PACKAGE.fullmatch(pkg):
+        raise Refused("the package file does not hold one package name")
+    return pkg
+
+
+def window_audio(serial, pkg, user):
+    """(sound, mic, recording, echo) of the Lantern window of PKG and USER on SERIAL from `lantern
+    status`, each a word: `none` for every half when no such window is open; Unknown when the
+    status can't be read. A window lists only its own state words, never a message."""
+    code, out, err = run("lantern", "status")
+    if code != 0:
+        raise Unknown(f"lantern status: {'not run' if code is None else f'exit {code}'}")
+    try:
+        wins = json.loads(out).get("windows", [])
+        mine = [w for w in wins if w.get("pkg") == pkg and w.get("user") == user
+                and w.get("phone", serial) == serial]
+    except (ValueError, AttributeError, TypeError) as e:
+        raise Unknown(f"lantern status: unexpected output ({type(e).__name__})")
+    if not mine:
+        return "none", "none", False, "none"
+    au = mine[0].get("audio")
+    if not isinstance(au, dict):
+        return "undecided", "undecided", False, "unknown"
+
+    def word(v, allowed):
+        return v if v in allowed else "?"
+    sound = word((au.get("sound") or {}).get("state"), HALF_STATES)
+    mic = word((au.get("mic") or {}).get("state"), HALF_STATES)
+    echo = word(au.get("echo"), ECHO_STATES) if "echo" in au else "unknown"
+    return sound, mic, au.get("recording") is True, echo
+
+
+def cmd_audio_watch(a):
+    """W5: one row every WATCH_EVERY s, printed only when it changed: the phone's audio mode, its
+    input devices in use, its playing outputs and the window's sound, mic, recording and echo
+    words (lantern status, the window of the package in --package-file and --user on --serial).
+    Ends CALL_TAIL s after the mode went back to normal after a call, or at --secs. Then three
+    verdicts: CALL_SEEN (a call mode was read), ONLY_SUBMIX (during the call every input was
+    REMOTE_SUBMIX and every playing output REMOTE_SUBMIX, each seen at least once, every read of
+    the call readable), RECORDING_SEEN (the window said recording). Reads no stdin; never prints
+    the package or a message."""
+    pkg = package_file(a.package_file)
+    t0, last, unread = time.monotonic(), None, 0
+    call, calling, normal_since, recording = False, False, None, False
+    submix_ok, saw_in, saw_out = True, False, False
+    while True:
+        t = time.monotonic() - t0
+        try:
+            mode = audio_mode(a.serial)
+        except Unknown:
+            mode = None
+        try:
+            ins, outs = audio_routes(a.serial)
+        except Unknown:
+            ins = outs = None
+        try:
+            sound, mic, rec, echo = window_audio(a.serial, pkg, a.user)
+        except Unknown:
+            sound = mic = echo = "?"
+            rec = None
+        unread += (mode is None) + (ins is None) + (rec is None)
+        if mode is not None:  # an unread mode keeps the last known one
+            calling = mode not in NOT_A_CALL
+        if calling and mode is not None:
+            call, normal_since = True, None
+        if calling:
+            if ins is None or mode is None:
+                submix_ok = False  # an unread moment of the call proves nothing
+            else:
+                submix_ok &= all(x == SUBMIX_IN for x in ins) and all(x == SUBMIX_OUT
+                                                                       for x in outs)
+                saw_in |= SUBMIX_IN in ins
+                saw_out |= SUBMIX_OUT in outs
+        recording |= rec is True
+        row = (mode or "?", ",".join(ins) if ins else ("?" if ins is None else "-"),
+               ",".join(outs) if outs else ("?" if outs is None else "-"), sound, mic,
+               "?" if rec is None else str(rec).lower(), echo)
+        if row != last:
+            last = row
+            print(f"t={t:.0f} mode={row[0]} inputs={row[1]} outputs={row[2]} sound={row[3]} "
+                  f"mic={row[4]} recording={row[5]} echo={row[6]}", flush=True)
+        if call and mode == NORMAL:
+            normal_since = normal_since if normal_since is not None else time.monotonic()
+            if time.monotonic() - normal_since >= CALL_TAIL:
+                break
+        if time.monotonic() - t0 >= a.secs:
+            break
+        time.sleep(WATCH_EVERY)
+    only = call and submix_ok and saw_in and saw_out
+    print(f"CALL_SEEN {'yes' if call else 'no'}")
+    print(f"ONLY_SUBMIX {'yes' if only else 'no'}")
+    print(f"RECORDING_SEEN {'yes' if recording else 'no'}")
+    if unread:
+        print(f"UNREAD: {unread} facts could not be read (a `?` above; never counted as seen)")
+        return 2
+    return 0 if call and only and recording else 1
+
+
+def busy_conditions(name):
+    """{"lock_file": str|None, "pattern": str|None} from the JSON file NAME in the backup
+    directory; Unknown when it can't be read or holds anything else."""
+    f = Path(name).expanduser()
+    f = (f if f.is_absolute() else DIR / f).resolve()
+    if DIR not in f.parents:
+        raise Refused("--busy must name a file in the backup directory")
+    try:
+        d = json.loads(f.read_text())
+    except (OSError, ValueError) as e:
+        raise Unknown(f"the busy file can't be read ({type(e).__name__})")
+    if not isinstance(d, dict) or set(d) - {"lock_file", "pattern"} or not all(
+            v is None or isinstance(v, str) and v for v in d.values()):
+        raise Unknown("the busy file is not {\"lock_file\": <path>, \"pattern\": <regex>}")
+    return {"lock_file": d.get("lock_file"), "pattern": d.get("pattern")}
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def busy_why(serial, busy):
+    """None when SERIAL is free now (its audio mode MODE_NORMAL and none of the busy file's
+    conditions), else the reason in words (no path, no pattern, no process name). An unreadable
+    fact is busy."""
+    try:
+        mode = audio_mode(serial)
+    except Unknown:
+        return "the phone's audio mode can't be read"
+    if mode != NORMAL:
+        return f"the phone's audio mode is {mode}"
+    if busy is None:
+        return None
+    try:
+        cond = busy_conditions(busy)
+    except (Unknown, Refused) as e:
+        return f"busy file: {e}"
+    if cond["lock_file"]:
+        try:
+            text = Path(cond["lock_file"]).expanduser().read_text()
+        except FileNotFoundError:
+            text = ""
+        except OSError as e:
+            return f"the lock file can't be read ({type(e).__name__})"
+        word = text.split()[0] if text.split() else ""
+        if word.isdigit() and pid_alive(int(word)):
+            return "the lock file's process runs"
+        if word and not word.isdigit():
+            return "the lock file holds no pid"
+    if cond["pattern"]:
+        code, out, _ = run("pgrep", "-af", cond["pattern"])
+        if code not in (0, 1):
+            return "pgrep could not tell"
+        mine = {os.getpid(), os.getppid()}
+        if code == 0 and any(l.split()[0].isdigit() and int(l.split()[0]) not in mine
+                             for l in out.splitlines() if l.split()):
+            return "a matching process runs"
+    return None
+
+
+def exec_command(argv):
+    """Replaces this process by ARGV with the clean environment (never returns on success)."""
+    sys.stdout.flush()
+    try:
+        os.execvpe(argv[0], argv, clean_env())
+    except OSError as e:
+        print(f"NOT RUN: {argv[0]}: {type(e).__name__}")
+        return 2
+
+
+def cmd_wait_free(a):
+    """W4: waits until two reads FREE_EVERY s apart find SERIAL free (`busy_why`), then runs the
+    command after `--` in this process's place. Prints a line when the word changes; STILL BUSY
+    and exit 1 after --secs."""
+    argv = a.argv[1:] if a.argv[:1] == ["--"] else a.argv
+    if not argv:
+        raise Refused("nothing to run (put the command after --)")
+    if a.busy is not None:
+        busy_conditions(a.busy)  # a file that can't be read refuses before the wait
+    t0, free_reads, last = time.monotonic(), 0, None
+    while True:
+        why = busy_why(a.serial, a.busy)
+        free_reads = free_reads + 1 if why is None else 0
+        word = "FREE" if why is None else f"BUSY: {why}"
+        if word != last:
+            print(f"t={time.monotonic() - t0:.0f} {word}", flush=True)
+            last = word
+        if free_reads >= 2:
+            print(f"FREE twice {FREE_EVERY:.0f} s apart: running the command", flush=True)
+            return exec_command(argv)
+        if time.monotonic() - t0 >= a.secs:
+            print(f"STILL BUSY after {a.secs:.0f} s: nothing run ({word})")
+            return 1
+        time.sleep(FREE_EVERY)
+
+
+def cmd_audio_leftovers(a):
+    """W3, W4, W7 and the stop box: what the window-audio rig or lanternd left: test modules in
+    PipeWire, the two seams in the systemd user environment, the test apps on SERIAL, the cap file
+    there, the FIFO directory, lanternd's `lantern-…` streams. Counts only; `none left`, or each
+    thing left with the command that removes it. An unreadable fact is UNKNOWN (exit 2)."""
+    s, left, unknown = a.serial, [], []
+
+    def fact(what, fn):
+        try:
+            return fn()
+        except Unknown as e:
+            unknown.append(what)
+            print(f"{what}: UNKNOWN ({e})")
+            return None
+
+    def modules():
+        ids = []
+        for line in pactl_read("list", "short", "modules").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[0].strip().isdigit() and TEST_NODE.search(parts[2]):
+                ids.append(int(parts[0]))
+        return ids
+    ids = fact("test modules", modules)
+    if ids is not None:
+        print(f"test modules: {len(ids)}")
+        if ids:
+            left.append("; ".join(f"pactl unload-module {i}" for i in ids))
+
+    def seams():
+        return [l.split("=", 1)[0] for l in lantern_vars() if l.split("=", 1)[0] in AUDIO_SEAMS]
+    found = fact("seam variables", seams)
+    if found is not None:
+        print(f"seam variables: {len(found)}")
+        if found:
+            left.append(f"systemctl --user unset-environment {' '.join(AUDIO_SEAMS)}, then "
+                        "systemctl --user restart lanternd (closes every Lantern window)")
+
+    def apps():
+        out = shell_read(s, "pm list packages dev.lantern.test.audio", "pm list packages")
+        listed = {l.strip()[len("package:"):] for l in out.splitlines()
+                  if l.strip().startswith("package:")}
+        return [p for p in TEST_APPS if p in listed]
+    got = fact("test apps", apps)
+    if got is not None:
+        print(f"test apps: {len(got)}")
+        for p in got:
+            left.append(f"adb -s {s} uninstall {p}")
+
+    def cap():
+        out = shell_read(s, f"ls -d {AUDIO_CAP_FILE} 2>/dev/null; true", "the cap file")
+        return AUDIO_CAP_FILE in out.split()
+    there = fact("cap file", cap)
+    if there is not None:
+        print(f"cap file: {'present' if there else 'absent'}")
+        if there:
+            left.append(f"adb -s {s} shell rm -f {AUDIO_CAP_FILE}")
+    d = Path(RUNTIME_DIR) / AUDIO_FIFO_DIR
+    try:
+        fifo = d.exists() or d.is_symlink()
+        print(f"FIFO directory: {'present' if fifo else 'absent'}")
+        if fifo:
+            left.append(f"rm -r {d}")
+    except OSError as e:
+        unknown.append("FIFO directory")
+        print(f"FIFO directory: UNKNOWN ({type(e).__name__})")
+
+    def streams():
+        n = len(LANTERN_STREAM.findall(pactl_read("list", "sink-inputs")))
+        n += len(LANTERN_STREAM.findall(pactl_read("list", "source-outputs")))
+        n += sum(1 for l in pactl_read("list", "short", "sources").splitlines()
+                 if len(l.split("\t")) > 1 and l.split("\t")[1] == EC_SOURCE)
+        return n
+    n = fact("lantern streams", streams)
+    if n is not None:
+        print(f"lantern streams: {n}")
+        if n:
+            left.append("lanternd's own players, captures or echo canceller: close the Lantern "
+                        "windows that play or record (or systemctl --user restart lanternd, "
+                        "which closes every Lantern window)")
+    if unknown:
+        print(f"UNKNOWN: {', '.join(unknown)} could not be read; nothing is said to be gone")
+        return 2
+    if not left:
+        print("none left")
+        return 0
+    print("left; remove with:" + "".join(f"\n  {c}" for c in left))
+    return 1
+
+
 # ---- main -------------------------------------------------------------------------------------
 
 def parser():
@@ -2772,13 +3174,35 @@ def parser():
         "or off, read back", "serial", (("state",), {"choices": ["on", "off"]}))
     add("test-text", cmd_test_text, "Plan 8a: whether the test screen's last typed text is "
         "exactly WANT (read only)", "serial", "want")
+    add("audio-defaults", cmd_audio_defaults, "Window audio: the PC's default sink and source "
+        "(names never printed); record once (W1), check against it (read only)",
+        ((("what",), {"choices": ["record", "check"]})))
+    add("audio-watch", cmd_audio_watch, "Window audio W5: the phone's audio mode and routes and "
+        "the window's audio words every 2 s, then CALL_SEEN, ONLY_SUBMIX, RECORDING_SEEN (read "
+        "only)", ((("--serial",), {"required": True})),
+        ((("--package-file",), {"required": True, "help": "the window's package, from this "
+                                "file in the backup directory (never printed)"})),
+        ((("--user",), {"type": int, "required": True})),
+        ((("--secs",), {"type": float, "required": True, "help": "at most this long"})))
+    p = add("wait-free", cmd_wait_free, "Window audio W4: wait until two reads 5 s apart find "
+            "the phone's audio mode MODE_NORMAL and nothing of --busy, then run the command",
+            ((("--serial",), {"required": True})),
+            ((("--busy",), {"help": "a JSON file in the backup directory: {\"lock_file\": "
+                                    "<path>, \"pattern\": <regex for pgrep -af>}"})),
+            secs(7200))
+    p.add_argument("argv", nargs=argparse.REMAINDER)
+    add("audio-leftovers", cmd_audio_leftovers, "Window audio: what the audio rig or lanternd "
+        "left (test modules, seams, test apps, cap file, FIFO directory, lantern streams), "
+        "counts and the commands that remove it (read only)", ((("--serial",),
+                                                                {"required": True})))
     return ap
 
 
 READ_ONLY = {"show", "phones", "flags", "env", "attached", "released", "wait-released", "down",
              "wait-down", "settle", "zen", "same3", "heal-check", "listeners", "post", "pid",
              "unit", "pins", "journal", "choices", "wait-boot", "saved-pins", "a11y", "procs",
-             "test-text", "holder", "locked", "windows-new", "suite-state", "phone-lock"}
+             "test-text", "holder", "locked", "windows-new", "suite-state", "phone-lock",
+             "audio-defaults", "audio-watch", "audio-leftovers"}
 
 
 def main(argv=None):
