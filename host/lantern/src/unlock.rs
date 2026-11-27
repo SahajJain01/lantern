@@ -598,6 +598,9 @@ enum Lookup {
     Unavailable(WalletError),
 }
 
+/// A lookup task's result: its serial, the stretch it was started for and what it found.
+type LookupDone = (String, u64, Lookup);
+
 /// One phone's lock as the prompt sees it.
 #[derive(Debug, Default)]
 struct PhoneLock {
@@ -749,7 +752,7 @@ struct Run {
     saved: Option<Saved>,
     rejected: Rejections,
     /// Wallet lookups, each with its serial and the stretch it was started for.
-    lookups: JoinSet<(String, u64, Lookup)>,
+    lookups: JoinSet<LookupDone>,
     /// A lookup task's serial and stretch, for a lookup that died.
     lookup_ids: HashMap<tokio::task::Id, (String, u64)>,
     /// Saves, forgets and record writes; a save that stored the PIN returns its serial and
@@ -1083,7 +1086,7 @@ impl Run {
     /// A lookup task finished (or died): [`Self::on_lookup`] or [`Self::lookup_died`].
     async fn on_lookup_done(
         &mut self,
-        done: Option<Result<(tokio::task::Id, (String, u64, Lookup)), JoinError>>,
+        done: Option<Result<(tokio::task::Id, LookupDone), JoinError>>,
     ) {
         match done {
             Some(Ok((id, (serial, stretch, found)))) => {
