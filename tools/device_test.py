@@ -2671,6 +2671,7 @@ TONE_GRACE = 10  # s beyond a tone's length for its `done` line
 READY_WAIT = 45  # s: lanternd serves SERIAL again (after the rig's restart, after item 59's kill)
 ROUTE_WAIT = 5  # s: a window's PC player or capture appears linked to the test sink or source
 ROUTE_SECS = 30  # s: the near-silent run that shows the sound's route; the real tone replaces it
+MIC_REC_SECS = 8  # s: item 56's recording; the PC capture starts ~2-3 s after it (Moto)
 ROUTE_AMP = 1  # peak of 32767 (about -90 dBFS): the helper sends no all-zero block, so not 0
 
 
@@ -7324,7 +7325,7 @@ class Suite:
 
     def window_microphone_only_while_recording(self):
         """Item 56: before the app records, lanternd runs no `pw-cat --record` and status has no
-        `recording`; while it records (source 7, 5 s, looking for 440 Hz) one `--record` child
+        `recording`; while it records (source 7, MIC_REC_SECS, looking for 440 Hz) one `--record` child
         naming the window's mic node runs within 3 s, `--target` the test source and linked only
         from it (mic_routed: a link elsewhere ends the item at once), status says `recording: true` and `echo:
         "off"` (the source seam), `pw-link -l` shows the mic node fed only from the test source's
@@ -7343,7 +7344,7 @@ class Suite:
                       "status says recording before the app records")
                 tag = audio_tag(56)
                 since = phone_now()
-                start_tone(TEST_APP, tag, rec_src=7, find_hz=440, secs=5)
+                start_tone(TEST_APP, tag, rec_src=7, find_hz=440, secs=MIC_REC_SECS)
 
                 def capturing():
                     if not mic_routed(win):  # G1: linked elsewhere ends the item at once
@@ -7357,7 +7358,7 @@ class Suite:
                 problems = mic_link_problems(pw_links(), win)
                 check(not problems, "the PC microphone's links: " + "; ".join(problems))
                 note(f"lantern-mic-{win} is fed only by {TEST_SOURCE}; no monitor port")
-                events = wait_tone_done(since, tag, 5)
+                events = wait_tone_done(since, tag, MIC_REC_SECS)
                 recs = [e for e in events if e.get("event") == "rec"]
                 fed = [e for e in recs if e.get("dev") == str(REMOTE_SUBMIX)
                        and float(e.get("share", "0") or 0) >= 0.9]

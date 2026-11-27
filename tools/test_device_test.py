@@ -7894,6 +7894,19 @@ class AudioItemsTests(unittest.TestCase):
             self.assertIn(want, argv)
         self.assertIn(("lantern open", dt.SERIAL, dt.TEST_APP), world.calls)
 
+    def test_item_56_records_long_enough_for_the_capture_to_start(self):
+        # Found on the Moto: the PC capture starts only after the phone reports the recording
+        # (about 2-3 s), so a 5 s recording left 2 fed rec lines; the item records MIC_REC_SECS.
+        world = FakeAudioWorld()
+        world.run(56)
+        starts = [c for c in world.calls if c[:3] == ("adb", "shell", "am")
+                  and c[3] == "start-foreground-service"]
+        self.assertEqual(len(starts), 1)
+        argv = " ".join(starts[0]) + " "
+        self.assertIn("--ei rec_src 7 ", argv)
+        self.assertIn(f"--ei secs {dt.MIC_REC_SECS} ", argv)
+        self.assertGreaterEqual(dt.MIC_REC_SECS, 8)
+
     def test_item_55_fails_on_each_broken_claim(self):
         for what, setup, want in (
                 ("other tone", lambda w: setattr(w, "sink_hz", 440), "1000 Hz"),
