@@ -5766,6 +5766,18 @@ def _drop_statements(containing):
     return transform
 
 
+def _replaced(old, new):
+    """A transform replacing `old` by `new` once in a function's source (as ast.unparse writes
+    it): a loosened check."""
+    import ast
+
+    def transform(fn):
+        src = ast.unparse(fn)
+        assert src.count(old) == 1, f"{old!r} found {src.count(old)} times"
+        fn.body = ast.parse(src.replace(old, new)).body[0].body
+    return transform
+
+
 # Where a value may reach a person or a file: these calls, any f-string, any raise.
 _SINKS = {"note", "print", "check", "abort_if", "ask", "Fail", "Abort", "CannotJudge", "open"}
 _FILE_WRITES = {"write", "write_text", "write_bytes", "writelines", "dump"}
@@ -5875,6 +5887,9 @@ class Fake8bWorld(FakeAgentWorld):
         # Final wave S-N2: what Klipper's text changes to (klipper_changes_after): his own new
         # copy, or "leak": the phone's current text (the item's written text reaching the PC).
         self.klipper_change = "his copy"
+        # Final wave S-N3: loosened checks.
+        self.stretch_first = None  # e.g. "clip": a non-agent stretch line before the agent's
+        self.readback_sensitive = False  # read_clipboard flags the item's written text
 
     def log(self, msg):
         self.logcat.append(("lantern", msg))
@@ -5952,6 +5967,8 @@ class Fake8bWorld(FakeAgentWorld):
                 self.show_notice()
                 return True, self.waiting(args)
             else:
+                if self.stretch_first:
+                    self.log(f"lock: phone locked ({self.stretch_first})")
                 self.log("lock: phone locked (agent)")
             self.stretch = True
         self.log("lock: agent query: locked")
@@ -5972,8 +5989,11 @@ class Fake8bWorld(FakeAgentWorld):
     def tool_read_clipboard(self, args):
         if self.locked:
             return self.locked_error()
-        return True, {"serial": args["serial"], "text": self.phone_clip["text"],
-                      "sensitive": self.phone_clip["sensitive"]}
+        text = self.phone_clip["text"]
+        sensitive = self.phone_clip["sensitive"]
+        if self.readback_sensitive and str(text).startswith(dt.CLIP_TAG):
+            sensitive = True
+        return True, {"serial": args["serial"], "text": text, "sensitive": sensitive}
 
     def tool_write_clipboard(self, args):
         if self.locked:
@@ -6738,6 +6758,46 @@ class Plan8bItemsTests(unittest.TestCase):
                     self.assertTrue(str(error).startswith(want[1:]), str(error))
                 else:
                     self.assertIn(want, str(error))
+
+    def test_loosened_checks_fail_with_their_own_message(self):
+        """Final wave S-N3: a knob per check that a loosening (not a removal) would let
+        through. With the knob the item fails with that check's message; with the check
+        loosened as the review did, the same run no longer fails with it."""
+        S = dt.SERIAL
+
+        def knob(**kw):
+            return lambda w: [setattr(w, k, v) for k, v in kw.items()]
+
+        def answer(tool, n, ok, body):
+            return lambda w: w.answers.__setitem__((tool, n), (ok, body))
+        cases = [
+            (54, knob(stretch_first="clip"),
+             "step 3: the lock stretch was opened by 'lock: phone locked (clip)'",
+             "opened[:1] == ['lock: phone locked (agent)']",
+             "'lock: phone locked (agent)' in opened"),
+            (51, knob(readback_sensitive=True),
+             "read_clipboard did not answer the written text with sensitive false",
+             "body.get('text') == text1 and body.get('sensitive') is False",
+             "body.get('text') == text1"),
+            (54, answer("read_clipboard", 1, False,
+                        {"error": "locked", "message": "phone locked; unlock attempted: unlocked"}),
+             "want locked: phone locked; unlock attempted: waiting",
+             "body.get('error') == 'locked' and str(body.get('message', '')).startswith("
+             "'phone locked; unlock attempted: waiting')",
+             "body.get('error') == 'locked'"),
+        ]
+        for n, setup, want, strict, loose in cases:
+            with self.subTest(item=n, want=want):
+                world = Fake8bWorld()
+                setup(world)
+                _, error, _ = self.run_item(n, world)
+                self.assertIsInstance(error, dt.Fail)
+                self.assertIn(want, str(error))
+                world = Fake8bWorld()
+                setup(world)
+                fn = _mutated(ITEMS_8B[n], _replaced(strict, loose))
+                _, error, _ = self.run_item(n, world, fn=fn)
+                self.assertNotIn(want, str(error), "the loosened check still failed the item")
 
     # -- every 8b item
 
