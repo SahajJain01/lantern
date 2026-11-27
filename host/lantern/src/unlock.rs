@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures_util::StreamExt;
-use lantern_proto::{LockReason, SecretPin};
+use lantern_proto::{unlock_detail, LockReason, SecretPin, UnlockOutcome};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -204,6 +204,21 @@ pub enum LockEvent {
     /// Phone `serial`'s session came up (a new session: no result crosses it). `session` is the
     /// hub's number for it: every PIN asked in one of its stretches carries it (design A16).
     Connected { serial: String, session: u64 },
+    /// An agent's `unlock_phone` read phone `serial` locked: how does its stretch stand? `ask`
+    /// is the hub's request id, echoed in the [`AgentUnlock`]. The prompt never starts a
+    /// lookup, hands on a PIN or opens a dialog for it.
+    AgentAsk { serial: String, ask: u64 },
+}
+
+/// The prompt's answer to one [`LockEvent::AgentAsk`]: the stretch ended in an unlock
+/// (`Unlocked`), or it is still locked and waiting for him (`Waiting`, with how its attempt
+/// ended). `detail` is always one of [`unlock_detail`]'s fixed values: never a helper reason,
+/// a PIN, a dialog text or a wallet value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentUnlock {
+    pub ask: u64,
+    pub outcome: UnlockOutcome,
+    pub detail: Option<&'static str>,
 }
 
 /// A PIN on its way to the run loop, pinned to the phone it is for. `saved`: it came from the
@@ -587,6 +602,10 @@ struct PhoneLock {
     session: u64,
     /// The session its open (or last) stretch began in: the number its PINs carry.
     stretch_session: u64,
+    /// Agents' asks waiting for the attempt in flight (hub request ids, in arrival order).
+    asks: Vec<u64>,
+    /// A saved PIN was handed on in this stretch (its one automatic attempt is used).
+    auto_used: bool,
 }
 
 /// Phones whose saved PIN failed (or may have been typed) in this run: never used again
@@ -718,6 +737,10 @@ struct Run {
     mutexes: HashMap<String, Arc<AsyncMutex<()>>>,
     /// The last hand-off number given (design A18).
     handoffs: u64,
+    /// Where the answers to agents' asks go (the hub's run loop); `None`: nowhere.
+    agent: Option<mpsc::UnboundedSender<AgentUnlock>>,
+    /// An answer found no receiver (logged once).
+    agent_gone: bool,
 }
 
 impl Run {
@@ -839,15 +862,61 @@ impl Run {
         }
     }
 
-    /// An attempt of `serial` (saved or typed) ended: a dialog clicked during it opens now
-    /// (Decision 8, design A15).
-    fn attempt_over(&mut self, serial: &str) {
+    /// An attempt of `serial` (saved or typed) ended (`why`, a value of [`unlock_detail`]):
+    /// the asks waiting for it are answered `Waiting` with `why`, and a dialog clicked during
+    /// it opens now (Decision 8, design A15).
+    fn attempt_over(&mut self, serial: &str, why: &'static str) {
         let Some(lock) = self.locks.get_mut(serial) else {
             return;
         };
-        if std::mem::take(&mut lock.dialog_waiting) && lock.stretch {
+        let asks = std::mem::take(&mut lock.asks);
+        let dialog = std::mem::take(&mut lock.dialog_waiting) && lock.stretch;
+        for ask in asks {
+            self.answer_ask(ask, UnlockOutcome::Waiting, Some(why));
+        }
+        if dialog {
             self.want_dialog(serial, "after the saved PIN");
         }
+    }
+
+    /// One answer to an agent's ask. With no receiver it is dropped (logged once).
+    fn answer_ask(&mut self, ask: u64, outcome: UnlockOutcome, detail: Option<&'static str>) {
+        let sent = self.agent.as_ref().is_some_and(|agent| {
+            agent
+                .send(AgentUnlock {
+                    ask,
+                    outcome,
+                    detail,
+                })
+                .is_ok()
+        });
+        if !sent && !std::mem::replace(&mut self.agent_gone, true) {
+            tracing::debug!(ask, "no receiver for agents' unlock answers; dropped");
+        }
+    }
+
+    /// An agent's `unlock_phone` read `serial` locked (Plan 8b): answered at once unless an
+    /// attempt is in flight (then by its end, [`Self::attempt_over`] or [`Self::end_stretch`]).
+    /// Never a lookup, a hand-off or a dialog.
+    async fn on_agent_ask(&mut self, serial: String, ask: u64) {
+        let lock = self.lock(&serial);
+        if !lock.stretch {
+            // The helper's `locked` reached the prompt before this ask: the stretch has ended
+            // since.
+            self.answer_ask(ask, UnlockOutcome::Unlocked, None);
+            return;
+        }
+        if lock.auto.busy() || lock.typed.is_some() {
+            lock.asks.push(ask);
+            return;
+        }
+        let detail = if lock.auto_used {
+            unlock_detail::SAVED_PIN_TRIED
+        } else {
+            unlock_detail::NO_SAVED_PIN
+        };
+        self.show_locked(&serial).await;
+        self.answer_ask(ask, UnlockOutcome::Waiting, Some(detail));
     }
 
     async fn on_locked(&mut self, serial: String, reason: LockReason) {
@@ -857,6 +926,7 @@ impl Run {
         }
         lock.stretch = true;
         lock.stretch_session = lock.session;
+        lock.auto_used = false;
         let stretch = lock.ended;
         let ready = !lock.auto.busy() && lock.typed.is_none();
         let try_saved = self.saved.is_some()
@@ -930,11 +1000,13 @@ impl Run {
                     };
                     match self.hand_on(handed).await {
                         Ok(()) => {
-                            self.lock(&serial).auto = Auto::Sent {
+                            let lock = self.lock(&serial);
+                            lock.auto = Auto::Sent {
                                 since: Instant::now(),
                                 held: guard,
                                 handoff,
                             };
+                            lock.auto_used = true;
                             tracing::info!(serial, "saved PIN: handed to the session");
                             return;
                         }
@@ -962,7 +1034,7 @@ impl Run {
         };
         tracing::info!(serial, why, "saved PIN: not used");
         self.show_locked(&serial).await;
-        self.attempt_over(&serial);
+        self.attempt_over(&serial, unlock_detail::NO_SAVED_PIN);
     }
 
     /// A lookup task that died (it never panics; an abort only at shutdown).
@@ -972,7 +1044,7 @@ impl Run {
             let lock = self.lock(&serial);
             lock.auto = Auto::Idle;
             self.show_locked(&serial).await;
-            self.attempt_over(&serial);
+            self.attempt_over(&serial, unlock_detail::NO_SAVED_PIN);
         }
     }
 
@@ -987,6 +1059,10 @@ impl Run {
         lock.ended += 1;
         lock.dialog_waiting = false;
         let shown = std::mem::take(&mut lock.shown);
+        let asks = std::mem::take(&mut lock.asks);
+        for ask in asks {
+            self.answer_ask(ask, UnlockOutcome::Unlocked, None);
+        }
         self.notices.close(shown).await;
         // A click queued for it is void: its next stretch asks again.
         self.queued.retain(|s| s != serial);
@@ -1051,7 +1127,9 @@ impl Run {
             if ok {
                 self.end_stretch(&serial).await;
             } else if dropped {
-                self.attempt_over(&serial);
+                // That result belongs to the expired attempt: its reason says nothing about
+                // the dropped PIN (design A15).
+                self.attempt_over(&serial, "unlock not confirmed");
             }
             return;
         }
@@ -1085,7 +1163,7 @@ impl Run {
                     self.show_locked(&serial).await;
                 }
             }
-            self.attempt_over(&serial);
+            self.attempt_over(&serial, unlock_detail::of(reason.as_deref()));
             return;
         }
         let typed = lock.typed.take();
@@ -1093,9 +1171,10 @@ impl Run {
         if let Some(typed) = typed {
             self.typed_result(&serial, ok, reason.as_deref(), typed);
         }
+        let why = unlock_detail::of(reason.as_deref());
         self.result_as_today(serial.clone(), ok, reason).await;
         if was_typed {
-            self.attempt_over(&serial);
+            self.attempt_over(&serial, why);
         }
     }
 
@@ -1199,10 +1278,10 @@ impl Run {
             drop(held);
             tracing::info!(serial, why = "not sent", "saved PIN: not used");
             self.show_locked(&serial).await;
-            self.attempt_over(&serial);
+            self.attempt_over(&serial, "unlock failed");
         } else if lock.typed.take().is_some() {
             tracing::debug!(serial, "the typed PIN was not sent");
-            self.attempt_over(&serial);
+            self.attempt_over(&serial, "unlock failed");
         }
     }
 
@@ -1253,10 +1332,10 @@ impl Run {
                 tracing::info!(serial, "saved PIN: no unlock result in time");
                 self.saved_failed(&serial, AutoOutcome::MaybeTyped, held)
                     .await;
-                self.attempt_over(&serial);
+                self.attempt_over(&serial, "unlock not confirmed");
             }
             if typed_due {
-                self.attempt_over(&serial);
+                self.attempt_over(&serial, "unlock not confirmed");
             }
         }
     }
@@ -1283,7 +1362,8 @@ impl Run {
                 self.saved_failed(&serial, AutoOutcome::MaybeTyped, held)
                     .await;
             }
-            self.attempt_over(&serial);
+            // The hub has answered this phone's waiting agents `session_ended` already.
+            self.attempt_over(&serial, "unlock not confirmed");
         }
         self.tidy(serial, false);
     }
@@ -1426,6 +1506,7 @@ impl Run {
                 self.on_connected(serial).await
             }
             LockEvent::Forget { serial } => self.tidy(serial, true),
+            LockEvent::AgentAsk { serial, ask } => self.on_agent_ask(serial, ask).await,
         }
     }
 }
@@ -1450,6 +1531,9 @@ const REMEMBER: &str = ". Lantern will remember it.";
 /// (no notice unless that fails), and a typed PIN that cleanly unlocks it is saved. The
 /// wallet runs only in spawned tasks; the record writes that guard against a repeated PIN
 /// run in this loop.
+///
+/// An agent's [`LockEvent::AgentAsk`] is answered on `agent` (Plan 8b): at once when no
+/// attempt is in flight, else when that attempt ends.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     conn: Connection,
@@ -1460,6 +1544,7 @@ pub async fn run(
     exe: PathBuf,
     prompt: Prompt,
     saved: Option<Saved>,
+    agent: Option<mpsc::UnboundedSender<AgentUnlock>>,
 ) -> Result<()> {
     let (notices, mut actions) = Notices::new(conn).await?;
     let generation = notices.server_generation();
@@ -1479,6 +1564,8 @@ pub async fn run(
         chores: JoinSet::new(),
         mutexes: HashMap::new(),
         handoffs: 0,
+        agent,
+        agent_gone: false,
     };
     let mut requests = requests.0;
     // Whether `requests` can still deliver (every Request dropped: stop polling it).
@@ -1627,11 +1714,13 @@ fn reopen(exe: &std::path::Path, serial: &str, apps: Vec<(String, u32)>) {
 }
 
 /// Starts [`run`] on its own session-bus connection (5 s to connect), with the [`Request`]
-/// handle the tray holds. Without a bus there is no unlock prompt: one warning, and `None`.
+/// handle the tray holds; agents' asks are answered on `agent`. Without a bus there is no
+/// unlock prompt: one warning, and `None`.
 pub async fn spawn(
     events: mpsc::UnboundedReceiver<LockEvent>,
     view: watch::Receiver<View>,
     pins: mpsc::Sender<PinFor>,
+    agent: mpsc::UnboundedSender<AgentUnlock>,
 ) -> Option<(JoinHandle<()>, Request)> {
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     let conn = match tokio::time::timeout(TIMEOUT, Connection::session()).await {
@@ -1661,7 +1750,12 @@ pub async fn spawn(
             state_dir,
             attempt_limit: ATTEMPT_LIMIT,
         });
-        if let Err(error) = run(conn, events, requests, view, pins, exe, prompt, saved).await {
+        let agent = Some(agent);
+        if let Err(error) = run(
+            conn, events, requests, view, pins, exe, prompt, saved, agent,
+        )
+        .await
+        {
             tracing::warn!(error = format!("{error:#}"), "unlock prompt stopped");
         }
     });

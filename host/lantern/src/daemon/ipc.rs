@@ -99,6 +99,15 @@ pub const MAX_INFLIGHT: usize = 8;
 pub const OWED_RETRY: Duration = Duration::from_millis(100);
 /// An agent action may take its gesture's length plus this (an action without one: this).
 pub const ACT_MARGIN: Duration = Duration::from_secs(2);
+/// How long an agent's `unlock_phone` waits for the helper's `lock_state` (Plan 8b Decision
+/// 10: the helper's `dumpsys trust` read is capped at 3 s and can queue behind one other read).
+pub const LOCK_LIMIT: Duration = Duration::from_secs(8);
+/// How long an agent's `unlock_phone` (or a locked clipboard call) waits for the unlock
+/// prompt's answer: wallet `OP_LIMIT` 10 s + `HANDOFF_WAIT` 2 s + `ATTEMPT_LIMIT` 60 s and a
+/// margin (Plan 8b Decision 3).
+pub const UNLOCK_LIMIT: Duration = Duration::from_secs(80);
+/// How long an agent's clipboard call waits for the helper's `clip_result` (Decision 10).
+pub const CLIP_LIMIT: Duration = Duration::from_secs(8);
 
 /// The agent limits (Decision 17); tests pass smaller ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +116,12 @@ pub struct AgentLimits {
     pub shot: Duration,
     pub open: Duration,
     pub close: Duration,
+    /// [`LOCK_LIMIT`].
+    pub lock: Duration,
+    /// [`UNLOCK_LIMIT`].
+    pub unlock: Duration,
+    /// [`CLIP_LIMIT`].
+    pub clip: Duration,
     pub user_pause: Duration,
     pub max_agents: usize,
     pub max_inflight: usize,
@@ -122,6 +137,9 @@ impl Default for AgentLimits {
             shot: SHOT_LIMIT,
             open: OPEN_LIMIT,
             close: CLOSE_LIMIT,
+            lock: LOCK_LIMIT,
+            unlock: UNLOCK_LIMIT,
+            clip: CLIP_LIMIT,
             user_pause: USER_PAUSE,
             max_agents: MAX_AGENTS,
             max_inflight: MAX_INFLIGHT,
@@ -789,6 +807,12 @@ impl Hub {
     /// The helper's lock messages go to `events` as [`LockEvent`]s.
     pub fn set_lock_events(&mut self, events: mpsc::UnboundedSender<LockEvent>) {
         self.lock_events = Some(events);
+    }
+
+    /// Whether the unlock prompt can take lock events: it was started and no event has been
+    /// refused since (Plan 8b: an agent's ask is never sent to a prompt that is gone).
+    fn prompt_running(&self) -> bool {
+        self.lock_events.is_some() && !self.prompt_gone.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether phone `serial`'s PIN lock is in the way (for [`super::control::View::locked`]);
@@ -2246,6 +2270,7 @@ impl Hub {
                     let failed = (error.is_some() || code.is_some()).then_some((error, code));
                     self.agents_type_result(serial, id, win, failed).await?;
                 }
+                Ok(Control::LockState { id, state }) => self.agents_lock_state(serial, id, state),
                 // Host-only types never come from a helper (never formatted: type and size).
                 Ok(
                     Control::Agent
@@ -2254,7 +2279,10 @@ impl Hub {
                     | Control::Shot { .. }
                     | Control::ShotResult { .. }
                     | Control::UiTree { .. }
-                    | Control::UiType { .. },
+                    | Control::UiType { .. }
+                    | Control::LockQuery { .. }
+                    | Control::ClipRead { .. }
+                    | Control::ClipWrite { .. },
                 ) => tracing::debug!(
                     serial,
                     t = control_type(&frame.payload),
@@ -2400,6 +2428,11 @@ impl Hub {
                     | Control::AgentReply { .. }
                     | Control::Shot { .. }
                     | Control::ShotResult { .. }
+                    | Control::LockQuery { .. }
+                    | Control::LockState { .. }
+                    | Control::ClipRead { .. }
+                    | Control::ClipWrite { .. }
+                    | Control::ClipResult { .. }
             )
         ) {
             tracing::debug!(

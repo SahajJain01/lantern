@@ -298,6 +298,9 @@ pub struct Parts {
     pub unlock: Option<mpsc::Receiver<unlock::PinFor>>,
     /// Gets the helper's `locked`/`unlocked`/`unlock_result` and the opens to redo.
     pub lock_events: Option<mpsc::UnboundedSender<LockEvent>>,
+    /// The unlock prompt's answers to agents' asks ([`LockEvent::AgentAsk`]); set only when
+    /// the prompt started.
+    pub agent_unlocks: Option<mpsc::UnboundedReceiver<unlock::AgentUnlock>>,
     /// The device records (`devices/<serial>.json`) holding each phone's `off`/`live` flags.
     /// With `None` the flags live in memory only.
     pub state_dir: Option<PathBuf>,
@@ -342,6 +345,7 @@ struct Controls {
     connect_events: Option<mpsc::Sender<ConnectEvent>>,
     opener: Option<Opener>,
     notif_clicks: Option<mpsc::Receiver<NotifClick>>,
+    agent_unlocks: Option<mpsc::UnboundedReceiver<unlock::AgentUnlock>>,
 }
 
 /// [`serve`] with the daemon's optional [`Parts`].
@@ -371,6 +375,7 @@ where
         notify,
         unlock,
         lock_events,
+        agent_unlocks,
         state_dir,
         timing,
         connect_events,
@@ -421,6 +426,7 @@ where
         connect_events,
         opener,
         notif_clicks,
+        agent_unlocks,
     };
     let path = hub.socket_path();
     let result = drive(
@@ -755,6 +761,7 @@ where
         connect_events,
         opener,
         mut notif_clicks,
+        mut agent_unlocks,
     } = controls;
     let mut names = NameCache {
         names,
@@ -1124,6 +1131,16 @@ where
                 // are read again: the undo turned "Remember {name}'s PIN" off.
                 table.read(&serial);
                 table.refresh_known();
+            }
+            answer = async { agent_unlocks.as_mut().expect("guarded").recv().await }, if agent_unlocks.is_some() => {
+                match answer {
+                    // The prompt's answer to an agent's `unlock_phone` (Plan 8b).
+                    Some(answer) => hub.agent_unlock(answer),
+                    None => {
+                        tracing::debug!("agent unlock answers closed");
+                        agent_unlocks = None;
+                    }
+                }
             }
             pin = async { unlock.as_mut().expect("guarded").recv().await }, if unlock.is_some() => {
                 match pin {
@@ -1745,15 +1762,17 @@ pub async fn run() -> Result<()> {
     // lock events go to it. Without a session bus there is neither.
     let (pin_tx, pin_rx) = mpsc::channel::<unlock::PinFor>(1);
     let (lock_tx, lock_rx) = mpsc::unbounded_channel();
-    let prompt = crate::unlock::spawn(lock_rx, view_rx.clone(), pin_tx).await;
+    // Its answers to agents' asks: one per ask, no secret (Plan 8b).
+    let (agent_tx, agent_rx) = mpsc::unbounded_channel::<unlock::AgentUnlock>();
+    let prompt = crate::unlock::spawn(lock_rx, view_rx.clone(), pin_tx, agent_tx).await;
     // The prompts' tasks: quitting waits for them to close their notices.
     let mut prompts = Vec::new();
-    let (unlock, lock_events, request) = match prompt {
+    let (unlock, lock_events, agent_unlocks, request) = match prompt {
         Some((task, request)) => {
             prompts.push(task);
-            (Some(pin_rx), Some(lock_tx), Some(request))
+            (Some(pin_rx), Some(lock_tx), Some(agent_rx), Some(request))
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     // The connect prompt on its own bus connection: "plugged in" / "Connect your …" / "Plug in
     // your …"; its Connect click comes back as a command. Without a session bus there is none:
@@ -1806,6 +1825,7 @@ pub async fn run() -> Result<()> {
         view: Some(view_tx),
         unlock,
         lock_events,
+        agent_unlocks,
         state_dir: companion::state_dir(),
         timing,
         // Setting this also turns opens for a phone that isn't connected into offers

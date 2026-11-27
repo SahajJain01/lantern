@@ -587,6 +587,7 @@ async fn unlock_row_click_prompts() {
         PathBuf::from("/bin/false"),
         prompt,
         None,
+        None,
     ));
     events
         .send(LockEvent::Locked {
@@ -643,6 +644,7 @@ async fn unlock_row_click_names_its_phone() {
         pins_tx,
         PathBuf::from("/bin/false"),
         prompt,
+        None,
         None,
     ));
     events

@@ -3384,3 +3384,538 @@ async fn his_second_button_still_held_after_the_first_up() {
     assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
     daemon.shutdown().await;
 }
+
+// --- Plan 8b, Task 3: unlock_phone -----------------------------------------------------------
+
+mod unlock_phone {
+    use super::*;
+    use lantern::unlock::{AgentUnlock, LockEvent};
+    use lantern_proto::{unlock_detail, LockRead, UnlockOutcome};
+
+    /// The test plays the unlock prompt: it reads the hub's lock events and answers its asks.
+    pub struct Prompt {
+        pub events: mpsc::UnboundedReceiver<LockEvent>,
+        pub answers: mpsc::UnboundedSender<AgentUnlock>,
+    }
+
+    impl Prompt {
+        /// The next lock event that is not a session's `Connected`.
+        pub async fn next(&mut self) -> LockEvent {
+            loop {
+                let event = timeout(STEP, self.events.recv())
+                    .await
+                    .expect("no lock event")
+                    .expect("lock events closed");
+                if !matches!(event, LockEvent::Connected { .. }) {
+                    return event;
+                }
+            }
+        }
+
+        /// No lock event but `Connected` within `d`.
+        pub async fn assert_quiet(&mut self, d: Duration) {
+            let deadline = Instant::now() + d;
+            while let Ok(Some(event)) = timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                self.events.recv(),
+            )
+            .await
+            {
+                assert!(
+                    matches!(event, LockEvent::Connected { .. }),
+                    "the prompt got {event:?}"
+                );
+            }
+        }
+
+        pub fn answer(&self, ask: u64, outcome: UnlockOutcome, detail: Option<&'static str>) {
+            self.answers
+                .send(AgentUnlock {
+                    ask,
+                    outcome,
+                    detail,
+                })
+                .unwrap();
+        }
+    }
+
+    /// Parts with the lock events going to a test-held prompt and its answers coming back.
+    pub fn with_prompt(parts: &mut Parts) -> Prompt {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (answers, answers_rx) = mpsc::unbounded_channel();
+        parts.lock_events = Some(events_tx);
+        parts.agent_unlocks = Some(answers_rx);
+        Prompt { events, answers }
+    }
+
+    pub async fn prompt_rig(limits: AgentLimits) -> (Daemon, FakeHelper, Prompt) {
+        let mut prompt = None;
+        let (daemon, helper, _) = rig_with(limits, |p| prompt = Some(with_prompt(p))).await;
+        (daemon, helper, prompt.unwrap())
+    }
+
+    pub fn unlock(serial: &str) -> AgentCall {
+        AgentCall::Unlock {
+            serial: serial.into(),
+        }
+    }
+
+    /// The `lock_query` the helper got next: its id (on stream 0).
+    pub async fn lock_query_id(helper: &mut FakeHelper) -> u64 {
+        let f = helper.next_not_bye().await;
+        assert_eq!(f.stream, 0, "lock_query goes on stream 0");
+        match decode(&f) {
+            Control::LockQuery { id } => id,
+            _ => panic!("helper got something else than lock_query"),
+        }
+    }
+
+    pub fn lock_state(id: u64, state: LockRead) -> Frame {
+        control(0, Control::LockState { id, state })
+    }
+
+    pub fn unlock_result(outcome: UnlockOutcome, detail: Option<&str>) -> Reply {
+        Ok(AgentResult::Unlock {
+            serial: "dev".into(),
+            outcome,
+            detail: detail.map(str::to_owned),
+        })
+    }
+
+    /// The agent gets no reply within `d`.
+    pub async fn assert_no_reply(agent: &mut FakeAgent, d: Duration) {
+        if let Ok(frame) = timeout(d, read_frame_async(&mut agent.stream)).await {
+            panic!(
+                "the agent got a reply: {:?}",
+                frame.map(|f| f.map(|f| f.stream))
+            );
+        }
+    }
+
+    /// The rest of what the helper got carries no `unlock` frame (the tool never makes an
+    /// attempt of its own).
+    pub async fn assert_no_unlock_frame(helper: &mut FakeHelper) {
+        for f in helper.drain().await {
+            if f.kind == Kind::Control {
+                assert!(
+                    !matches!(Control::decode(&f.payload), Ok(Control::Unlock { .. })),
+                    "an unlock frame was sent"
+                );
+            }
+        }
+    }
+
+    /// `Unlock` on phone `dev`, the helper reads it locked (opening the stretch first, as the
+    /// helper does): the prompt gets `Locked{Agent}` then `AgentAsk{rid}`. Returns (id, rid).
+    pub async fn asked(
+        agent: &mut FakeAgent,
+        helper: &mut FakeHelper,
+        prompt: &mut Prompt,
+        opens_stretch: bool,
+    ) -> (u64, u64) {
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(helper).await;
+        if opens_stretch {
+            helper.send(control(
+                0,
+                Control::Locked {
+                    reason: LockReason::Agent,
+                },
+            ));
+        }
+        helper.send(lock_state(rid, LockRead::Locked));
+        if opens_stretch {
+            assert_eq!(
+                prompt.next().await,
+                LockEvent::Locked {
+                    serial: "dev".into(),
+                    reason: LockReason::Agent
+                }
+            );
+        }
+        assert_eq!(
+            prompt.next().await,
+            LockEvent::AgentAsk {
+                serial: "dev".into(),
+                ask: rid
+            }
+        );
+        (id, rid)
+    }
+
+    #[test]
+    fn limits_8b() {
+        let l = AgentLimits::default();
+        assert_eq!(l.lock, Duration::from_secs(8));
+        assert_eq!(l.unlock, Duration::from_secs(80));
+        assert_eq!(l.clip, Duration::from_secs(8));
+        assert_eq!(
+            (ipc::LOCK_LIMIT, ipc::UNLOCK_LIMIT, ipc::CLIP_LIMIT),
+            (l.lock, l.unlock, l.clip)
+        );
+    }
+
+    #[tokio::test]
+    async fn unlock_of_an_unlocked_phone() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        helper.send(lock_state(rid, LockRead::Unlocked));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::AlreadyUnlocked, None)
+        );
+        prompt.assert_quiet(Duration::from_millis(300)).await;
+        // A serial the view does not list.
+        let (code, _) = err_code(agent.ask(unlock("nope")).await);
+        assert_eq!(code, code::NO_PHONE);
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_of_a_locked_phone_asks_the_prompt() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        assert_no_reply(&mut agent, Duration::from_millis(200)).await;
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Unlocked, None)
+        );
+        // Again, the stretch still open: no second `Locked`, the prompt answers waiting.
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, false).await;
+        prompt.answer(
+            rid,
+            UnlockOutcome::Waiting,
+            Some(unlock_detail::NO_SAVED_PIN),
+        );
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Waiting, Some("no saved PIN"))
+        );
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lock_unknown_is_reported() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        helper.send(lock_state(rid, LockRead::Unknown));
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::LOCK_UNKNOWN.into(),
+                "the phone's lock state could not be read; try again".into()
+            )
+        );
+        prompt.assert_quiet(Duration::from_millis(300)).await;
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lock_reply_for_another_id_or_phone_is_dropped() {
+        let mut parts = Parts::default();
+        let mut prompt = with_prompt(&mut parts);
+        let (daemon, mut dev, mut b) = two_phones(parts).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut dev).await;
+        // Phone b answers with dev's id; dev answers another id.
+        b.send(lock_state(rid, LockRead::Unlocked));
+        dev.send(lock_state(rid + 1, LockRead::Unlocked));
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        // A locked read from b with dev's id opens nothing either.
+        b.send(lock_state(rid, LockRead::Locked));
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        prompt.assert_quiet(Duration::from_millis(100)).await;
+        dev.send(lock_state(rid, LockRead::Unlocked));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::AlreadyUnlocked, None)
+        );
+        assert_no_unlock_frame(&mut dev).await;
+        assert_no_unlock_frame(&mut b).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lock_read_times_out_and_the_late_reply_is_dropped() {
+        let limits = limits_with(|l| l.lock = Duration::from_millis(300));
+        let (daemon, mut helper, mut prompt) = prompt_rig(limits).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::TIMEOUT.into(),
+                "the phone did not answer the lock read".into()
+            )
+        );
+        helper.send(lock_state(rid, LockRead::Locked));
+        // The agent's next call gets its own reply; the late read asked the prompt nothing.
+        assert!(matches!(
+            agent.ask(AgentCall::ListPhones).await,
+            Ok(AgentResult::Phones { .. })
+        ));
+        prompt.assert_quiet(Duration::from_millis(300)).await;
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_answer_for_another_ask_is_dropped() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        prompt.answer(rid + 1, UnlockOutcome::Unlocked, None);
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        prompt.answer(rid, UnlockOutcome::Waiting, Some("wrong PIN"));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Waiting, Some("wrong PIN"))
+        );
+        // A duplicate answers nothing more: the next reply is the next call's own.
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert!(matches!(
+            agent.ask(AgentCall::ListPhones).await,
+            Ok(AgentResult::Phones { .. })
+        ));
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_times_out() {
+        let limits = limits_with(|l| l.unlock = Duration::from_millis(300));
+        let (daemon, mut helper, mut prompt) = prompt_rig(limits).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::TIMEOUT.into(),
+                "the unlock did not finish within 300 ms".into()
+            )
+        );
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert!(matches!(
+            agent.ask(AgentCall::ListPhones).await,
+            Ok(AgentResult::Phones { .. })
+        ));
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_end_answers_waiting_unlocks() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        // One waits on the lock read, one on the prompt.
+        let first = agent.call(unlock("dev")).await;
+        let _ = lock_query_id(&mut helper).await;
+        let (second, _) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        let started = Instant::now();
+        helper.die();
+        let mut got = vec![agent.next_reply().await, agent.next_reply().await];
+        assert!(started.elapsed() < STEP, "not answered at once");
+        got.sort_by_key(|(id, _)| *id);
+        assert_eq!(got[0].0, first);
+        assert_eq!(got[1].0, second);
+        for (_, reply) in got {
+            assert_eq!(err_code(reply).0, code::SESSION_ENDED);
+        }
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_prompt_is_unlock_unavailable() {
+        let want = (
+            code::UNLOCK_UNAVAILABLE.to_owned(),
+            "Lantern's unlock prompt is not running".to_owned(),
+        );
+        // No prompt at all.
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        assert_eq!(err_code(agent.ask(unlock("dev")).await), want);
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+
+        // A prompt that is gone: the session's `Connected` was refused.
+        let (events, events_rx) = mpsc::unbounded_channel();
+        drop(events_rx);
+        let (daemon, mut helper, _) =
+            rig_with(AgentLimits::default(), |p| p.lock_events = Some(events)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        assert_eq!(err_code(agent.ask(unlock("dev")).await), want);
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+
+        // The prompt goes while the lock is read: the ask it can't take is answered at once.
+        let (daemon, mut helper, prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        drop(prompt);
+        let started = Instant::now();
+        helper.send(lock_state(rid, LockRead::Locked));
+        assert_eq!(err_code(agent.reply(id).await), want);
+        assert!(started.elapsed() < STEP);
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_is_not_paused() {
+        let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+        let (daemon, mut helper, mut prompt) = prompt_rig(limits).await;
+        let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        // An action is paused ...
+        assert_eq!(
+            err_code(agent.ask(tap(w1, 1, 1)).await).0,
+            code::USER_ACTIVE
+        );
+        // ... the unlock is not.
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Unlocked, None)
+        );
+        daemon.shutdown().await;
+    }
+
+    /// Task 2's review: a `lock_state{locked}` with no new `locked` frame (the helper's stretch
+    /// was already open) asks the prompt about the open stretch and is answered by it.
+    #[tokio::test]
+    async fn locked_read_with_the_stretch_already_open() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        helper.send(control(
+            0,
+            Control::Locked {
+                reason: LockReason::Open,
+            },
+        ));
+        assert_eq!(
+            prompt.next().await,
+            LockEvent::Locked {
+                serial: "dev".into(),
+                reason: LockReason::Open
+            }
+        );
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, false).await;
+        prompt.answer(
+            rid,
+            UnlockOutcome::Waiting,
+            Some(unlock_detail::NO_SAVED_PIN),
+        );
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Waiting, Some("no saved PIN"))
+        );
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    /// Task 2's review: a stale `locked` read racing the helper's poll arrives just after its
+    /// `unlocked`. The hub keeps the helper's order on the prompt's queue (`Unlocked` before the
+    /// ask; a reopened stretch's `Locked{agent}` before it and its ending `Unlocked` after), so
+    /// the prompt answers from the stretch as it stands and nothing waits for the limit.
+    #[tokio::test]
+    async fn stale_locked_read_just_after_the_unlock() {
+        let limits = limits_with(|l| l.unlock = Duration::from_secs(60));
+        let (daemon, mut helper, mut prompt) = prompt_rig(limits).await;
+        let dev = || "dev".to_owned();
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        for reopens in [false, true] {
+            helper.send(control(
+                0,
+                Control::Locked {
+                    reason: LockReason::Open,
+                },
+            ));
+            assert!(matches!(prompt.next().await, LockEvent::Locked { .. }));
+            let id = agent.call(unlock("dev")).await;
+            let rid = lock_query_id(&mut helper).await;
+            helper.send(control(0, Control::Unlocked));
+            if reopens {
+                helper.send(control(
+                    0,
+                    Control::Locked {
+                        reason: LockReason::Agent,
+                    },
+                ));
+            }
+            helper.send(lock_state(rid, LockRead::Locked));
+            if reopens {
+                // The helper's next poll ends the reopened stretch.
+                helper.send(control(0, Control::Unlocked));
+            }
+            assert_eq!(prompt.next().await, LockEvent::Unlocked { serial: dev() });
+            if reopens {
+                assert_eq!(
+                    prompt.next().await,
+                    LockEvent::Locked {
+                        serial: dev(),
+                        reason: LockReason::Agent
+                    }
+                );
+            }
+            assert_eq!(
+                prompt.next().await,
+                LockEvent::AgentAsk {
+                    serial: dev(),
+                    ask: rid
+                }
+            );
+            if reopens {
+                assert_eq!(prompt.next().await, LockEvent::Unlocked { serial: dev() });
+            }
+            // The prompt's answer (tests/unlock.rs `stale_locked_read_after_the_unlock`).
+            prompt.answer(rid, UnlockOutcome::Unlocked, None);
+            assert_eq!(
+                agent.reply(id).await,
+                unlock_result(UnlockOutcome::Unlocked, None)
+            );
+            assert!(
+                !agent
+                    .ask(AgentCall::ListPhones)
+                    .await
+                    .is_ok_and(|r| matches!(r, AgentResult::Phones { phones } if phones[0].locked)),
+                "the phone still reads locked"
+            );
+        }
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_never_sends_an_unlock_frame() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        for n in 0..5 {
+            let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, n == 0).await;
+            prompt.answer(
+                rid,
+                UnlockOutcome::Waiting,
+                Some(unlock_detail::NO_SAVED_PIN),
+            );
+            assert_eq!(
+                agent.reply(id).await,
+                unlock_result(UnlockOutcome::Waiting, Some("no saved PIN"))
+            );
+        }
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+}

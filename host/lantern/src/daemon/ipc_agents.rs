@@ -17,9 +17,11 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use lantern_proto::{
-    code, AgentApp, AgentCall, AgentPhone, AgentWindow, KeyAction, PointerAction, ShotPng, UiText,
-    UiTreeJson, MAX_SHOT_PNG,
+    code, AgentApp, AgentCall, AgentPhone, AgentWindow, KeyAction, LockRead, PointerAction,
+    ShotPng, UiText, UiTreeJson, UnlockOutcome, MAX_SHOT_PNG,
 };
+
+use crate::unlock::AgentUnlock;
 
 use super::super::agent_input::{self, Gesture, UserActivity};
 use super::*;
@@ -114,7 +116,15 @@ pub(super) enum Wait {
         /// The session's helper queue the task sends to (a cancel goes there too).
         helper: mpsc::Sender<Frame>,
     },
+    /// `unlock_phone`: phone `serial`'s helper's `lock_state` (a fresh lock read).
+    Lock { serial: String },
+    /// The unlock prompt's [`AgentUnlock`] for phone `serial` (`clip`: asked for a clipboard
+    /// call that found the phone locked, answered as its `locked` error).
+    Unlock { serial: String, clip: bool },
 }
+
+/// `unlock_unavailable`'s message: the prompt never started, or it is gone.
+const NO_PROMPT: &str = "Lantern's unlock prompt is not running";
 
 /// What an action's task and the hub share. The task sends each frame only while holding the
 /// lock and only while not `stopped`, and records where its pointer is down; the hub stops it
@@ -376,7 +386,8 @@ fn call_serial(call: &AgentCall) -> Option<&str> {
         AgentCall::Connect { serial }
         | AgentCall::Disconnect { serial }
         | AgentCall::ListApps { serial }
-        | AgentCall::OpenApp { serial, .. } => Some(serial),
+        | AgentCall::OpenApp { serial, .. }
+        | AgentCall::Unlock { serial } => Some(serial),
         AgentCall::ListWindows { serial } => serial.as_deref(),
         _ => None,
     }
@@ -483,6 +494,10 @@ impl Hub {
                     format!("the phone did not set the text within {}", span(l.tree))
                 }
                 Wait::Act { .. } => "the action did not finish in time".to_owned(),
+                Wait::Lock { .. } => "the phone did not answer the lock read".to_owned(),
+                Wait::Unlock { .. } => {
+                    format!("the unlock did not finish within {}", span(l.unlock))
+                }
             };
             tracing::info!(rid, "agent request timed out");
             if let Wait::Type { serial, win, .. } = wait {
@@ -755,6 +770,7 @@ impl Hub {
             AgentCall::ReadTree { win } => return self.agent_read_tree(cid, id, win).await,
             AgentCall::Screenshot { win } => return self.agent_screenshot(cid, id, win).await,
             AgentCall::Type { win, text } => return self.agent_type(cid, id, win, text).await,
+            AgentCall::Unlock { serial } => return self.agent_unlock_call(cid, id, serial).await,
             call => return self.agent_act(cid, id, call).await,
         }
         Ok(())
@@ -1036,6 +1052,144 @@ impl Hub {
             control(0, Control::UiTree { id: rid, win }),
         )
         .await
+    }
+
+    /// `unlock_phone` (Plan 8b): a fresh lock read, `lock_query{id: rid}` to the phone's helper
+    /// on stream 0, answered by its `lock_state` with that id ([`Self::agents_lock_state`]).
+    /// Not paused by his input (Decision 4): it injects nothing. It never makes an attempt of
+    /// its own: a locked phone is the unlock prompt's (Plan 7's) to unlock.
+    async fn agent_unlock_call(
+        &mut self,
+        cid: u64,
+        id: u64,
+        serial: String,
+    ) -> Result<(), HelperWedged> {
+        let Some(helper) = self.link(&serial).map(|link| link.helper.clone()) else {
+            let reply = if self.view.phone(&serial).is_some() {
+                error(code::NOT_CONNECTED, NOT_CONNECTED)
+            } else {
+                error(code::NO_PHONE, "no such phone; list phones")
+            };
+            self.reply_now(cid, id, Err(reply));
+            return Ok(());
+        };
+        if !self.prompt_running() {
+            self.reply_now(cid, id, Err(error(code::UNLOCK_UNAVAILABLE, NO_PROMPT)));
+            return Ok(());
+        }
+        let limit = self.agent_limits.lock;
+        let wait = Wait::Lock {
+            serial: serial.clone(),
+        };
+        let rid = self.wait_for(cid, id, limit, wait);
+        tracing::info!(serial, rid, "agent unlock asked");
+        self.flush_owed(&serial).await?;
+        to_helper(&serial, &helper, control(0, Control::LockQuery { id: rid })).await
+    }
+
+    /// A `lock_state` from phone `serial`'s helper: credited only to the waiting lock read
+    /// with that `id` of that phone; anything else is dropped.
+    pub(super) fn agents_lock_state(&mut self, serial: &str, id: u64, state: LockRead) {
+        let ours = self
+            .agents
+            .pending
+            .get(&id)
+            .is_some_and(|p| matches!(&p.wait, Wait::Lock { serial: s } if s == serial));
+        if !ours {
+            tracing::debug!(id, serial, "lock state for no waiting read; dropped");
+            return;
+        }
+        match state {
+            LockRead::Unlocked => {
+                let reply = AgentResult::Unlock {
+                    serial: serial.to_owned(),
+                    outcome: UnlockOutcome::AlreadyUnlocked,
+                    detail: None,
+                };
+                self.answer(id, Ok(reply));
+            }
+            LockRead::Unknown => {
+                let msg = "the phone's lock state could not be read; try again";
+                self.answer(id, Err(error(code::LOCK_UNKNOWN, msg)));
+            }
+            LockRead::Locked => self.await_unlock(id, serial, false),
+        }
+    }
+
+    /// Waiting request `rid` found phone `serial` locked: it now waits (up to the `unlock`
+    /// limit) for the unlock prompt's answer to `AgentAsk{serial, ask: rid}`. With no prompt,
+    /// or one that did not take the ask, it is answered at once: the tool `unlock_unavailable`,
+    /// a clipboard call (`clip`) `locked`.
+    pub(super) fn await_unlock(&mut self, rid: u64, serial: &str, clip: bool) {
+        if !self.agents.pending.contains_key(&rid) {
+            return;
+        }
+        if self.prompt_running() {
+            let deadline = Instant::now() + self.agent_limits.unlock;
+            if let Some(pending) = self.agents.pending.get_mut(&rid) {
+                pending.wait = Wait::Unlock {
+                    serial: serial.to_owned(),
+                    clip,
+                };
+                pending.deadline = deadline;
+            }
+            self.lock_event(LockEvent::AgentAsk {
+                serial: serial.to_owned(),
+                ask: rid,
+            });
+            // A refused send only marks the prompt gone: never wait out the limit for it.
+            if self.prompt_running() {
+                return;
+            }
+        }
+        let reply = if clip {
+            let msg = "phone locked; Lantern's unlock prompt is not running";
+            error(code::LOCKED, msg)
+        } else {
+            error(code::UNLOCK_UNAVAILABLE, NO_PROMPT)
+        };
+        self.answer(rid, Err(reply));
+    }
+
+    /// The unlock prompt's answer: credited only to the waiting `Wait::Unlock` with its `ask`
+    /// (the `rid`); anything else (late, duplicate, unknown) is dropped. `detail` is one of
+    /// `agent::unlock_detail`'s fixed values.
+    pub fn agent_unlock(&mut self, answer: AgentUnlock) {
+        let AgentUnlock {
+            ask,
+            outcome,
+            detail,
+        } = answer;
+        let Some((serial, clip)) = self.agents.pending.get(&ask).and_then(|p| match &p.wait {
+            Wait::Unlock { serial, clip } => Some((serial.clone(), *clip)),
+            _ => None,
+        }) else {
+            tracing::debug!(ask, "unlock answer for no waiting request; dropped");
+            return;
+        };
+        tracing::info!(
+            rid = ask,
+            ?outcome,
+            detail = detail.unwrap_or(""),
+            "agent unlock answered"
+        );
+        let reply = if clip {
+            let msg = match outcome {
+                UnlockOutcome::Unlocked => "phone locked; unlock attempted: unlocked".to_owned(),
+                _ => format!(
+                    "phone locked; unlock attempted: waiting ({})",
+                    lantern_proto::unlock_detail::of(detail)
+                ),
+            };
+            Err(error(code::LOCKED, msg))
+        } else {
+            Ok(AgentResult::Unlock {
+                serial,
+                outcome,
+                detail: detail.map(str::to_owned),
+            })
+        };
+        self.answer(ask, reply);
     }
 
     /// `screenshot`: `shot{id: rid}` to the window's client on its stream; answered by its
@@ -1810,6 +1964,8 @@ impl Hub {
                 | Wait::Tree { serial: s, .. }
                 | Wait::Type { serial: s, .. }
                 | Wait::Act { serial: s, .. }
+                | Wait::Lock { serial: s }
+                | Wait::Unlock { serial: s, .. }
                     if s == serial =>
                 {
                     ended.push(*rid)
