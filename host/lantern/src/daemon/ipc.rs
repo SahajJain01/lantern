@@ -1275,10 +1275,11 @@ impl Hub {
         out.set(self.clip.from_phone(serial, text));
     }
 
-    /// A `notif` from phone `serial`'s helper: checked, held back while its app's window on
-    /// that phone has the focus, else handed to the notifications task with the phone's name,
-    /// the app's name and its menu entry on that phone. Only key, package, user and sizes are
-    /// logged; an invalid one is dropped and the session goes on.
+    /// A `notif` from phone `serial`'s helper: checked, listed for agents (Plan 8b, while the
+    /// `notifications` setting is on, also the focused app's), held back while its app's window
+    /// on that phone has the focus, else handed to the notifications task with the phone's
+    /// name, the app's name and its menu entry on that phone. Only key, package, user and sizes
+    /// are logged; an invalid one is dropped and the session goes on.
     #[allow(clippy::too_many_arguments)]
     fn on_notif(
         &mut self,
@@ -1288,6 +1289,7 @@ impl Hub {
         user: u32,
         title: NotifText,
         text: NotifText,
+        when: u64,
         silent: bool,
     ) {
         let (title_len, text_len) = (title.len(), text.len());
@@ -1317,6 +1319,9 @@ impl Hub {
                 "phone notification dropped"
             );
             return;
+        }
+        if self.link(serial).is_some() && self.notifs_on() {
+            self.agents_list_notif(serial, &key, &pkg, user, title.clone(), text.clone(), when);
         }
         if self.focused_on(serial, &pkg, user) {
             tracing::debug!(
@@ -2271,6 +2276,14 @@ impl Hub {
                     self.agents_type_result(serial, id, win, failed).await?;
                 }
                 Ok(Control::LockState { id, state }) => self.agents_lock_state(serial, id, state),
+                // Plan 8b: `error` is the helper's free text, never read; `code` is mapped.
+                Ok(Control::ClipResult {
+                    id,
+                    text,
+                    sensitive,
+                    code,
+                    error: _,
+                }) => self.agents_clip_result(serial, id, text, sensitive, code),
                 // Host-only types never come from a helper (never formatted: type and size).
                 Ok(
                     Control::Agent
@@ -2295,12 +2308,13 @@ impl Hub {
                     user,
                     title,
                     text,
-                    when: _,
+                    when,
                     silent,
-                }) => self.on_notif(serial, key, pkg, user, title, text, silent),
+                }) => self.on_notif(serial, key, pkg, user, title, text, when, silent),
                 Ok(Control::NotifRemoved { key }) => {
                     if valid_notif_key(&key) {
                         tracing::debug!(serial, key, "phone notification removed");
+                        self.agents_unlist_notif(serial, &key);
                         self.notif_event(NotifEvent::Removed {
                             serial: serial.to_owned(),
                             key,
@@ -2341,6 +2355,8 @@ impl Hub {
                             "phone notifications stopped: closing them"
                         );
                         self.session_ended(serial, session);
+                        // Nothing listed can be opened any more (Decision 8).
+                        self.agents_notifs_stopped(serial);
                     }
                 }
                 // Only the start of a stretch goes on: a burst of `locked` must not fill the
@@ -2501,9 +2517,13 @@ impl Hub {
             }
             _ => {}
         }
-        if first_open {
-            self.agents_opened(win);
-        }
+        // Notifications' opens of this window: their `notif_open`s go after the window got
+        // its `opened` (as Plan 6's clicks' do).
+        let notif_opens = if first_open {
+            self.agents_opened(win)
+        } else {
+            Vec::new()
+        };
         if let Some(msg) = failed_open {
             self.agents_open_failed(win, msg);
         }
@@ -2519,6 +2539,7 @@ impl Hub {
         self.send_to_client(cid, frame).await?;
         if first_open {
             self.opened_clicks(serial, win).await?;
+            self.agents_notif_opens(serial, win, notif_opens).await?;
         }
         // Android moved the phone's focus to the agent's display at the launch: his focused
         // window of this phone gets it back (fix 4, group B).
