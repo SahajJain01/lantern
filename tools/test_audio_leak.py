@@ -199,17 +199,27 @@ class World:
 
     def __enter__(self):
         assert os.path.isabs(PYTHON) and len(PYTHON) < 200, PYTHON
-        self.saved = {k: getattr(al, k) for k in ("sleep", "EC_READY", "RECORD_LIMIT")}
+        self.saved = {k: getattr(al, k) for k in ("sleep", "EC_READY", "RECORD_LIMIT", "PROG")}
         self.saved_path = os.environ.get("PATH")
         self.saved_stdin = sys.stdin
-        os.environ["PATH"] = ":".join((str(self.dir), TRIP, "/usr/bin", "/bin"))
-        al.sleep = self.waits.append
+        os.environ["PATH"] = self.path()
+        al.PROG = dict(al.PROG)
+        al.sleep = self.wait
         al.EC_READY = 0.3
         al.RECORD_LIMIT = 2.0  # the fakes answer at once; only the no-data cases wait it out
         closed = io.StringIO()
         closed.close()  # any read raises
         sys.stdin = closed
         return self
+
+    def path(self):
+        return ":".join((str(self.dir), TRIP, "/usr/bin", "/bin"))
+
+    def wait(self, secs):
+        """The tool's settle wait: records what had happened by then."""
+        started = [n for n in ("pw-cat.argv", "pipewire.argv", "pactl.argv", "pids")
+                   if (self.dir / n).exists()]
+        self.waits.append((secs, started, self.out.getvalue()))
 
     def run(self, *argv):
         with contextlib.redirect_stdout(self.out):
@@ -324,6 +334,75 @@ class MeasureTest(unittest.TestCase):
                     self.assertTrue(any(l.startswith("step: ") for l in lines), lines)
                     self.assertEqual(tones[1000][1], "-")
 
+    def test_verdict_rules(self):
+        """The rules that decide the echo_cancel default, pinned on both sides."""
+        floor = {1000: -120.0, 3000: -120.0}
+
+        def v(red_1k, red_3k, without=-40.0, without_3k=None):
+            w = {1000: without, 3000: without if without_3k is None else without_3k}
+            return al.verdict(w, {1000: w[1000] - red_1k, 3000: w[3000] - red_3k}, floor)
+
+        self.assertEqual(v(20, 18), "PASS")
+        self.assertEqual(v(12, 20), "FAIL")  # the first tone fails
+        self.assertEqual(v(20, 12), "FAIL")  # the last tone fails
+        self.assertEqual(v(15.0, 15.0), "PASS")  # the boundary passes
+        self.assertEqual(v(14.9, 15.0), "FAIL")
+        self.assertEqual(v(15.0, 14.9), "FAIL")
+        # NO_LEAK: every tone under 6 dB above the floor; 6.0 is a leak.
+        self.assertEqual(v(0, 0, without=-115.0), "NO_LEAK")
+        self.assertEqual(v(0, 0, without=-114.1), "NO_LEAK")
+        self.assertEqual(v(0, 0, without=-114.0), "FAIL")
+        self.assertEqual(v(0, 0, without=-113.0, without_3k=-115.0), "FAIL")  # one tone leaks
+        self.assertEqual(v(0, 0, without=-115.0, without_3k=-113.0), "FAIL")
+        self.assertNotEqual(v(20, 20, without=-115.0, without_3k=-40.0), "NO_LEAK")
+
+    def test_a_program_that_cannot_start(self):
+        for name, recs in (("pipewire", leak_recs(-60.0, -58.0)), ("pw-cat", ())):
+            with self.subTest(name), World(recs=recs) as w:
+                al.PROG[name] = str(w.dir / "missing" / name)
+                self.assertEqual(w.run(), 3, w.out.getvalue())  # no exception escaped
+                self.assertEqual(w.lines()[-2:], [f"step: {name} could not be started",
+                                                  "CANNOT_START"])
+                self.assertEqual([p for p in w.pids() if alive(p)], [])
+
+    def test_signals_stop_cleanly(self):
+        import signal
+        import subprocess
+        import time
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig.name), World(recs=leak_recs(-60.0, -58.0)[:3]) as w:
+                env = {"PATH": w.path(), "TMPDIR": str(w.dir), "HOME": str(w.dir)}
+                tool = subprocess.Popen([PYTHON, str(HERE / "audio_leak.py"), "measure",
+                                         "--settle", "0"], env=env, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True)
+                try:
+                    # Wait until it records through its own canceller (the 4th recording, which
+                    # gets no data, so it waits there).
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        argv = w.read("pw-cat.argv") or ""
+                        if w.read("pipewire.argv") and argv.count("--record") >= 4:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        self.fail(f"the tool never reached its canceller: {argv!r}")
+                    time.sleep(0.2)
+                    tool.send_signal(sig)
+                    out, err = tool.communicate(timeout=15)
+                finally:
+                    if tool.poll() is None:
+                        tool.kill()
+                        tool.wait()
+                self.assertEqual(tool.returncode, 128 + sig, err)
+                lines = out.splitlines()
+                self.assertTrue(lines[-1].startswith("stopped: "), lines)
+                self.assertFalse(any(re.match(r"^(PASS|FAIL|CANNOT_START|NO_LEAK|REFUSED)$", l)
+                                     for l in lines), lines)
+                self.assertNotIn("Traceback", err)
+                left = [p for p in w.pids() if alive(p)]
+                self.assertEqual(left, [], "fakes left after the signal")
+
     def test_refuses_while_lantern_plays(self):
         for kw in ({"sink_inputs": 'Sink Input #12\n\tnode.name = "lantern-sound-3"\n'},
                    {"source_outputs": 'Source Output #9\n\tnode.name = "lantern-mic-3"\n'}):
@@ -347,14 +426,17 @@ class MeasureTest(unittest.TestCase):
                 self.assertIsNone(w.read("pw-cat.argv"))
 
     def test_prints_the_earphone_line_first(self):
+        line = ("Take the earphones out of your ears (leave them plugged in). The test tone "
+                "starts in 10 s.")
         with World(recs=leak_recs(-60, -58)) as w:
             self.assertEqual(w.run(), 0)
-            self.assertEqual(w.lines()[0], "Take the earphones out of your ears (leave them "
-                                           "plugged in). The test tone starts in 10 s.")
-            self.assertEqual(w.waits[0], 10)
+            self.assertEqual(w.lines()[0], line)
+            # The wait came after the line and before anything was started or asked.
+            self.assertEqual(w.waits, [(10, [], line + "\n")])
         with World(recs=leak_recs(-60, -58)) as w:
             self.assertEqual(w.run("--settle", "4"), 0)
-            self.assertEqual(w.waits[0], 4)
+            self.assertEqual(w.waits[0][0], 4)
+            self.assertEqual(w.waits[0][1], [])
             self.assertTrue(w.lines()[0].endswith("The test tone starts in 4 s."))
 
     def test_kills_its_children(self):
@@ -397,7 +479,7 @@ class MeasureTest(unittest.TestCase):
             w.run()
             allowed = (re.compile(r"^Take the earphones .* starts in \d+ s\.$"), LINE,
                        re.compile(r"^(PASS|FAIL|CANNOT_START|NO_LEAK|REFUSED)$"),
-                       re.compile(r"^(step|reason): [a-z' ,0-9.]+$"))
+                       re.compile(r"^(step|reason): [a-z' ,0-9.-]+$"))
             for line in w.lines():
                 self.assertNotIn("fake-device", line)
                 self.assertNotIn("alsa", line)

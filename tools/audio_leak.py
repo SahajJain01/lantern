@@ -57,6 +57,8 @@ EXIT = {"PASS": 0, "FAIL": 1, "CANNOT_START": 3, "REFUSED": 4, "NO_LEAK": 5}
 EARPHONES = ("Take the earphones out of your ears (leave them plugged in). "
              "The test tone starts in {settle} s.")
 LANTERN_NODE = re.compile(r'node\.name = "lantern-')
+# The programs (by name on PATH; the self-tests point one at a missing path).
+PROG = {"pw-cat": "pw-cat", "pipewire": "pipewire", "pactl": "pactl"}
 
 # lanternd's echo canceller configuration, byte for byte (the self-test compares it with the
 # text between the markers in host/lantern/src/audio/echo.rs).
@@ -135,17 +137,28 @@ def _die_with_parent():
         pass
 
 
+class StartFailed(Exception):
+    """A program could not be started (the program's name only)."""
+
+
+class Stopped(Exception):
+    """SIGTERM or SIGINT arrived."""
+
+
 class Children:
     """Every child this tool starts; all are killed on exit."""
 
     def __init__(self):
         self.procs = []
 
-    def start(self, argv, **kw):
+    def start(self, name, args, **kw):
         kw.setdefault("stdin", subprocess.DEVNULL)
         kw.setdefault("stdout", subprocess.DEVNULL)
         kw.setdefault("stderr", subprocess.DEVNULL)
-        proc = subprocess.Popen(argv, preexec_fn=_die_with_parent, **kw)
+        try:
+            proc = subprocess.Popen([PROG[name], *args], preexec_fn=_die_with_parent, **kw)
+        except (OSError, subprocess.SubprocessError):
+            raise StartFailed(name) from None
         self.procs.append(proc)
         return proc
 
@@ -178,7 +191,7 @@ class Children:
 def pactl(*args):
     """pactl's stdout, or None when it fails or takes longer than TOOL_LIMIT."""
     try:
-        r = subprocess.run(["pactl", *args], stdin=subprocess.DEVNULL, capture_output=True,
+        r = subprocess.run([PROG["pactl"], *args], stdin=subprocess.DEVNULL, capture_output=True,
                            text=True, timeout=TOOL_LIMIT, preexec_fn=_die_with_parent)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -227,10 +240,10 @@ def record(kids, scratch, target=None, play_hz=None):
     """TONE_SECS of the default source (or `target`), the first SKIP_SECS dropped, while
     `play_hz` plays on the default output; None when the recording came out short."""
     fmt = ["--raw", "--format", "s16", "--rate", str(RATE), "--channels", str(CHANNELS)]
-    rec_argv = ["pw-cat", "--record", *fmt]
+    rec_args = ["--record", *fmt]
     if target:
-        rec_argv += ["--target", target]
-    recorder = kids.start([*rec_argv, "-"], stdout=subprocess.PIPE)
+        rec_args += ["--target", target]
+    recorder = kids.start("pw-cat", [*rec_args, "-"], stdout=subprocess.PIPE)
     player = None
     if play_hz:
         path = os.path.join(scratch, f"tone-{play_hz}.raw")
@@ -238,7 +251,7 @@ def record(kids, scratch, target=None, play_hz=None):
             with open(path, "wb") as f:
                 f.write(tone_bytes(play_hz, TONE_SECS + 1))
         with open(path, "rb") as tone:
-            player = kids.start(["pw-cat", "--playback", *fmt, "-"], stdin=tone)
+            player = kids.start("pw-cat", ["--playback", *fmt, "-"], stdin=tone)
     want = TONE_SECS * RATE * FRAME_BYTES
     data = _read(recorder, want, time.monotonic() + RECORD_LIMIT)
     kids.stop(recorder)
@@ -261,7 +274,7 @@ def canceller(kids, scratch):
     with os.fdopen(fd, "w") as f:
         f.write(CONF)
     os.chmod(path, 0o600)
-    proc = kids.start(["pipewire", "-c", path])
+    proc = kids.start("pipewire", ["-c", path])
     deadline = time.monotonic() + EC_READY
     while True:
         if has_ec_source():
@@ -282,6 +295,17 @@ def _tone_line(hz, without, with_, floor):
             f"reduction={db(reduction)} floor={db(floor)}")
 
 
+def verdict(without, with_, floor):
+    """The verdict from per-tone levels (dicts by Hz): NO_LEAK when every tone's leak without
+    the canceller is less than NO_LEAK_DB above the floor; else PASS when every tone's reduction
+    is at least PASS_DB; else FAIL."""
+    if all(without[hz] - floor[hz] < NO_LEAK_DB for hz in TONES):
+        return "NO_LEAK"
+    if all(without[hz] - with_[hz] >= PASS_DB for hz in TONES):
+        return "PASS"
+    return "FAIL"
+
+
 def _verdict(verdict, why=None, label="step"):
     if why:
         print(f"{label}: {why}")
@@ -296,37 +320,40 @@ def measure(settle):
     if why:
         return _verdict("REFUSED", why, "reason")
     with Children() as kids, tempfile.TemporaryDirectory(prefix="lantern-leak-") as scratch:
-        quiet = record(kids, scratch)
-        if quiet is None:
-            return _verdict("CANNOT_START", "recording the default input gave no sound data")
-        floor = {hz: tone_dbfs(quiet, hz) for hz in TONES}
-        without = {}
+        try:
+            return _measure(kids, scratch)
+        except StartFailed as e:
+            return _verdict("CANNOT_START", f"{e.args[0]} could not be started")
+
+
+def _measure(kids, scratch):
+    quiet = record(kids, scratch)
+    if quiet is None:
+        return _verdict("CANNOT_START", "recording the default input gave no sound data")
+    floor = {hz: tone_dbfs(quiet, hz) for hz in TONES}
+    without = {}
+    for hz in TONES:
+        rec = record(kids, scratch, play_hz=hz)
+        if rec is None:
+            return _verdict("CANNOT_START", "recording while the tone played gave no data")
+        without[hz] = tone_dbfs(rec, hz)
+    ec = canceller(kids, scratch)
+    if ec is None:
         for hz in TONES:
-            rec = record(kids, scratch, play_hz=hz)
-            if rec is None:
-                return _verdict("CANNOT_START", "recording while the tone played gave no data")
-            without[hz] = tone_dbfs(rec, hz)
-        ec = canceller(kids, scratch)
-        if ec is None:
-            for hz in TONES:
-                print(_tone_line(hz, without[hz], None, floor[hz]))
-            return _verdict("CANNOT_START", "the echo canceller's source did not appear "
-                                            f"within {fmt_num(EC_READY)} s")
-        with_ = {}
-        for hz in TONES:
-            rec = record(kids, scratch, target=EC_SOURCE, play_hz=hz)
-            if rec is None:
-                return _verdict("CANNOT_START", "recording the echo canceller's source gave "
-                                                "no data")
-            with_[hz] = tone_dbfs(rec, hz)
-        kids.stop(ec)
-        for hz in TONES:
-            print(_tone_line(hz, without[hz], with_[hz], floor[hz]))
-        if all(without[hz] - floor[hz] < NO_LEAK_DB for hz in TONES):
-            return _verdict("NO_LEAK")
-        if all(without[hz] - with_[hz] >= PASS_DB for hz in TONES):
-            return _verdict("PASS")
-        return _verdict("FAIL")
+            print(_tone_line(hz, without[hz], None, floor[hz]))
+        return _verdict("CANNOT_START", "the echo canceller's source did not appear "
+                                        f"within {fmt_num(EC_READY)} s")
+    with_ = {}
+    for hz in TONES:
+        rec = record(kids, scratch, target=EC_SOURCE, play_hz=hz)
+        if rec is None:
+            return _verdict("CANNOT_START", "recording the echo canceller's source gave "
+                                            "no data")
+        with_[hz] = tone_dbfs(rec, hz)
+    kids.stop(ec)
+    for hz in TONES:
+        print(_tone_line(hz, without[hz], with_[hz], floor[hz]))
+    return _verdict(verdict(without, with_, floor))
 
 
 def main(argv=None):
@@ -339,14 +366,19 @@ def main(argv=None):
                    help=f"seconds to wait before the tone (default {SETTLE_SECS})")
     args = parser.parse_args(argv)
 
-    def on_term(signum, frame):
-        raise SystemExit(128 + signum)
+    def on_signal(signum, frame):
+        raise Stopped(signum)
 
-    old = signal.signal(signal.SIGTERM, on_term)
+    old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
     try:
         return measure(args.settle)
+    except Stopped as e:
+        # Every child was stopped on the way out (Children's exit); no verdict.
+        print("stopped: a signal ended the measurement; nothing was decided", flush=True)
+        return 128 + e.args[0]
     finally:
-        signal.signal(signal.SIGTERM, old)
+        for s, h in old.items():
+            signal.signal(s, h)
 
 
 if __name__ == "__main__":
