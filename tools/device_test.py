@@ -152,6 +152,13 @@ lantern-test-source on them (ending at once, defaults put back, if either PC def
 and restarts lanternd with LANTERN_DEBUG_AUDIO_SINK/SOURCE naming them: every window's sound
 goes to the test sink and its microphone comes from the test source (a 440 Hz tone the suite
 feeds; with the source seam no echo canceller starts), never his real output or microphone.
+Before the first tone or capture each item reads both seams in lanternd's own environment
+(/proc/<MainPID>/environ; else REFUSED) and shows the route: the app first plays at amplitude
+0 until the window's `pw-cat --playback` runs with `--target lantern-test-sink` and `pw-link -l`
+links its outputs only to the test sink's ports (a capture likewise only from the test source);
+a link anywhere else ends the item at once (FAIL "linked to a non-test device"), a route not
+shown within 5 s refuses it. The test nodes are unloaded only once lanternd runs without the
+seams (or not at all); otherwise they stay loaded and the line says how to remove them.
 The suite reads the test sink in memory only (a tone's share, never written anywhere). Its
 exit, each step guarded and held against SIGTERM/SIGHUP: stop the test apps, settings.toml as
 it was, the cap file removed, lanternd's environment put back (restart), the reader and feeder
@@ -2653,6 +2660,8 @@ KILL_MIX_WAIT = 2  # s: the rules are gone after the helper's kill -9
 OPEN_WAIT = 20  # s: `lantern open` logs `opened`
 TONE_GRACE = 10  # s beyond a tone's length for its `done` line
 READY_WAIT = 45  # s: lanternd serves SERIAL again (after the rig's restart, after item 59's kill)
+ROUTE_WAIT = 5  # s: a window's PC player or capture appears linked to the test sink or source
+ROUTE_SECS = 30  # s: the silent (amp 0) run that shows the sound's route; the real tone replaces it
 
 
 def tone_share(raw, hz, rate=AUDIO_RATE):
@@ -2804,11 +2813,10 @@ def pw_links():
     return r.stdout
 
 
-def mic_link_problems(text, win):
-    """What is wrong with window `win`'s capture node in `pw-link -l` output `text` ([] when
-    nothing): its inputs must be linked, only from the test source's ports, and no port linked
-    with it may name a monitor. The problems name only the window's own ports."""
-    node = f"lantern-mic-{win}:"
+def node_links(text, node):
+    """(port, "<-" or "->", peer) for each link of node `node`'s ports in `pw-link -l` output
+    `text` (kept in memory, never printed)."""
+    prefix = node + ":"
     port, links = None, []
     for line in text.splitlines():
         if not line.strip():
@@ -2817,17 +2825,131 @@ def mic_link_problems(text, win):
             port = line.strip()
             continue
         m = re.match(r"\s*\|(<-|->)\s*(\S.*)$", line)
-        if m and port and port.startswith(node):
+        if m and port and port.startswith(prefix):
             links.append((port, m.group(1), m.group(2).strip()))
+    return links
+
+
+def route_problems(links, way, test_node):
+    """What is wrong with `links` (node_links) for a node whose `way` links ("->" for a player,
+    "<-" for a capture) must reach only `test_node`'s ports: a port whose name contains
+    `monitor`, or a peer that is not the test node's. Names only the window's own ports."""
     problems = []
-    if not [l for l in links if l[1] == "<-"]:
-        problems.append(f"{node[:-1]}'s inputs are linked from nothing")
-    for port, way, peer in links:
+    for port, w, peer in links:
         if "monitor" in port.lower() or "monitor" in peer.lower():
             problems.append(f"{port} is linked with a port whose name contains 'monitor'")
-        elif way == "<-" and not peer.startswith(TEST_SOURCE + ":"):
-            problems.append(f"{port} is linked from a port that is not {TEST_SOURCE}'s")
+        elif w == way and not peer.startswith(test_node + ":"):
+            problems.append(f"{port} is linked to a non-test device (not {test_node}'s ports)")
     return problems
+
+
+def mic_link_problems(text, win):
+    """What is wrong with window `win`'s capture node in `pw-link -l` output `text` ([] when
+    nothing): its inputs must be linked, only from the test source's ports, and no port linked
+    with it may name a monitor. The problems name only the window's own ports."""
+    node = f"lantern-mic-{win}"
+    links = node_links(text, node)
+    problems = []
+    if not [l for l in links if l[1] == "<-"]:
+        problems.append(f"{node}'s inputs are linked from nothing")
+    return problems + route_problems(links, "<-", TEST_SOURCE)
+
+
+def targets(child, node):
+    """True if the pw-cat command line `child` names `--target <node>`."""
+    return f" --target {node} " in f" {child} "
+
+
+def lanternd_seams():
+    """The audio seams in lanternd's own environment (`/proc/<MainPID>/environ`): {name: value}
+    of those set, None when lanternd is not running. A read that can't tell is a Fail."""
+    pid = lanternd_pid()
+    if not pid.isdigit() or pid == "0":
+        return None
+    try:
+        raw = (PROC / pid / "environ").read_bytes()
+    except FileNotFoundError:
+        return None  # it exited meanwhile
+    except OSError as e:
+        raise Fail(f"cannot read lanternd's environment ({type(e).__name__})")
+    out = {}
+    for kv in raw.split(b"\0"):
+        k, _, v = kv.partition(b"=")
+        name = k.decode(errors="replace")
+        if name in (SINK_SEAM, SOURCE_SEAM):
+            out[name] = v.decode(errors="replace")
+    return out
+
+
+def lanternd_off_seams():
+    """M2: True only when lanternd is confirmed not running or running without either audio
+    seam (an unload of the test nodes then moves nothing to his real devices)."""
+    try:
+        seams = lanternd_seams()
+    except Fail:
+        return False
+    return not seams
+
+
+def require_seams(item):
+    """G1: lanternd runs with both seams naming the test nodes, read from its own environment;
+    else the item refuses (nothing played or recorded yet)."""
+    try:
+        seams = lanternd_seams()
+    except Fail as e:
+        raise Refused(f"item {item}: {e}; nothing played or recorded")
+    if seams != {SINK_SEAM: TEST_SINK, SOURCE_SEAM: TEST_SOURCE}:
+        raise Refused(f"item {item}: lanternd does not run with {SINK_SEAM}={TEST_SINK} and "
+                      f"{SOURCE_SEAM}={TEST_SOURCE}; nothing played or recorded")
+
+
+def sound_routed(win):
+    """True once window `win`'s PC player runs with `--target` the test sink and `pw-link -l`
+    shows its outputs linked, only to the test sink's ports; False while not yet. A player
+    started otherwise or linked elsewhere ends the item at once (Abort)."""
+    plays = children_of(pw_cat_children(), "playback", win)
+    if not plays:
+        return False
+    abort_if(len(plays) != 1 or not targets(plays[0], TEST_SINK),
+             f"window {win}'s PC player is not started with --target {TEST_SINK}: it may be "
+             "linked to a non-test device")
+    links = node_links(pw_links(), f"lantern-sound-{win}")
+    problems = route_problems(links, "->", TEST_SINK)
+    abort_if(problems, "the window's PC sound: " + "; ".join(problems))
+    return bool([l for l in links if l[1] == "->"])
+
+
+def mic_routed(win):
+    """True once window `win`'s PC microphone capture runs with `--target` the test source and
+    `pw-link -l` shows its inputs linked, only from the test source's ports; False while not
+    yet. A capture started otherwise or linked elsewhere ends the item at once (Abort)."""
+    recs = children_of(pw_cat_children(), "record", win)
+    if not recs:
+        return False
+    abort_if(len(recs) != 1 or not targets(recs[0], TEST_SOURCE),
+             f"window {win}'s PC microphone capture is not started with --target {TEST_SOURCE}: "
+             "it may be linked to a non-test device")
+    links = node_links(pw_links(), f"lantern-mic-{win}")
+    problems = route_problems(links, "<-", TEST_SOURCE)
+    abort_if(problems, "the window's PC microphone: " + "; ".join(problems))
+    return bool([l for l in links if l[1] == "<-"])
+
+
+def prove_sound_route(item, win, tag):
+    """G1, before any audible tone: the test app plays at amplitude 0 (silent wherever it goes)
+    until window `win`'s PC player shows its route (`sound_routed`) within ROUTE_WAIT; a route
+    to anything else fails the item at once, a route that can't be shown in time refuses it.
+    The silent run keeps going: the real tone's start ends it (ToneRuns) and the player stays."""
+    start_tone(TEST_APP, tag, play_hz=1000, amp=0, secs=ROUTE_SECS, usage=2)
+    try:
+        wait_until(f"window {win}'s PC sound linked only to {TEST_SINK}", ROUTE_WAIT,
+                   lambda: sound_routed(win), interval=0.2)
+    except Abort:
+        raise
+    except Fail as e:
+        raise Refused(f"item {item}: the route of window {win}'s sound to {TEST_SINK} could "
+                      f"not be shown ({e}); nothing audible was played")
+    note(f"lantern-sound-{win} is linked only to {TEST_SINK} (shown at amplitude 0)")
 
 
 def helper_main_pids(serial=None):
@@ -3055,10 +3177,12 @@ def put_back_settings(path, saved_file):
 
 def audio_guard(item):
     """Each audio item's start, inside its rig: lanternd settled after the rig's restart and
-    serving SERIAL, no test app with a Lantern window, no pw-cat child of lanternd (so every
+    serving SERIAL, both audio seams in lanternd's own environment (else REFUSED), no test app
+    with a Lantern window, no pw-cat child of lanternd (so every
     later count of children is the item's own)."""
     settle()
     st, _ = wait_ready(READY_WAIT)
+    require_seams(item)
     left = [w for pkg in TEST_APPS for w in test_windows(st, pkg)]
     check(not left, f"item {item}: a test app already has a Lantern window")
     kids = pw_cat_children()
@@ -3343,6 +3467,13 @@ class AudioRig:
                 note(f"put back the default {kind}")
 
     def unload(self):
+        if not self.modules:
+            return
+        if not lanternd_off_seams():
+            # M2: an unload now would move a live player or capture of lanternd's to his
+            # default output or input.
+            raise Fail(left_loaded(self.modules))
+
         def one(mid):
             pactl("unload-module", str(mid))
             self.modules.remove(mid)
@@ -3364,6 +3495,15 @@ class AudioRig:
             return False
 
 
+def left_loaded(ids):
+    """The line for test modules left loaded because lanternd could not be shown off the seams:
+    what is left and how to remove it."""
+    return (f"left {TEST_SINK}/{TEST_SOURCE} loaded (module(s) {', '.join(map(str, ids))}): "
+            "lanternd may still run with the audio seams. Remove them with `systemctl --user "
+            f"unset-environment {SINK_SEAM} {SOURCE_SEAM}` and `systemctl --user restart {UNIT}`, "
+            "then `pactl unload-module <id>` for each")
+
+
 def audio_leftovers():
     """Backstop of the final cleanup (audio items in the run) and the preflight (audio items
     selected): unloads every module whose arguments name the test sink or source, uninstalls
@@ -3371,7 +3511,11 @@ def audio_leftovers():
     line per thing removed or left."""
     lines = []
     try:
-        for mid in test_module_ids(pactl("list", "short", "modules")):
+        ids = test_module_ids(pactl("list", "short", "modules"))
+        if ids and not lanternd_off_seams():
+            lines.append(left_loaded(ids))  # M2
+            ids = []
+        for mid in ids:
             try:
                 pactl("unload-module", str(mid))
                 lines.append(f"unloaded module {mid} ({TEST_SINK} or {TEST_SOURCE})")
@@ -7003,7 +7147,9 @@ class Suite:
     def window_sound_reaches_the_pc(self):
         """Item 55: the test app opened in a Lantern window plays a 1000 Hz tone (usage 2,
         amplitude 1600, 6 s): status says sound and mic `on` within 5 s, the phone lists two more
-        audio mixes, lanternd runs exactly one `pw-cat --playback` (naming the window's node), the
+        audio mixes, the window's player is shown linked only to the test sink while the app plays
+        at amplitude 0 (prove_sound_route: else FAIL at once, or REFUSED when it can't be shown),
+        then lanternd runs exactly one `pw-cat --playback` (naming the window's node), the
         test sink's last full second is that tone (share >= 0.9), every `play` line is routed to
         the remote submix (dev=25); after the close the mixes are as before and no pw-cat child
         is left within 3 s; the phone's audio settings table is the same before, during and
@@ -7019,6 +7165,7 @@ class Suite:
                 wait_audio(win, "on", "on", AUDIO_ON_WAIT)
                 wait_mixes(before + 2, MIX_WAIT, "the window's two audio rules")
                 note(f"sound and mic on; {before} -> {before + 2} audio mixes")
+                prove_sound_route(55, win, audio_tag(55) + "-route")
                 tag = audio_tag(55)
                 since = phone_now()
                 rig.reader.clear()
@@ -7058,7 +7205,8 @@ class Suite:
     def window_microphone_only_while_recording(self):
         """Item 56: before the app records, lanternd runs no `pw-cat --record` and status has no
         `recording`; while it records (source 7, 5 s, looking for 440 Hz) one `--record` child
-        naming the window's mic node runs within 3 s, status says `recording: true` and `echo:
+        naming the window's mic node runs within 3 s, `--target` the test source and linked only
+        from it (mic_routed: a link elsewhere ends the item at once), status says `recording: true` and `echo:
         "off"` (the source seam), `pw-link -l` shows the mic node fed only from the test source's
         ports and nothing named `monitor`, and at least 3 `rec` lines read the 440 Hz feed
         (share >= 0.9, dev=25); after the recording's end the child is gone within 3 s."""
@@ -7078,6 +7226,8 @@ class Suite:
                 start_tone(TEST_APP, tag, rec_src=7, find_hz=440, secs=5)
 
                 def capturing():
+                    if not mic_routed(win):  # G1: linked elsewhere ends the item at once
+                        return False
                     recs = children_of(pw_cat_children(), "record")
                     a = window_audio(win)
                     return (len(recs) == 1 and children_of(recs, "record", win) == recs
@@ -7104,7 +7254,8 @@ class Suite:
                             ("close the test window", lambda: w and close_test_window(w, win)))
 
     def window_audio_settings_off(self):
-        """Item 57: while the app records, `pc_microphone = false` written to settings.toml ends
+        """Item 57: while the app records (its capture shown fed only by the test source first,
+        mic_routed), `pc_microphone = false` written to settings.toml ends
         the capture within 3 s (status mic: "PC microphone turned off in Lantern settings").
         Then, with `app_sound = false` and `pc_microphone = false`, a reopened window reads sound
         and mic `off` ("off in Lantern settings"), the phone lists no more audio mixes, and the
@@ -7124,8 +7275,8 @@ class Suite:
                 tag = audio_tag(57)
                 since = phone_now()
                 start_tone(TEST_APP, tag, rec_src=7, find_hz=440, secs=10)
-                wait_until("the capture runs", CHILD_WAIT,
-                           lambda: children_of(pw_cat_children(), "record", win), interval=0.2)
+                wait_until("the capture runs, fed only by the test source", CHILD_WAIT,
+                           lambda: mic_routed(win), interval=0.2)
                 write_settings(saved, {"pc_microphone": "false"})
                 wait_until("the capture ends after pc_microphone = false", CHILD_WAIT,
                            lambda: not children_of(pw_cat_children(), "record"), interval=0.2)
@@ -7213,7 +7364,8 @@ class Suite:
                             *agent_window_steps(lambda: mcp, wins))
 
     def helper_kill_leaves_no_audio_rule(self):
-        """Item 59: while the app plays 1000 Hz (30 s), the helper is killed (`kill -9`, the one
+        """Item 59: once the window's player is shown linked only to the test sink (at amplitude 0,
+        prove_sound_route), while the app plays 1000 Hz (30 s), the helper is killed (`kill -9`, the one
         pid its quoted pgrep lists, read before the window opens: two or none is REFUSED,
         nothing opened or killed; read again right before the kill, it must be the same pid).
         Within 2 s of the kill the phone lists the audio mixes it had before the window, then
@@ -7234,6 +7386,7 @@ class Suite:
                 w, win = open_test_window(TEST_APP, "audio-59")
                 wait_audio(win, "on", "on", AUDIO_ON_WAIT)
                 wait_mixes(before + 2, MIX_WAIT, "the window's two audio rules")
+                prove_sound_route(59, win, audio_tag(59) + "-route")
                 tag = audio_tag(59)
                 since = phone_now()
                 start_tone(TEST_APP, tag, play_hz=1000, amp=1600, secs=30, usage=2)

@@ -6904,6 +6904,11 @@ class FakeAudioWorld:
         self.keys_after_kill = None
         self.capture_survives_mic_off = False
         self.fail_at = None  # an adb call whose text holds this raises Fail
+        # G1: lanternd's own seams, and where its children are targeted and linked.
+        self.seams = {dt.SINK_SEAM: dt.TEST_SINK, dt.SOURCE_SEAM: dt.TEST_SOURCE}
+        self.player_target = dt.TEST_SINK
+        self.sound_link = "lantern-test-sink:playback_FL"
+        self.mic_target = dt.TEST_SOURCE
 
     # -- the phone
     def mixes(self):
@@ -7019,16 +7024,22 @@ class FakeAudioWorld:
         for win, w in self.windows.items():
             if w["rule"] and self.tone and self.tone["pkg"] == w["pkg"] \
                     and self.tone.get("play_hz", 0) > 0:
-                out.append(f"{100 + win} /usr/bin/pw-cat --playback --raw --target "
-                           f"lantern-test-sink -P {{ node.name=\"lantern-sound-{win}\" }} -")
+                target = f"--target {self.player_target} " if self.player_target else ""
+                out.append(f"{100 + win} /usr/bin/pw-cat --playback --raw {target}"
+                           f"-P {{ node.name=\"lantern-sound-{win}\" }} -")
             if self.recording(win):
-                out.append(f"{200 + win} /usr/bin/pw-cat --record --raw --target "
-                           f"lantern-test-source -P {{ node.name=\"lantern-mic-{win}\" }} -")
+                target = f"--target {self.mic_target} " if self.mic_target else ""
+                out.append(f"{200 + win} /usr/bin/pw-cat --record --raw {target}"
+                           f"-P {{ node.name=\"lantern-mic-{win}\" }} -")
         return out
 
     def links(self):
         mics = [win for win in self.windows if self.recording(win)]
         out = ["alsa_output.pci-0000_00_1f.3.analog-stereo:monitor_FL"]
+        for line in self.children():
+            m = re.search(r'--playback .*node.name="lantern-sound-(\d+)"', line)
+            if m:
+                out += [f"lantern-sound-{m.group(1)}:output_FL", f"  |-> {self.sound_link}"]
         for win in mics:
             src = ("alsa_output.pci-0000_00_1f.3.analog-stereo:monitor_FL" if self.monitor_link
                    else "lantern-test-source:capture_FL")
@@ -7111,6 +7122,7 @@ class FakeAudioWorld:
         base = dict(
             AudioRig=FakeRig, Window=FakeWindow, McpClient=Mcp, adb=self.adb,
             status=self.status, pw_cat_children=self.children, pw_links=self.links,
+            lanternd_seams=lambda: dict(world.seams) if world.seams is not None else None,
             helper_main_pids=lambda serial=None: list(world.helper_pids),
             audio_mixes=lambda serial=None: world.mixes(),
             audio_keys=lambda serial=None: dict(world.keys),
@@ -7162,6 +7174,7 @@ class FakeRigWorld:
             apk.write_bytes(b"PK")
             self.apks[pkg] = apk
         self.installed = set()
+        self.seams = {}  # lanternd's own audio seams (None: lanternd not running)
 
     def adb(self, *args, timeout=20, serial=None):
         args = tuple(map(str, args))
@@ -7217,14 +7230,17 @@ class FakeRigWorld:
         class Env:
             def __init__(self, set={}, unset=[]):
                 world.calls.append(("env enter", tuple(sorted(set.items()))))
+                self.values = dict(set)
 
             def __enter__(self):
+                world.seams = dict(self.values)
                 return self
 
             def __exit__(self, *exc):
                 world.calls.append(("env exit",))
                 if world.fail_step == "env exit":
-                    raise dt.Fail("restart failed")
+                    raise dt.Fail("restart failed")  # lanternd still runs with the seams
+                world.seams = {}
                 return False
 
         class Thread:
@@ -7246,7 +7262,7 @@ class FakeRigWorld:
                     audio_mode=lambda serial=None: world.mode,
                     pactl_answers=lambda: world.pactl_ok,
                     settings_file=lambda: world.settings, TEST_APKS=dict(self.apks),
-                    note=lambda m: None)
+                    lanternd_seams=lambda: world.seams, note=lambda m: None)
         base.update(over)
         return patched(dt, **base)
 
@@ -7503,7 +7519,15 @@ class AudioItemsTests(unittest.TestCase):
                     self.assertIn(("adb", "shell", "am", "force-stop", dt.TEST_APP), ran)
                 if label != "put back lanternd's environment":
                     self.assertIn(("env exit",), ran)
-                if label != "unload the test sink and source":
+                if label == "put back lanternd's environment":
+                    # M2: lanternd still on the seams: the modules stay, and the line says so.
+                    self.assertEqual(sorted(world.modules), [41, 42])
+                    self.assertFalse([c for c in world.calls if c[:2] == ("pactl",
+                                                                          "unload-module")])
+                    self.assertIn("left lantern-test-sink/lantern-test-source loaded",
+                                  str(cm.exception))
+                    self.assertIn("pactl unload-module", str(cm.exception))
+                elif label != "unload the test sink and source":
                     self.assertEqual(world.modules, {})
                 if label != "uninstall the test apps":
                     self.assertEqual(world.installed, set())
@@ -7803,8 +7827,9 @@ class AudioItemsTests(unittest.TestCase):
         world.run(55)
         starts = [c for c in world.calls if c[:3] == ("adb", "shell", "am")
                   and c[3] == "start-foreground-service"]
-        self.assertEqual(len(starts), 1)
-        argv = " ".join(starts[0])
+        self.assertEqual(len(starts), 2)  # G1: the silent route run, then the tone
+        self.assertIn("--ei amp 0", " ".join(starts[0]))
+        argv = " ".join(starts[1])
         for want in ("-n dev.lantern.test.audio/dev.lantern.test.audio.ToneService",
                      "--ei play_hz 1000", "--ei amp 1600", "--ei secs 6", "--ei usage 2"):
             self.assertIn(want, argv)
@@ -7922,6 +7947,154 @@ class AudioItemsTests(unittest.TestCase):
         error = world.run(55, pw_cat_children=lambda: world.children())
         self.assertIsInstance(error, dt.Fail)
         self.assertIn("pw-cat", str(error))
+
+
+class AudioRouteTests(unittest.TestCase):
+    """Fix round 1, G1 (I1, M2): no item plays a sound anywhere but the test sink or feeds anything
+    but the test source to the app; when that can't be shown first, the item refuses."""
+
+    @staticmethod
+    def audible_starts(world):
+        return [c for c in world.calls if "start-foreground-service" in c
+                and c[c.index("amp") + 1] != "0"]
+
+    def test_items_refuse_without_the_seams_in_lanternd(self):
+        for seams in (None, {}, {dt.SINK_SEAM: dt.TEST_SINK},
+                      {dt.SINK_SEAM: "alsa_output.x", dt.SOURCE_SEAM: dt.TEST_SOURCE}):
+            for n in ITEMS_AUDIO:
+                with self.subTest(n=n, seams=seams):
+                    world = FakeAudioWorld()
+                    world.seams = seams
+                    error = world.run(n)
+                    self.assertIsInstance(error, dt.Refused)
+                    self.assertIn(f"item {n}", str(error))
+                    self.assertIn("nothing played or recorded", str(error))
+                    self.assertFalse([c for c in world.calls if "start-foreground-service" in c
+                                      or c[0] in ("lantern open", "mcp start")])
+                    self.assertIn(("rig exit", n), world.calls)
+
+    def test_seams_are_read_from_lanternds_own_environment(self):
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        (d / "4321").mkdir()
+        (d / "4321" / "environ").write_bytes(
+            b"PATH=/usr/bin\0LANTERN_DEBUG_AUDIO_SINK=lantern-test-sink\0"
+            b"LANTERN_DEBUG_AUDIO_SOURCE=lantern-test-source\0HOME=/h\0")
+        with patched(dt, PROC=d, lanternd_pid=lambda: "4321"):
+            self.assertEqual(dt.lanternd_seams(), {dt.SINK_SEAM: dt.TEST_SINK,
+                                                   dt.SOURCE_SEAM: dt.TEST_SOURCE})
+            self.assertFalse(dt.lanternd_off_seams())
+            dt.require_seams(55)
+        (d / "4321" / "environ").write_bytes(b"PATH=/usr/bin\0")
+        with patched(dt, PROC=d, lanternd_pid=lambda: "4321"):
+            self.assertEqual(dt.lanternd_seams(), {})
+            self.assertTrue(dt.lanternd_off_seams())
+            with self.assertRaises(dt.Refused):
+                dt.require_seams(55)
+        for pid in ("0", "", "999999"):  # not running, or exited meanwhile
+            with patched(dt, PROC=d, lanternd_pid=lambda pid=pid: pid):
+                self.assertIsNone(dt.lanternd_seams())
+                self.assertTrue(dt.lanternd_off_seams())
+        (d / "77").mkdir()
+        (d / "77" / "environ").mkdir()  # unreadable as a file: can't tell
+        with patched(dt, PROC=d, lanternd_pid=lambda: "77"):
+            with self.assertRaises(dt.Fail):
+                dt.lanternd_seams()
+            self.assertFalse(dt.lanternd_off_seams(), "an unreadable environment is not 'off'")
+            with self.assertRaises(dt.Refused):
+                dt.require_seams(55)
+
+    def test_sound_route_is_shown_at_amplitude_0_before_the_tone(self):
+        for n in (55, 59):
+            world = FakeAudioWorld()
+            self.assertIsNone(world.run(n))
+            starts = [c for c in world.calls if "start-foreground-service" in c]
+            first = starts[0]
+            self.assertEqual(first[first.index("amp") + 1], "0", n)
+            self.assertEqual(first[first.index("play_hz") + 1], "1000", n)
+            # The route (children, then pw-link) is read between the silent and the real start.
+            i, j = world.calls.index(starts[0]), world.calls.index(starts[1])
+            self.assertIn(("pgrep",), world.calls[i:j])
+            self.assertNotEqual(starts[1][starts[1].index("amp") + 1], "0")
+
+    def test_a_player_without_the_test_target_fails_before_any_audible_tone(self):
+        for n in (55, 59):
+            for knob, value in (("player_target", None), ("player_target", "alsa_output.x"),
+                                ("sound_link", "alsa_output.pci-0000.analog-stereo:playback_FL"),
+                                ("sound_link", "lantern-test-sink.monitor:monitor_FL")):
+                with self.subTest(n=n, knob=knob, value=value):
+                    world = FakeAudioWorld()
+                    setattr(world, knob, value)
+                    error = world.run(n)
+                    self.assertIsInstance(error, dt.Abort)
+                    self.assertTrue("non-test device" in str(error) or "monitor" in str(error),
+                                    str(error))
+                    self.assertEqual(self.audible_starts(world), [])
+                    self.assertNotIn("alsa_output", str(error), "a port of his was printed")
+                    self.assertEqual(world.windows, {})
+                    self.assertIn(("rig exit", n), world.calls)
+
+    def test_a_route_not_shown_in_time_refuses(self):
+        world = FakeAudioWorld()
+        world.links = lambda: ""  # the player never shows a link
+        error = world.run(55)
+        self.assertIsInstance(error, dt.Refused)
+        self.assertIn("nothing audible was played", str(error))
+        self.assertEqual(self.audible_starts(world), [])
+
+    def test_a_capture_linked_elsewhere_ends_56_and_57_at_once(self):
+        for n in (56, 57):
+            for knob, value in (("mic_target", None), ("mic_target", "alsa_input.x"),
+                                ("monitor_link", True)):
+                with self.subTest(n=n, knob=knob):
+                    world = FakeAudioWorld()
+                    setattr(world, knob, value)
+                    error = world.run(n)
+                    self.assertIsInstance(error, dt.Abort)
+                    self.assertTrue("non-test device" in str(error) or "monitor" in str(error))
+                    self.assertEqual(world.windows, {})
+                    self.assertIsNone(world.tone)
+        # 57 judges no recording before its capture's route is shown: the settings edit comes
+        # after it.
+        world = FakeAudioWorld()
+        world.mic_target = None
+        world.run(57)
+        self.assertEqual(world.settings.read_text(), "screen_off = true\n")
+
+    def test_rig_and_backstop_unload_only_off_the_seams(self):
+        """M2: the unload waits for lanternd off the seams (or not running); otherwise the
+        modules stay and the line says what is left and how to remove it."""
+        for seams, unloaded in (({}, True), (None, True),
+                                ({dt.SINK_SEAM: dt.TEST_SINK}, False)):
+            with self.subTest(seams=seams):
+                world = FakeRigWorld()
+                world.modules = {77: "sink_name=lantern-test-sink file=/x/sink.fifo"}
+                world.seams = seams
+                out = io.StringIO()
+                with suite_process():
+                    sys.stdout = out
+                    with world.patches(systemctl=lambda *a, **k: "", systemd_env=lambda: {},
+                                       NESTED=None, heal_agent_leftovers=lambda: [],
+                                       stop_holders=lambda: None,
+                                       stop_agent_windows=lambda: None):
+                        dt.final_cleanup(["window_sound_reaches_the_pc"], dt.SERIAL)
+                self.assertEqual(world.modules == {}, unloaded)
+                if not unloaded:
+                    self.assertIn("left lantern-test-sink/lantern-test-source loaded (module(s) "
+                                  "77)", out.getvalue())
+                    self.assertIn("systemctl --user unset-environment", out.getvalue())
+        # The rig's own unload: lanternd's environment unreadable counts as on the seams.
+        world = FakeRigWorld()
+        with world.patches():
+            rig = dt.AudioRig(55)
+            rig.__enter__()
+
+            def unreadable():
+                raise dt.Fail("cannot read lanternd's environment (PermissionError)")
+            with patched(dt, lanternd_seams=unreadable), self.assertRaises(dt.Fail) as cm:
+                rig.__exit__(None, None, None)
+        self.assertIn("left lantern-test-sink", str(cm.exception))
+        self.assertEqual(sorted(world.modules), [41, 42])
+        self.assertEqual(world.installed, set())
 
 
 if __name__ == "__main__":
