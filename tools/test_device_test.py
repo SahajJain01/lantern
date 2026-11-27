@@ -5869,7 +5869,7 @@ class Fake8bWorld(FakeAgentWorld):
             nid = self.next_nid
             self.next_nid += 1
             self.bus.append({"member": "Notify", "app": "Lantern", "icon": "", "replaces": 0,
-                             "summary": f"Unlock your {self.NAME}", "body": "",
+                             "summary": f"Unlock your {self.record['name']}", "body": "",
                              "actions": ["default", "Enter PIN…"], "hints": {}, "id": nid})
             self.notice = nid
 
@@ -6040,7 +6040,9 @@ class Fake8bWorld(FakeAgentWorld):
         if self.late_renotify and self.dismissed:
             self.renotify_after_dismiss = True
             self.show_notice()
-        return {101: (f"Unlock {self.NAME}…", None)} if self.unlock_row else {}
+        # dbusmenu's label: a `_` is a mnemonic marker, so the tray writes a literal one as `__`.
+        label = f"Unlock {self.record['name']}…".replace("_", "__")
+        return {101: (label, None)} if self.unlock_row else {}
 
     def patches(self, **extra):
         p = dict(klipper=self.klipper, settings_file=lambda: self.settings,
@@ -6490,6 +6492,24 @@ class Plan8bItemsTests(unittest.TestCase):
                      "Each re-run of item 54 costs one more"):
             self.assertIn(want, steps)
         self.assertIn("PIN entries", dt.STEPS["agent_unlock_pin_phone"][0])
+
+    def test_item_54_shows_the_tray_label_unescaped(self):
+        """Fix 1 F8: a phone name with `_`: the row is matched in dbusmenu's escaped form, but
+        every text shown to him has the tray's own label (one `_`)."""
+        world = Fake8bWorld()
+        world.record["name"] = "Lantern_test phone"
+        world, error, out = self.run_item(54, world)
+        self.assertIsNone(error)
+        asks = [c[1] for c in world.calls if c[0] == "ask"]
+        self.assertTrue(any("Click 'Unlock Lantern_test phone…'" in a for a in asks), asks)
+        self.assertNotIn("__", out)
+        self.assertIn("tray row 'Unlock Lantern_test phone…' there", out)
+        # The row missing still fails, and the message shows the tray's own label.
+        world = Fake8bWorld()
+        world.record["name"] = "Lantern_test phone"
+        world.unlock_row = False
+        _, error, _ = self.run_item(54, world)
+        self.assertIn("('Unlock Lantern_test phone…') is gone", str(error))
 
     def test_item_54_says_the_phone_is_left_locked(self):
         world = Fake8bWorld()

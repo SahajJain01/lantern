@@ -6989,7 +6989,8 @@ class Suite:
             sync = True
         check(sync, "item 54: clipboard_sync is off in settings.toml: switch it on first")
         want = f"Unlock your {name}"
-        unlock_label = f"Unlock {name}…".replace("_", "__")  # dbusmenu escapes mnemonics
+        unlock_label = f"Unlock {name}…"  # the tray's own text: what he sees and is shown
+        unlock_row = unlock_label.replace("_", "__")  # as dbusmenu carries it (mnemonic escape)
         mcp = None
         monitor = None
         locked_by_item = []
@@ -7093,7 +7094,7 @@ class Suite:
             time.sleep(QUIET)
             no_notice_back(calls5, "step 5a")
             rows = tray_rows(tray_name())
-            check(any(label == unlock_label for label, _ in rows.values()),
+            check(any(label == unlock_row for label, _ in rows.values()),
                   f"step 5a: the tray's Unlock row ({unlock_label!r}) is gone after the dismissal")
             note(f"step 5a: waiting, no notice brought back, tray row {unlock_label!r} there")
             # 6. His one PIN entry, through Lantern's dialog.
