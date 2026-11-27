@@ -26,6 +26,20 @@ public final class ToneMathTest {
         eq(0.0, ToneMath.share(t, 0, RATE, 1000), "no samples");
     }
 
+    /** Consecutive blocks (startSample = the samples already written) join into one stream. */
+    static void tone_blocks_join() {
+        for (int hz : new int[] {440, 997, 1000}) {
+            int n = 4800;
+            short[] whole = ToneMath.tone(hz, 1600, 0, 2 * n, RATE);
+            short[] a = ToneMath.tone(hz, 1600, 0, n, RATE);
+            short[] b = ToneMath.tone(hz, 1600, n, n, RATE);
+            for (int k = 0; k < n; k++) {
+                eq(whole[k], a[k], hz + " Hz, first block, sample " + k);
+                eq(whole[n + k], b[k], hz + " Hz, second block, sample " + k);
+            }
+        }
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -47,6 +61,7 @@ public final class ToneMathTest {
             {"share_of_a_pure_tone_is_one", (Case) ToneMathTest::share_of_a_pure_tone_is_one},
             {"share_of_another_tone_is_near_zero", (Case) ToneMathTest::share_of_another_tone_is_near_zero},
             {"share_of_silence_is_zero", (Case) ToneMathTest::share_of_silence_is_zero},
+            {"tone_blocks_join", (Case) ToneMathTest::tone_blocks_join},
         };
         int failed = 0;
         for (Object[] c : cases) {

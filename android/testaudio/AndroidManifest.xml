@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Lantern's throwaway window audio test app (device items 57-62): a tone out, a tone detector in.
+  Lantern's throwaway window audio test app (device items 55-60): a tone out, a tone detector in.
   Never shipped inside lantern. Built twice from this file by tools/build.py testaudio:
   dev.lantern.test.audio and, through aapt2's rename-manifest-package, dev.lantern.test.audio.b
   (so class names are fully qualified). Nothing is stored or leaves the phone.

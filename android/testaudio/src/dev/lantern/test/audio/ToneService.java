@@ -18,16 +18,15 @@ import java.util.Locale;
  * Shell-only (DUMP) foreground service, from spike S10's probe. Extras: {@code play_hz} (0 = no
  * playback), {@code usage} (AudioAttributes usage), {@code rec_src} (-1 = no recording, else a
  * MediaRecorder.AudioSource), {@code find_hz} (the tone to look for), {@code amp} (peak, of 32767),
- * {@code secs}, {@code tag}; {@code cmd=stop} ends a run early. Logs numbers only (level, tone
- * share, routed device type); no sample is stored or sent anywhere.
+ * {@code secs}, {@code tag}; {@code cmd=stop} ends a run early (also harmless when none runs). A
+ * new start ends the run before it ({@link ToneRuns}). Logs numbers only (level, tone share,
+ * routed device type); no sample is stored or sent anywhere.
  */
 public class ToneService extends Service {
     static final int RATE = 48000;
     static final String CHANNEL = "tone";
 
-    volatile boolean stop;
-    /** Bumped per start, so a finished run's end timer never ends a newer run. */
-    volatile int run;
+    final ToneRuns runs = new ToneRuns();
 
     @Override
     public IBinder onBind(Intent i) {
@@ -39,8 +38,16 @@ public class ToneService extends Service {
         final String tag = i == null || i.getStringExtra("tag") == null ? "" : i.getStringExtra("tag");
         try {
             if (i == null || "stop".equals(i.getStringExtra("cmd"))) {
-                stop = true;
-                run++;
+                // start-foreground-service delivered this, also to a service that wasn't running:
+                // Android ends an app that doesn't then call startForeground, so go foreground
+                // (playback needs no runtime permission) before stopping.
+                try {
+                    startForeground(10, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } catch (RuntimeException e) {
+                    // The run still stops below.
+                    Log.event("error", tag, "where", "stop", "class", e.getClass().getSimpleName());
+                }
+                runs.stop();
                 end(tag);
                 return START_NOT_STICKY;
             }
@@ -50,22 +57,17 @@ public class ToneService extends Service {
             final int findHz = i.getIntExtra("find_hz", 440);
             final int secs = i.getIntExtra("secs", 10);
             final int amp = i.getIntExtra("amp", 1600);
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            nm.createNotificationChannel(
-                new NotificationChannel(CHANNEL, "Lantern audio test", NotificationManager.IMPORTANCE_MIN));
-            Notification n = new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("Lantern audio test").build();
             int types = (src >= 0 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE : 0)
                 | (playHz > 0 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK : 0);
-            startForeground(10, n, types);
-            stop = false;
-            final int mine = ++run;
+            startForeground(10, notification(), types);
+            // The run before this one (if any) stops its threads; its timer ends nothing.
+            final ToneRuns.Run mine = runs.start();
             Log.event("fgs_started", tag, "types", types, "uid", android.os.Process.myUid());
             if (playHz > 0) {
-                new Thread(() -> play(tag, playHz, usage, secs, amp), "tone-play").start();
+                new Thread(() -> play(tag, mine, playHz, usage, secs, amp), "tone-play").start();
             }
             if (src >= 0) {
-                new Thread(() -> rec(tag, src, findHz, secs), "tone-rec").start();
+                new Thread(() -> rec(tag, mine, src, findHz, secs), "tone-rec").start();
             }
             new Thread(() -> {
                 try {
@@ -73,7 +75,7 @@ public class ToneService extends Service {
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (run == mine) {
+                if (runs.finish(mine)) {
                     end(tag);
                 }
             }, "tone-end").start();
@@ -82,6 +84,14 @@ public class ToneService extends Service {
             stopSelf();
         }
         return START_NOT_STICKY;
+    }
+
+    Notification notification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(
+            new NotificationChannel(CHANNEL, "Lantern audio test", NotificationManager.IMPORTANCE_MIN));
+        return new Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("Lantern audio test").build();
     }
 
     void end(String tag) {
@@ -94,7 +104,7 @@ public class ToneService extends Service {
         return d == null ? -1 : d.getType();
     }
 
-    void play(String tag, int hz, int usage, int secs, int amp) {
+    void play(String tag, ToneRuns.Run run, int hz, int usage, int secs, int amp) {
         AudioTrack t = null;
         try {
             AudioAttributes aa = new AudioAttributes.Builder().setUsage(usage)
@@ -109,7 +119,7 @@ public class ToneService extends Service {
             t.play();
             int block = RATE / 10;
             long n = 0;
-            for (int b = 0; b < secs * 10 && !stop; b++, n += block) {
+            for (int b = 0; b < secs * 10 && !run.stopped(); b++, n += block) {
                 // Quiet on purpose (default about -26 dBFS): if a rule fails, the tone reaches a real output.
                 short[] buf = ToneMath.tone(hz, amp, n, block, RATE);
                 t.write(buf, 0, buf.length);
@@ -131,7 +141,7 @@ public class ToneService extends Service {
         }
     }
 
-    void rec(String tag, int src, int hz, int secs) {
+    void rec(String tag, ToneRuns.Run run, int src, int hz, int secs) {
         AudioRecord r = null;
         try {
             int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -141,9 +151,9 @@ public class ToneService extends Service {
                 .setBufferSizeInBytes(Math.max(min, RATE / 5 * 2)).build();
             r.startRecording();
             short[] buf = new short[RATE];
-            for (int sec = 0; sec < secs && !stop; sec++) {
+            for (int sec = 0; sec < secs && !run.stopped(); sec++) {
                 int got = 0;
-                while (got < buf.length && !stop) {
+                while (got < buf.length && !run.stopped()) {
                     int k = r.read(buf, got, buf.length - got);
                     if (k <= 0) {
                         Log.event("error", tag, "where", "read", "class", "ReadError", "code", k);

@@ -3660,7 +3660,7 @@ class AgentItemsTests(unittest.TestCase):
             self.assertNotIn(name, dt.STEPS, "an automatic item has no steps for Sahaj")
             self.assertIn(name, dt.default_items(manual=False, pair=False))
             self.assertTrue(callable(getattr(dt.Suite, name)))
-        self.assertEqual(len(dt.ITEMS), 54)
+        self.assertEqual(len(dt.ITEMS), 60)
         for name in dt.MANUAL:  # the manual ones keep their steps
             self.assertIn(name, dt.STEPS)
         suite = dt.Suite.__new__(dt.Suite)
@@ -5300,7 +5300,9 @@ class JudgeFix1Tests(unittest.TestCase):
             self.assertIn("accessibility service is on", str(error))
             self.assertFalse([c for c in world.calls if c[0] in ("mcp start", "start holder")], n)
         main, _ = _method_source("main")
-        self.assertIn("except CannotJudge", main)
+        run, _ = _method_source("run_item")  # Task 6 (window audio): main runs items through it
+        self.assertIn("except CannotJudge", run)
+        self.assertIn("run_item(", main)
         self.assertIn('"SKIP" if ok is None', main)
 
     # -- S8
@@ -6182,7 +6184,7 @@ class Plan8bItemsTests(unittest.TestCase):
             self.assertTrue(callable(getattr(dt.Suite, name)), name)
             self.assertNotIn(name, dt.PAIR)
             self.assertNotIn(name, dt.EXPLICIT)
-        self.assertEqual(len(dt.ITEMS), 54)
+        self.assertEqual(len(dt.ITEMS), 60)
         for name in ("agent_clipboard", "agent_notifications", "agent_unlock_when_unlocked"):
             self.assertNotIn(name, dt.MANUAL, f"{name} is automatic")
             self.assertNotIn(name, dt.STEPS)
@@ -6845,6 +6847,1081 @@ class Plan8bItemsTests(unittest.TestCase):
         world, error, out = self.run_item(51, world)
         self.assertEqual(world.calls[-1], ("test screen", False))
         self.assertEqual(world.pc, Fake8bWorld.PC)
+
+
+
+# --- Window audio: items 55-60 (Task 6) -------------------------------------------------------
+
+ITEMS_AUDIO = {55: "window_sound_reaches_the_pc", 56: "window_microphone_only_while_recording",
+               57: "window_audio_settings_off", 58: "agent_window_gets_no_audio",
+               59: "helper_kill_leaves_no_audio_rule", 60: "audio_rule_limit_is_reported"}
+
+
+def _tone_bytes(hz, amp=1600, seconds=1.0, rate=48000):
+    """s16le stereo bytes of a sine (left = right), as the test sink's FIFO carries it."""
+    import array
+    import math
+    n = int(rate * seconds)
+    a = array.array("h")
+    for k in range(n):
+        s = int(round(math.sin(2 * math.pi * hz * k / rate) * amp))
+        a.extend((s, s))
+    if sys.byteorder == "big":
+        a.byteswap()
+    return a.tobytes()
+
+
+class FakeAudioWorld:
+    """Items 55-60 against fakes: the phone (its windows' audio rules, the test app's tone and
+    its log lines, the helper, dumpsys audio, the settings table), lanternd (status, its pw-cat
+    children, settings.toml read live), the PC graph (`pw-link -l`), the rig (FakeRig: the test
+    sink's last second), `lantern mcp` for item 58. By default every item passes; `calls`
+    records every outside effect in order. Time is the test app's: each logcat read moves the
+    running tone on by one second."""
+
+    BASE_MIXES = 4  # other audio policies on the phone
+
+    def __init__(self):
+        self.calls = []
+        self.notes = []
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        self.settings = d / "settings.toml"
+        self.settings.write_text("screen_off = true\n")
+        self.state_path = d / "state.json"
+        self.windows = {}  # win -> {"pkg", "agent", "sound", "mic", "rule"}
+        self.next_win = 1
+        self.cap = None
+        self.tone = None
+        self.lines = []
+        self.helper_pids = [4242]
+        self.keys = {"global mode_ringer": "2", "system volume_music_speaker": "9",
+                     "system volume_voice_earpiece": "4", "Actual mode": "MODE_NORMAL"}
+        self.mixes_unreadable = False
+        # Knobs that make one check fail.
+        self.capture_for_agent = False  # lanternd records for an agent's window (58)
+        self.monitor_link = False  # the mic node is fed from a monitor port (56)
+        self.sink_hz = None  # what the test sink carries instead of the app's tone
+        self.keys_after_kill = None
+        self.capture_survives_mic_off = False
+        self.fail_at = None  # an adb call whose text holds this raises Fail
+
+    # -- the phone
+    def mixes(self):
+        if self.mixes_unreadable:
+            return None
+        return self.BASE_MIXES + 2 * sum(1 for w in self.windows.values() if w["rule"])
+
+    def setting(self, key):
+        text = self.settings.read_text() if self.settings.exists() else ""
+        return not re.search(rf"(?m)^\s*{key}\s*=\s*false\b", text)
+
+    def open(self, pkg, agent=False):
+        win = self.next_win
+        self.next_win += 1
+        w = {"pkg": pkg, "agent": agent, "rule": False}
+        if agent:
+            w["sound"] = w["mic"] = {"state": "off", "msg": dt.AGENT_AUDIO_MSG}
+        elif not self.setting("app_sound") or not self.setting("pc_microphone"):
+            w["sound"] = w["mic"] = {"state": "off", "msg": dt.SOUND_OFF_MSG}
+        elif self.cap is not None and sum(1 for x in self.windows.values()
+                                          if x["rule"]) >= self.cap:
+            w["sound"] = w["mic"] = {"state": "unavailable", "msg": dt.LIMIT_MSG}
+        else:
+            w["sound"] = w["mic"] = {"state": "on"}
+            w["rule"] = True
+        self.windows[win] = w
+        self.calls.append(("open", pkg, "agent" if agent else "his"))
+        return win
+
+    def close(self, win):
+        self.windows.pop(win, None)
+        self.calls.append(("close", win))
+
+    def adb(self, *args, timeout=20, serial=None):
+        text = " ".join(map(str, args))
+        self.calls.append(("adb",) + tuple(map(str, args)))
+        if self.fail_at and self.fail_at in text:
+            raise dt.Fail(f"adb {self.fail_at} failed")
+        if args[:3] == ("shell", "am", "start-foreground-service"):
+            ex = dict(zip(args[6::3], args[7::3]))  # --ei/--es key value triples
+            self.tone = {"pkg": args[4].split("/")[0], "tag": ex["tag"], "p": 0,
+                         **{k: int(v) for k, v in ex.items() if k != "tag"}}
+            return "Starting service"
+        if args[:3] == ("shell", "am", "force-stop"):
+            if self.tone and self.tone["pkg"] == args[3]:
+                self.tone = None
+            return ""
+        if args[:3] == ("shell", "kill", "-9"):
+            self.helper_pids = []
+            for w in self.windows.values():
+                w["rule"] = False
+            self.windows.clear()
+            if self.keys_after_kill:
+                self.keys.update(self.keys_after_kill)
+            return ""
+        return ""
+
+    def window_rule(self, pkg):
+        return next((w for w in self.windows.values() if w["pkg"] == pkg and w["rule"]), None)
+
+    def logcat(self, since, tags, serial=None):
+        t = self.tone
+        if t is not None and t["p"] <= t["secs"]:
+            sec = t["p"]
+            w = self.window_rule(t["pkg"])
+            dev = 25 if w else 2
+            if sec < t["secs"]:
+                if t.get("play_hz", 0) > 0:
+                    self.lines.append(f"event=play tag={t['tag']} sec={sec} dev={dev}")
+                if t.get("rec_src", -1) >= 0:
+                    fed = w is not None and self.captures(w_only=True)
+                    share = "0.998" if fed else "0.000"
+                    self.lines.append(f"event=rec tag={t['tag']} sec={sec} rms=5600 "
+                                      f"share={share} dev={dev}")
+            else:
+                self.lines.append(f"event=done tag={t['tag']}")
+            t["p"] += 1
+        return [(0, m) for m in self.lines]
+
+    # -- lanternd
+    def status(self):
+        return {"state": "ready", "serial": dt.SERIAL, "helper": "h", "windows": [
+            {"id": win, "pkg": w["pkg"], "user": 0, "phone": dt.SERIAL,
+             "audio": dict({"sound": dict(w["sound"]), "mic": dict(w["mic"])},
+                           **({"recording": True, "echo": "off"}
+                              if self.recording(win) else {}))}
+            for win, w in self.windows.items()]}
+
+    def tone_running(self, pkg):
+        t = self.tone
+        return t is not None and t["pkg"] == pkg and t["p"] <= t["secs"]
+
+    def recording(self, win):
+        w = self.windows.get(win)
+        t = self.tone
+        if not w or not self.tone_running(w["pkg"]) or t.get("rec_src", -1) < 0:
+            return False
+        if w["agent"]:
+            return self.capture_for_agent and any(
+                l.startswith("event=rec") for l in self.lines)
+        if not self.setting("pc_microphone") and not self.capture_survives_mic_off:
+            if w["mic"]["state"] == "on":
+                w["mic"] = {"state": "off", "msg": dt.MIC_SETTING_OFF}
+            return False
+        return w["rule"]
+
+    def captures(self, w_only=False):
+        return any(self.recording(win) for win in self.windows)
+
+    def children(self):
+        self.calls.append(("pgrep",))
+        out = []
+        for win, w in self.windows.items():
+            if w["rule"] and self.tone and self.tone["pkg"] == w["pkg"] \
+                    and self.tone.get("play_hz", 0) > 0:
+                out.append(f"{100 + win} /usr/bin/pw-cat --playback --raw --target "
+                           f"lantern-test-sink -P {{ node.name=\"lantern-sound-{win}\" }} -")
+            if self.recording(win):
+                out.append(f"{200 + win} /usr/bin/pw-cat --record --raw --target "
+                           f"lantern-test-source -P {{ node.name=\"lantern-mic-{win}\" }} -")
+        return out
+
+    def links(self):
+        mics = [win for win in self.windows if self.recording(win)]
+        out = ["alsa_output.pci-0000_00_1f.3.analog-stereo:monitor_FL"]
+        for win in mics:
+            src = ("alsa_output.pci-0000_00_1f.3.analog-stereo:monitor_FL" if self.monitor_link
+                   else "lantern-test-source:capture_FL")
+            out += [f"lantern-mic-{win}:input_FL", f"  |<- {src}"]
+        return "\n".join(out) + "\n"
+
+    def sink_last_second(self):
+        t = self.tone
+        hz = self.sink_hz
+        if hz is None and t and t.get("play_hz", 0) > 0 and t.get("amp", 0) > 0 \
+                and self.window_rule(t["pkg"]):
+            hz = t["play_hz"]
+        return _tone_bytes(hz) if hz else bytes(192000)
+
+    # -- patches
+    def patches(self, **over):
+        world = self
+
+        class FakeReader:
+            def clear(self):
+                world.calls.append(("sink clear",))
+
+            def last_second(self):
+                return world.sink_last_second()
+
+        class FakeRig:
+            def __init__(self, item, cap=None, apps=(dt.TEST_APP,)):
+                self.item, self.cap, self.apps = item, cap, tuple(apps)
+                self.reader = FakeReader()
+
+            def __enter__(self):
+                world.calls.append(("rig enter", self.item, self.cap, self.apps))
+                self.saved_settings = (world.settings.read_bytes()
+                                       if world.settings.exists() else None)
+                world.cap = self.cap
+                return self
+
+            def __exit__(self, *exc):
+                world.calls.append(("rig exit", self.item))
+                world.cap = None
+                return False
+
+        class FakeWindow:
+            def __init__(self, pkg, tag, debug_input=None, phone=None):
+                world.calls.append(("lantern open", phone, pkg))
+                self.pkg, self.win = pkg, world.open(pkg)
+                self.alive = True
+
+            def find(self, event, after=None):
+                return [(0.0, {"phone_display": "9"})] if event == "opened" else []
+
+            def kill(self):
+                if self.alive:
+                    self.alive = False
+                    world.close(self.win)
+
+        class Mcp:
+            def __init__(self, tag):
+                world.calls.append(("mcp start", tag))
+
+            def start(self):
+                pass
+
+            def call(self, name, timeout=None, **args):
+                world.calls.append(("mcp", name))
+                if name == "open_app":
+                    return True, {"win": world.open(args["package"], agent=True),
+                                  "reused": False}
+                if name == "list_windows":
+                    return True, {"windows": [{"win": w, "serial": dt.SERIAL, "pkg": x["pkg"]}
+                                              for w, x in world.windows.items()]}
+                if name == "close_window":
+                    world.close(args["window"])
+                    return True, {"win": args["window"]}
+                return False, {"error": "unknown", "message": name}
+
+            def close(self):
+                world.calls.append(("mcp close",))
+
+        base = dict(
+            AudioRig=FakeRig, Window=FakeWindow, McpClient=Mcp, adb=self.adb,
+            status=self.status, pw_cat_children=self.children, pw_links=self.links,
+            helper_main_pids=lambda serial=None: list(world.helper_pids),
+            audio_mixes=lambda serial=None: world.mixes(),
+            audio_keys=lambda serial=None: dict(world.keys),
+            logcat_since=self.logcat, phone_now=lambda serial=None: 0,
+            settle=lambda *a, **k: {}, wait_ready=lambda *a, **k: (world.status(), 0.0),
+            settings_file=lambda: world.settings, suite_state_file=lambda: world.state_path,
+            lanternd_pid=lambda: "1000", proc_cmdlines=lambda: {},
+            wait_until=_fast_wait, SETTINGS_APPLY=0, note=self.notes.append)
+        base.update(over)
+        return patched(dt, **base)
+
+    def run(self, n, **over):
+        """Runs item `n`; returns the exception it ended with (None: passed)."""
+        suite = dt.Suite.__new__(dt.Suite)
+        with self.patches(**over):
+            try:
+                getattr(suite, ITEMS_AUDIO[n])()
+            except Exception as e:  # noqa: BLE001 - the item's own ending
+                return e
+        return None
+
+
+class FakeRigWorld:
+    """The real AudioRig against fakes: adb, pactl (load-module prints the next id; `list short
+    modules` lists the loaded ones and one of his), the defaults, manager_env (records enter and
+    exit), the FIFO threads (records start and stop), the runtime dir in scratch, settings.toml."""
+
+    HIS_MODULE = "536870913\tmodule-pipe-sink\tsink_name=his-own-pipe file=/tmp/x\t"
+
+    def __init__(self):
+        self.calls = []
+        self.locked = False
+        self.mode = "MODE_NORMAL"
+        self.pactl_ok = True
+        self.attached = "device"
+        self.defaults = ["alsa_output.his-sink", "alsa_input.his-source"]
+        self.switch_default_on_load = False
+        self.modules = {}  # id -> args
+        self.next_id = 41
+        self.fail_step = None  # a pactl/adb call whose text holds this raises
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        self.run_dir = d / "run"
+        self.run_dir.mkdir()
+        self.settings = d / "settings.toml"
+        self.settings.write_text("screen_off = true\n")
+        self.apks = {}
+        for pkg in (dt.TEST_APP, dt.TEST_APP_B):
+            apk = d / f"{pkg}.apk"
+            apk.write_bytes(b"PK")
+            self.apks[pkg] = apk
+        self.installed = set()
+
+    def adb(self, *args, timeout=20, serial=None):
+        args = tuple(map(str, args))
+        self.calls.append(("adb",) + args)
+        text = " ".join(args)
+        if self.fail_step and self.fail_step in text:
+            raise dt.Fail(f"{self.fail_step} failed")
+        if args[0] == "install":
+            self.installed.add(next(p for p, a in self.apks.items() if str(a) == args[-1]))
+        if args[0] == "uninstall":
+            self.installed.discard(args[1])
+            return "Success\n"
+        if args[:3] == ("shell", "pm", "list"):
+            return "".join(f"package:{p}\n" for p in sorted(self.installed) if args[-1] in p)
+        if args[0] == "shell" and "lantern-test-audio-cap" in text and "[ -e" in text:
+            return ""
+        return ""
+
+    def pactl(self, *args, timeout=10):
+        args = tuple(map(str, args))
+        self.calls.append(("pactl",) + args)
+        text = " ".join(args)
+        if self.fail_step and self.fail_step in text:
+            raise dt.Fail(f"pactl {args[0]} -> 1")
+        if not self.pactl_ok:
+            raise dt.Fail(f"pactl {args[0]}: FileNotFoundError")
+        if args[0] == "get-default-sink":
+            return self.defaults[0] + "\n"
+        if args[0] == "get-default-source":
+            return self.defaults[1] + "\n"
+        if args[0] == "load-module":
+            mid = self.next_id
+            self.next_id += 1
+            self.modules[mid] = " ".join(args[2:])
+            if self.switch_default_on_load:  # another program's output became the default
+                self.defaults[0] = "alsa_output.another"
+            return f"{mid}\n"
+        if args[0] == "unload-module":
+            self.modules.pop(int(args[1]), None)
+            return ""
+        if args[:3] == ("list", "short", "modules"):
+            mods = "".join(f"{i}\t{'module-pipe-sink' if 'sink' in a else 'module-pipe-source'}"
+                           f"\t{a}\t\n" for i, a in self.modules.items())
+            return self.HIS_MODULE + "\n" + mods
+        if args[0] in ("set-default-sink", "set-default-source"):
+            self.defaults[0 if args[0].endswith("sink") else 1] = args[1]
+            return ""
+        return ""
+
+    def patches(self, **over):
+        world = self
+
+        class Env:
+            def __init__(self, set={}, unset=[]):
+                world.calls.append(("env enter", tuple(sorted(set.items()))))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                world.calls.append(("env exit",))
+                if world.fail_step == "env exit":
+                    raise dt.Fail("restart failed")
+                return False
+
+        class Thread:
+            def __init__(self, path):
+                self.name = Path(path).name
+
+            def start(self):
+                world.calls.append(("thread start", self.name))
+
+            def stop(self):
+                world.calls.append(("thread stop", self.name))
+                if world.fail_step == "thread stop":
+                    raise RuntimeError("stuck")
+
+        base = dict(adb=self.adb, pactl=self.pactl, manager_env=Env, SinkReader=Thread,
+                    SourceFeeder=Thread, real_runtime_dir=lambda: world.run_dir,
+                    adb_state=lambda serial=None: world.attached,
+                    device_locked=lambda serial=None: world.locked,
+                    audio_mode=lambda serial=None: world.mode,
+                    pactl_answers=lambda: world.pactl_ok,
+                    settings_file=lambda: world.settings, TEST_APKS=dict(self.apks),
+                    note=lambda m: None)
+        base.update(over)
+        return patched(dt, **base)
+
+    def effects(self):
+        """The calls that change something (every one but the reads)."""
+        reads = ("get-default-sink", "get-default-source", "list", "info")
+        return [c for c in self.calls
+                if not (c[0] == "pactl" and c[1] in reads)
+                and not (c[0] == "adb" and c[1:4] == ("shell", "pm", "list"))]
+
+
+class AudioItemsTests(unittest.TestCase):
+    # -- registration, S2, S4
+
+    def test_items_55_to_60_are_numbered(self):
+        """A12: the six items are 55-60 by name; 60 items in all; 58 acts as an agent."""
+        for n, name in ITEMS_AUDIO.items():
+            self.assertEqual(dt.ITEMS.index(name) + 1, n, name)
+            self.assertTrue(callable(getattr(dt.Suite, name)), name)
+            for group in (dt.MANUAL, dt.PAIR, dt.EXPLICIT, dt.STEPS):
+                self.assertNotIn(name, group, name)
+            self.assertIn(name, dt.default_items(manual=False, pair=False))
+            self.assertIn(name, dt.AUDIO_ITEMS)
+        self.assertEqual(len(dt.ITEMS), 60)
+        self.assertEqual(dt.AUDIO_ITEMS, set(ITEMS_AUDIO.values()))
+        self.assertIn("agent_window_gets_no_audio", dt.AGENT_ITEMS)
+        self.assertEqual(dt.chosen_items(["55", "60"]),
+                         ["window_sound_reaches_the_pc", "audio_rule_limit_is_reported"])
+        doc = dt.__doc__
+        for n, name in ITEMS_AUDIO.items():
+            # Every number written beside the name is its own (never the plan's 57-62).
+            self.assertEqual(set(re.findall(rf"\b(\d+) {name}\b", doc)), {str(n)}, name)
+        self.assertIn("Items (60; 43 automatic", doc)
+        self.assertIn("`43/43 PASS`", doc)
+        self.assertEqual(dt.TEST_APP, "dev.lantern.test.audio")
+        self.assertEqual(dt.TEST_APP_B, "dev.lantern.test.audio.b")
+        self.assertEqual(dt.AUDIO_KEYS, (("global", "mode_ringer"),
+                                         ("system", "volume_music_speaker"),
+                                         ("system", "volume_voice_earpiece")))
+
+    def test_help_lists_items_55_to_60(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv",
+                                                                ["device_test.py", "--help"]):
+            with self.assertRaises(SystemExit):
+                dt.main()
+        for n, name in ITEMS_AUDIO.items():
+            self.assertIn(f"{n} {name}", out.getvalue())
+
+    def test_audio_seams_are_test_seams(self):
+        self.assertIn("LANTERN_DEBUG_AUDIO_SINK", dt.TEST_SEAMS)
+        self.assertIn("LANTERN_DEBUG_AUDIO_SOURCE", dt.TEST_SEAMS)
+        self.assertEqual(dt.TEST_SEAMS[0], dt.ANY_SENDER)
+        # A leftover seam is never a restore target (manager_env) and the preflight drops it.
+        calls = []
+
+        def systemctl(*args, check_rc=True):
+            calls.append(args)
+            return ""
+        env = {"LANTERN_SERIAL": dt.SERIAL, "LANTERN_DEBUG_AUDIO_SINK": "x"}
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with dt.manager_env(set={"LANTERN_DEBUG_AUDIO_SINK": dt.TEST_SINK}):
+                pass
+        exit_calls = calls[calls.index(("restart", dt.UNIT)) + 1:]
+        self.assertIn(("unset-environment", "LANTERN_DEBUG_AUDIO_SINK"), exit_calls)
+        calls.clear()
+        with patched(dt, systemd_env=lambda: dict(env), systemctl=systemctl), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            dt.preflight()
+        self.assertEqual(calls, [("unset-environment", "LANTERN_DEBUG_AUDIO_SINK"),
+                                 ("restart", dt.UNIT)])
+        self.assertIn("WARNING", out.getvalue())
+
+    def test_tone_share(self):
+        """S2: Goertzel power over energy on the mono mix, as ToneMath.share."""
+        self.assertGreaterEqual(dt.tone_share(_tone_bytes(1000), 1000), 0.999)
+        self.assertGreaterEqual(dt.tone_share(_tone_bytes(440, 8000), 440), 0.999)
+        self.assertLessEqual(dt.tone_share(_tone_bytes(440), 1000), 0.01)
+        self.assertEqual(dt.tone_share(bytes(192000), 1000), 0.0)
+        self.assertEqual(dt.tone_share(b"", 1000), 0.0)
+        # The mono mix: a tone on the left only is still that tone.
+        import array
+        a = array.array("h", _tone_bytes(1000))
+        for k in range(1, len(a), 2):
+            a[k] = 0
+        self.assertGreaterEqual(dt.tone_share(a.tobytes(), 1000), 0.999)
+        src = (HERE / "device_test.py").read_text()
+        self.assertNotRegex(src, r"(?m)^\s*(import|from)\s+audio_leak")
+
+    def test_refused_is_never_a_pass(self):
+        """S4: Refused is a CannotJudge reported as `SKIP … (REFUSED: <why>)`, never PASS."""
+        self.assertTrue(issubclass(dt.Refused, dt.CannotJudge))
+
+        def refuses():
+            raise dt.Refused("item 55: the phone is locked")
+        ok, why = dt.run_item(refuses)
+        self.assertIsNone(ok)
+        self.assertEqual(why, " (REFUSED: item 55: the phone is locked)")
+        self.assertFalse(bool(ok), "counted as a pass")
+
+        def cannot():
+            raise dt.CannotJudge("x")
+        self.assertEqual(dt.run_item(cannot), (None, " (cannot judge: x)"))
+        self.assertEqual(dt.run_item(lambda: None), (True, ""))
+
+        def fails():
+            raise dt.Fail("y")
+        self.assertEqual(dt.run_item(fails), (False, ": Fail: y"))
+        src, _ = _method_source("main")
+        self.assertIn("run_item(", src)
+
+    # -- the rig
+
+    def test_rig_refuses_before_changing_anything(self):
+        for what, setup in (
+                ("absent", lambda w: setattr(w, "attached", None)),
+                ("locked", lambda w: setattr(w, "locked", True)),
+                ("lock unreadable", lambda w: setattr(w, "locked", None)),
+                ("in a call", lambda w: setattr(w, "mode", "MODE_IN_COMMUNICATION")),
+                ("mode unreadable", lambda w: setattr(w, "mode", None)),
+                ("pactl missing", lambda w: setattr(w, "pactl_ok", False)),
+                ("apk missing", lambda w: w.apks[dt.TEST_APP].unlink()),
+                ("sound off", lambda w: w.settings.write_text("app_sound = false\n")),
+                ("mic off", lambda w: w.settings.write_text("pc_microphone=false\n"))):
+            with self.subTest(what):
+                world = FakeRigWorld()
+                setup(world)
+                with world.patches(), self.assertRaises(dt.Refused) as cm:
+                    with dt.AudioRig(55):
+                        self.fail("the rig started")
+                self.assertIn("item 55", str(cm.exception))
+                self.assertEqual(world.effects(), [], f"{what}: a refusal changed something")
+                self.assertFalse([c for c in world.calls if "load-module" in c])
+                self.assertEqual(list(world.run_dir.iterdir()), [])
+
+    def test_rig_sets_up_and_ends_as_found(self):
+        world = FakeRigWorld()
+        world.settings.write_text("screen_off = true\n")
+        with world.patches():
+            with dt.AudioRig(60, cap=1, apps=(dt.TEST_APP, dt.TEST_APP_B)) as rig:
+                d = world.run_dir / "lantern-test-audio"
+                self.assertEqual(d.stat().st_mode & 0o777, 0o700)
+                import stat as _stat
+                for f in ("sink.fifo", "source.fifo"):
+                    self.assertTrue(_stat.S_ISFIFO((d / f).stat().st_mode), f)
+                self.assertEqual(sorted(world.installed), [dt.TEST_APP, dt.TEST_APP_B])
+                world.settings.write_text("app_sound = false\n")  # an item's edit
+                self.assertEqual(rig.modules, [41, 42])
+        loads = [c for c in world.calls if c[:2] == ("pactl", "load-module")]
+        self.assertEqual(loads, [
+            ("pactl", "load-module", "module-pipe-sink", "sink_name=lantern-test-sink",
+             f"file={d}/sink.fifo", "format=s16le", "rate=48000", "channels=2"),
+            ("pactl", "load-module", "module-pipe-source", "source_name=lantern-test-source",
+             f"file={d}/source.fifo", "format=s16le", "rate=48000", "channels=2")])
+        self.assertIn(("env enter", (("LANTERN_DEBUG_AUDIO_SINK", "lantern-test-sink"),
+                                     ("LANTERN_DEBUG_AUDIO_SOURCE", "lantern-test-source"))),
+                      world.calls)
+        self.assertIn(("adb", "shell", "echo 1 > /data/local/tmp/lantern-test-audio-cap"),
+                      world.calls)
+        cap = world.calls.index(("adb", "shell", "echo 1 > /data/local/tmp/lantern-test-audio-cap"))
+        env = next(i for i, c in enumerate(world.calls) if c[0] == "env enter")
+        self.assertLess(cap, env, "the cap is written before lanternd's restart")
+        for pkg in (dt.TEST_APP, dt.TEST_APP_B):
+            self.assertIn(("adb", "shell", "pm", "grant", pkg, "android.permission.RECORD_AUDIO"),
+                          world.calls)
+        # Ends as found: modules, apps, cap, settings, FIFO dir, threads, environment.
+        self.assertEqual(world.modules, {})
+        self.assertEqual(world.installed, set())
+        self.assertIn(("adb", "shell", "rm", "-f", "/data/local/tmp/lantern-test-audio-cap"),
+                      world.calls)
+        self.assertEqual(world.settings.read_text(), "screen_off = true\n")
+        self.assertFalse(d.exists())
+        self.assertIn(("thread stop", "sink.fifo"), world.calls)
+        self.assertIn(("thread stop", "source.fifo"), world.calls)
+        self.assertIn(("env exit",), world.calls)
+        # Settings and the cap are back before lanternd restarts without the seams.
+        rm = world.calls.index(("adb", "shell", "rm", "-f",
+                                "/data/local/tmp/lantern-test-audio-cap"))
+        self.assertLess(rm, world.calls.index(("env exit",)))
+
+    def test_rig_unloads_only_its_own_modules(self):
+        world = FakeRigWorld()
+        world.modules[7] = "sink_name=his-pipe file=/tmp/his"
+        world.next_id = 512
+        with world.patches():
+            with dt.AudioRig(55):
+                pass
+        unloads = [c for c in world.calls if c[:2] == ("pactl", "unload-module")]
+        self.assertEqual(unloads, [("pactl", "unload-module", "512"),
+                                   ("pactl", "unload-module", "513")])
+        self.assertEqual(world.modules, {7: "sink_name=his-pipe file=/tmp/his"})
+        # A module id the output did not print is never made up.
+        self.assertEqual(dt.module_id("17\n"), 17)
+        for bad in ("", "Failure: x", "17 18"):
+            with self.assertRaises(dt.Fail):
+                dt.module_id(bad)
+
+    def test_rig_puts_back_a_changed_default(self):
+        world = FakeRigWorld()
+        world.switch_default_on_load = True
+        with world.patches(), self.assertRaises(dt.Fail) as cm:
+            with dt.AudioRig(55):
+                self.fail("the rig went on with his default changed")
+        self.assertIn("default", str(cm.exception))
+        self.assertEqual(world.defaults, ["alsa_output.his-sink", "alsa_input.his-source"])
+        self.assertIn(("pactl", "set-default-sink", "alsa_output.his-sink"), world.calls)
+        self.assertEqual(world.modules, {})
+        self.assertFalse([c for c in world.calls if c[0] == "env enter"],
+                         "lanternd was restarted with the seams anyway")
+        # At the end, a default that names a test node is put back (and only then).
+        world = FakeRigWorld()
+        with world.patches():
+            with dt.AudioRig(55):
+                world.defaults[1] = dt.TEST_SOURCE
+        self.assertIn(("pactl", "set-default-source", "alsa_input.his-source"), world.calls)
+        self.assertNotIn(("pactl", "set-default-sink", "alsa_output.his-sink"), world.calls)
+
+    EXIT_STEPS = ["stop the test apps", "restore settings.toml", "remove the cap file",
+                  "put back lanternd's environment", "stop the sink reader and the source feeder",
+                  "put back the default sink and source", "unload the test sink and source",
+                  "uninstall the test apps", "remove the FIFO directory"]
+
+    def test_rig_cleanup_survives_each_failing_step(self):
+        steps = {"stop the test apps": "force-stop", "restore settings.toml": "settings",
+                 "remove the cap file": "rm -f", "put back lanternd's environment": "env exit",
+                 "stop the sink reader and the source feeder": "thread stop",
+                 "put back the default sink and source": "get-default-sink",
+                 "unload the test sink and source": "unload-module",
+                 "uninstall the test apps": "uninstall",
+                 "remove the FIFO directory": "rmtree"}
+        self.assertEqual(list(steps), self.EXIT_STEPS)
+        for label, trigger in steps.items():
+            with self.subTest(label):
+                world = FakeRigWorld()
+                over = {}
+                if trigger == "rmtree":
+                    over["shutil"] = types.SimpleNamespace(
+                        rmtree=lambda *a, **k: (_ for _ in ()).throw(OSError("busy")))
+                out = io.StringIO()
+                with world.patches(note=out.write, **over):
+                    rig = dt.AudioRig(55, cap=1)
+                    rig.__enter__()
+                    if trigger == "settings":  # its write fails: a directory that is gone
+                        world.settings.write_text("app_sound = false\n")
+                        rig.settings_path = world.run_dir / "gone" / "settings.toml"
+                    world.fail_step = trigger
+                    with self.assertRaises(dt.Fail) as cm:
+                        rig.__exit__(None, None, None)
+                self.assertIn(label, str(cm.exception))
+                ran = {c for c in world.calls}
+                # Every other step still ran.
+                if label != "stop the test apps":
+                    self.assertIn(("adb", "shell", "am", "force-stop", dt.TEST_APP), ran)
+                if label != "put back lanternd's environment":
+                    self.assertIn(("env exit",), ran)
+                if label != "unload the test sink and source":
+                    self.assertEqual(world.modules, {})
+                if label != "uninstall the test apps":
+                    self.assertEqual(world.installed, set())
+                if label != "remove the cap file":
+                    self.assertIn(("adb", "shell", "rm", "-f",
+                                   "/data/local/tmp/lantern-test-audio-cap"), ran)
+                if label != "stop the sink reader and the source feeder":
+                    self.assertIn(("thread stop", "source.fifo"), ran)
+                if label != "remove the FIFO directory":
+                    self.assertFalse((world.run_dir / "lantern-test-audio").exists())
+        # The steps are in that order and inside one cleanup block.
+        src, node = _method_source("exit_steps")
+        labels = re.findall(r'\(\s*"([^"]+)"', src)
+        self.assertEqual(labels, self.EXIT_STEPS)
+
+    def test_rig_cleanup_holds_a_sigterm(self):
+        import signal
+        world = FakeRigWorld()
+        done = []
+
+        def on_force_stop(*args, **kw):
+            done.append(args)
+            if args[:3] == ("shell", "am", "force-stop"):
+                os.kill(os.getpid(), signal.SIGTERM)
+            return world.adb(*args, **kw)
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with world.patches():
+                rig = dt.AudioRig(55)
+                rig.__enter__()
+                with patched(dt, adb=on_force_stop):
+                    with self.assertRaises(KeyboardInterrupt):
+                        rig.__exit__(None, None, None)
+        self.assertEqual(world.modules, {})
+        self.assertEqual(world.installed, set())
+        self.assertIn(("env exit",), world.calls)
+        self.assertFalse((world.run_dir / "lantern-test-audio").exists())
+
+    def test_rig_failing_setup_undoes_what_it_did(self):
+        world = FakeRigWorld()
+        world.fail_step = "module-pipe-source"
+        with world.patches(), self.assertRaises(dt.Fail):
+            with dt.AudioRig(55):
+                self.fail("the rig went on")
+        self.assertEqual(world.modules, {})
+        self.assertEqual(world.installed, set())
+        self.assertFalse((world.run_dir / "lantern-test-audio").exists())
+        self.assertFalse([c for c in world.calls if c[0] == "env enter"])
+
+    def test_companion_is_never_granted_audio(self):
+        world = FakeRigWorld()
+        with world.patches():
+            with dt.AudioRig(60, cap=1, apps=(dt.TEST_APP, dt.TEST_APP_B)):
+                pass
+        grants = [c for c in world.calls if c[:4] == ("adb", "shell", "pm", "grant")]
+        self.assertEqual([g[4] for g in grants], [dt.TEST_APP, dt.TEST_APP_B])
+        src = (HERE / "device_test.py").read_text()
+        start = src.index("# --- Window audio")
+        part = src[start:src.index("\nclass Suite")]
+        self.assertNotRegex(part, r"pm\W+grant[^\n]*COMPANION")
+        with world.patches(), self.assertRaises(dt.Fail):
+            dt.grant_audio(dt.COMPANION)
+        self.assertNotIn(("adb", "shell", "pm", "grant", dt.COMPANION,
+                          "android.permission.RECORD_AUDIO"), world.calls)
+
+    def test_feeder_and_reader_carry_a_tone_through_a_fifo(self):
+        """The real threads (no audio program): the feeder's 440 Hz tone, read back through one
+        FIFO, is that tone; both stop on request."""
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        fifo = d / "f.fifo"
+        os.mkfifo(fifo, 0o600)
+        reader, feeder = dt.SinkReader(fifo), dt.SourceFeeder(fifo)
+        reader.start()
+        feeder.start()
+        try:
+            deadline = time.monotonic() + 10
+            while reader.last_second() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            raw = reader.last_second()
+            self.assertIsNotNone(raw, "no second of audio within 10 s")
+            self.assertEqual(len(raw), 192000)
+            self.assertGreaterEqual(dt.tone_share(raw, dt.FEED_HZ), 0.99)
+            import array
+            a = array.array("h", raw)
+            self.assertLessEqual(max(abs(x) for x in a), dt.FEED_AMP + 1)
+            self.assertGreaterEqual(max(abs(x) for x in a), dt.FEED_AMP - 10)
+        finally:
+            feeder.stop()
+            reader.stop()
+        self.assertFalse(reader.thread.is_alive())
+        self.assertFalse(feeder.thread.is_alive())
+
+    def test_pactl_runs_as_a_child_and_reads_its_answer(self):
+        """pactl through the real child runner, a fake under an absolute path (no PATH search):
+        its argument vector, its output; a failing or missing one is a Fail."""
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        fake = d / "pactl"
+        argv = d / "argv.json"
+        fake.write_text(f"#!{PYTHON}\nimport json, sys\n"
+                        f"json.dump(sys.argv[1:], open({str(argv)!r}, 'w'))\n"
+                        "print('536870914')\n"
+                        "sys.exit(3 if sys.argv[1] == 'bad' else 0)\n")
+        fake.chmod(0o755)
+        with patched(dt, subprocess=subprocess, PACTL=str(fake)):
+            out = dt.pactl("load-module", "module-pipe-sink", "sink_name=lantern-test-sink")
+            self.assertEqual(dt.module_id(out), 536870914)
+            self.assertEqual(json.loads(argv.read_text()),
+                             ["load-module", "module-pipe-sink", "sink_name=lantern-test-sink"])
+            with self.assertRaises(dt.Fail):
+                dt.pactl("bad")
+        with patched(dt, subprocess=subprocess, PACTL=str(d / "missing")):
+            with self.assertRaises(dt.Fail):
+                dt.pactl("info")
+            self.assertFalse(dt.pactl_answers())
+
+    # -- backstops
+
+    def test_final_cleanup_unloads_leftover_test_modules(self):
+        world = FakeRigWorld()
+        world.modules = {77: "sink_name=lantern-test-sink file=/run/user/1/x/sink.fifo",
+                         78: "source_name=lantern-test-source file=/run/user/1/x/source.fifo",
+                         79: "sink_name=lantern-test-sinker file=/tmp/y"}
+        world.installed = {dt.TEST_APP_B}
+        out = io.StringIO()
+        with suite_process():
+            sys.stdout = out
+            with world.patches(systemctl=lambda *a, **k: "", systemd_env=lambda: {},
+                               NESTED=None, heal_agent_leftovers=lambda: [],
+                               stop_holders=lambda: None, stop_agent_windows=lambda: None):
+                dt.final_cleanup(["window_sound_reaches_the_pc"], dt.SERIAL)
+        unloads = sorted(c[2] for c in world.calls if c[:2] == ("pactl", "unload-module"))
+        self.assertEqual(unloads, ["77", "78"])
+        self.assertEqual(sorted(world.modules), [79], "a module naming another sink was touched")
+        self.assertEqual(world.installed, set())
+        self.assertIn(("adb", "uninstall", dt.TEST_APP_B), world.calls)
+        self.assertNotIn(("adb", "uninstall", dt.TEST_APP), world.calls)
+        self.assertTrue([c for c in world.calls if c[0] == "adb" and
+                         "lantern-test-audio-cap" in " ".join(c)])
+        self.assertIn("lantern-test-sink", out.getvalue())
+        # Without an audio item in the run the backstop runs nothing.
+        world = FakeRigWorld()
+        with suite_process():
+            sys.stdout = io.StringIO()
+            with world.patches(systemctl=lambda *a, **k: "", systemd_env=lambda: {},
+                               NESTED=None, heal_agent_leftovers=lambda: []):
+                dt.final_cleanup([], dt.SERIAL)
+        self.assertEqual(world.calls, [])
+
+    def test_preflight_removes_audio_leftovers(self):
+        world = FakeRigWorld()
+        world.modules = {77: "sink_name=lantern-test-sink file=/x/sink.fifo"}
+        world.installed = {dt.TEST_APP}
+        out = io.StringIO()
+        with world.patches(systemctl=lambda *a, **k: "",
+                           systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL}), \
+                contextlib.redirect_stdout(out):
+            dt.preflight(audio=True)
+        self.assertEqual(world.modules, {})
+        self.assertEqual(world.installed, set())
+        self.assertIn("WARNING", out.getvalue())
+        self.assertIn(dt.TEST_APP, out.getvalue())
+        world = FakeRigWorld()
+        with world.patches(systemctl=lambda *a, **k: "",
+                           systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dt.preflight()
+        self.assertEqual(world.calls, [], "a run without audio items checks nothing of audio")
+        src, _ = _method_source("main")
+        self.assertIn("preflight(audio=", src)
+
+    def test_agent_records_of_the_test_app_are_valid(self):
+        rec = {"key": "k", "item": "58", "serial": "s", "pkg": dt.TEST_APP, "lanternd": 1,
+               "ids": [3]}
+        self.assertTrue(dt.valid_window_record(rec))
+        self.assertFalse(dt.valid_window_record(dict(rec, pkg="com.example.other")))
+
+    # -- readers
+
+    def test_audio_mixes_reads_counts_and_unknown(self):
+        dumpsys = ("Audio policies:\n  Actual mode = MODE_NORMAL\n2 AudioMix, reg:true\n"
+                   "1 AudioMix, reg:true\n  3 AudioMix, reg:true\n")
+        self.assertEqual(dt.parse_mixes(dumpsys), 3, "only lines that start with the count")
+        self.assertEqual(dt.parse_mixes("Actual mode = MODE_NORMAL\n"), 0)
+        self.assertIsNone(dt.parse_mixes(""))
+        self.assertIsNone(dt.parse_mixes("Can't find service: audio\n"))
+
+        def failing(*a, **k):
+            raise dt.Fail("adb: device offline")
+        with patched(dt, adb=failing):
+            self.assertIsNone(dt.audio_mixes())
+            self.assertIsNone(dt.audio_mode())
+        with patched(dt, adb=lambda *a, **k: dumpsys):
+            self.assertEqual(dt.audio_mixes(), 3)
+            self.assertEqual(dt.audio_mode(), "MODE_NORMAL")
+
+    def test_audio_keys_read_the_table(self):
+        seen = []
+
+        def adb(*args, **kw):
+            seen.append(args)
+            if args[1] == "dumpsys":
+                return "Actual mode = MODE_NORMAL\n"
+            return {"mode_ringer": "2\n", "volume_music_speaker": "9\n",
+                    "volume_voice_earpiece": "4\n"}[args[-1]]
+        with patched(dt, adb=adb):
+            keys = dt.audio_keys()
+        self.assertEqual(keys, {"global mode_ringer": "2", "system volume_music_speaker": "9",
+                                "system volume_voice_earpiece": "4",
+                                "Actual mode": "MODE_NORMAL"})
+        self.assertIn(("shell", "settings", "get", "global", "mode_ringer"), seen)
+        self.assertFalse([a for a in seen if "put" in a])
+        with patched(dt, adb=lambda *a, **k: "" if a[1] == "dumpsys" else "1\n"), \
+                self.assertRaises(dt.Fail):
+            dt.audio_keys()
+
+    def test_children_and_helper_pids_are_tri_state(self):
+        def runner(rc, out, err=""):
+            def run(argv, **kw):
+                runner.argv = argv
+                return types.SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+            return types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
+        line = '311 /usr/bin/pw-cat --record --raw -P { node.name="lantern-mic-3" } -'
+        with patched(dt, lanternd_pid=lambda: "1000", subprocess=runner(0, line + "\n")):
+            self.assertEqual(dt.pw_cat_children(), [line])
+            self.assertEqual(runner.argv, ["pgrep", "-P", "1000", "-a", "pw-cat"])
+        with patched(dt, lanternd_pid=lambda: "1000", subprocess=runner(1, "")):
+            self.assertEqual(dt.pw_cat_children(), [])
+        for rc, out in ((2, ""), (1, "garbage\n")):
+            with patched(dt, lanternd_pid=lambda: "1000", subprocess=runner(rc, out)), \
+                    self.assertRaises(dt.Fail):
+                dt.pw_cat_children()
+        with patched(dt, lanternd_pid=lambda: "0", subprocess=runner(1, "")), \
+                self.assertRaises(dt.Fail):
+            dt.pw_cat_children()
+        self.assertEqual(dt.children_of([line], "record", 3), [line])
+        self.assertEqual(dt.children_of([line], "record", 31), [])
+        self.assertEqual(dt.children_of([line], "playback"), [])
+        # The helper's pid: one quoted shell command; none / unreadable are different.
+        with patched(dt, subprocess=runner(0, "4242\n")):
+            self.assertEqual(dt.helper_main_pids(), [4242])
+            self.assertEqual(runner.argv, ["adb", "-s", dt.SERIAL, "shell",
+                                           "pgrep -f '^app_process / dev[.]lantern[.]helper[.]Main'"])
+        with patched(dt, subprocess=runner(1, "")):
+            self.assertEqual(dt.helper_main_pids(), [])
+        with patched(dt, subprocess=runner(255, "", "error: no devices")), \
+                self.assertRaises(dt.Fail):
+            dt.helper_main_pids()
+
+    def test_mic_link_check(self):
+        good = ("lantern-test-source:capture_FL\n  |-> lantern-mic-3:input_FL\n"
+                "lantern-test-source:capture_FR\n  |-> lantern-mic-3:input_FR\n"
+                "lantern-mic-3:input_FL\n  |<- lantern-test-source:capture_FL\n"
+                "lantern-mic-3:input_FR\n  |<- lantern-test-source:capture_FR\n"
+                "Firefox:output_FL\n  |-> alsa_output.x:playback_FL\n")
+        self.assertEqual(dt.mic_link_problems(good, 3), [])
+        self.assertTrue(dt.mic_link_problems("", 3), "no link at all is a problem")
+        other = good.replace("|<- lantern-test-source:capture_FR", "|<- alsa_input.y:capture_FR")
+        self.assertTrue(dt.mic_link_problems(other, 3))
+
+    def test_item_56_link_check_fails_on_a_monitor(self):
+        monitor = ("lantern-mic-3:input_FL\n  |<- lantern-test-source:capture_FL\n"
+                   "lantern-mic-3:input_FR\n  |<- alsa_output.x.monitor:monitor_FR\n")
+        problems = dt.mic_link_problems(monitor, 3)
+        self.assertTrue(problems)
+        self.assertTrue(any("monitor" in p for p in problems))
+        self.assertFalse(any("alsa_output" in p for p in problems), "a port name was printed")
+        # The whole item fails on it.
+        world = FakeAudioWorld()
+        world.monitor_link = True
+        error = world.run(56)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("monitor", str(error))
+        self.assertIn(("rig exit", 56), world.calls)
+
+    # -- the items against the fake world
+
+    def test_every_audio_item_passes_against_the_fake_world(self):
+        for n in ITEMS_AUDIO:
+            with self.subTest(n):
+                world = FakeAudioWorld()
+                error = world.run(n)
+                self.assertIsNone(error, f"item {n}: {error!r}")
+                self.assertEqual(world.windows, {}, f"item {n} left a window")
+                self.assertEqual(world.calls[0][:2], ("rig enter", n))
+                self.assertEqual(world.calls[-1], ("rig exit", n))
+                self.assertEqual(world.settings.read_text(), "screen_off = true\n")
+                self.assertIsNone(world.tone, f"item {n} left the tone running")
+                for c in world.calls:  # only the test apps are started, stopped or opened
+                    if c[:3] in (("adb", "shell", "am"),) or c[0] == "lantern open":
+                        self.assertTrue(any(p in " ".join(c) for p in dt.TEST_APPS), c)
+                    self.assertNotIn(dt.COMPANION, " ".join(map(str, c)))
+        world = FakeAudioWorld()
+        world.run(60)
+        self.assertIn(("rig enter", 60, 1, (dt.TEST_APP, dt.TEST_APP_B)), world.calls)
+        world = FakeAudioWorld()
+        world.run(55)
+        starts = [c for c in world.calls if c[:3] == ("adb", "shell", "am")
+                  and c[3] == "start-foreground-service"]
+        self.assertEqual(len(starts), 1)
+        argv = " ".join(starts[0])
+        for want in ("-n dev.lantern.test.audio/dev.lantern.test.audio.ToneService",
+                     "--ei play_hz 1000", "--ei amp 1600", "--ei secs 6", "--ei usage 2"):
+            self.assertIn(want, argv)
+        self.assertIn(("lantern open", dt.SERIAL, dt.TEST_APP), world.calls)
+
+    def test_item_55_fails_on_each_broken_claim(self):
+        for what, setup, want in (
+                ("other tone", lambda w: setattr(w, "sink_hz", 440), "1000 Hz"),
+                ("mixes unreadable", lambda w: setattr(w, "mixes_unreadable", True), "unread")):
+            with self.subTest(what):
+                world = FakeAudioWorld()
+                setup(world)
+                error = world.run(55)
+                self.assertIsInstance(error, dt.Fail, what)
+                self.assertIn(want, str(error))
+                self.assertEqual(world.windows, {})
+                self.assertIn(("rig exit", 55), world.calls)
+
+    def test_item_59_refuses_two_helper_pids(self):
+        for pids in ([4242, 4243], []):
+            with self.subTest(pids):
+                world = FakeAudioWorld()
+                world.helper_pids = pids
+                error = world.run(59)
+                self.assertIsInstance(error, dt.Refused)
+                self.assertIn("item 59", str(error))
+                self.assertFalse([c for c in world.calls if c[:3] == ("adb", "shell", "kill")],
+                                 "it killed something")
+                self.assertFalse([c for c in world.calls if c[0] == "lantern open"
+                                  or "start-foreground-service" in c], "it changed something")
+                self.assertEqual(world.windows, {})
+                self.assertIsNone(world.tone)
+                self.assertIn(("rig exit", 59), world.calls)
+        world = FakeAudioWorld()
+        world.run(59)
+        self.assertIn(("adb", "shell", "kill", "-9", "4242"), world.calls)
+        # The settings table changed by the kill: the item fails.
+        world = FakeAudioWorld()
+        world.keys_after_kill = {"system volume_music_speaker": "15"}
+        error = world.run(59)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("volume_music_speaker", str(error))
+
+    def test_item_57_restores_settings_on_every_path(self):
+        import signal
+        original = "screen_off = true\n# his comment\n"
+        # Pass, and a failure at each later step: the file is his again afterwards.
+        for fail_at in (None, "force-stop", "start-foreground-service"):
+            with self.subTest(fail_at):
+                world = FakeAudioWorld()
+                world.settings.write_text(original)
+                world.fail_at = fail_at
+                world.run(57)
+                self.assertEqual(world.settings.read_text(), original)
+        world = FakeAudioWorld()
+        world.capture_survives_mic_off = True  # the item fails right after its first edit
+        world.settings.write_text(original)
+        error = world.run(57)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertEqual(world.settings.read_text(), original)
+        # Absent before: absent after.
+        world = FakeAudioWorld()
+        world.settings.unlink()
+        self.assertIsNone(world.run(57))
+        self.assertFalse(world.settings.exists())
+        # A SIGTERM in the middle (after the edit): held, the file restored, then the abort.
+        world = FakeAudioWorld()
+        world.settings.write_text(original)
+        real_adb = world.adb
+
+        def adb(*args, **kw):
+            if args[:3] == ("shell", "am", "force-stop"):
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real_adb(*args, **kw)
+        with suite_process():
+            sys.stdout = io.StringIO()
+            dt.install_signal_handlers()
+            with self.assertRaises(KeyboardInterrupt):
+                world.run(57, adb=adb)
+        self.assertEqual(world.settings.read_text(), original)
+        # The writes: pc_microphone off first, then both off; never echo_cancel.
+        world = FakeAudioWorld()
+        writes = []
+        real_write = dt.write_settings
+
+        def spy(saved, values):
+            writes.append(dict(values))
+            return real_write(saved, values)
+        self.assertIsNone(world.run(57, write_settings=spy))
+        self.assertEqual(writes, [{"pc_microphone": "false"},
+                                  {"app_sound": "false", "pc_microphone": "false"}])
+
+    def test_negative_checks_can_fail(self):
+        """Item 58's "no capture" check fails when a --record child shows after the recording
+        started (not only when one is there at the first look)."""
+        world = FakeAudioWorld()
+        world.capture_for_agent = True
+        error = world.run(58)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("agent", str(error))
+        self.assertIn(("mcp close",), world.calls)
+        self.assertEqual(world.windows, {})
+        # The check polls until the recording's own end, then looks once more.
+        src, _ = _method_source("agent_window_gets_no_audio")
+        self.assertIn("abort_if(", src)
+        self.assertGreaterEqual(src.count("children_of("), 2)
+        # Item 55's "no pw-cat child after the close" can fail too.
+        world = FakeAudioWorld()
+        orig = world.close
+
+        def close_keeps_children(win):
+            orig(win)
+            world.children = lambda: ['9 /usr/bin/pw-cat --playback -P { node.name="x" } -']
+        world.close = close_keeps_children
+        error = world.run(55, pw_cat_children=lambda: world.children())
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("pw-cat", str(error))
 
 
 if __name__ == "__main__":

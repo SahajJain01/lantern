@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41, 44-53
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41, 44-53, 55-60
     python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33, 42-43, 54 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
@@ -11,8 +11,10 @@
     python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
     python3 tools/device_test.py --only 39                           # explicit: undo + set up again
     python3 tools/device_test.py --restore-permissions               # end of acceptance: undo grants
+    python3 tools/build.py testaudio && python3 tools/device_test.py --only 55 56 57 58 59 60
+                                                                     # window audio (test app)
 
-Items (54; 37 automatic, 8, 14, 21, 24-27, 33, 42, 43 and 54 only with --manual; 28-32 only with
+Items (60; 43 automatic, 8, 14, 21, 24-27, 33, 42, 43 and 54 only with --manual; 28-32 only with
 --pair, 31 and 32 also with --manual; 39 only when named in --only):
      1 session_starts_on_plug              11 title_is_label
      2 open_settings_creates_one_display   12 ime_unicode_text
@@ -58,7 +60,13 @@ Items (54; 37 automatic, 8, 14, 21, 24-27, 33, 42, 43 and 54 only with --manual;
                                            52 agent_notifications (real bus and desktop, unlocked)
                                            53 agent_unlock_when_unlocked (lantern mcp)
                                            54 agent_unlock_pin_phone (manual, Motorola, Sahaj types once)
-A full automatic run prints `37/37 PASS` when everything passes.
+                                           55 window_sound_reaches_the_pc (test app, test sink)
+                                           56 window_microphone_only_while_recording (test source)
+                                           57 window_audio_settings_off (settings.toml)
+                                           58 agent_window_gets_no_audio (lantern mcp)
+                                           59 helper_kill_leaves_no_audio_rule (kills the helper)
+                                           60 audio_rule_limit_is_reported (cap file, two test apps)
+A full automatic run prints `43/43 PASS` when everything passes.
 
 Plan 8a items 44-50 (automatic, SERIAL) act as an AI agent: each runs `lantern mcp` on pipes
 (`McpClient`, argument vector `lantern mcp`, JSON-RPC 2.0 by line), opens its windows only through
@@ -130,6 +138,37 @@ on a locked desktop, with Do Not Disturb, with the phone locked or unreadable, w
 tray's Unlock row stays) and type the PIN once through the tray row; the suite never types a
 PIN. 51, 53 and 54 check that a stretch an agent's lock read opens logs `lock: phone locked
 (agent)` before `lock: agent query: locked` (locked{agent} before lock_state).
+
+Window audio items 55-60 (automatic; need `python3 tools/build.py testaudio` first) each run
+inside an AudioRig. It refuses (`SKIP <n> <name> (REFUSED: <why>)`, never a pass) before any
+change when SERIAL is not attached, reads locked or unreadable, its audio mode is not
+MODE_NORMAL (a call), a test APK is missing, `pactl` does not answer, or settings.toml has
+app_sound or pc_microphone off. Otherwise it installs the throwaway test app
+dev.lantern.test.audio (item 60 also dev.lantern.test.audio.b) and grants it RECORD_AUDIO (the
+companion never gets it), writes the helper's cap file /data/local/tmp/lantern-test-audio-cap
+for item 60 (`1`, before lanternd restarts), makes /run/user/<uid>/lantern-test-audio/ (0700)
+with two FIFOs, loads a `module-pipe-sink` lantern-test-sink and a `module-pipe-source`
+lantern-test-source on them (ending at once, defaults put back, if either PC default changed),
+and restarts lanternd with LANTERN_DEBUG_AUDIO_SINK/SOURCE naming them: every window's sound
+goes to the test sink and its microphone comes from the test source (a 440 Hz tone the suite
+feeds; with the source seam no echo canceller starts), never his real output or microphone.
+The suite reads the test sink in memory only (a tone's share, never written anywhere). Its
+exit, each step guarded and held against SIGTERM/SIGHUP: stop the test apps, settings.toml as
+it was, the cap file removed, lanternd's environment put back (restart), the reader and feeder
+stopped, a default naming a test node put back, exactly its two module ids unloaded, the test
+apps uninstalled, the FIFO directory removed. The final cleanup (audio items in the run) and
+the preflight (audio items selected) unload any module naming the test sink or source,
+uninstall both test apps and remove the cap file and the FIFO directory. 55: the app's 1000 Hz
+tone reaches the test sink (share >= 0.9), one `pw-cat --playback` naming the window's node, two
+more audio mixes on the phone, routed to the remote submix, the phone's audio settings table
+unchanged, nothing left after the close. 56: a `pw-cat --record` (and status `recording`, echo
+`off`) only while the app records, fed only by the test source (`pw-link -l`, no monitor port),
+the app hears the feed. 57: `pc_microphone = false` ends a running capture; with app_sound and
+pc_microphone off a new window gets no rule; put back, it gets both. 58 (agent): an agent's
+window gets neither rule and no capture while its app records. 59: the helper killed mid-sound
+(the one pid its quoted pgrep lists, else REFUSED) leaves no rule, no child and the settings
+table as it was. 60: with the cap at 1 the second test app's window opens with both halves
+`unavailable` ("the phone's limit of audio rules is reached").
 
 Plan 7 item 43 (manual, the Motorola only, real session bus; refused before any change with
 --nested, without --manual, on a locked desktop, with Do Not Disturb on, for another phone, with
@@ -241,7 +280,7 @@ Needs: lanternd installed as the systemd user unit (tools/build.py install), the
 (LANTERN_SERIAL, default 20e9318) authorized over USB, KWin's scripting D-Bus (qdbus6) and
 Klipper's D-Bus (items 13, 17, 21, 22). Opens only com.android.settings, org.lineageos.jelly and the
 companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29, 37, 40-42, 43, 46
-and 47), each
+and 47), and the throwaway audio test app (installed only during items 55-60), each
 for a few seconds, and touches no other window. Items 13, 17, 21, 22 and 43 save the PC clipboard's text and put it back
 afterwards; items 17 and 18 also save ~/.config/lantern/settings.toml and restore it (or remove it
 if it was absent); item 18 restarts lanternd with the keyboard off and back on; item 19
@@ -318,6 +357,12 @@ class Fail(Exception):
 class CannotJudge(Fail):
     """The item can't judge its claim on this phone as it is (e.g. an accessibility service of
     his is on): reported as SKIP with the reason, never as a PASS."""
+
+
+class Refused(CannotJudge):
+    """The item refused to start (the phone absent, locked or in a call, `pactl` silent, the test
+    app not built, …), before it changed anything: reported as `SKIP <n> <name> (REFUSED:
+    <why>)`, never as a PASS."""
 
 
 class Abort(Fail):
@@ -555,7 +600,11 @@ def systemd_env():
 # The click seam (item 41) comes first (ANY_SENDER); items 24-26 and 33 set the unplug grace to 0,
 # which left behind would make a loose cable re-prompt (R19).
 TEST_SEAMS = ("LANTERN_TEST_NOTIF_ANY_SENDER",  # notifs::ANY_SENDER_ENV
-              "LANTERN_UNPLUG_GRACE_MS")
+              "LANTERN_UNPLUG_GRACE_MS",
+              # Items 55-60 (AudioRig): lanternd's players and captures use the suite's test sink
+              # and source (audio::SINK_SEAM, SOURCE_SEAM), never his real output or microphone.
+              "LANTERN_DEBUG_AUDIO_SINK",
+              "LANTERN_DEBUG_AUDIO_SOURCE")
 
 
 class manager_env:
@@ -2561,6 +2610,798 @@ def kwin_on(pkg, js, name, serial=None, **subst):
     return kwin(js, name)
 
 
+# --- Window audio (items 55-60) ------------------------------------------------------------
+# A throwaway test app (built by `tools/build.py testaudio`, never shipped) plays and records
+# tones; lanternd plays and records through a test sink and source the suite loads into the
+# PC's PipeWire (LANTERN_DEBUG_AUDIO_SINK/SOURCE): no item plays to his real output or records
+# his real microphone. Samples stay in memory: never printed, logged or written to a file.
+
+ROOT = Path(__file__).resolve().parent.parent
+TEST_APP = "dev.lantern.test.audio"
+TEST_APP_B = "dev.lantern.test.audio.b"
+TEST_APPS = (TEST_APP, TEST_APP_B)
+TEST_APKS = {TEST_APP: ROOT / "build/testaudio/lantern-test-audio.apk",
+             TEST_APP_B: ROOT / "build/testaudio/lantern-test-audio-b.apk"}
+TONE_SERVICE = "dev.lantern.test.audio.ToneService"  # fully qualified in both packages
+TONE_TAG = "LanternTestAudio"  # the test app's logcat tag
+RECORD_AUDIO = "android.permission.RECORD_AUDIO"
+AUDIO_CAP_FILE = "/data/local/tmp/lantern-test-audio-cap"  # the helper's cap seam (Decision 11)
+TEST_SINK = "lantern-test-sink"
+TEST_SOURCE = "lantern-test-source"
+SINK_SEAM, SOURCE_SEAM = "LANTERN_DEBUG_AUDIO_SINK", "LANTERN_DEBUG_AUDIO_SOURCE"
+AUDIO_DIR = "lantern-test-audio"  # under /run/user/<uid>: the two FIFOs, 0700
+# The phone's settings table: read before, during and after; equal (Lantern writes none).
+AUDIO_KEYS = (("global", "mode_ringer"), ("system", "volume_music_speaker"),
+              ("system", "volume_voice_earpiece"))
+REMOTE_SUBMIX = 25  # AudioDeviceInfo.TYPE_REMOTE_SUBMIX: a stream under a Lantern rule
+AUDIO_RATE = 48000
+FRAME_BYTES = 4  # s16le stereo
+FEED_HZ, FEED_AMP = 440, 8000  # what the test source feeds lanternd's capture
+SINK_KEEP = 4  # s of the test sink the reader keeps (memory only)
+PACTL, PW_LINK, PGREP = "pactl", "pw-link", "pgrep"
+HELPER_PGREP = "pgrep -f '^app_process / dev[.]lantern[.]helper[.]Main'"
+# lanternd's status texts (audio::MIC_SETTING_OFF, ipc_audio::{SOUND_OFF_MSG, AGENT_AUDIO_MSG})
+# and the helper's (WindowAudio.MSG_LIMIT).
+MIC_SETTING_OFF = "PC microphone turned off in Lantern settings"
+SOUND_OFF_MSG = "off in Lantern settings"
+AGENT_AUDIO_MSG = "opened by an agent"
+LIMIT_MSG = "the phone's limit of audio rules is reached"
+AUDIO_ON_WAIT = 5  # s: a new window's sound and mic read `on`
+MIX_WAIT = 5  # s: the phone lists a window's two rules
+CHILD_WAIT = 3  # s: a capture starts or ends, a window's children end
+KILL_MIX_WAIT = 2  # s: the rules are gone after the helper's kill -9
+OPEN_WAIT = 20  # s: `lantern open` logs `opened`
+TONE_GRACE = 10  # s beyond a tone's length for its `done` line
+READY_WAIT = 45  # s: lanternd serves SERIAL again (after the rig's restart, after item 59's kill)
+
+
+def tone_share(raw, hz, rate=AUDIO_RATE):
+    """The share of a `hz` tone in s16le stereo `raw` (Goertzel power over total energy on the
+    mono mix, as the test app's ToneMath.share): 1.0 for a pure tone, 0.0 for silence or no
+    samples."""
+    import array
+    import math
+    n = len(raw) // FRAME_BYTES
+    if n == 0:
+        return 0.0
+    a = array.array("h")
+    a.frombytes(bytes(raw[:n * FRAME_BYTES]))
+    if sys.byteorder == "big":
+        a.byteswap()
+    c = 2 * math.cos(2 * math.pi * hz / rate)
+    s1 = s2 = energy = 0.0
+    for k in range(n):
+        x = (a[2 * k] + a[2 * k + 1]) / 2
+        s0 = x + c * s1 - s2
+        s2, s1 = s1, s0
+        energy += x * x
+    power = s1 * s1 + s2 * s2 - c * s1 * s2
+    return 2 * power / (n * energy) if energy > 0 else 0.0
+
+
+def pactl(*args, timeout=10):
+    """`pactl <args>` (only the rig's and the backstops' own commands): its stdout. A missing,
+    failing or hung pactl is a Fail naming the subcommand only."""
+    try:
+        r = subprocess.run([PACTL, *map(str, args)], capture_output=True, text=True,
+                           timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(f"pactl {args[0] if args else ''}: {type(e).__name__}")
+    if r.returncode != 0:
+        raise Fail(f"pactl {args[0] if args else ''} -> {r.returncode}")
+    return r.stdout
+
+
+def pactl_answers():
+    """True if PipeWire's pulse server answers `pactl info`."""
+    try:
+        pactl("info")
+        return True
+    except Fail:
+        return False
+
+
+def module_id(out):
+    """The id `pactl load-module` printed (a lone number); anything else is a Fail, never a
+    guess."""
+    m = re.fullmatch(r"\s*(\d+)\s*", out or "")
+    if not m:
+        raise Fail("pactl load-module printed no module id")
+    return int(m.group(1))
+
+
+TEST_NODE = re.compile(r"(?<![\w-])lantern-test-(sink|source)(?![\w-])")
+
+
+def test_module_ids(listing):
+    """The ids in `pactl list short modules` whose arguments name the test sink or source."""
+    ids = []
+    for line in listing.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0].strip().isdigit() and TEST_NODE.search(parts[2]):
+            ids.append(int(parts[0]))
+    return ids
+
+
+def parse_mixes(text):
+    """The phone's audio mixes in `dumpsys audio` (the sum of `^<n> AudioMix, reg:`); None when
+    the text is not an audio dump (no `Actual mode =` line), never 0 for an unread phone."""
+    if not re.search(r"(?m)Actual mode = \w+", text or ""):
+        return None
+    return sum(int(n) for n in re.findall(r"(?m)^(\d+) AudioMix, reg:", text))
+
+
+def audio_mixes(serial=None):
+    """The phone's audio mix count (`parse_mixes`), None when adb or dumpsys fails."""
+    try:
+        return parse_mixes(adb("shell", "dumpsys", "audio", timeout=30, serial=serial))
+    except Fail:
+        return None
+
+
+def audio_mode(serial=None):
+    """`dumpsys audio`'s `Actual mode` (MODE_NORMAL outside a call), None when unread."""
+    try:
+        text = adb("shell", "dumpsys", "audio", timeout=30, serial=serial)
+    except Fail:
+        return None
+    m = re.search(r"Actual mode = (\w+)", text)
+    return m.group(1) if m else None
+
+
+def audio_keys(serial=None):
+    """AUDIO_KEYS plus `Actual mode`, read only: {"<ns> <key>": value, "Actual mode": mode}."""
+    keys = {f"{ns} {k}": adb("shell", "settings", "get", ns, k, serial=serial).strip()
+            for ns, k in AUDIO_KEYS}
+    mode = audio_mode(serial)
+    check(mode is not None, "the phone's audio mode is unreadable (dumpsys audio)")
+    keys["Actual mode"] = mode
+    return keys
+
+
+def keys_changed(before, now):
+    """The AUDIO_KEYS (and mode) whose value differs, as `name: before -> now`."""
+    return [f"{k}: {before.get(k)} -> {now.get(k)}" for k in sorted(set(before) | set(now))
+            if before.get(k) != now.get(k)]
+
+
+def pw_cat_children():
+    """lanternd's `pw-cat` children (`pgrep -P <MainPID> -a pw-cat`), one command line each; []
+    when it has none. A read that can't tell (lanternd not running, pgrep failing) is a Fail,
+    never "none"."""
+    pid = lanternd_pid()
+    check(pid.isdigit() and pid != "0", "lanternd is not running")
+    try:
+        r = subprocess.run([PGREP, "-P", pid, "-a", "pw-cat"], capture_output=True, text=True,
+                           timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(f"cannot tell lanternd's pw-cat children ({type(e).__name__})")
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    if r.returncode == 0 and lines and all(l.split()[0].isdigit() for l in lines):
+        return lines
+    if r.returncode == 1 and not lines:
+        return []
+    raise Fail(f"cannot tell lanternd's pw-cat children (pgrep exit {r.returncode})")
+
+
+def children_of(children, kind, win=None):
+    """The `pw-cat --<kind>` command lines in `children` (kind `playback` or `record`); with
+    `win`, only those naming that window's node (`lantern-sound-<win>`/`lantern-mic-<win>`)."""
+    node = None if win is None else (f"lantern-sound-{win}" if kind == "playback"
+                                     else f"lantern-mic-{win}")
+    return [c for c in children if f" --{kind} " in f" {c} "
+            and (node is None or f'node.name="{node}"' in c)]
+
+
+def pw_links():
+    """`pw-link -l` (read only; kept in memory, never printed: it names his other programs)."""
+    try:
+        r = subprocess.run([PW_LINK, "-l"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(f"pw-link -l: {type(e).__name__}")
+    if r.returncode != 0:
+        raise Fail(f"pw-link -l -> {r.returncode}")
+    return r.stdout
+
+
+def mic_link_problems(text, win):
+    """What is wrong with window `win`'s capture node in `pw-link -l` output `text` ([] when
+    nothing): its inputs must be linked, only from the test source's ports, and no port linked
+    with it may name a monitor. The problems name only the window's own ports."""
+    node = f"lantern-mic-{win}:"
+    port, links = None, []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            port = line.strip()
+            continue
+        m = re.match(r"\s*\|(<-|->)\s*(\S.*)$", line)
+        if m and port and port.startswith(node):
+            links.append((port, m.group(1), m.group(2).strip()))
+    problems = []
+    if not [l for l in links if l[1] == "<-"]:
+        problems.append(f"{node[:-1]}'s inputs are linked from nothing")
+    for port, way, peer in links:
+        if "monitor" in port.lower() or "monitor" in peer.lower():
+            problems.append(f"{port} is linked with a port whose name contains 'monitor'")
+        elif way == "<-" and not peer.startswith(TEST_SOURCE + ":"):
+            problems.append(f"{port} is linked from a port that is not {TEST_SOURCE}'s")
+    return problems
+
+
+def helper_main_pids(serial=None):
+    """The phone's helper (`app_process / dev.lantern.helper.Main …`) pids, by one quoted shell
+    command; [] when none. A read that can't tell is a Fail."""
+    args = ["adb", "-s", serial or SERIAL, "shell", HELPER_PGREP]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(f"cannot tell the helper's pid ({type(e).__name__})")
+    words = r.stdout.split()
+    if r.returncode == 0 and words and all(w.isdigit() for w in words):
+        return [int(w) for w in words]
+    if r.returncode == 1 and not words and not r.stderr.strip():
+        return []
+    raise Fail(f"cannot tell the helper's pid (adb shell pgrep exit {r.returncode})")
+
+
+def grant_audio(pkg):
+    """RECORD_AUDIO for a test app; never for anything else (the companion never gets it)."""
+    check(pkg in TEST_APPS, f"RECORD_AUDIO is granted only to the test apps, not {pkg}")
+    adb("shell", "pm", "grant", pkg, RECORD_AUDIO)
+
+
+def test_app_installed(pkg, serial=None):
+    out = adb("shell", "pm", "list", "packages", pkg, serial=serial)
+    return f"package:{pkg}" in out.split()
+
+
+def uninstall_test_app(pkg, serial=None):
+    """Uninstalls a test app (only those); True if it was installed."""
+    check(pkg in TEST_APPS, f"only the test apps are uninstalled, not {pkg}")
+    if not test_app_installed(pkg, serial):
+        return False
+    adb("uninstall", pkg, timeout=60, serial=serial)
+    return True
+
+
+def start_tone(pkg, tag, play_hz=0, rec_src=-1, find_hz=440, secs=5, amp=1600, usage=2):
+    """Starts the test app's ToneService (a shell-only foreground service) with these extras."""
+    check(pkg in TEST_APPS, f"not a test app: {pkg}")
+    extras = []
+    for k, v in (("play_hz", play_hz), ("usage", usage), ("rec_src", rec_src),
+                 ("find_hz", find_hz), ("secs", secs), ("amp", amp)):
+        extras += ["--ei", k, str(int(v))]
+    adb("shell", "am", "start-foreground-service", "-n", f"{pkg}/{TONE_SERVICE}", *extras,
+        "--es", "tag", tag)
+
+
+def stop_tone(pkg):
+    """Ends whatever the test app plays or records (`am force-stop`, the test app only)."""
+    check(pkg in TEST_APPS, f"not a test app: {pkg}")
+    adb("shell", "am", "force-stop", pkg)
+
+
+def audio_tag(item):
+    return f"lt{item}-{os.getpid()}"
+
+
+def tone_events(since, tag):
+    """The test app's log lines of run `tag` since phone time `since`, as dicts
+    ({"event": "play", "sec": "0", "dev": "25", …})."""
+    out = []
+    for _, msg in logcat_since(since, [TONE_TAG]):
+        fields = dict(kv.split("=", 1) for kv in msg.split() if "=" in kv)
+        if fields.get("tag") == tag:
+            out.append(fields)
+    return out
+
+
+def tone_error(events):
+    errs = [e for e in events if e.get("event") == "error"]
+    return errs and f"the test app logged an error (where={errs[0].get('where')} " \
+                    f"class={errs[0].get('class')})"
+
+
+def wait_tone(since, tag, what, timeout, pred):
+    """Waits until `pred(events)` holds for run `tag`'s lines; an `error` line ends the wait."""
+    def seen():
+        ev = tone_events(since, tag)
+        why = tone_error(ev)
+        abort_if(why, why)
+        return pred(ev) and ev
+    ev, _ = wait_until(what, timeout, seen, interval=0.5)
+    return ev
+
+
+def played_secs(events):
+    return max([int(e["sec"]) for e in events if e.get("event") == "play"
+                and e.get("sec", "").isdigit()], default=-1)
+
+
+def done(events):
+    return any(e.get("event") == "done" for e in events)
+
+
+def wait_tone_done(since, tag, secs):
+    return wait_tone(since, tag, f"the test app's run {tag} ends", secs + TONE_GRACE, done)
+
+
+def test_windows(st, pkg):
+    return [w for w in st.get("windows", []) if w.get("pkg") == pkg
+            and w.get("phone", SERIAL) == SERIAL]
+
+
+def window_audio(win):
+    """Window `win`'s `audio` in `lantern status` ({} when it has none)."""
+    for w in status().get("windows", []):
+        if w.get("id") == win:
+            return w.get("audio") or {}
+    raise Fail(f"window {win} is not in lantern status")
+
+
+def halves(audio):
+    s, m = audio.get("sound") or {}, audio.get("mic") or {}
+    return (s.get("state"), s.get("msg")), (m.get("state"), m.get("msg"))
+
+
+def wait_audio(win, sound, mic, timeout, msg=None):
+    """Waits until window `win`'s status reads sound `sound` and mic `mic` (each half's msg ==
+    `msg` when given); returns its audio. The failure names the last states read."""
+    last = []
+
+    def match():
+        a = window_audio(win)
+        (s, sm), (m, mm) = halves(a)
+        last[:] = [s, sm, m, mm]
+        return (s == sound and m == mic and (msg is None or sm == mm == msg)) and a
+    try:
+        a, _ = wait_until(f"window {win}'s audio {sound}/{mic}", timeout, match, interval=0.2)
+    except Fail as e:
+        raise Fail(f"{e}; last read: sound {last[:2]}, mic {last[2:]}" if last else str(e))
+    return a
+
+
+def wait_mixes(want, timeout, what):
+    """Waits until the phone lists `want` audio mixes; the failure names the last count."""
+    last = []
+
+    def match():
+        n = audio_mixes()
+        last[:] = [n]
+        return n == want
+    try:
+        wait_until(what, timeout, match, interval=0.2)
+    except Fail:
+        got = last[0] if last else None
+        raise Fail(f"{what}: the phone lists {'an unreadable number of' if got is None else got} "
+                   f"audio mixes, want {want}")
+
+
+def mixes_now(item):
+    n = audio_mixes()
+    check(n is not None, f"item {item}: the phone's audio mixes are unreadable (dumpsys audio)")
+    return n
+
+
+def open_test_window(pkg, tag):
+    """`lantern open --phone SERIAL <pkg>` (a test app): (the Window, its id from lantern
+    status)."""
+    check(pkg in TEST_APPS, f"not a test app: {pkg}")
+    w = Window(pkg, tag, phone=SERIAL)
+    wait_until(f"{pkg}'s window opened", OPEN_WAIT, lambda: w.find("opened"))
+    ws, _ = wait_until(f"{pkg}'s window in lantern status", 5,
+                       lambda: test_windows(status(), pkg), interval=0.2)
+    check(len(ws) == 1, f"{len(ws)} windows of {pkg} in lantern status, want 1")
+    note(f"opened {pkg}: window {ws[0]['id']}")
+    return w, ws[0]["id"]
+
+
+def close_test_window(w, win):
+    """Ends the window's `lantern open` and waits until lanternd no longer lists it."""
+    w.kill()
+    wait_until(f"window {win} gone", 10,
+               lambda: all(x.get("id") != win for x in status().get("windows", [])),
+               interval=0.3)
+
+
+def no_children(what, timeout):
+    """Waits until lanternd has no pw-cat child; the failure counts what is left."""
+    last = []
+
+    def none_left():
+        kids = pw_cat_children()
+        last[:] = kids
+        return not kids
+    try:
+        wait_until(what, timeout, none_left, interval=0.2)
+    except Fail:
+        raise Fail(f"{what}: lanternd still runs {len(last)} pw-cat child(ren) "
+                   f"({len(children_of(last, 'playback'))} playback, "
+                   f"{len(children_of(last, 'record'))} record)")
+
+
+def audio_settings_off(path=None):
+    """The window audio keys settings.toml sets false (app_sound, pc_microphone)."""
+    path = path or settings_file()
+    text = path.read_text(errors="replace") if path.exists() else ""
+    return [k for k in ("app_sound", "pc_microphone")
+            if re.search(rf"(?m)^\s*{k}\s*=\s*false\b", text)]
+
+
+def write_settings(saved_file, values):
+    """Writes settings.toml as `saved_file` (bytes or None) with each `key = value` of `values`
+    instead of any line setting that key."""
+    path = settings_file()
+    text = (saved_file or b"").decode(errors="replace")
+    lines = [l for l in text.splitlines()
+             if not any(re.match(rf"\s*{k}\s*=", l) for k in values)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines + [f"{k} = {v}" for k, v in values.items()]) + "\n")
+
+
+def put_back_settings(path, saved_file):
+    """settings.toml as it was (`saved_file` bytes, None: absent); untouched when it already is."""
+    now = path.read_bytes() if path.exists() else None
+    if now == saved_file:
+        return
+    if saved_file is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(saved_file)
+    note(f"settings.toml as before ({'absent' if saved_file is None else 'restored'})")
+
+
+def audio_guard(item):
+    """Each audio item's start, inside its rig: lanternd settled after the rig's restart and
+    serving SERIAL, no test app with a Lantern window, no pw-cat child of lanternd (so every
+    later count of children is the item's own)."""
+    settle()
+    st, _ = wait_ready(READY_WAIT)
+    left = [w for pkg in TEST_APPS for w in test_windows(st, pkg)]
+    check(not left, f"item {item}: a test app already has a Lantern window")
+    kids = pw_cat_children()
+    check(not kids, f"item {item}: lanternd already runs {len(kids)} pw-cat child(ren) (another "
+                    "window's sound or microphone): close the Lantern windows and run again")
+
+
+class SinkReader:
+    """Reads the test sink's FIFO in its own thread and keeps the last SINK_KEEP s in memory
+    (never written anywhere). `stop()` ends the thread."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.halt = threading.Event()
+        self.lock = threading.Lock()
+        self.buf = bytearray()
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name="lantern-test-sink", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        import select
+        keep = SINK_KEEP * AUDIO_RATE * FRAME_BYTES
+        # Non-blocking: the open never waits for a writer, and `stop()` is seen within 0.2 s.
+        with open(os.open(self.path, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as f:
+            while not self.halt.is_set():
+                ready, _, _ = select.select([f], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    data = f.read(65536)
+                except BlockingIOError:
+                    continue
+                if not data:  # no writer (yet): EOF
+                    time.sleep(0.05)
+                    continue
+                with self.lock:
+                    self.buf += data
+                    extra = len(self.buf) - keep
+                    if extra > 0:
+                        del self.buf[:extra - extra % FRAME_BYTES]
+
+    def clear(self):
+        with self.lock:
+            self.buf = bytearray()
+
+    def last_second(self):
+        """The last whole second read (s16le stereo bytes), None before a second has come."""
+        size = AUDIO_RATE * FRAME_BYTES
+        with self.lock:
+            n = len(self.buf) - len(self.buf) % FRAME_BYTES
+            return bytes(self.buf[n - size:n]) if n >= size else None
+
+    def stop(self):
+        self.halt.set()
+        if self.thread is not None:
+            self.thread.join(3)
+            check(not self.thread.is_alive(), f"{self.path.name}'s thread did not stop")
+
+
+class SourceFeeder:
+    """Feeds the test source's FIFO in its own thread, in real time: a FEED_HZ tone at FEED_AMP
+    (s16le stereo, 10 ms blocks). `stop()` ends the thread."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.halt = threading.Event()
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name="lantern-test-source",
+                                       daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def second():
+        import array
+        import math
+        a = array.array("h")
+        for k in range(AUDIO_RATE):
+            s = int(round(math.sin(2 * math.pi * FEED_HZ * k / AUDIO_RATE) * FEED_AMP))
+            a.extend((s, s))
+        if sys.byteorder == "big":
+            a.byteswap()
+        return a.tobytes()
+
+    def _run(self):
+        one = self.second()  # FEED_HZ is whole: a second ends where the next begins
+        block = AUDIO_RATE // 100 * FRAME_BYTES
+        fd = None
+        while fd is None and not self.halt.is_set():
+            try:
+                fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:  # no reader yet (ENXIO)
+                time.sleep(0.05)
+        if fd is None:
+            return
+        with open(fd, "wb", buffering=0) as f:
+            t0, sent = time.monotonic(), 0
+            while not self.halt.is_set():
+                due = int((time.monotonic() - t0 + 0.1) * AUDIO_RATE) * FRAME_BYTES
+                if sent >= due:
+                    time.sleep(0.005)
+                    continue
+                at = sent % len(one)
+                try:
+                    n = f.write(one[at:at + block])
+                except (BlockingIOError, BrokenPipeError):
+                    time.sleep(0.02)
+                    continue
+                if n:  # FileIO.write: None when the pipe is full
+                    sent += n
+                else:
+                    time.sleep(0.01)
+
+    def stop(self):
+        self.halt.set()
+        if self.thread is not None:
+            self.thread.join(3)
+            check(not self.thread.is_alive(), f"{self.path.name}'s thread did not stop")
+
+
+class AudioRig:
+    """The audio items' world, a context manager. Refuses (Refused: SKIP, before any change)
+    unless SERIAL is attached, unlocked, in MODE_NORMAL, the test app(s) are built, `pactl`
+    answers and settings.toml has neither app_sound nor pc_microphone off. Then: installs the
+    test app(s) and grants them RECORD_AUDIO (never the companion), writes the helper's cap
+    file when `cap` is given (before lanternd's restart, so the new helper reads it), makes
+    /run/user/<uid>/lantern-test-audio/ (0700) with sink.fifo and source.fifo, reads the
+    default sink and source, loads module-pipe-sink `lantern-test-sink` and module-pipe-source
+    `lantern-test-source` on them (keeping the ids load-module printed), ends at once (putting
+    the defaults back) when either default changed, sets LANTERN_DEBUG_AUDIO_SINK/SOURCE through
+    `manager_env` (lanternd restarts) and runs a SinkReader on sink.fifo and a SourceFeeder on
+    source.fifo. Its exit (`exit_steps`, one cleanup block, each step guarded) undoes all of it;
+    `audio_leftovers` is the backstop of the final cleanup and the preflight."""
+
+    def __init__(self, item, cap=None, apps=(TEST_APP,)):
+        self.item, self.cap, self.apps = item, cap, tuple(apps)
+        self.installed = []
+        self.cap_written = False
+        self.dir = None
+        self.defaults = None
+        self.modules = []
+        self.env = None
+        self.reader = self.feeder = None
+        self.settings_path = None
+        self.saved_settings = None
+
+    def refuse_unless_ready(self):
+        n = self.item
+        try:
+            check(adb_state() == "device", f"{SERIAL} is not attached over adb")
+            missing = [p for p in self.apps if not TEST_APKS[p].is_file()]
+            if missing:
+                raise Refused(f"item {n}: {', '.join(str(TEST_APKS[p]) for p in missing)} "
+                              "missing: build it with `python3 tools/build.py testaudio`")
+            locked = device_locked()
+            check(locked is not None, "the phone's lock state is unreadable (dumpsys trust)")
+            check(not locked, "the phone is locked: unlock it first")
+            mode = audio_mode()
+            check(mode == "MODE_NORMAL", f"the phone's audio mode is {mode or 'unreadable'} "
+                                         "(a call?): rules change only outside a call")
+            check(pactl_answers(), "pactl does not answer (PipeWire's pulse server)")
+            off = audio_settings_off()
+            check(not off, f"{' and '.join(off)} is off in settings.toml: the item can't "
+                           "judge sound or microphone")
+        except Refused:
+            raise
+        except Fail as e:
+            raise Refused(f"item {n}: {e}")
+
+    def __enter__(self):
+        self.refuse_unless_ready()
+        self.settings_path = settings_file()
+        self.saved_settings = (self.settings_path.read_bytes() if self.settings_path.exists()
+                               else None)
+        try:
+            self.setup()
+        except BaseException:
+            with cleanup_block():
+                # A `with` never calls __exit__ when __enter__ raises: undo everything here.
+                self.__exit__(*sys.exc_info())
+                raise
+        return self
+
+    def setup(self):
+        for pkg in self.apps:
+            self.installed.append(pkg)  # owed before the install
+            adb("install", "-r", str(TEST_APKS[pkg]), timeout=180)
+            grant_audio(pkg)
+        if self.cap is not None:
+            self.cap_written = True
+            adb("shell", f"echo {int(self.cap)} > {AUDIO_CAP_FILE}")
+        d = real_runtime_dir() / AUDIO_DIR
+        if d.exists() and not d.is_symlink():
+            shutil.rmtree(d)  # an earlier run's, killed
+        self.dir = d
+        os.mkdir(d, 0o700)
+        os.chmod(d, 0o700)
+        os.mkfifo(d / "sink.fifo", 0o600)
+        os.mkfifo(d / "source.fifo", 0o600)
+        self.defaults = (pactl("get-default-sink").strip(), pactl("get-default-source").strip())
+        for args in (("module-pipe-sink", f"sink_name={TEST_SINK}", f"file={d}/sink.fifo"),
+                     ("module-pipe-source", f"source_name={TEST_SOURCE}",
+                      f"file={d}/source.fifo")):
+            self.modules.append(module_id(pactl("load-module", *args, "format=s16le",
+                                                "rate=48000", "channels=2")))
+        now = (pactl("get-default-sink").strip(), pactl("get-default-source").strip())
+        if now != self.defaults:
+            if now[0] != self.defaults[0]:
+                pactl("set-default-sink", self.defaults[0])
+            if now[1] != self.defaults[1]:
+                pactl("set-default-source", self.defaults[1])
+            raise Fail(f"item {self.item}: loading the test sink and source changed the PC's "
+                       "default output or input; put back, the item ends")
+        env = manager_env(set={SINK_SEAM: TEST_SINK, SOURCE_SEAM: TEST_SOURCE})
+        env.__enter__()  # restores itself when its restart fails
+        self.env = env
+        self.reader = SinkReader(d / "sink.fifo")
+        self.reader.start()
+        self.feeder = SourceFeeder(d / "source.fifo")
+        self.feeder.start()
+        note(f"audio rig: {', '.join(self.apps)} installed, {TEST_SINK} and {TEST_SOURCE} "
+             f"loaded (modules {self.modules}), lanternd restarted with them")
+
+    def exit_steps(self):
+        """The exit, in order. The apps stop first (nothing plays on the phone); settings.toml and
+        the cap file are put back before lanternd restarts without the seams (its windows, and so
+        its pw-cat children, end then); a default naming a test node is put back while the node
+        still exists; only then are the modules unloaded."""
+        return [("stop the test apps", self.stop_apps),
+                ("restore settings.toml", self.restore_settings),
+                ("remove the cap file", self.remove_cap),
+                ("put back lanternd's environment", self.put_back_env),
+                ("stop the sink reader and the source feeder", self.stop_threads),
+                ("put back the default sink and source", self.put_back_defaults),
+                ("unload the test sink and source", self.unload),
+                ("uninstall the test apps", self.uninstall),
+                ("remove the FIFO directory", self.remove_dir)]
+
+    @staticmethod
+    def each(things, fn):
+        """fn(thing) for every thing, each guarded; raises the collected errors."""
+        errors = []
+        for t in list(things):
+            try:
+                fn(t)
+            except Exception as e:
+                errors.append(f"{t}: {type(e).__name__}: {e}")
+        if errors:
+            raise Fail("; ".join(errors))
+
+    def stop_apps(self):
+        self.each(self.installed, stop_tone)
+
+    def restore_settings(self):
+        if self.settings_path is not None:
+            put_back_settings(self.settings_path, self.saved_settings)
+
+    def remove_cap(self):
+        if self.cap_written:
+            adb("shell", "rm", "-f", AUDIO_CAP_FILE)
+            self.cap_written = False
+
+    def put_back_env(self):
+        env, self.env = self.env, None
+        if env is not None:
+            env.__exit__(None, None, None)
+
+    def stop_threads(self):
+        self.each([t for t in (self.reader, self.feeder) if t is not None], lambda t: t.stop())
+
+    def put_back_defaults(self):
+        if self.defaults is None:
+            return
+        for kind, saved in zip(("sink", "source"), self.defaults):
+            now = pactl(f"get-default-{kind}").strip()
+            if TEST_NODE.search(now) and now != saved:
+                pactl(f"set-default-{kind}", saved)
+                note(f"put back the default {kind}")
+
+    def unload(self):
+        def one(mid):
+            pactl("unload-module", str(mid))
+            self.modules.remove(mid)
+        self.each(self.modules, one)
+
+    def uninstall(self):
+        def one(pkg):
+            uninstall_test_app(pkg)
+            self.installed.remove(pkg)
+        self.each(self.installed, one)
+
+    def remove_dir(self):
+        if self.dir is not None and self.dir.exists():
+            shutil.rmtree(self.dir)
+
+    def __exit__(self, *exc):
+        with cleanup_block():
+            cleanup(exc[0] is None, *self.exit_steps())
+            return False
+
+
+def audio_leftovers():
+    """Backstop of the final cleanup (audio items in the run) and the preflight (audio items
+    selected): unloads every module whose arguments name the test sink or source, uninstalls
+    both test apps, removes the cap file and the FIFO directory. Each step guarded; returns one
+    line per thing removed or left."""
+    lines = []
+    try:
+        for mid in test_module_ids(pactl("list", "short", "modules")):
+            try:
+                pactl("unload-module", str(mid))
+                lines.append(f"unloaded module {mid} ({TEST_SINK} or {TEST_SOURCE})")
+            except Exception as e:
+                lines.append(f"could not unload module {mid}: {e}")
+    except Exception as e:
+        lines.append(f"could not list PipeWire's modules for {TEST_SINK}/{TEST_SOURCE}: {e}")
+    for pkg in TEST_APPS:
+        try:
+            if uninstall_test_app(pkg):
+                lines.append(f"uninstalled {pkg} from {SERIAL}")
+        except Exception as e:
+            lines.append(f"could not check or uninstall {pkg} on {SERIAL}: {e}")
+    try:
+        out = adb("shell", f"if [ -e {AUDIO_CAP_FILE} ]; then rm -f {AUDIO_CAP_FILE}; "
+                           "echo removed; fi")
+        if "removed" in out:
+            lines.append(f"removed {AUDIO_CAP_FILE} from {SERIAL}")
+    except Exception as e:
+        lines.append(f"could not check or remove {AUDIO_CAP_FILE} on {SERIAL}: {e}")
+    try:
+        d = real_runtime_dir() / AUDIO_DIR
+        if d.exists() and not d.is_symlink():
+            shutil.rmtree(d)
+            lines.append(f"removed {d}")
+    except Exception as e:
+        lines.append(f"could not remove the FIFO directory: {e}")
+    return lines
+
+
 # --- Plan 8a: the agent connection (`lantern mcp`) -------------------------------------------
 
 MCP_CALL_WAIT = 40  # s: the longest a tool call may take (lantern mcp's own limits are shorter)
@@ -3027,13 +3868,14 @@ def is_int(v):
 
 
 def valid_window_record(rec):
-    """A window record a later run may act on: {key, item, serial: str, pkg: Settings' or the
-    companion's exact package, lanternd: int, ids: [int]} and nothing else."""
+    """A window record a later run may act on: {key, item, serial: str, pkg: Settings', the
+    companion's or the audio test app's exact package, lanternd: int, ids: [int]} and nothing
+    else."""
     return (isinstance(rec, dict) and set(rec) == {"key", "item", "serial", "pkg", "lanternd",
                                                    "ids"}
             and isinstance(rec["key"], str) and isinstance(rec["item"], str)
             and isinstance(rec["serial"], str) and rec["serial"]
-            and rec["pkg"] in (SETTINGS, COMPANION) and is_int(rec["lanternd"])
+            and rec["pkg"] in (SETTINGS, COMPANION, TEST_APP) and is_int(rec["lanternd"])
             and isinstance(rec["ids"], list) and all(is_int(i) for i in rec["ids"]))
 
 
@@ -3492,6 +4334,7 @@ def notices_titled(mon, summary, since=0):
 
 
 # --- the items -----------------------------------------------------------------------------
+
 
 class Suite:
     def __init__(self):
@@ -6155,6 +6998,291 @@ class Suite:
                 if ok and errors:
                     raise Fail("cleanup: " + "; ".join(errors))
 
+    # --- Window audio: items 55-60 (each inside its AudioRig; see the module doc) -----------
+
+    def window_sound_reaches_the_pc(self):
+        """Item 55: the test app opened in a Lantern window plays a 1000 Hz tone (usage 2,
+        amplitude 1600, 6 s): status says sound and mic `on` within 5 s, the phone lists two more
+        audio mixes, lanternd runs exactly one `pw-cat --playback` (naming the window's node), the
+        test sink's last full second is that tone (share >= 0.9), every `play` line is routed to
+        the remote submix (dev=25); after the close the mixes are as before and no pw-cat child
+        is left within 3 s; the phone's audio settings table is the same before, during and
+        after."""
+        with AudioRig(55) as rig:
+            w = win = None
+            ok = False
+            try:
+                audio_guard(55)
+                keys = [audio_keys()]
+                before = mixes_now(55)
+                w, win = open_test_window(TEST_APP, "audio-55")
+                wait_audio(win, "on", "on", AUDIO_ON_WAIT)
+                wait_mixes(before + 2, MIX_WAIT, "the window's two audio rules")
+                note(f"sound and mic on; {before} -> {before + 2} audio mixes")
+                tag = audio_tag(55)
+                since = phone_now()
+                rig.reader.clear()
+                start_tone(TEST_APP, tag, play_hz=1000, amp=1600, secs=6, usage=2)
+                wait_tone(since, tag, "the tone's 5th second", 15, lambda ev: played_secs(ev) >= 4)
+                raw = rig.reader.last_second()
+                check(raw is not None, "the test sink got less than a second of sound")
+                share = tone_share(raw, 1000)
+                note(f"test sink, last full second: 1000 Hz share {share:.3f}")
+                check(share >= 0.9, f"the test sink's last second is not the app's 1000 Hz tone "
+                                    f"(share {share:.3f} < 0.9)")
+                keys.append(audio_keys())
+                kids = pw_cat_children()
+                plays = children_of(kids, "playback")
+                check(len(plays) == 1 and children_of(plays, "playback", win) == plays,
+                      f"lanternd runs {len(plays)} pw-cat --playback, want exactly one naming "
+                      f"lantern-sound-{win}")
+                events = wait_tone_done(since, tag, 6)
+                plays_logged = [e for e in events if e.get("event") == "play"]
+                devs = sorted({e.get("dev") for e in plays_logged})
+                check(plays_logged and devs == [str(REMOTE_SUBMIX)],
+                      f"the app's play lines are routed to {devs}, want only {REMOTE_SUBMIX}")
+                note(f"{len(plays_logged)} play lines, all dev={REMOTE_SUBMIX}")
+                close_test_window(w, win)
+                w = None
+                wait_mixes(before, CHILD_WAIT, "the window's rules gone after its close")
+                no_children("no pw-cat child after the close", CHILD_WAIT)
+                keys.append(audio_keys())
+                changed = keys_changed(keys[0], keys[1]) + keys_changed(keys[0], keys[2])
+                check(not changed, f"the phone's audio settings changed: {changed}")
+                ok = True
+            finally:
+                with cleanup_block():
+                    cleanup(ok, ("stop the test app", lambda: stop_tone(TEST_APP)),
+                            ("close the test window", lambda: w and close_test_window(w, win)))
+
+    def window_microphone_only_while_recording(self):
+        """Item 56: before the app records, lanternd runs no `pw-cat --record` and status has no
+        `recording`; while it records (source 7, 5 s, looking for 440 Hz) one `--record` child
+        naming the window's mic node runs within 3 s, status says `recording: true` and `echo:
+        "off"` (the source seam), `pw-link -l` shows the mic node fed only from the test source's
+        ports and nothing named `monitor`, and at least 3 `rec` lines read the 440 Hz feed
+        (share >= 0.9, dev=25); after the recording's end the child is gone within 3 s."""
+        with AudioRig(56):
+            w = win = None
+            ok = False
+            try:
+                audio_guard(56)
+                w, win = open_test_window(TEST_APP, "audio-56")
+                wait_audio(win, "on", "on", AUDIO_ON_WAIT)
+                check(not children_of(pw_cat_children(), "record"),
+                      "a pw-cat --record runs before the app records")
+                check("recording" not in window_audio(win),
+                      "status says recording before the app records")
+                tag = audio_tag(56)
+                since = phone_now()
+                start_tone(TEST_APP, tag, rec_src=7, find_hz=440, secs=5)
+
+                def capturing():
+                    recs = children_of(pw_cat_children(), "record")
+                    a = window_audio(win)
+                    return (len(recs) == 1 and children_of(recs, "record", win) == recs
+                            and a.get("recording") is True and a.get("echo") == "off")
+                wait_until(f"one pw-cat --record naming lantern-mic-{win}, status recording "
+                           "with echo off", CHILD_WAIT, capturing, interval=0.2)
+                problems = mic_link_problems(pw_links(), win)
+                check(not problems, "the PC microphone's links: " + "; ".join(problems))
+                note(f"lantern-mic-{win} is fed only by {TEST_SOURCE}; no monitor port")
+                events = wait_tone_done(since, tag, 5)
+                recs = [e for e in events if e.get("event") == "rec"]
+                fed = [e for e in recs if e.get("dev") == str(REMOTE_SUBMIX)
+                       and float(e.get("share", "0") or 0) >= 0.9]
+                note(f"{len(fed)} of {len(recs)} rec lines hear the 440 Hz feed on dev="
+                     f"{REMOTE_SUBMIX}")
+                check(len(fed) >= 3, f"{len(fed)} rec lines with share >= 0.9 and dev="
+                                     f"{REMOTE_SUBMIX}, want at least 3")
+                wait_until("the capture ends after the recording", CHILD_WAIT,
+                           lambda: not children_of(pw_cat_children(), "record"), interval=0.2)
+                ok = True
+            finally:
+                with cleanup_block():
+                    cleanup(ok, ("stop the test app", lambda: stop_tone(TEST_APP)),
+                            ("close the test window", lambda: w and close_test_window(w, win)))
+
+    def window_audio_settings_off(self):
+        """Item 57: while the app records, `pc_microphone = false` written to settings.toml ends
+        the capture within 3 s (status mic: "PC microphone turned off in Lantern settings").
+        Then, with `app_sound = false` and `pc_microphone = false`, a reopened window reads sound
+        and mic `off` ("off in Lantern settings"), the phone lists no more audio mixes, and the
+        app's playback (amplitude 0: nothing heard on the phone) is not routed to the remote
+        submix. With both keys put back the reopened window is `on`/`on`. settings.toml is put
+        back on every path (and again by the rig). (echo_cancel: host tests; under the source
+        seam the canceller never starts.)"""
+        with AudioRig(57) as rig:
+            path, saved = settings_file(), rig.saved_settings
+            w = win = None
+            ok = False
+            try:
+                audio_guard(57)
+                before = mixes_now(57)
+                w, win = open_test_window(TEST_APP, "audio-57")
+                wait_audio(win, "on", "on", AUDIO_ON_WAIT)
+                tag = audio_tag(57)
+                since = phone_now()
+                start_tone(TEST_APP, tag, rec_src=7, find_hz=440, secs=10)
+                wait_until("the capture runs", CHILD_WAIT,
+                           lambda: children_of(pw_cat_children(), "record", win), interval=0.2)
+                write_settings(saved, {"pc_microphone": "false"})
+                wait_until("the capture ends after pc_microphone = false", CHILD_WAIT,
+                           lambda: not children_of(pw_cat_children(), "record"), interval=0.2)
+                wait_until("status says the PC microphone was turned off", CHILD_WAIT,
+                           lambda: halves(window_audio(win))[1][1] == MIC_SETTING_OFF,
+                           interval=0.2)
+                note("pc_microphone = false: the capture ended, status says why")
+                stop_tone(TEST_APP)
+                close_test_window(w, win)
+                w = None
+                wait_mixes(before, CHILD_WAIT, "the window's rules gone after its close")
+                write_settings(saved, {"app_sound": "false", "pc_microphone": "false"})
+                time.sleep(SETTINGS_APPLY)
+                w, win = open_test_window(TEST_APP, "audio-57-off")
+                wait_audio(win, "off", "off", AUDIO_ON_WAIT, msg=SOUND_OFF_MSG)
+                n = mixes_now(57)
+                check(n == before, f"the phone lists {n} audio mixes with both settings off, "
+                                   f"want {before} (no rule)")
+                tag = audio_tag(57) + "-off"
+                since = phone_now()
+                start_tone(TEST_APP, tag, play_hz=1000, amp=0, secs=3)
+                events = wait_tone_done(since, tag, 3)
+                devs = sorted({e.get("dev") for e in events if e.get("event") == "play"})
+                check(devs and str(REMOTE_SUBMIX) not in devs,
+                      f"with app_sound off the app's play lines are routed to {devs}, want none "
+                      f"to {REMOTE_SUBMIX}")
+                note(f"both off: sound and mic off, no rule, playback on dev {devs}")
+                close_test_window(w, win)
+                w = None
+                put_back_settings(path, saved)
+                time.sleep(SETTINGS_APPLY)
+                w, win = open_test_window(TEST_APP, "audio-57-on")
+                wait_audio(win, "on", "on", AUDIO_ON_WAIT)
+                note("both keys as before: a new window is on/on again")
+                close_test_window(w, win)
+                w = None
+                ok = True
+            finally:
+                with cleanup_block():
+                    cleanup(ok, ("restore settings.toml", lambda: put_back_settings(path, saved)),
+                            ("stop the test app", lambda: stop_tone(TEST_APP)),
+                            ("close the test window", lambda: w and close_test_window(w, win)))
+
+    def agent_window_gets_no_audio(self):
+        """Item 58 (an agent item): the test app opened through `lantern mcp`'s open_app gets
+        neither rule (status sound and mic `off`, "opened by an agent"; no more audio mixes);
+        while the app records 3 s (amplitude 0 playback) lanternd starts no `pw-cat --record`:
+        checked from the app's first `rec` line until its end, then once more. Closed through
+        the agent's own cleanup."""
+        with AudioRig(58):
+            mcp = None
+            wins = []
+            ok = False
+            try:
+                audio_guard(58)
+                before = mixes_now(58)
+                mcp = McpClient("agent-58")
+                mcp.start()
+                win, reused = agent_open(mcp, TEST_APP, wins, "58")
+                check(not reused, "open_app reused a test app window")
+                wait_audio(win, "off", "off", AUDIO_ON_WAIT, msg=AGENT_AUDIO_MSG)
+                n = mixes_now(58)
+                check(n == before, f"the phone lists {n} audio mixes for an agent's window, want "
+                                   f"{before} (no rule)")
+                tag = audio_tag(58)
+                since = phone_now()
+                start_tone(TEST_APP, tag, play_hz=1000, amp=0, rec_src=7, secs=3)
+                wait_tone(since, tag, "the app records", 15,
+                          lambda ev: any(e.get("event") == "rec" for e in ev))
+
+                def ended_without_capture():
+                    abort_if(children_of(pw_cat_children(), "record"),
+                             "a PC microphone capture started for an agent's window")
+                    ev = tone_events(since, tag)
+                    return done(ev)
+                wait_until("the recording's end, with no capture", 3 + TONE_GRACE,
+                           ended_without_capture, interval=0.3)
+                check(not children_of(pw_cat_children(), "record"),
+                      "a PC microphone capture started for an agent's window")
+                note("an agent's window: no rule, no capture while the app recorded")
+                ok = True
+            finally:
+                with cleanup_block():
+                    cleanup(ok, ("stop the test app", lambda: stop_tone(TEST_APP)),
+                            *agent_window_steps(lambda: mcp, wins))
+
+    def helper_kill_leaves_no_audio_rule(self):
+        """Item 59: while the app plays 1000 Hz (30 s), the helper is killed (`kill -9`, the one
+        pid its quoted pgrep lists, read before the window opens: two or none is REFUSED,
+        nothing opened or killed; read again right before the kill, it must be the same pid).
+        Within 2 s of the kill the phone lists the audio mixes it had before the window, then
+        the app is stopped (its rule is gone: the rest would play on the phone), and within 3 s
+        of the kill lanternd has no pw-cat child; the audio settings table is as before; then
+        lanternd serves the phone again (its new session) before the cleanup."""
+        with AudioRig(59):
+            w = win = None
+            ok = False
+            try:
+                audio_guard(59)
+                pids = helper_main_pids()
+                if len(pids) != 1:
+                    raise Refused(f"item 59: {len(pids)} processes match the helper's command "
+                                  "line, want exactly one; nothing opened or killed")
+                keys = audio_keys()
+                before = mixes_now(59)
+                w, win = open_test_window(TEST_APP, "audio-59")
+                wait_audio(win, "on", "on", AUDIO_ON_WAIT)
+                wait_mixes(before + 2, MIX_WAIT, "the window's two audio rules")
+                tag = audio_tag(59)
+                since = phone_now()
+                start_tone(TEST_APP, tag, play_hz=1000, amp=1600, secs=30, usage=2)
+                wait_tone(since, tag, "the tone plays", 15, lambda ev: played_secs(ev) >= 0)
+                check(helper_main_pids() == pids, "the helper's pid changed during the item "
+                                                  "(a new session?); nothing killed")
+                adb("shell", "kill", "-9", str(pids[0]))
+                killed = time.monotonic()
+                note(f"killed the helper (pid {pids[0]}) mid-sound")
+                wait_mixes(before, KILL_MIX_WAIT, "the rules gone with the helper")
+                stop_tone(TEST_APP)
+                no_children("no pw-cat child after the helper's kill",
+                            max(0.2, CHILD_WAIT - (time.monotonic() - killed)))
+                changed = keys_changed(keys, audio_keys())
+                check(not changed, f"the phone's audio settings changed: {changed}")
+                note("rules gone, no child left, the settings table as before")
+                wait_ready(READY_WAIT)
+                ok = True
+            finally:
+                with cleanup_block():
+                    cleanup(ok, ("stop the test app", lambda: stop_tone(TEST_APP)),
+                            ("close the test window", lambda: w and close_test_window(w, win)))
+
+    def audio_rule_limit_is_reported(self):
+        """Item 60: with the helper's cap file at 1 (written before the rig's lanternd restart,
+        so the new helper reads it), the test app's window gets both rules (`on`/`on`), the second
+        test app's window still opens and its status says both halves `unavailable`, "the
+        phone's limit of audio rules is reached"; the phone lists two more audio mixes, not
+        four."""
+        with AudioRig(60, cap=1, apps=(TEST_APP, TEST_APP_B)):
+            opened = []
+            ok = False
+            try:
+                audio_guard(60)
+                before = mixes_now(60)
+                w, a = open_test_window(TEST_APP, "audio-60-a")
+                opened.append((w, a))
+                wait_audio(a, "on", "on", AUDIO_ON_WAIT)
+                w, b = open_test_window(TEST_APP_B, "audio-60-b")
+                opened.append((w, b))
+                wait_audio(b, "unavailable", "unavailable", AUDIO_ON_WAIT, msg=LIMIT_MSG)
+                wait_mixes(before + 2, MIX_WAIT, "the first window's two rules only")
+                note("the second window opened; both halves unavailable at the phone's limit")
+                ok = True
+            finally:
+                with cleanup_block():
+                    cleanup(ok, *[(f"close window {x}", lambda w=w, x=x: close_test_window(w, x))
+                                  for w, x in reversed(opened)])
+
     # --- Plan 8a: AI agents through `lantern mcp` ----------------------------------------------
 
     def agent_reads_settings_tree(self):
@@ -7174,6 +8302,7 @@ class Suite:
                          lambda: monitor and monitor.__exit__(None, None, None)),
                         ("say what the phone's lock is left at", lock_left))
 
+
 ITEMS = [
     "session_starts_on_plug",
     "open_settings_creates_one_display",
@@ -7229,14 +8358,26 @@ ITEMS = [
     "agent_notifications",
     "agent_unlock_when_unlocked",
     "agent_unlock_pin_phone",
+    "window_sound_reaches_the_pc",
+    "window_microphone_only_while_recording",
+    "window_audio_settings_off",
+    "agent_window_gets_no_audio",
+    "helper_kill_leaves_no_audio_rule",
+    "audio_rule_limit_is_reported",
 ]
 # Plan 8a: the items that act as an AI agent through `lantern mcp` and open windows through
-# agent_open's records (all automatic); Plan 8b's 51 and 52 too (53 and 54 open no window).
+# agent_open's records (all automatic); Plan 8b's 51 and 52 too (53 and 54 open no window), and
+# window audio's 58.
 AGENT_ITEMS = {"agent_reads_settings_tree", "agent_taps_and_goes_back",
                "agent_types_into_test_screen", "his_input_pauses_the_agent",
                "agent_open_takes_no_focus", "ui_automation_in_use_by_another_tool",
                "agent_types_while_his_window_is_focused", "agent_clipboard",
-               "agent_notifications"}
+               "agent_notifications", "agent_window_gets_no_audio"}
+# Window audio (55-60, all automatic): each runs inside an AudioRig; the final cleanup and the
+# preflight remove what a killed run left of it (audio_leftovers).
+AUDIO_ITEMS = {"window_sound_reaches_the_pc", "window_microphone_only_while_recording",
+               "window_audio_settings_off", "agent_window_gets_no_audio",
+               "helper_kill_leaves_no_audio_rule", "audio_rule_limit_is_reported"}
 # Run only when named in --only: they undo something the default run must not (39 removes and
 # re-sets up SERIAL).
 EXPLICIT = {"remove_takes_access_back"}
@@ -7804,12 +8945,38 @@ def final_cleanup(items, previous, running=False):
                     systemctl("start", UNIT)
             except Exception as e:
                 print(f"WARNING: could not start {UNIT}: {e}", flush=True)
+        if AUDIO_ITEMS & set(items):
+            # Last, with lanternd off the seams: no test module, test app, cap file or FIFO
+            # directory outlives the run, whichever rig exit was cut.
+            try:
+                for line in audio_leftovers():
+                    print(f"WARNING: {line} (a cleanup that should have removed it did not "
+                          "finish)", flush=True)
+            except Exception as e:
+                print(f"WARNING: could not check what the audio items left: {e}", flush=True)
 
 
-def preflight():
+def run_item(fn):
+    """Runs one item: (ok, why). ok True is a PASS; None a SKIP (Refused: ` (REFUSED: <why>)`,
+    CannotJudge: ` (cannot judge: <why>)`), never a pass; False a FAIL (any other exception:
+    the rest still run)."""
+    try:
+        fn()
+        return True, ""
+    except Refused as e:  # refused before it changed anything
+        return None, f" (REFUSED: {e})"
+    except CannotJudge as e:  # not a pass, not a product failure
+        return None, f" (cannot judge: {e})"
+    except Exception as e:
+        return False, f": {type(e).__name__}: {e}"
+
+
+def preflight(audio=False):
     """lanternd serves only SERIAL for the run, and no test seam a killed run left is active:
     removes any (with a WARNING), sets LANTERN_SERIAL, restarts lanternd when either changed.
-    Returns LANTERN_SERIAL's previous value, which the run puts back at the end."""
+    With `audio` (a window audio item selected) it also removes what a killed run left of an
+    AudioRig (`audio_leftovers`) and says so. Returns LANTERN_SERIAL's previous value, which the
+    run puts back at the end."""
     env = systemd_env()
     previous = env.get("LANTERN_SERIAL")
     leftovers = [k for k in TEST_SEAMS if k in env]
@@ -7821,6 +8988,11 @@ def preflight():
         systemctl("set-environment", f"LANTERN_SERIAL={SERIAL}")
     if leftovers or previous != SERIAL:
         systemctl("restart", UNIT)
+    if audio:
+        # After the restart: a lanternd still on the seams has no player left on the test sink
+        # that an unload could move to his real output.
+        for line in audio_leftovers():
+            print(f"WARNING: {line} (left by an earlier run that was killed)", flush=True)
     return previous
 
 
@@ -7899,7 +9071,7 @@ def main():
     running = systemctl("is-active", UNIT, check_rc=False).strip() == "active"
     try:
         # Inside the try: a failed set or restart is still put back by the `finally`.
-        previous = preflight()
+        previous = preflight(audio=bool(AUDIO_ITEMS & set(items)))
         print(f"lanternd LANTERN_SERIAL={SERIAL} for this run", flush=True)
         if args.nested:
             NESTED = Nested()
@@ -7911,13 +9083,7 @@ def main():
             for n, step in enumerate(STEPS.get(name, []), 1):
                 ask(f"{n}. {step}")
             t0 = time.monotonic()
-            try:
-                getattr(suite, name)()
-                ok, why = True, ""
-            except CannotJudge as e:  # not a pass, not a product failure
-                ok, why = None, f" (cannot judge: {e})"
-            except Exception as e:  # any failure is this item's FAIL; the rest still run
-                ok, why = False, f": {type(e).__name__}: {e}"
+            ok, why = run_item(getattr(suite, name))
             results.append(bool(ok))
             word = "SKIP" if ok is None else "PASS" if ok else "FAIL"
             print(f"{word} {idx} {name} ({time.monotonic() - t0:.1f} s){why}", flush=True)

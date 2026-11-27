@@ -56,7 +56,7 @@ SIGNING_KEY = Path(os.environ.get("LANTERN_COMPANION_KEY",
                                   Path.home() / ".local/share/lantern/companion-signing.p12"))
 SIGNING_PASS = "lantern-companion"
 SIGNING_ALIAS = "lantern-companion"
-# The throwaway window audio test app (device items 57-62): built only by `testaudio`, never
+# The throwaway window audio test app (device items 55-60): built only by `testaudio`, never
 # copied into host/lantern/assets. Two packages from one source (the -b one through aapt2's
 # --rename-manifest-package), both signed with its own key, created on first use under build/.
 TESTAUDIO = ROOT / "android/testaudio"
