@@ -31,8 +31,9 @@ final class ClipSync {
     /** The latest PC copy that arrived while the phone was locked, until unlock. Guarded by this. */
     private String held;
     /**
-     * The text an agent's {@code clip_write} is setting, until the next phone change (one-shot):
-     * the listener's fire for it is not sent to the PC. Guarded by this.
+     * The text an agent's {@code clip_write} is setting, while its echo is owed: the listener's
+     * fire for it is not sent to the PC. Spent by the first matching change with a non-zero
+     * stamp; with stamp 0 it holds until a change with other text. Guarded by this.
      */
     private String agentEcho;
 
@@ -78,11 +79,17 @@ final class ClipSync {
             }
             lastStamp = stamp;
             if (agentEcho != null) {
-                String echo = agentEcho;
-                agentEcho = null; // one-shot: only the change right after the agent's write
-                if (echo.equals(text)) {
-                    return; // the agent's own write: nothing sent, nothing else changed
+                if (agentEcho.equals(text)) {
+                    // The agent's own write: nothing sent, nothing else changed. A stamped fire
+                    // spends the skip (its repeat is dropped by the stamp check above, and his
+                    // later copy of the same text, a new stamp, is sent). An unstamped fire can't
+                    // be told from its repeat, so the skip holds until other text arrives.
+                    if (stamp != 0) {
+                        agentEcho = null;
+                    }
+                    return;
                 }
+                agentEcho = null; // another change: the echo is no longer owed
             }
             if (text != null) {
                 held = null; // the phone is readable and its copy is newer than any held PC copy

@@ -178,6 +178,22 @@ public final class ClipSyncTest {
         eq(Arrays.asList("x"), r.toHost, "the re-copy is sent once");
     }
 
+    /**
+     * An unstamped clip (stamp 0) is never deduped by stamp: every fire of the agent's text is
+     * skipped until a change with other text arrives; after that the same text is sent again.
+     */
+    static void stamp_zero_double_fire_does_not_send_agent_text() {
+        Rig r = new Rig();
+        r.sync.agentWrites("agent");
+        r.sync.phoneChanged("agent", false, 0);
+        r.sync.phoneChanged("agent", false, 0);
+        eq(new ArrayList<String>(), r.toHost, "no fire of the agent's text is sent");
+        r.sync.phoneChanged("y", false, 0);
+        eq(Arrays.asList("y"), r.toHost, "a change with other text is sent");
+        r.sync.phoneChanged("agent", false, 0);
+        eq(Arrays.asList("y", "agent"), r.toHost, "the skip is gone: his copy of the text is sent");
+    }
+
     static void other_change_clears_the_agent_echo() {
         Rig r = new Rig();
         r.sync.agentWrites("x");
@@ -231,6 +247,8 @@ public final class ClipSyncTest {
             {"phoneCopyAfterHoldDropsTheHeldCopy", (Case) ClipSyncTest::phoneCopyAfterHoldDropsTheHeldCopy},
             {"agent_echo_is_skipped_once", (Case) ClipSyncTest::agent_echo_is_skipped_once},
             {"recopy_after_agent_write_is_sent", (Case) ClipSyncTest::recopy_after_agent_write_is_sent},
+            {"stamp_zero_double_fire_does_not_send_agent_text",
+                (Case) ClipSyncTest::stamp_zero_double_fire_does_not_send_agent_text},
             {"other_change_clears_the_agent_echo", (Case) ClipSyncTest::other_change_clears_the_agent_echo},
             {"failed_agent_write_clears_the_echo", (Case) ClipSyncTest::failed_agent_write_clears_the_echo},
             {"agent_write_forgets_the_pc_echo", (Case) ClipSyncTest::agent_write_forgets_the_pc_echo},
