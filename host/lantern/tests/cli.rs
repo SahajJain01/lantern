@@ -878,8 +878,26 @@ fn explicit_lantern_adb_is_authoritative() {
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let mut daemon = spawn_daemon(&dir, &path, &home, |c| {
         c.env("LANTERN_ADB", &missing);
+        // A failed spawn's retries are logged at debug: they show the adb was looked up again.
+        c.env("LANTERN_LOG", "info,lantern::adb=debug");
     });
-    std::thread::sleep(Duration::from_secs(3));
+    // Waited for, not a fixed time: three failed retries of the device watch, each a new adb
+    // lookup, or a stub adb that ran (the failure asserted below).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let stderr = std::fs::read_to_string(dir.join("daemon.err")).unwrap_or_default();
+        let retries = stderr
+            .matches("failed to start adb track-devices (again)")
+            .count();
+        if retries >= 3 || marker.exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no 3 adb retries within 30 s: {stderr}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let ran = marker.exists();
     daemon.stop();
     let stderr = std::fs::read_to_string(dir.join("daemon.err")).unwrap();

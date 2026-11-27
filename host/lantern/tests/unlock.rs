@@ -3142,8 +3142,15 @@ async fn a_second_saved_pin_past_the_wait_takes_the_busy_path() {
     .await;
     rig.send(locked("s1")).await;
     rig.send(locked("s2")).await;
-    // Both lookups end and the second waits past HANDOFF_WAIT with the slot still full.
-    tokio::time::sleep(unlock::HANDOFF_WAIT + Duration::from_millis(1500)).await;
+    // Both lookups end and the second waits past HANDOFF_WAIT with the slot still full: its
+    // notice (the busy path; a saved PIN shows none) is the sign, waited for rather than a
+    // fixed time.
+    wait_for(
+        "the busy phone's notice",
+        unlock::HANDOFF_WAIT + Duration::from_secs(10),
+        || (!rig.notifies().is_empty()).then_some(()),
+    )
+    .await;
     let first = rig.next_pin_for().await;
     assert!(first.saved);
     rig.assert_no_pin_within(Duration::from_millis(500)).await;
