@@ -22,8 +22,11 @@ use link::Link;
 use rpc::Incoming;
 use tools::{Snapshots, ToolError};
 
-/// The longest line read from stdin; a longer one is discarded and answered `-32600`.
-pub const MAX_MCP_LINE: usize = 1 << 20;
+/// The longest line read from stdin; a longer one is discarded and answered `-32600`. It fits a
+/// `write_clipboard` of [`MAX_CLIP`](lantern_proto::MAX_CLIP) bytes in the worst case (every
+/// byte a control character, six bytes once JSON-escaped as `\u0001`) plus its envelope, so
+/// lanternd's own `too_large` answers one byte more.
+pub const MAX_MCP_LINE: usize = 6 * lantern_proto::MAX_CLIP + (64 << 10);
 /// After stdin ends, how long running calls may still finish.
 pub const EOF_GRACE: Duration = Duration::from_secs(2);
 /// The protocol version this server speaks.

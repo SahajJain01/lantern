@@ -18,7 +18,7 @@ use agent_fixture::*;
 use lantern::daemon::Parts;
 use lantern::unlock::{AgentUnlock, LockEvent};
 use lantern_proto::{
-    ClipText, CompanionState, Control, LockRead, NotifText, PointerAction, UiTreeJson,
+    ClipText, CompanionState, Control, LockRead, NotifText, PointerAction, UiTreeJson, MAX_CLIP,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -558,6 +558,53 @@ async fn end_to_end_clipboard() {
     daemon.shutdown().await;
 }
 
+/// Fix round 1 F1: a `write_clipboard` of exactly `MAX_CLIP` bytes of worst-case text (each
+/// byte a control character, six bytes once JSON-escaped) fits `lantern mcp`'s line and reaches
+/// the helper whole; one byte more is answered `too_large` by lanternd, under the request's own
+/// id (not a `message too large` with a null id).
+#[tokio::test]
+async fn write_clipboard_of_max_clip_reaches_lanternd() {
+    let scratch = Scratch::new();
+    let (daemon, mut helper) = daemon_in(&scratch).await;
+    let mut mcp = Mcp::spawn(&scratch, "info");
+    mcp.initialize().await;
+    let max = "\u{1}".repeat(MAX_CLIP);
+    let args = json!({"serial": "dev", "text": max});
+    assert!(
+        args.to_string().len() > 6 * MAX_CLIP,
+        "the text is not worst-case escaped"
+    );
+    let id = mcp.call("write_clipboard", args).await;
+    let Control::ClipWrite { id: rid, text: got } = helper_control(&mut helper).await else {
+        panic!("the helper got something else than clip_write");
+    };
+    assert!(got.expose() == &max, "the helper got another text");
+    let written = Control::ClipResult {
+        id: rid,
+        text: None,
+        sensitive: false,
+        code: None,
+        error: None,
+    };
+    helper.send(control(0, written));
+    let r = mcp.result(&id).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(text(&r), json!({"serial": "dev", "written": true}));
+    // One byte more: lanternd's too_large, under this request's id; nothing reaches the helper.
+    let over = "\u{1}".repeat(MAX_CLIP + 1);
+    let id = mcp
+        .call("write_clipboard", json!({"serial": "dev", "text": over}))
+        .await;
+    let v = mcp.answer(&id).await;
+    assert_eq!(v["id"], id);
+    let r = v.get("result").cloned().expect("a protocol error");
+    assert_eq!(error_code(&r), "too_large");
+    assert_eq!(text(&r)["message"], "text is over 1 MiB");
+    helper.assert_quiet(Duration::from_millis(200)).await;
+    drop(mcp);
+    daemon.shutdown().await;
+}
+
 /// `unlock_phone` of an unlocked phone: one `lock_query` to the helper, its `lock_state`
 /// unlocked, answered `{serial, outcome: already_unlocked}` (no detail, no note).
 #[tokio::test]
@@ -801,7 +848,7 @@ async fn oversize_line_is_refused_and_the_server_goes_on() {
     let mut mcp = Mcp::spawn(&scratch, "info");
     let big = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}",
-        "a".repeat(2 << 20)
+        "a".repeat(lantern::mcp::MAX_MCP_LINE + 1)
     );
     mcp.send_line(&big).await;
     let v = mcp.next_line(STEP).await;
