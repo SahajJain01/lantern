@@ -5576,6 +5576,7 @@ def _fast_wait(what, timeout, fn, interval=0.1):
 
 
 _REAL_WAIT_UNTIL = dt.wait_until
+_REAL_LANTERND_SEAMS = dt.lanternd_seams
 
 
 class RecordFix2Tests(unittest.TestCase):
@@ -6907,6 +6908,7 @@ class FakeAudioWorld:
         # G1: lanternd's own seams, and where its children are targeted and linked.
         self.seams = {dt.SINK_SEAM: dt.TEST_SINK, dt.SOURCE_SEAM: dt.TEST_SOURCE}
         self.player_target = dt.TEST_SINK
+        self.mic_links = True  # N1: False = the capture runs but pw-link shows no link yet
         self.extra_mixes = 0
         # G2 (M1): one knob per judgement of items 55-60.
         self.extra_children = []  # pw-cat lines lanternd runs besides the windows' own
@@ -7082,7 +7084,7 @@ class FakeAudioWorld:
         for win in mics:
             src = ("alsa_output.pci-0000_00_1f.3.analog-stereo:monitor_FL" if self.monitor_link
                    else "lantern-test-source:capture_FL")
-            out += [f"lantern-mic-{win}:input_FL", f"  |<- {src}"]
+            out += [f"lantern-mic-{win}:input_FL"] + ([f"  |<- {src}"] if self.mic_links else [])
         return "\n".join(out) + "\n"
 
     def sink_last_second(self):
@@ -8221,13 +8223,21 @@ class AudioCleanupOrderTests(unittest.TestCase):
         seen = []
         real_write = dt.write_settings
 
+        written = []
+
         def spy(saved, values):
             state = json.loads(world.state_path.read_text())
             seen.append(state[dt.SETTINGS_OWED])
-            return real_write(saved, values)
+            real_write(saved, values)
+            written.append(world.settings.read_bytes())
         self.assertIsNone(world.run(57, write_settings=spy))
         import base64
-        self.assertEqual(seen[0], {"absent": False, "b64": base64.b64encode(original).decode()})
+        b64 = [base64.b64encode(w).decode() for w in written]
+        self.assertEqual(len(written), 2)
+        # N2: each exact content is recorded before it is written.
+        self.assertEqual(seen[0], {"absent": False, "b64": base64.b64encode(original).decode(),
+                                   "wrote": b64[:1]})
+        self.assertEqual(seen[1]["wrote"], b64)
         self.assertNotIn(dt.SETTINGS_OWED, json.loads(world.state_path.read_text()))
         self.assertEqual(world.settings.read_bytes(), original)
         # A state file that can't be read: the item fails before any edit.
@@ -8239,38 +8249,144 @@ class AudioCleanupOrderTests(unittest.TestCase):
         self.assertEqual(world.settings.read_text(), "screen_off = true\n")
         self.assertEqual(world.state_path.read_text(), "{not json")
 
-    def test_preflight_puts_back_a_recorded_leftover(self):
-        """M7: a run killed during item 57 (SIGKILL: no cleanup ran) is healed by the next
-        preflight; an absent original is removed again; an invalid record is dropped unused."""
-        import base64
+    def heal(self, rec, before):
+        """preflight() with settings.toml holding `before` (None: absent) and the record `rec`:
+        (settings.toml after, the state after, what was printed)."""
         d = Path(tempfile.mkdtemp(dir=SCRATCH))
         settings, state = d / "settings.toml", d / "state.json"
-        quiet = dict(systemctl=lambda *a, **k: "", systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL},
+        if before is not None:
+            settings.write_bytes(before)
+        state.write_text(json.dumps({"post_notifications": {}, dt.SETTINGS_OWED: rec}
+                                    if rec is not None else {}))
+        quiet = dict(systemctl=lambda *a, **k: "",
+                     systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL},
                      settings_file=lambda: settings, suite_state_file=lambda: state,
                      note=lambda m: None)
-        for rec, before, want in (
-                ({"absent": False, "b64": base64.b64encode(b"screen_off = true\n").decode()},
-                 "screen_off = true\npc_microphone = false\n", "screen_off = true\n"),
-                ({"absent": True}, "app_sound = false\n", None),
-                ({"absent": False, "b64": 7}, "app_sound = false\n", "app_sound = false\n")):
-            with self.subTest(rec=rec):
-                settings.write_text(before)
-                state.write_text(json.dumps({"post_notifications": {}, dt.SETTINGS_OWED: rec}))
-                out = io.StringIO()
-                with patched(dt, **quiet), contextlib.redirect_stdout(out):
-                    dt.preflight()
-                self.assertEqual(settings.read_text() if settings.exists() else None, want)
-                self.assertNotIn(dt.SETTINGS_OWED, json.loads(state.read_text()))
-                self.assertIn("post_notifications", json.loads(state.read_text()))
-                self.assertIn("WARNING", out.getvalue())
-        # No record: settings.toml untouched, nothing printed.
-        settings.write_text("app_sound = false\n")
-        state.write_text("{}")
         out = io.StringIO()
         with patched(dt, **quiet), contextlib.redirect_stdout(out):
             dt.preflight()
-        self.assertEqual(settings.read_text(), "app_sound = false\n")
-        self.assertEqual(out.getvalue(), "")
+        return (settings.read_bytes() if settings.exists() else None,
+                json.loads(state.read_text()), out.getvalue())
+
+    @staticmethod
+    def rec(original, *wrote):
+        import base64
+        enc = lambda b: base64.b64encode(b).decode()  # noqa: E731
+        base = {"absent": True} if original is None else {"absent": False, "b64": enc(original)}
+        return dict(base, wrote=[enc(w) for w in wrote])
+
+    ORIGINAL = b"screen_off = true\n"
+    MIC_OFF = dt.settings_bytes(ORIGINAL, {"pc_microphone": "false"})
+    BOTH_OFF = dt.settings_bytes(ORIGINAL, {"app_sound": "false", "pc_microphone": "false"})
+
+    def test_preflight_puts_back_a_file_unchanged_since_item_57(self):
+        """M7, N2: a run killed during item 57 (SIGKILL: no cleanup ran) is healed by the next
+        preflight while settings.toml still holds exactly what item 57 wrote."""
+        for now in (self.MIC_OFF, self.BOTH_OFF):
+            with self.subTest(now=now):
+                after, state, out = self.heal(self.rec(self.ORIGINAL, self.MIC_OFF,
+                                                       self.BOTH_OFF), now)
+                self.assertEqual(after, self.ORIGINAL)
+                self.assertNotIn(dt.SETTINGS_OWED, state)
+                self.assertIn("post_notifications", state)
+                self.assertIn("put back settings.toml as item 57 found it", out)
+        after, state, out = self.heal(self.rec(None, b"pc_microphone = false\n"),
+                                      b"pc_microphone = false\n")
+        self.assertIsNone(after, "an absent original is absent again")
+        self.assertNotIn(dt.SETTINGS_OWED, state)
+
+    def test_preflight_never_overwrites_a_file_he_changed_since(self):
+        """N2: he ticked the PC microphone row (or edited another key) after the killed run:
+        not written, the record dropped, one WARNING naming the keys to check."""
+        for now in (dt.settings_bytes(self.MIC_OFF, {"pc_microphone": "true"}),
+                    self.BOTH_OFF + b"clipboard_sync = false\n", None):
+            with self.subTest(now=now):
+                after, state, out = self.heal(self.rec(self.ORIGINAL, self.MIC_OFF,
+                                                       self.BOTH_OFF), now)
+                self.assertEqual(after, now, "his file was written")
+                self.assertNotIn(dt.SETTINGS_OWED, state)
+                self.assertEqual(out.count("WARNING"), 1)
+                self.assertIn("changed after item 57", out)
+                self.assertIn("app_sound and pc_microphone", out)
+
+    def test_preflight_drops_an_unneeded_or_invalid_record_untouched(self):
+        # The file already as found: nothing written, nothing printed.
+        after, state, out = self.heal(self.rec(self.ORIGINAL, self.MIC_OFF), self.ORIGINAL)
+        self.assertEqual(after, self.ORIGINAL)
+        self.assertNotIn(dt.SETTINGS_OWED, state)
+        self.assertEqual(out, "")
+        import base64
+        for rec in ({"absent": False, "b64": base64.b64encode(self.ORIGINAL).decode()},  # no wrote
+                    {"absent": False, "b64": 7, "wrote": []},
+                    {"absent": True, "wrote": ["!!"]}):
+            with self.subTest(rec=rec):
+                after, state, out = self.heal(rec, self.MIC_OFF)
+                self.assertEqual(after, self.MIC_OFF)
+                self.assertNotIn(dt.SETTINGS_OWED, state)
+                self.assertIn("invalid", out)
+        # No record: settings.toml untouched, nothing printed.
+        after, state, out = self.heal(None, b"app_sound = false\n")
+        self.assertEqual(after, b"app_sound = false\n")
+        self.assertEqual(out, "")
+
+    def test_item_57_waits_for_its_captures_links_before_editing(self):
+        """N1: a capture started with the test target but not linked yet is not routed: 57
+        fails without editing settings.toml (56 fails too)."""
+        for n in (56, 57):
+            with self.subTest(n):
+                world = FakeAudioWorld()
+                world.mic_links = False
+                writes = []
+                error = world.run(n, write_settings=lambda *a: writes.append(a),
+                                  owe_settings=lambda *a: writes.append(a))
+                self.assertIsInstance(error, dt.Fail)
+                self.assertEqual(writes, [])
+                self.assertEqual(world.settings.read_text(), "screen_off = true\n")
+                self.assertEqual(world.windows, {})
+        world = FakeAudioWorld()
+        world.mic_links = False
+        with world.patches():
+            world.open(dt.TEST_APP)
+            world.adb("shell", "am", "start-foreground-service", "-n",
+                      f"{dt.TEST_APP}/{dt.TONE_SERVICE}", "--ei", "rec_src", "7", "--ei",
+                      "secs", "5", "--es", "tag", "t")
+            self.assertTrue(dt.children_of(dt.pw_cat_children(), "record", 1))
+            self.assertFalse(dt.mic_routed(1))
+            world.mic_links = True
+            self.assertTrue(dt.mic_routed(1))
+
+    def test_not_running_needs_no_lantern_daemon_in_proc(self):
+        """N3: MainPID 0 (or gone) is "not running" only when /proc lists no `lantern daemon`
+        of this user; otherwise lanternd can't be shown off the seams and the modules stay."""
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        with patched(dt, PROC=d, lanternd_pid=lambda: "0"):
+            self.assertIsNone(dt.lanternd_seams())
+            self.assertTrue(dt.lanternd_off_seams())
+        daemon = d / "5150"
+        daemon.mkdir()
+        (daemon / "status").write_text(f"Name:\tlantern\nUid:\t{os.getuid()}\t{os.getuid()}\n")
+        (daemon / "cmdline").write_bytes(b"/home/x/.local/bin/lantern\0daemon\0")
+        for pid in ("0", "", "999999"):
+            with self.subTest(pid=pid), patched(dt, PROC=d, lanternd_pid=lambda pid=pid: pid):
+                with self.assertRaises(dt.Fail):
+                    dt.lanternd_seams()
+                self.assertFalse(dt.lanternd_off_seams())
+                with self.assertRaises(dt.Refused):
+                    dt.require_seams(55)
+        # The backstop then leaves the modules loaded, with the existing line.
+        world = FakeRigWorld()
+        world.modules = {77: "sink_name=lantern-test-sink file=/x/sink.fifo"}
+        out = io.StringIO()
+        with suite_process():
+            sys.stdout = out
+            with world.patches(systemctl=lambda *a, **k: "", systemd_env=lambda: {},
+                               NESTED=None, heal_agent_leftovers=lambda: [],
+                               stop_holders=lambda: None, stop_agent_windows=lambda: None,
+                               lanternd_seams=_REAL_LANTERND_SEAMS, PROC=d,
+                               lanternd_pid=lambda: "0"):
+                dt.final_cleanup(["window_sound_reaches_the_pc"], dt.SERIAL)
+        self.assertEqual(sorted(world.modules), [77])
+        self.assertIn("left lantern-test-sink/lantern-test-source loaded", out.getvalue())
 
 
 class AudioGuardTests(unittest.TestCase):

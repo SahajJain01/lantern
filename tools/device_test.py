@@ -167,8 +167,9 @@ apps uninstalled, the FIFO directory removed. The final cleanup (audio items in 
 the preflight (audio items selected) unload any module naming the test sink or source,
 uninstall both test apps and remove the cap file (before their lanternd restart, so no new helper
 session reads a leftover cap) and the test nodes and the FIFO directory (after it). Item 57
-records settings.toml's bytes in the suite's state file before its first edit; every run's
-preflight puts back a recorded leftover. 55: the app's 1000 Hz
+records settings.toml's bytes, and each exact content it is about to write, in the suite's state
+file before each edit; every run's preflight puts back a recorded leftover only while the file
+still holds what item 57 wrote (changed since: not written, one WARNING). 55: the app's 1000 Hz
 tone reaches the test sink (share >= 0.9), one `pw-cat --playback` naming the window's node, two
 more audio mixes on the phone, routed to the remote submix, the phone's audio settings table
 unchanged, nothing left after the close. 56: a `pw-cat --record` (and status `recording`, echo
@@ -2866,14 +2867,17 @@ def targets(child, node):
 
 def lanternd_seams():
     """The audio seams in lanternd's own environment (`/proc/<MainPID>/environ`): {name: value}
-    of those set, None when lanternd is not running. A read that can't tell is a Fail."""
+    of those set, None when lanternd is not running. "Not running" needs two facts (N3): the
+    unit's MainPID is 0 or absent (or its process is gone), and no `lantern daemon` process of
+    this user is in /proc (`lanternd_pids`). A read that can't tell, or facts that disagree, is a
+    Fail."""
     pid = lanternd_pid()
     if not pid.isdigit() or pid == "0":
-        return None
+        return not_running()
     try:
         raw = (PROC / pid / "environ").read_bytes()
     except FileNotFoundError:
-        return None  # it exited meanwhile
+        return not_running()  # it exited meanwhile
     except OSError as e:
         raise Fail(f"cannot read lanternd's environment ({type(e).__name__})")
     out = {}
@@ -2883,6 +2887,19 @@ def lanternd_seams():
         if name in (SINK_SEAM, SOURCE_SEAM):
             out[name] = v.decode(errors="replace")
     return out
+
+
+def not_running():
+    """None when no `lantern daemon` of this user is in /proc; a Fail when one is (the unit says
+    lanternd is not running, /proc disagrees) or /proc can't be read."""
+    try:
+        pids = lanternd_pids()
+    except OSError as e:
+        raise Fail(f"cannot list lanternd's processes ({type(e).__name__})")
+    if pids:
+        raise Fail(f"lanternd's unit has no MainPID but {len(pids)} `lantern daemon` process(es) "
+                   "run: cannot tell its environment")
+    return None
 
 
 def lanternd_off_seams():
@@ -3160,11 +3177,16 @@ def write_settings(saved_file, values):
     """Writes settings.toml as `saved_file` (bytes or None) with each `key = value` of `values`
     instead of any line setting that key."""
     path = settings_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(settings_bytes(saved_file, values))
+
+
+def settings_bytes(saved_file, values):
+    """The exact bytes write_settings writes for `saved_file` and `values`."""
     text = (saved_file or b"").decode(errors="replace")
     lines = [l for l in text.splitlines()
              if not any(re.match(rf"\s*{k}\s*=", l) for k in values)]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines + [f"{k} = {v}" for k, v in values.items()]) + "\n")
+    return ("\n".join(lines + [f"{k} = {v}" for k, v in values.items()]) + "\n").encode()
 
 
 def put_back_settings(path, saved_file):
@@ -3561,16 +3583,23 @@ def audio_pc_leftovers():
 SETTINGS_OWED = "audio_settings_owed"  # the suite state file's key (M7)
 
 
-def owe_settings(saved_file):
-    """M7, before item 57 edits settings.toml: its bytes (`saved_file`; None: absent) are
-    recorded in the suite's state file, so a run killed mid-item is healed by the next
-    preflight. A state file that can't be read is never overwritten: the item fails first."""
+def owe_settings(saved_file, wrote):
+    """M7, before each edit item 57 makes to settings.toml: its original bytes (`saved_file`;
+    None: absent) and every exact content the item is about to write (`wrote`, appended to those
+    already recorded, N2) are in the suite's state file, so a run killed mid-item is healed by
+    the next preflight, and only while the file still holds what the item wrote. A state file
+    that can't be read is never overwritten: the item fails first."""
     path = suite_state_file()
     state, why = read_suite_state(path)
     if state is None:
         raise Fail(f"the suite's state file {path} is {why}; not editing settings.toml")
+    old = state.get(SETTINGS_OWED)
+    written = list(old["wrote"]) if isinstance(old, dict) and isinstance(
+        old.get("wrote"), list) else []
+    written.append(base64.b64encode(wrote).decode())
     rec = ({"absent": True} if saved_file is None
            else {"absent": False, "b64": base64.b64encode(saved_file).decode()})
+    rec["wrote"] = written
     write_suite_state(path, dict(state, **{SETTINGS_OWED: rec}))
 
 
@@ -3585,18 +3614,22 @@ def settings_paid():
 
 
 def owed_settings_bytes(rec):
-    """(True, bytes or None) for a valid record, (False, None) otherwise."""
-    if not isinstance(rec, dict):
-        return False, None
-    if rec.get("absent") is True and set(rec) == {"absent"}:
-        return True, None
-    if rec.get("absent") is False and set(rec) == {"absent", "b64"} \
-            and isinstance(rec["b64"], str):
-        try:
-            return True, base64.b64decode(rec["b64"], validate=True)
-        except ValueError:
-            return False, None
-    return False, None
+    """(True, original bytes or None, [bytes the item wrote]) for a valid record, (False, None,
+    []) otherwise."""
+    bad = (False, None, [])
+    if not isinstance(rec, dict) or not isinstance(rec.get("wrote"), list) \
+            or not all(isinstance(w, str) for w in rec["wrote"]):
+        return bad
+    try:
+        wrote = [base64.b64decode(w, validate=True) for w in rec["wrote"]]
+        if rec.get("absent") is True and set(rec) == {"absent", "wrote"}:
+            return True, None, wrote
+        if rec.get("absent") is False and set(rec) == {"absent", "b64", "wrote"} \
+                and isinstance(rec["b64"], str):
+            return True, base64.b64decode(rec["b64"], validate=True), wrote
+    except ValueError:
+        pass
+    return bad
 
 
 def heal_settings():
@@ -3608,12 +3641,22 @@ def heal_settings():
         return [f"the suite's state file {path} is {why}; settings.toml not checked"]
     if SETTINGS_OWED not in state:
         return []
-    ok, saved = owed_settings_bytes(state[SETTINGS_OWED])
+    ok, saved, wrote = owed_settings_bytes(state[SETTINGS_OWED])
     if not ok:
         settings_paid()
         return ["dropped an invalid settings.toml record from the suite's state file (not "
                 "acted on)"]
-    put_back_settings(settings_file(), saved)
+    path = settings_file()
+    now = path.read_bytes() if path.exists() else None
+    if now == saved:
+        settings_paid()
+        return []
+    if now is None or now not in wrote:
+        # N2: changed since (his tray, his edit): his later choices are never overwritten.
+        settings_paid()
+        return ["settings.toml changed after item 57 of an earlier, killed run edited it: not "
+                "put back; check app_sound and pc_microphone in it (the tray's rows 18 and 19)"]
+    put_back_settings(path, saved)
     settings_paid()
     return ["put back settings.toml as item 57 found it (an earlier run was killed during it)"]
 
@@ -7350,8 +7393,9 @@ class Suite:
                 start_tone(TEST_APP, tag, rec_src=7, find_hz=440, secs=10)
                 wait_until("the capture runs, fed only by the test source", CHILD_WAIT,
                            lambda: mic_routed(win), interval=0.2)
-                owe_settings(saved)  # M7: before the first edit
-                write_settings(saved, {"pc_microphone": "false"})
+                mic_off = {"pc_microphone": "false"}
+                owe_settings(saved, settings_bytes(saved, mic_off))  # M7, N2: before the edit
+                write_settings(saved, mic_off)
                 wait_until("the capture ends after pc_microphone = false", CHILD_WAIT,
                            lambda: not children_of(pw_cat_children(), "record"), interval=0.2)
                 wait_until("status says the PC microphone was turned off", CHILD_WAIT,
@@ -7362,7 +7406,9 @@ class Suite:
                 close_test_window(w, win)
                 w = None
                 wait_mixes(before, CHILD_WAIT, "the window's rules gone after its close")
-                write_settings(saved, {"app_sound": "false", "pc_microphone": "false"})
+                both_off = {"app_sound": "false", "pc_microphone": "false"}
+                owe_settings(saved, settings_bytes(saved, both_off))
+                write_settings(saved, both_off)
                 time.sleep(SETTINGS_APPLY)
                 w, win = open_test_window(TEST_APP, "audio-57-off")
                 wait_audio(win, "off", "off", AUDIO_ON_WAIT, msg=SOUND_OFF_MSG)
