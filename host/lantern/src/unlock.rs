@@ -548,12 +548,28 @@ enum Auto {
         held: OwnedMutexGuard<()>,
         /// Its hand-off number: only a "not sent" with this number ends it (design A18).
         handoff: u64,
+        /// The stretch (`ended` count) it was made for: its result answers only that
+        /// stretch's agents' asks.
+        stretch: u64,
     },
 }
 
 impl Auto {
     fn busy(&self) -> bool {
         !matches!(self, Auto::Idle)
+    }
+}
+
+/// The detail of a stretch with no attempt of its own to wait for: its saved PIN was handed
+/// on (`saved PIN already tried`), could not be tried because an earlier stretch's attempt
+/// was still in flight (`busy`), or there was none to try (`no saved PIN`).
+fn stretch_detail(lock: &PhoneLock) -> &'static str {
+    if lock.auto_used {
+        unlock_detail::SAVED_PIN_TRIED
+    } else if lock.skipped {
+        "busy"
+    } else {
+        unlock_detail::NO_SAVED_PIN
     }
 }
 
@@ -565,6 +581,8 @@ struct Typed {
     since: Instant,
     /// Its hand-off number: only a "not sent" with this number drops it (design A18).
     handoff: u64,
+    /// The stretch (`ended` count) it was typed in.
+    stretch: u64,
 }
 
 /// What a wallet lookup found. Every variant but `Found` releases the serial's mutex when the
@@ -602,10 +620,14 @@ struct PhoneLock {
     session: u64,
     /// The session its open (or last) stretch began in: the number its PINs carry.
     stretch_session: u64,
-    /// Agents' asks waiting for the attempt in flight (hub request ids, in arrival order).
-    asks: Vec<u64>,
+    /// Agents' asks waiting for the attempt in flight: (hub request id, the stretch it was
+    /// asked in), in arrival order.
+    asks: Vec<(u64, u64)>,
     /// A saved PIN was handed on in this stretch (its one automatic attempt is used).
     auto_used: bool,
+    /// This stretch made no automatic attempt only because an earlier stretch's attempt was
+    /// still in flight at its start (its saved PIN could not be tried).
+    skipped: bool,
 }
 
 /// Phones whose saved PIN failed (or may have been typed) in this run: never used again
@@ -728,8 +750,8 @@ struct Run {
     rejected: Rejections,
     /// Wallet lookups, each with its serial and the stretch it was started for.
     lookups: JoinSet<(String, u64, Lookup)>,
-    /// A lookup task's serial, for a lookup that died.
-    lookup_ids: HashMap<tokio::task::Id, String>,
+    /// A lookup task's serial and stretch, for a lookup that died.
+    lookup_ids: HashMap<tokio::task::Id, (String, u64)>,
     /// Saves, forgets and record writes; a save that stored the PIN returns its serial and
     /// the phone's rejection count when it was spawned.
     chores: JoinSet<Option<(String, u64)>>,
@@ -862,17 +884,24 @@ impl Run {
         }
     }
 
-    /// An attempt of `serial` (saved or typed) ended (`why`, a value of [`unlock_detail`]):
-    /// the asks waiting for it are answered `Waiting` with `why`, and a dialog clicked during
-    /// it opens now (Decision 8, design A15).
-    fn attempt_over(&mut self, serial: &str, why: &'static str) {
+    /// An attempt of `serial` (saved or typed) made for stretch `of` ended (`why`, a value of
+    /// [`unlock_detail`]): the asks of that stretch are answered `Waiting` with `why`, those of
+    /// a newer stretch with their own stretch's detail ([`stretch_detail`]); `of` `None`: every
+    /// ask with `why`. A dialog clicked during it opens now (Decision 8, design A15).
+    fn attempt_over(&mut self, serial: &str, why: &'static str, of: Option<u64>) {
         let Some(lock) = self.locks.get_mut(serial) else {
             return;
         };
         let asks = std::mem::take(&mut lock.asks);
         let dialog = std::mem::take(&mut lock.dialog_waiting) && lock.stretch;
-        for ask in asks {
-            self.answer_ask(ask, UnlockOutcome::Waiting, Some(why));
+        let own = stretch_detail(lock);
+        for (ask, stretch) in asks {
+            let detail = if of.is_none_or(|of| of == stretch) {
+                why
+            } else {
+                own
+            };
+            self.answer_ask(ask, UnlockOutcome::Waiting, Some(detail));
         }
         if dialog {
             self.want_dialog(serial, "after the saved PIN");
@@ -907,14 +936,11 @@ impl Run {
             return;
         }
         if lock.auto.busy() || lock.typed.is_some() {
-            lock.asks.push(ask);
+            let stretch = lock.ended;
+            lock.asks.push((ask, stretch));
             return;
         }
-        let detail = if lock.auto_used {
-            unlock_detail::SAVED_PIN_TRIED
-        } else {
-            unlock_detail::NO_SAVED_PIN
-        };
+        let detail = stretch_detail(lock);
         self.show_locked(&serial).await;
         self.answer_ask(ask, UnlockOutcome::Waiting, Some(detail));
     }
@@ -929,11 +955,12 @@ impl Run {
         lock.auto_used = false;
         let stretch = lock.ended;
         let ready = !lock.auto.busy() && lock.typed.is_none();
-        let try_saved = self.saved.is_some()
+        let wanted = self.saved.is_some()
             && self.remember(&serial)
             && pin_allowed(&serial).is_ok()
-            && ready
             && !self.rejected.contains(&serial);
+        let try_saved = wanted && ready;
+        self.lock(&serial).skipped = wanted && !ready;
         if try_saved {
             tracing::info!(serial, ?reason, "phone locked: looking for its saved PIN");
             let saved = self.saved.clone().expect("checked");
@@ -946,7 +973,7 @@ impl Run {
             });
             // The serial is otherwise only known from the task's own result: kept for a task
             // that died.
-            self.lookup_ids.insert(task.id(), serial);
+            self.lookup_ids.insert(task.id(), (serial, stretch));
         } else {
             tracing::info!(serial, ?reason, "phone locked: asking for its PIN");
             // Design A3: an owed delete is retried at each stretch start too, whether or not
@@ -1005,6 +1032,7 @@ impl Run {
                                 since: Instant::now(),
                                 held: guard,
                                 handoff,
+                                stretch,
                             };
                             lock.auto_used = true;
                             tracing::info!(serial, "saved PIN: handed to the session");
@@ -1034,17 +1062,35 @@ impl Run {
         };
         tracing::info!(serial, why, "saved PIN: not used");
         self.show_locked(&serial).await;
-        self.attempt_over(&serial, unlock_detail::NO_SAVED_PIN);
+        self.attempt_over(&serial, unlock_detail::NO_SAVED_PIN, Some(stretch));
     }
 
     /// A lookup task that died (it never panics; an abort only at shutdown).
-    async fn lookup_died(&mut self, serial: Option<String>) {
+    async fn lookup_died(&mut self, lookup: Option<(String, u64)>) {
         tracing::warn!("saved PIN: the lookup task failed");
-        if let Some(serial) = serial {
+        if let Some((serial, stretch)) = lookup {
             let lock = self.lock(&serial);
             lock.auto = Auto::Idle;
             self.show_locked(&serial).await;
-            self.attempt_over(&serial, unlock_detail::NO_SAVED_PIN);
+            self.attempt_over(&serial, unlock_detail::NO_SAVED_PIN, Some(stretch));
+        }
+    }
+
+    /// A lookup task finished (or died): [`Self::on_lookup`] or [`Self::lookup_died`].
+    async fn on_lookup_done(
+        &mut self,
+        done: Option<Result<(tokio::task::Id, (String, u64, Lookup)), JoinError>>,
+    ) {
+        match done {
+            Some(Ok((id, (serial, stretch, found)))) => {
+                self.lookup_ids.remove(&id);
+                self.on_lookup(serial, stretch, found).await;
+            }
+            Some(Err(error)) => {
+                let lookup = self.lookup_ids.remove(&error.id());
+                self.lookup_died(lookup).await;
+            }
+            None => {}
         }
     }
 
@@ -1060,7 +1106,7 @@ impl Run {
         lock.dialog_waiting = false;
         let shown = std::mem::take(&mut lock.shown);
         let asks = std::mem::take(&mut lock.asks);
-        for ask in asks {
+        for (ask, _) in asks {
             self.answer_ask(ask, UnlockOutcome::Unlocked, None);
         }
         self.notices.close(shown).await;
@@ -1115,26 +1161,26 @@ impl Run {
             lock.orphan = false;
             // The PIN typed meanwhile can't be credited with anything now: dropped unsaved,
             // so its expiry can't arm the marker again (design A15).
-            let dropped = lock.typed.take().is_some();
+            let dropped = lock.typed.take().map(|typed| typed.stretch);
             tracing::info!(
                 serial,
                 reason = reason.as_deref().unwrap_or(""),
                 "unlock result for no attempt"
             );
-            if dropped {
+            if dropped.is_some() {
                 tracing::info!(serial, "the typed PIN's result is unknown; it is dropped");
             }
             if ok {
                 self.end_stretch(&serial).await;
-            } else if dropped {
+            } else if let Some(stretch) = dropped {
                 // That result belongs to the expired attempt: its reason says nothing about
                 // the dropped PIN (design A15).
-                self.attempt_over(&serial, "unlock not confirmed");
+                self.attempt_over(&serial, "unlock not confirmed", Some(stretch));
             }
             return;
         }
         if matches!(lock.auto, Auto::Sent { .. }) {
-            let Auto::Sent { held, .. } = std::mem::take(&mut lock.auto) else {
+            let Auto::Sent { held, stretch, .. } = std::mem::take(&mut lock.auto) else {
                 unreachable!("checked");
             };
             let dir = self.saved.as_ref().expect("an attempt").state_dir.clone();
@@ -1163,18 +1209,18 @@ impl Run {
                     self.show_locked(&serial).await;
                 }
             }
-            self.attempt_over(&serial, unlock_detail::of(reason.as_deref()));
+            self.attempt_over(&serial, unlock_detail::of(reason.as_deref()), Some(stretch));
             return;
         }
         let typed = lock.typed.take();
-        let was_typed = typed.is_some();
+        let was_typed = typed.as_ref().map(|typed| typed.stretch);
         if let Some(typed) = typed {
             self.typed_result(&serial, ok, reason.as_deref(), typed);
         }
         let why = unlock_detail::of(reason.as_deref());
         self.result_as_today(serial.clone(), ok, reason).await;
-        if was_typed {
-            self.attempt_over(&serial, why);
+        if let Some(stretch) = was_typed {
+            self.attempt_over(&serial, why, Some(stretch));
         }
     }
 
@@ -1268,7 +1314,7 @@ impl Run {
             return;
         }
         if saved {
-            let Auto::Sent { held, .. } = std::mem::take(&mut lock.auto) else {
+            let Auto::Sent { held, stretch, .. } = std::mem::take(&mut lock.auto) else {
                 unreachable!("checked");
             };
             let dir = self.saved.as_ref().expect("an attempt").state_dir.clone();
@@ -1278,10 +1324,10 @@ impl Run {
             drop(held);
             tracing::info!(serial, why = "not sent", "saved PIN: not used");
             self.show_locked(&serial).await;
-            self.attempt_over(&serial, "unlock failed");
-        } else if lock.typed.take().is_some() {
+            self.attempt_over(&serial, "unlock failed", Some(stretch));
+        } else if let Some(typed) = lock.typed.take() {
             tracing::debug!(serial, "the typed PIN was not sent");
-            self.attempt_over(&serial, "unlock failed");
+            self.attempt_over(&serial, "unlock failed", Some(typed.stretch));
         }
     }
 
@@ -1319,23 +1365,27 @@ impl Run {
         for serial in due {
             let lock = self.lock(&serial);
             lock.orphan = true;
-            let typed_due = lock.typed.as_ref().is_some_and(|t| t.since + limit <= now);
-            if typed_due {
+            let typed_due = lock
+                .typed
+                .as_ref()
+                .filter(|t| t.since + limit <= now)
+                .map(|t| t.stretch);
+            if typed_due.is_some() {
                 lock.typed = None;
                 tracing::info!(serial, "no unlock result in time; the typed PIN is dropped");
             }
             let lock = self.lock(&serial);
             if matches!(&lock.auto, Auto::Sent { since, .. } if *since + limit <= now) {
-                let Auto::Sent { held, .. } = std::mem::take(&mut lock.auto) else {
+                let Auto::Sent { held, stretch, .. } = std::mem::take(&mut lock.auto) else {
                     unreachable!("checked");
                 };
                 tracing::info!(serial, "saved PIN: no unlock result in time");
                 self.saved_failed(&serial, AutoOutcome::MaybeTyped, held)
                     .await;
-                self.attempt_over(&serial, "unlock not confirmed");
+                self.attempt_over(&serial, "unlock not confirmed", Some(stretch));
             }
-            if typed_due {
-                self.attempt_over(&serial, "unlock not confirmed");
+            if let Some(stretch) = typed_due {
+                self.attempt_over(&serial, "unlock not confirmed", Some(stretch));
             }
         }
     }
@@ -1363,7 +1413,7 @@ impl Run {
                     .await;
             }
             // The hub has answered this phone's waiting agents `session_ended` already.
-            self.attempt_over(&serial, "unlock not confirmed");
+            self.attempt_over(&serial, "unlock not confirmed", None);
         }
         self.tidy(serial, false);
     }
@@ -1461,6 +1511,7 @@ impl Run {
                             keep,
                             since: Instant::now(),
                             handoff,
+                            stretch: asked_in,
                         });
                         tracing::info!(serial, "PIN handed to the session");
                     }
@@ -1606,17 +1657,7 @@ pub async fn run(
                 run.on_answer(answer).await;
             }
             done = run.lookups.join_next_with_id(), if !run.lookups.is_empty() => {
-                match done {
-                    Some(Ok((id, (serial, stretch, found)))) => {
-                        run.lookup_ids.remove(&id);
-                        run.on_lookup(serial, stretch, found).await;
-                    }
-                    Some(Err(error)) => {
-                        let serial = run.lookup_ids.remove(&error.id());
-                        run.lookup_died(serial).await;
-                    }
-                    None => {}
-                }
+                run.on_lookup_done(done).await;
             }
             done = run.chores.join_next(), if !run.chores.is_empty() => {
                 // A save that stored the PIN: its phone may be tried again.

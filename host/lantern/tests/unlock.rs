@@ -3687,3 +3687,34 @@ async fn stale_locked_read_after_the_unlock() {
         .unwrap();
     assert_eq!(got, unlocked_answer(4));
 }
+
+/// G3 (fix round 1): an attempt still in flight from an earlier stretch is not this stretch's:
+/// its result never answers an ask made in the newer stretch. That stretch made no automatic
+/// attempt of its own because the old one was still running (its saved PIN could not be
+/// tried): its asks get the fixed detail `busy`, never the old attempt's reason and never `no
+/// saved PIN`; the old attempt's `ok` still ends the stretch (`unlocked`).
+#[tokio::test]
+async fn late_result_of_an_old_stretch_is_not_given_to_a_new_stretch_ask() {
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.ask("s1", 1).await;
+    rig.send(unlocked("s1")).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(1));
+    // A new stretch while the old saved attempt is still in flight.
+    rig.send(agent_locked()).await;
+    rig.ask("s1", 2).await;
+    rig.assert_no_answer_within(Duration::from_millis(300))
+        .await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    assert_eq!(rig.next_answer().await, waiting(2, "busy"));
+    rig.ask("s1", 3).await;
+    assert_eq!(rig.next_answer().await, waiting(3, "busy"));
+    rig.assert_no_pin().await;
+
+    // The old attempt's `ok` unlocks the phone: the new stretch's ask is answered `unlocked`.
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.send(unlocked("s1")).await;
+    rig.send(agent_locked()).await;
+    rig.ask("s1", 4).await;
+    rig.send(result(true, None)).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(4));
+}
