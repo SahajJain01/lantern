@@ -432,5 +432,12 @@ beyond this design, with its reason. Where one differs from a section above, the
     switches the default input to a monitor while an app records, the next check is at that app's
     next recording start. The capture names no `--target` except the echo canceller's source
     (echo on) or the test seam.
+18. **`echo_cancel` stays on by default although the desk measurement failed** (acceptance W6,
+    28 Nov, Sahaj's choice P80): his earphones leak into the headset mic at about -47 dB; the
+    canceller removed 33.5 dB at 1 kHz and 7.9 dB at 3 kHz (the bar was not met at 3 kHz), and
+    his real Teams test call had no echo. The tray row turns it off.
+19. **Bluetooth is out of scope** (Sahaj, 28 Nov): a Bluetooth headset is connected to the PC,
+    and Lantern carries the call between the PC's default devices and the phone over USB. The
+    `bt-call-route` workaround is retired.
 
 Deferred minor issues of the build are listed in `docs/HANDOFF.md`, "Known minor issues".

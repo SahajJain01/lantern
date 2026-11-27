@@ -489,7 +489,7 @@ Connect, or is switched on from its tray row. While connected it is kept awake, 
 selected, and its screen stays on unless `screen_off = true`. Each phone's apps are a top-level
 category in the launcher, named after the phone.
 
-### Window audio device acceptance (Motorola run 28 Nov 2026: passed; echo default open)
+### Window audio device acceptance (Motorola run 28 Nov 2026: passed; echo removal stays on)
 
 **Result, 28 Nov 2026 03:02-04:22 (Motorola ZD222LMDFV, Android 16, Sahaj at the desk).**
 W1 records (found pinned by W56). W2 install EXIT 0 (the saved PIN unlocked once; no attempt in
@@ -504,12 +504,18 @@ capture; 59 rules gone after the helper kill; 60 limit reported. `audio-leftover
 default input was the laptop's internal mic at 10% (-60 dB). Retry on the headset mic at 60% (his
 pick): heard his recording clearly, no echo; watch verdicts all yes, `echo=on`. W6 `audio_leak.py
 measure`: FAIL (1 kHz leak -46.8 dB, with the canceller -80.3, reduction 33.5 dB; 3 kHz -47.2 /
--55.1, reduction 7.9 dB). The `echo_cancel` default is his call (asked; left on meanwhile). W7:
+-55.1, reduction 7.9 dB). Sahaj's choice (28 Nov, P80): `echo_cancel` stays on by
+default despite the FAIL (it still removes 33.5 dB at 1 kHz and 7.9 dB at 3 kHz, his call had no
+echo, and the tray row turns it off); the sheet's FAIL rule (default off) is overridden by him. W7:
 input put back (internal mic, 10%), `toml` SAME, leftovers none, flags as found, Quit (tray menu
 over D-Bus), `same3` SAME after a hand restore of `default_input_method` (Lantern's IME was left
 set after Quit; follow-up), lanternd started (active, as found), Motorola reconnected and live,
 W56's pin kept, the Motorola locked. W8: Sahaj keeps `bt-call-mode off` and drops Bluetooth from
-scope (a Bluetooth headset connects to the PC; Lantern carries the call over USB).
+scope (a Bluetooth headset connects to the PC; Lantern carries the call over USB). W9 on his yes
+(P81): the workaround's files removed (see below); the phone-PC pairing left to him. Removed 28 Nov 04:3x: `bt-call-route.service` (stopped,
+disabled, unit file deleted, user daemon reloaded), `~/.local/bin/bt-call-mode`,
+`~/.local/share/bt-call-route/` (scopin.dex, cls/, src/), and `/data/local/tmp/scopin.dex` on the
+Motorola (one `adb shell rm`; no ScoPin process was running).
 
 **Defects found for a follow-up plan:** (1) each lanternd stop kills the adb server (it runs in
 lanternd's cgroup; `* daemon not running; starting now` at every start); three quick restarts
