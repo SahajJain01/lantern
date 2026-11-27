@@ -5843,6 +5843,7 @@ class Fake8bWorld(FakeAgentWorld):
         self.late_renotify = False  # the notice comes back only after the tray is read
         self.unlock_row = True
         self.he_dismisses = True
+        self.he_clicks_enter_pin = False  # F6: he clicks Enter PIN… instead of the ×
         self.he_types_pin = True
         self.he_unlocks_by_hand = False
         self.owed_at_open = []
@@ -5985,6 +5986,9 @@ class Fake8bWorld(FakeAgentWorld):
     def ask(self, msg):
         self.calls.append(("ask", msg))
         if msg.startswith("Dismiss") and self.he_dismisses and self.notice is not None:
+            if self.he_clicks_enter_pin:
+                self.bus_signals.append({"member": "ActionInvoked", "id": self.notice,
+                                         "action": "default"})
             self.bus_signals.append({"member": "NotificationClosed", "id": self.notice,
                                      "reason": 2})
             self.notice = None
@@ -6442,6 +6446,36 @@ class Plan8bItemsTests(unittest.TestCase):
         self.assertIsInstance(error, dt.Abort)
         self.assertIn("by hand", str(error))
         self.assertLess(time.monotonic() - t0, 10)
+
+    def test_item_54_step_5a_a_click_on_the_notice_is_not_a_dismissal(self):
+        """Fix 1 F6: a NotificationClosed after an ActionInvoked for the notice is the close that
+        follows his click (Enter PIN… or the body), not his dismissal: step 5a ends at once."""
+        f = dt.notice_dismissed
+
+        class Mon:
+            def __init__(self, sigs):
+                self.sigs = sigs
+
+            def signals(self):
+                return self.sigs
+        closed = {"member": "NotificationClosed", "id": 7, "reason": 2}
+        clicked = {"member": "ActionInvoked", "id": 7, "action": "default"}
+        self.assertTrue(f(Mon([closed]), 7))
+        self.assertFalse(f(Mon([clicked, closed]), 7))
+        self.assertTrue(f(Mon([{**clicked, "id": 8}, closed]), 7))
+        self.assertFalse(f(Mon([{**closed, "reason": 1}]), 7))
+        self.assertFalse(f(Mon([{**closed, "reason": 3}]), 7))
+        world = Fake8bWorld()
+        world.he_clicks_enter_pin = True
+        t0 = time.monotonic()
+        world, error, out = self.run_item(54, world, DISMISS_WAIT=30)
+        self.assertIsInstance(error, dt.Abort)
+        self.assertIn("step 5a: Enter PIN… (or the notice itself) was clicked", str(error))
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertIn("left locked", out)
+        # No step-5a unlock_phone (steps 1, 3 and 4's two only) and no step 6 ask.
+        self.assertEqual(len([c for c in world.calls if c[:2] == ("mcp", "unlock_phone")]), 4)
+        self.assertFalse([c for c in world.calls if c[0] == "ask" and "type the PIN" in c[1]])
 
     def test_item_54_says_the_phone_is_left_locked(self):
         world = Fake8bWorld()

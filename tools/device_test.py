@@ -3460,9 +3460,21 @@ def synthetic_entry(mcp, title):
 
 def notice_dismissed(mon, nid):
     """He dismissed notice `nid`: a NotificationClosed for it with reason 2 (dismissed by the
-    user)."""
-    return [s for s in mon.signals() if s["member"] == "NotificationClosed" and s["id"] == nid
-            and s.get("reason") == 2]
+    user) and no ActionInvoked for it before (a close after his click on Enter PIN… or on the
+    notice is the click's, not a dismissal)."""
+    for s in mon.signals():
+        if s["id"] != nid:
+            continue
+        if s["member"] == "ActionInvoked":
+            return []
+        if s["member"] == "NotificationClosed" and s.get("reason") == 2:
+            return [s]
+    return []
+
+
+def notice_clicked(mon, nid):
+    """The ActionInvoked signals for notice `nid` (a click on Enter PIN… or on the notice)."""
+    return [s for s in mon.signals() if s["member"] == "ActionInvoked" and s["id"] == nid]
 
 
 def notices_titled(mon, summary, since=0):
@@ -7062,6 +7074,11 @@ class Suite:
                 "Enter PIN… on it.")
 
             def dismissed():
+                abort_if(notice_clicked(monitor, nid),
+                         f"step 5a: Enter PIN… (or the notice itself) was clicked on {want!r}, "
+                         "which opens Lantern's PIN dialog: this step needs the notice dismissed "
+                         "with its ×. Unlock the phone through that dialog, then run item 54 "
+                         "again")
                 abort_if(device_locked() is False, f"{name} was unlocked by hand during step 5a; "
                                                    "unlock it only in step 6, through Lantern")
                 return notice_dismissed(monitor, nid)
