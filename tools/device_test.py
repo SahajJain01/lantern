@@ -6968,7 +6968,8 @@ class Suite:
         notice replaces the first id; no `router: unlock requested`. 5: read_clipboard is refused
         `locked` with `phone locked; unlock attempted: waiting`. 5a (Task 3 re-review A-N2):
         Sahaj dismisses the notice; unlock_phone still answers waiting, the notice does not come
-        back and the tray's Unlock row is still there. 6: Sahaj types the PIN once through the
+        back and the tray's Unlock row is still there (a click on the notice, seen until step 6's
+        prompt, ends the item as a click, not a dismissal). 6: Sahaj types the PIN once through the
         tray's Unlock row; the helper's `unlock: ok in` (Lantern's attempt; an unlock by hand
         ends the item at once), then deviceLocked=0. 7: already_unlocked, and read_clipboard
         answers. The item never types a PIN and sends no unlock of its own; it changes nothing on
@@ -7088,12 +7089,17 @@ class Suite:
                 "remove it from the notification history, bell in the tray). Don't click "
                 "Enter PIN… on it.")
 
-            def dismissed():
+            def not_clicked():
+                # Also after the dismissal (S-N1): a close seen before the click's own
+                # ActionInvoked was the click's, so a late ActionInvoked still ends 5a as one.
                 abort_if(notice_clicked(monitor, nid),
                          f"step 5a: Enter PIN… (or the notice itself) was clicked on {want!r}, "
                          "which opens Lantern's PIN dialog: this step needs the notice dismissed "
                          "with its ×. Unlock the phone through that dialog, then run item 54 "
                          "again")
+
+            def dismissed():
+                not_clicked()
                 abort_if(device_locked() is False, f"{name} was unlocked by hand during step 5a; "
                                                    "unlock it only in step 6, through Lantern")
                 return notice_dismissed(monitor, nid)
@@ -7104,6 +7110,7 @@ class Suite:
             check(body.get("outcome") == "waiting",
                   f"step 5a: unlock_phone answered {body.get('outcome')!r}, want waiting")
             time.sleep(QUIET)
+            not_clicked()
             no_notice_back(calls5, "step 5a")
             rows = tray_rows(tray_name())
             check(any(label == unlock_row for label, _ in rows.values()),
@@ -7111,6 +7118,7 @@ class Suite:
             note(f"step 5a: waiting, no notice brought back, tray row {unlock_label!r} there")
             # 6. His one PIN entry, through Lantern's dialog.
             no_notice_back(calls5, "step 6")  # again, later: a late Notify is caught too
+            not_clicked()  # and a late click, before he is asked for the PIN
             since6 = phone_now()
             ask(f"Click '{unlock_label}' in Lantern's tray menu (its notice was dismissed) and "
                 f"type the PIN once in Lantern's dialog (waiting up to {MANUAL_WAIT} s). Don't "

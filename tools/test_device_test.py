@@ -5868,6 +5868,10 @@ class Fake8bWorld(FakeAgentWorld):
         self.router_line = False  # the helper logs `router: unlock requested` in step 4
         self.stays_locked_after_pin = False
         self.unlocks_by_hand_at_dismiss = False
+        # Final wave S-N1: his click's ActionInvoked lands after the NotificationClosed his
+        # click caused, at the 5a unlock_phone ("5a call") or at the tray read ("tray").
+        self.late_click_at = None
+        self.dismissed_nid = None
 
     def log(self, msg):
         self.logcat.append(("lantern", msg))
@@ -5916,7 +5920,15 @@ class Fake8bWorld(FakeAgentWorld):
             return getattr(self, "tool_" + name)(args)
         return super().mcp_call(name, args)
 
+    def late_click(self, at):
+        if self.late_click_at == at and self.dismissed_nid is not None:
+            self.bus_signals.append({"member": "ActionInvoked", "id": self.dismissed_nid,
+                                     "action": "default"})
+            self.late_click_at = None
+
     def tool_unlock_phone(self, args):
+        if self.dismissed:
+            self.late_click("5a call")
         for line in self.unlock_lines:
             self.log(line)
         if self.router_line and self.locked and self.stretch:
@@ -6046,6 +6058,7 @@ class Fake8bWorld(FakeAgentWorld):
                                          "action": "default"})
             self.bus_signals.append({"member": "NotificationClosed", "id": self.notice,
                                      "reason": 2})
+            self.dismissed_nid = self.notice
             self.notice = None
             self.dismissed = True
         if "type the PIN" in msg and self.he_types_pin:
@@ -6094,6 +6107,7 @@ class Fake8bWorld(FakeAgentWorld):
         return Mon()
 
     def tray_rows(self, name):
+        self.late_click("tray")
         if self.late_renotify and self.dismissed:
             self.renotify_after_dismiss = True
             self.show_notice()
@@ -6539,6 +6553,26 @@ class Plan8bItemsTests(unittest.TestCase):
         # No step-5a unlock_phone (steps 1, 3 and 4's two only) and no step 6 ask.
         self.assertEqual(len([c for c in world.calls if c[:2] == ("mcp", "unlock_phone")]), 4)
         self.assertFalse([c for c in world.calls if c[0] == "ask" and "type the PIN" in c[1]])
+
+    def test_item_54_step_5a_a_late_click_is_a_click_not_a_dismissal(self):
+        """Final wave S-N1: the close his click caused is seen first and its ActionInvoked
+        lands later: during the 5a unlock_phone (caught after the quiet wait) or at the tray
+        read (caught before the step-6 prompt). Either way step 5a ends as a click: no step-6
+        prompt, the phone said to be left locked."""
+        for at in ("5a call", "tray"):
+            with self.subTest(at):
+                world = Fake8bWorld()
+                world.late_click_at = at
+                world, error, out = self.run_item(54, world)
+                self.assertIsInstance(error, dt.Abort)
+                self.assertIn("step 5a: Enter PIN… (or the notice itself) was clicked",
+                              str(error))
+                self.assertFalse([c for c in world.calls
+                                  if c[0] == "ask" and "type the PIN" in c[1]])
+                self.assertIn("left locked", out)
+                if at == "5a call":
+                    # Caught right after the quiet wait, before the tray is judged.
+                    self.assertNotIn("step 5a: waiting, no notice brought back", out)
 
     def test_item_54_states_the_pin_entries_per_path_up_front(self):
         """Fix 1 F7: the up-front steps count his PIN entries on each path: one on a pass, one
