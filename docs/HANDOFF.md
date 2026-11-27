@@ -589,8 +589,8 @@ dump, and exits non-zero on an unreadable fact):
 >    state file lets the next run's preflight put a leftover back only while the file still holds
 >    exactly what item 57 wrote).
 > 2. An `audio-watch` still running: stop it by its PID (it changes nothing). The background
->    `lantern open` of W5: its window is his call app's; it closes at W7's Quit (or he closes it,
->    which quits the app); stop the process by its PID only once its window is gone.
+>    `lantern open` of W5: its window is his call app's; it closes at W6's start or W7's Quit (or
+>    he closes it, which quits the app); stop the process by its PID only once its window is gone.
 > 3. `audio-leftovers --serial ZD222LMDFV`, and do what it prints (a module unload, the test apps'
 >    uninstall, the cap file's removal, the FIFO directory's removal; for the seams: unset them,
 >    then restart lanternd through a `wait-free` line, with W56's go-ahead, which closes every
@@ -623,7 +623,8 @@ W0. **Tell Sahaj first** (one message, a clarify card, before W1):
    > what it found at its start, so a tray change made during an item is undone. Everything
    > ends as found, your Bluetooth call route included unless you say otherwise; your three new
    > audio settings are yours to keep or switch off at the end. The Xiaomi is not touched tonight
-   > (no command connects or disconnects it).
+   > (no command connects or disconnects it); but if it is connected in Lantern when we start,
+   > the items' restarts leave it disconnected: your tick on its row in the tray reconnects it.
    - **Sahaj:** says go. **PIN:** none.
 
 W1. **Records** (read only on the phone; writes only the backup directory):
@@ -741,9 +742,11 @@ W5. **The real call** (Motorola, with Sahaj; about 5 minutes).
    - **The open worked**, judged only after the open's own `FREE twice …` line has appeared in
      its output (before it the open has not run, and the watch's rows read `sound=none
      mic=none`: no window yet, expected): within 30 s after that line, a watch row shows
-     `sound=` or `mic=` other than `none` (the call app's window is listed in `lantern status`).
-     Still `sound=none mic=none` 30 s after that line: the open failed: stop the watch by its
-     PID, read the `lantern open` output, and do not go on to the call.
+     `sound=` or `mic=` with one of the allowed words, `pending`, `on`, `off`, `unavailable` or
+     `undecided` (the call app's window is listed in `lantern status`). `?` means `lantern
+     status` could not be read: not proven, it does not count. Still `sound=none mic=none` (or
+     only `?`) 30 s after that line: the open is not shown: stop the watch by its PID, read the
+     `lantern open` output, and do not go on to the call.
    Tell him (one message): "In the work window on your PC, Teams: Settings > Devices > Make a
    test call. Listen through your PC earphones, speak into the PC microphone, wait for the
    playback. Then tell me three answers: did you hear the prompt on the PC (yes/no), did you hear
@@ -760,15 +763,20 @@ W5. **The real call** (Motorola, with Sahaj; about 5 minutes).
      unread.
    - Also note (not measured, his impression): delay in conversation, crackles when the picture
      is busy; whether the phone's ringtone or an ordinary phone call behaved during the hold.
-   - The window stays open until W7's Quit closes it (closing a window quits its app); he may
-     close it himself before.
+   - The window stays open until W6 closes it, first thing (closing a window quits its app);
+     W7's Quit closes it if a stop skipped W6.
    - **Sahaj:** the test call and three answers. **PIN:** none (the work profile may ask for its
      own unlock on the phone, his act).
 
 W6. **The leak** (with Sahaj; decides the echo default). His earphones plugged into the PC, out
-   of his ears; no Lantern window recording (the call over):
+   of his ears; the call over. **First W5's call window is closed** (he closes it, or the
+   operator with his OK; closing it quits the app): a window's PC player stays alive once it has
+   played, and the measurement refuses any `lantern-sound-…` player. Then the leftovers read
+   must say `none left` (no `lantern-sound-…` player, capture or echo canceller left) before the
+   measurement:
 
    ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-leftovers --serial ZD222LMDFV
    python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log leak.log -- python3 tools/audio_leak.py measure
    python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-defaults check
    ```
@@ -795,7 +803,7 @@ W7. **Restore** (also the end after any stop; W56's go-ahead before the Quit):
    python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio phones
    ```
 
-   - `toml` `SAME`; `DIFFERENT` means settings.toml changed between or after the items (W5, W6):
+   - `toml` `SAME`; `DIFFERENT` means settings.toml changed before, between or after the items:
      during a run each item's cleanup puts settings.toml back to the bytes it found at the item's
      start (a tray change he makes mid-item is reverted); only the next run's preflight puts a
      leftover back conditionally. Show him, and `toml --put-back` only on his word. His choice for the three new audio keys (absent keys mean on): kept as they are,
@@ -803,7 +811,7 @@ W7. **Restore** (also the end after any stop; W56's go-ahead before the Quit):
      `restore-flags` as the Plan 5 + 6 sheet's 9b.
    - Right after the last line's `FREE twice`: Lantern's **Quit** from the tray (the operator
      clicks it: screenshot, confirm the menu, click Quit; a pinned suite run left the Motorola
-     connected, and only Quit clears that; it also closes W5's call window). Then:
+     connected, and only Quit clears that; it also closes W5's call window if still open). Then:
 
    ```sh
    python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-down ZD222LMDFV
@@ -4996,6 +5004,12 @@ Lantern, so the phone display keeps that aspect and the PC window letterboxes in
     may make WirePlumber remember it as chosen, and a lanternd the suite found stopped (no unit
     MainPID and no `lantern daemon` process) ends running (the run sheet records and checks the
     defaults, and its W7 starts lanternd only if W1 found it running).
+  - (Final review m3) Audio rules are per uid: two packages sharing one uid share them, so a
+    second package an agent opens that shares a uid with an app in his window (rare: shared uids
+    are deprecated) plays through that window's PC player and can use the PC microphone through
+    his window while its capture runs. README "Limits" says so.
+  - (Task 7 re-review B-N1, final review m4) The behavioural R6 test catches one revert shape (a
+    read before its seam, then a replace); the static test of `write_key` guards the other.
 - **Plan 8b (deferred after the final review: every minor the task reviews, wave A's review and
   the final reviews called OK-TO-DEFER):**
   - Carried from the plan, in code it extends (none made worse): `LockWatch.checkNow`'s read and

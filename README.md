@@ -666,6 +666,10 @@ app on the phone is left alone.
   - **The phone's volume keys do nothing** for a window app; KDE's slider for that window does.
   - **A window an AI agent opened stays on the phone's speaker and microphone** until you close
     it and open the app again yourself.
+  - **Apps that share one Android uid share its audio rules** (rare: shared uids are deprecated):
+    if an agent opens a second package that shares the uid of an app in your window, its sound
+    plays through your window's PC player and, while your window's PC microphone is open, its
+    recordings use the PC microphone too.
   - **A failed PC player or microphone is restarted at most once a minute** per window; in
     between, that window's sound or microphone is missing and the status says why.
   - An app that was already recording when its window opened switches to the PC microphone

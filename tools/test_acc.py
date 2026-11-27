@@ -5213,10 +5213,10 @@ class WindowAudioTests(unittest.TestCase):
         with audio_world() as w:  # a busy file that can't be read: refused, nothing run
             w.dir.mkdir(parents=True)
             (w.dir / "busy.json").write_text("{not json")
-            rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+            rc, out, ran = self.wait_free(w, "--busy", "busy.json", "--secs", "0.5")
             self.assertEqual((rc, ran), (2, []))
             self.assertIn("REFUSED: BAD BUSY FILE: it can't be read", out)
-            rc, out, ran = self.wait_free(w, "--busy", "missing.json")
+            rc, out, ran = self.wait_free(w, "--busy", "missing.json", "--secs", "0.5")
             self.assertEqual((rc, ran), (2, []))
         with audio_world() as w:  # a lock file holding no pid is busy
             lock = w.root / "x.lock"
@@ -5544,10 +5544,26 @@ class WindowAudioSheetTests(unittest.TestCase):
         bullet = bullet[:bullet.index("Tell him")]
         self.assertIn("judged only after the open's own `FREE twice …` line has appeared", bullet)
         self.assertIn("within 30 s after that line", bullet)
-        self.assertIn("other than `none`", bullet)
+        self.assertIn("one of the allowed words, `pending`, `on`, `off`, `unavailable` or "
+                      "`undecided`", bullet)
+        self.assertIn("`?` means `lantern status` could not be read: not proven", bullet)
+        self.assertNotIn("other than `none`", bullet)
         self.assertLess(bullet.index("FREE twice"),
-                        bullet.index("Still `sound=none mic=none` 30 s"))
+                        bullet.index("Still `sound=none mic=none` (or only `?`) 30 s"))
         self.assertNotIn("first rows", bullet)
+
+    def test_w6_closes_the_call_window_and_reads_no_player_before_measuring(self):
+        """m1: a window's player stays alive once it has played and audio_leak refuses any
+        lantern-sound-* player: W6 closes W5's call window and reads the leftovers (none left)
+        before the measurement."""
+        w6 = wa_steps(wa_sheet())["W6"]
+        t = " ".join(w6.split())
+        lines = wa_lines(w6)
+        leftovers = lines.index(PREFIX_WA + "audio-leftovers --serial ZD222LMDFV")
+        measure = next(i for i, l in enumerate(lines) if "audio_leak.py measure" in l)
+        self.assertLess(leftovers, measure)
+        self.assertLess(t.index("**First W5's call window is closed**"), t.index("```sh"))
+        self.assertIn("must say `none left` (no `lantern-sound-…` player", t)
 
     def test_the_sheet_states_its_costs_rules_and_unverified_facts(self):
         sheet = " ".join(wa_sheet().split())
@@ -5573,7 +5589,7 @@ class WindowAudioSheetTests(unittest.TestCase):
                       "plays on the PC and uses the PC's default microphone while it > records",
                       "if he keeps using call apps in Lantern windows over Bluetooth, he unticks",
                       "default: as found", "The final report to him comes after W8",
-                      "it closes at W7's Quit", "**The open worked**",
+                      "it closes at W6's start or W7's Quit", "**The open worked**",
                       "a tray change made during an item is undone",
                       "The Xiaomi is not touched tonight",
                       "each item's cleanup puts settings.toml back to the bytes it found at the "
