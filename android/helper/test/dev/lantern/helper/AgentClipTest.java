@@ -326,6 +326,29 @@ public final class AgentClipTest {
         check(!stripComments("a /* Settings */ b // settings put\nc").contains("ettings"), "strip works");
     }
 
+    /**
+     * F5: PhoneClipboard's catch-all around lantern-clip tasks (agent reads and writes run there)
+     * logs the exception's class only: never its message, neither by getMessage() nor by
+     * concatenating the exception (its toString carries the message).
+     */
+    static void clip_task_failure_logs_the_class_only() throws Exception {
+        String src = new String(Files.readAllBytes(Paths.get("android/helper/src/dev/lantern/helper",
+            "PhoneClipboard.java")), StandardCharsets.UTF_8);
+        String line = null;
+        for (String l : stripComments(src).split("\n")) {
+            if (l.contains("clip: task failed")) {
+                check(line == null, "one catch-all log line");
+                line = l;
+            }
+        }
+        check(line != null, "the catch-all log line exists");
+        check(line.contains("getClass().getName()"), "it logs the class name: " + line.trim());
+        check(!line.contains("getMessage") && !line.contains("getLocalizedMessage"),
+            "it logs no message: " + line.trim());
+        check(!line.matches(".*\\+\\s*e\\s*\\).*") && !line.contains("String.valueOf(e)"),
+            "it does not concatenate the exception: " + line.trim());
+    }
+
     /** No reply field and no log line holds the synthetic secret. */
     static void noSecretIn(Rig r) {
         synchronized (r.sent) {
@@ -377,6 +400,7 @@ public final class AgentClipTest {
             {"stale_after_lock_read_sets_nothing", (Case) AgentClipTest::stale_after_lock_read_sets_nothing},
             {"agent_clip_logs_sizes_only", (Case) AgentClipTest::agent_clip_logs_sizes_only},
             {"agent_clip_never_touches_settings", (Case) AgentClipTest::agent_clip_never_touches_settings},
+            {"clip_task_failure_logs_the_class_only", (Case) AgentClipTest::clip_task_failure_logs_the_class_only},
         };
         int failed = 0;
         for (Object[] c : cases) {

@@ -176,7 +176,8 @@ final class PhoneClipboard implements AutoCloseable, AgentClip.Board {
             try {
                 r.run();
             } catch (RuntimeException e) {
-                log.accept("clip: task failed: " + e);
+                // The class only: agent clip tasks run here, and a message could quote text.
+                log.accept("clip: task failed: " + e.getClass().getName());
             }
         });
     }
