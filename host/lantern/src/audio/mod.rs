@@ -118,7 +118,11 @@ impl AudioConfig {
 
 /// Where a capture's blocks go (the hub's queue to the helper).
 pub trait MicOut: Send + Sync + 'static {
-    /// Takes one block; never blocks. `false` = dropped.
+    /// Takes one block; `false` = dropped. Called on the capture's task while it holds the
+    /// capture's stop lock, which `recording(off)`, `close`, `mic_off` and a drop of [`Audio`]
+    /// wait for (R5, A-N3): it must never block or wait, and never take a lock that the caller
+    /// of [`Audio`]'s methods may hold (the hub's). A `try_send` on a channel is the intended
+    /// shape.
     fn offer(&self, samples: Vec<u8>) -> bool;
 }
 
@@ -134,6 +138,8 @@ pub struct WindowMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PcState {
     Idle,
+    /// Started or starting: a player's start is only queued when it says `Running` (the
+    /// spawner forks it later), so this never means "audibly playing".
     Running,
     Failed(&'static str),
     Refused(&'static str),
@@ -160,6 +166,22 @@ pub struct WinPc {
 pub enum AudioEvent {
     Player(Note),
     Capture(Note),
+}
+
+impl AudioEvent {
+    /// The window the news is about.
+    pub fn win(&self) -> u32 {
+        match self {
+            AudioEvent::Player(note) | AudioEvent::Capture(note) => note.win,
+        }
+    }
+
+    /// What happened, as a word for logs (`running`, `exited`, `stuck`, `failed`, …).
+    pub fn why(&self) -> &'static str {
+        match self {
+            AudioEvent::Player(note) | AudioEvent::Capture(note) => note.what.label(),
+        }
+    }
 }
 
 /// The window, the child (task) number, and what happened.
@@ -220,7 +242,8 @@ pub struct Audio {
     echo: Arc<echo::Echo>,
     windows: HashMap<u32, Win>,
     seq: u64,
-    events: mpsc::UnboundedReceiver<AudioEvent>,
+    /// Shared so that [`Audio::wait_event`]'s future owns what it waits on.
+    events: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AudioEvent>>>,
 }
 
 impl Audio {
@@ -232,7 +255,7 @@ impl Audio {
             ctx: Ctx { config, events: tx },
             windows: HashMap::new(),
             seq: 0,
-            events: rx,
+            events: Arc::new(tokio::sync::Mutex::new(rx)),
         }
     }
 
@@ -258,7 +281,9 @@ impl Audio {
             .sound(&self.ctx, &mut self.seq, win, &w.meta, samples, now);
     }
 
-    /// The window's app started (`on`) or stopped recording.
+    /// The window's app started (`on`) or stopped recording. `now` must be `Instant::now()`
+    /// (R5, A-N2): the restart limit compares it with the failure time the capture task stamps
+    /// with the real clock.
     pub fn recording(
         &mut self,
         win: u32,
@@ -330,13 +355,23 @@ impl Audio {
 
     /// The next news from a task. Cancel-safe; pending forever while nothing happens.
     pub async fn next_event(&mut self) -> AudioEvent {
-        match self.events.recv().await {
-            Some(event) => event,
-            // `self.ctx` holds a sender, so the channel never closes.
-            None => std::future::pending().await,
+        self.wait_event().await
+    }
+
+    /// [`Self::next_event`] as a future that borrows nothing (the owner's run loop waits on it
+    /// beside its other arms). Cancel-safe; pending forever once `self` is gone.
+    pub fn wait_event(&self) -> impl std::future::Future<Output = AudioEvent> + Send + 'static {
+        let events = self.events.clone();
+        async move {
+            match events.lock().await.recv().await {
+                Some(event) => event,
+                // `self.ctx` held a sender: closed only after `self` dropped.
+                None => std::future::pending().await,
+            }
         }
     }
 
+    /// Applies a task's news. `now` must be `Instant::now()` (see [`Self::recording`]).
     pub fn on_event(&mut self, event: AudioEvent, now: Instant) {
         match event {
             AudioEvent::Player(note) => {
@@ -680,5 +715,53 @@ mod tests {
         assert_eq!(p.pw_cat, Path::new("/x/pw-cat"));
         assert_eq!(p.pipewire, Path::new("/x/pipewire"));
         assert_eq!(p.pactl, Path::new("/x/pactl"));
+    }
+
+    /// R5 (A-N1): when the spawner thread cannot be created the start fails like a missing
+    /// program (`Failed`, the next try within `restart_every`), never a panic in the caller.
+    #[test]
+    fn a_missing_spawner_fails_the_start_and_never_panics() {
+        let stubs = stubs::Stubs::new();
+        let config = stubs.config();
+        child::test_gone::set(&config.programs.pw_cat);
+        stubs::rt().block_on(async {
+            let mut config = config;
+            config.source = Some("lantern-test-source".into());
+            let mut audio = Audio::new(config);
+            audio.opened(3, stubs::meta());
+            audio.sound(3, &[0u8; BLOCK_BYTES], Instant::now());
+            let mic: Arc<dyn MicOut> = Arc::new(stubs::Mic::default());
+            audio.recording(3, true, false, mic, Instant::now());
+            let failed = stubs::pump(&mut audio, Duration::from_secs(5), |a| {
+                a.state(3).player == PcState::Failed(PLAYER_FAILED)
+                    && a.state(3).capture == PcState::Failed(CAPTURE_FAILED)
+            })
+            .await;
+            assert!(failed, "{:?}", audio.state(3));
+            assert_eq!(stubs.starts(), 0);
+        });
+    }
+
+    /// R5: the owner's waiter is a 'static future (the hub's run loop holds it beside its other
+    /// arms) that yields the same events as `next_event`.
+    #[test]
+    fn event_waiter_is_owned_and_yields_events() {
+        let stubs = stubs::Stubs::new();
+        stubs.write("exit-now", "");
+        stubs::rt().block_on(async {
+            let mut audio = Audio::new(stubs.config());
+            audio.opened(3, stubs::meta());
+            audio.sound(3, &[0u8; BLOCK_BYTES], Instant::now());
+            let wait = audio.wait_event();
+            fn owned<F: std::future::Future + Send + 'static>(f: F) -> F {
+                f
+            }
+            let event = tokio::time::timeout(Duration::from_secs(5), owned(wait))
+                .await
+                .expect("no event");
+            assert_eq!(event.win(), 3);
+            audio.on_event(event, Instant::now());
+            assert_eq!(audio.state(3).player, PcState::Failed(PLAYER_FAILED));
+        });
     }
 }

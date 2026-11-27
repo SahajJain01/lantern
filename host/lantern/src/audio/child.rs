@@ -141,7 +141,24 @@ impl Drop for Child {
         if let Ok(Some(_)) = child.try_wait() {
             return;
         }
-        let _ = spawner().send(Job::Reap(child));
+        reap_later(child);
+    }
+}
+
+/// Hands a killed child to the spawner to be reaped; without a spawner (it could not be
+/// created, so no child of it exists in practice) waits for it here: SIGKILL was sent.
+fn reap_later(mut child: std::process::Child) {
+    match spawner() {
+        Some(spawner) => {
+            if let Err(mpsc::error::SendError(Job::Reap(mut child))) =
+                spawner.send(Job::Reap(child))
+            {
+                let _ = child.wait();
+            }
+        }
+        None => {
+            let _ = child.wait();
+        }
     }
 }
 
@@ -179,7 +196,7 @@ impl Drop for Raw {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
-            let _ = spawner().send(Job::Reap(child));
+            reap_later(child);
         }
     }
 }
@@ -189,36 +206,64 @@ enum Job {
     Reap(std::process::Child),
 }
 
-fn spawner() -> &'static mpsc::UnboundedSender<Job> {
-    static SPAWNER: OnceLock<mpsc::UnboundedSender<Job>> = OnceLock::new();
-    SPAWNER.get_or_init(|| {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
-        std::thread::Builder::new()
-            .name("lantern-audio-spawn".into())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("the audio spawner's runtime");
-                // Never returns: the sender lives in the static, so `recv` never ends, and the
-                // thread (the children's death-signal parent) lives as long as the process.
-                rt.block_on(async move {
-                    while let Some(job) = rx.recv().await {
-                        match job {
-                            Job::Spawn(req) => {
-                                tokio::spawn(serve(req));
-                            }
-                            Job::Reap(child) => {
-                                tokio::spawn(reap(child));
-                            }
-                        }
-                    }
-                    std::future::pending::<()>().await
-                });
+/// The spawner's queue; `None` when its thread could not be created (R5, A-N1): every start
+/// then fails with "the audio spawner is gone" (a `Failed` player or capture), never a panic
+/// on the caller's thread (the hub's).
+fn spawner() -> Option<&'static mpsc::UnboundedSender<Job>> {
+    static SPAWNER: OnceLock<Option<mpsc::UnboundedSender<Job>>> = OnceLock::new();
+    SPAWNER
+        .get_or_init(|| {
+            start_spawner(|body| {
+                std::thread::Builder::new()
+                    .name("lantern-audio-spawn".into())
+                    .spawn(body)
+                    .map(|_| ())
             })
-            .expect("the audio spawner thread");
-        tx
-    })
+        })
+        .as_ref()
+}
+
+/// Starts the spawner's thread through `spawn` (which runs the body on a new thread); `None`
+/// (logged once) when that fails.
+fn start_spawner(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
+) -> Option<mpsc::UnboundedSender<Job>> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
+    let body = Box::new(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(error) => {
+                // `rx` drops: every request fails with "the audio spawner is gone".
+                tracing::warn!(%error, "audio: the spawner's runtime could not be built");
+                return;
+            }
+        };
+        // Never returns: the sender lives in the static, so `recv` never ends, and the
+        // thread (the children's death-signal parent) lives as long as the process.
+        rt.block_on(async move {
+            while let Some(job) = rx.recv().await {
+                match job {
+                    Job::Spawn(req) => {
+                        tokio::spawn(serve(req));
+                    }
+                    Job::Reap(child) => {
+                        tokio::spawn(reap(child));
+                    }
+                }
+            }
+            std::future::pending::<()>().await
+        });
+    });
+    match spawn(body) {
+        Ok(()) => Some(tx),
+        Err(error) => {
+            tracing::warn!(error = %error.kind(), "audio: the spawner thread could not start; no PC audio");
+            None
+        }
+    }
 }
 
 /// Forks one request on the spawner thread (this task runs on its current-thread runtime).
@@ -227,10 +272,20 @@ async fn serve(req: Request) {
     if let Some(hold) = test_hold::get(&req.program) {
         tokio::time::sleep(hold).await;
     }
-    let result = if req.stop.as_ref().is_some_and(|s| s.is_stopped()) {
+    let stopped = || req.stop.as_ref().is_some_and(|s| s.is_stopped());
+    let result = if stopped() {
         Err(io::Error::from(io::ErrorKind::Interrupted))
     } else {
-        fork_here(&req.program, &req.args, req.stdin, req.stdout).map(|c| Raw(Some(c)))
+        let forked =
+            fork_here(&req.program, &req.args, req.stdin, req.stdout).map(|c| Raw(Some(c)));
+        #[cfg(test)]
+        test_after_fork::run(&req.program);
+        // A stop that landed during the fork: the fresh child is killed here (the `Raw`
+        // drops) and never reaches the requester.
+        match forked {
+            Ok(_) if stopped() => Err(io::Error::from(io::ErrorKind::Interrupted)),
+            other => other,
+        }
     };
     // A requester that is gone drops the reply here: the `Raw` kills and reaps the child.
     let _ = req.reply.send(result);
@@ -341,7 +396,11 @@ where
         stop,
         reply,
     };
-    let sent = spawner().send(Job::Spawn(req)).is_ok();
+    #[cfg(test)]
+    let gone = test_gone::is(&req.program);
+    #[cfg(not(test))]
+    let gone = false;
+    let sent = !gone && spawner().is_some_and(|spawner| spawner.send(Job::Spawn(req)).is_ok());
     async move {
         if !sent {
             return Err(io::Error::other("the audio spawner is gone"));
@@ -383,5 +442,95 @@ pub(crate) mod test_hold {
 
     pub(super) fn get(program: &Path) -> Option<Duration> {
         HOLDS.lock().unwrap().as_ref()?.get(program).copied()
+    }
+}
+
+/// Test hook: requests for `program` find no spawner (as when its thread could not be
+/// created).
+#[cfg(test)]
+pub(crate) mod test_gone {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static GONE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set(program: &Path) {
+        GONE.lock().unwrap().push(program.to_path_buf());
+    }
+
+    pub(super) fn is(program: &Path) -> bool {
+        GONE.lock().unwrap().iter().any(|p| p == program)
+    }
+}
+
+/// Test hook: right after forking `program` the spawner sets the given stop flag (a stop
+/// landing during the fork).
+#[cfg(test)]
+pub(crate) mod test_after_fork {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use super::Stop;
+
+    static AFTER: Mutex<Vec<(PathBuf, Arc<Stop>)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set(program: &Path, stop: Arc<Stop>) {
+        AFTER.lock().unwrap().push((program.to_path_buf(), stop));
+    }
+
+    pub(super) fn run(program: &Path) {
+        for (p, stop) in AFTER.lock().unwrap().iter() {
+            if p == program {
+                stop.stop();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R5 (A-N1): a spawner thread that cannot be created is `None` (every request then fails
+    /// with "the audio spawner is gone"), never a panic on the caller's thread.
+    #[test]
+    fn spawner_creation_failure_is_none_not_a_panic() {
+        let failed = start_spawner(|_| Err(io::Error::from(io::ErrorKind::WouldBlock)));
+        assert!(failed.is_none());
+        let started = start_spawner(|body| {
+            std::thread::Builder::new()
+                .name("lantern-audio-spawn-test".into())
+                .spawn(body)
+                .map(|_| ())
+        });
+        assert!(started.is_some());
+    }
+
+    /// R5 (fixer's limit #1): a stop that lands while the fork is in flight kills the fresh
+    /// child before it reaches the requester.
+    #[test]
+    fn a_stop_during_the_fork_drops_the_child() {
+        let stop = Arc::new(Stop::default());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The spawner sets the stop right after it forked `/bin/sh` (no other test runs it).
+        test_after_fork::set(Path::new("/bin/sh"), stop.clone());
+        rt.block_on(async {
+            let pending = submit_unless(
+                &stop,
+                Path::new("/bin/sh"),
+                ["-c", "exec sleep 30"],
+                Stdio::null(),
+                Stdio::null(),
+            )
+            .expect("not stopped yet");
+            let got = pending.await;
+            assert!(
+                got.is_err(),
+                "the child reached the requester after the stop"
+            );
+        });
     }
 }

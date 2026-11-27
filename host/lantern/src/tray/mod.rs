@@ -344,6 +344,9 @@ pub(crate) fn perform(shared: &Arc<Shared>, action: Action) {
         Action::ToggleAutoconnect => toggle(shared, Key::Autoconnect),
         Action::ToggleScreenOff => toggle(shared, Key::ScreenOff),
         Action::ToggleNotifications => toggle(shared, Key::Notifications),
+        Action::ToggleAppSound => toggle(shared, Key::AppSound),
+        Action::TogglePcMicrophone => toggle(shared, Key::PcMicrophone),
+        Action::ToggleEchoCancel => toggle(shared, Key::EchoCancel),
         Action::ToggleLogin => {
             let shared = shared.clone();
             tokio::spawn(async move { toggle_login(&shared).await });

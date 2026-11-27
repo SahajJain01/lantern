@@ -327,6 +327,10 @@ pub struct Parts {
     /// Lantern's KWin script for agents' windows (item 48), the one [`Parts::opener`] loads:
     /// unloaded when the run loop ends (Quit, SIGINT, SIGTERM).
     pub agent_focus: Option<AgentFocus>,
+    /// Window audio: each window's app sound on a PC player and the PC microphone for it while
+    /// it records (`Hub::set_audio`). Without it every forwarded `open` says `sound:false,
+    /// mic:false` (Decision 10).
+    pub audio: Option<crate::audio::AudioConfig>,
 }
 
 /// The parts of [`Parts`] the run loop itself uses.
@@ -385,8 +389,12 @@ where
         notif_clicks,
         agent_limits,
         agent_focus,
+        audio,
     } = parts;
     let mut hub = Hub::new(Some(listener));
+    if let Some(config) = audio {
+        hub.set_audio(crate::audio::Audio::new(config));
+    }
     hub.set_agent_limits(agent_limits);
     // Fix 4 round 1: a window is an agent's when its process is an agent's spawn.
     if let Some(focus) = &agent_focus {
@@ -767,6 +775,9 @@ where
         names,
         cache: HashMap::new(),
     };
+    // Window audio follows the settings on its own copy of the watch (`pc_microphone` off stops
+    // every capture at once).
+    let mut audio_settings = settings.clone();
     hub.set_configured(configured.clone());
     let configured = configured.as_deref();
     // Records with a stale `live` flag are cleared once the grace after start has passed and
@@ -1214,6 +1225,14 @@ where
                 hub.expire_agents();
             }
             _ = tokio::time::sleep(owed_retry.unwrap_or_default()), if owed_retry.is_some() => {}
+            event = hub.next_audio_event(), if hub.has_audio() => hub.on_audio_event(event),
+            changed = async { audio_settings.as_mut().expect("guarded").changed().await }, if audio_settings.is_some() => {
+                match changed {
+                    Ok(()) => hub.audio_settings_changed(),
+                    // The settings are gone: nothing changes any more.
+                    Err(_) => audio_settings = None,
+                }
+            }
             event = hub.next_event() => {
                 if let Err(wedged) = hub.on_client(event).await {
                     wedged_ends(&runs, wedged, &mut ended);
@@ -1839,6 +1858,9 @@ pub async fn run() -> Result<()> {
         notif_clicks,
         agent_limits: ipc::AgentLimits::default(),
         agent_focus: Some(focus.clone()),
+        // `$LANTERN_AUDIO_TOOLS` and the test seams; the echo canceller's conf goes under
+        // `$XDG_RUNTIME_DIR/lantern`.
+        audio: Some(crate::audio::AudioConfig::from_env(runtime_dir.clone())),
     };
     // Read at each session start: a changed `lantern_keyboard`, `screen_off` or
     // `notifications` applies from the next one.

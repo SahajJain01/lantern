@@ -4,7 +4,7 @@
 //! [`SettingsHandle::toggle`]); hand edits are picked up by
 //! [`SettingsHandle::spawn_poll`] within [`POLL`]. Readers hold a `watch` of the typed values.
 //! - A missing file or key means the default (every setting on except `autoconnect` and
-//!   `screen_off`; `notifications` is on).
+//!   `screen_off`; `notifications`, `app_sound`, `pc_microphone` and `echo_cancel` are on).
 //! - A known key with a wrong-typed value gets its default plus a warning; unknown keys are
 //!   ignored when reading and kept when writing.
 //! - A file that doesn't parse gives the defaults and is never overwritten: [`set`] refuses.
@@ -28,6 +28,9 @@ pub const HEADER: &str = "\
 # autoconnect: connect a phone as soon as it is plugged in (true/false; when false, Lantern asks each time).
 # screen_off: turn the phone's own screen off while it is connected (true/false; applies at the next connection).
 # notifications: show a connected phone's notifications here (true/false; off closes them at once; the phone stops sending them at the next connection).
+# app_sound: play window apps' sound on this PC (true/false; applies to windows opened afterwards).
+# pc_microphone: use this PC's microphone in window apps (true/false; on applies to windows opened afterwards, off stops every PC microphone at once).
+# echo_cancel: remove echo from the PC microphone (true/false; applies the next time a microphone opens).
 ";
 
 /// How often [`SettingsHandle::spawn_poll`] checks the file for hand edits.
@@ -46,6 +49,13 @@ pub struct Settings {
     /// Show a connected phone's notifications; off closes them at once, and the phone stops
     /// sending them (and Lantern takes its notification access back) at the next connection.
     pub notifications: bool,
+    /// Play window apps' sound on this PC; applies to windows opened afterwards.
+    pub app_sound: bool,
+    /// Use this PC's microphone in window apps; on applies to windows opened afterwards, off
+    /// stops every PC microphone at once (and none starts again for the windows open then).
+    pub pc_microphone: bool,
+    /// Remove echo from the PC microphone; applies the next time a microphone opens.
+    pub echo_cancel: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +66,9 @@ impl Default for Settings {
             autoconnect: false,
             screen_off: false,
             notifications: true,
+            app_sound: true,
+            pc_microphone: true,
+            echo_cancel: true,
         }
     }
 }
@@ -67,15 +80,21 @@ pub enum Key {
     Autoconnect,
     ScreenOff,
     Notifications,
+    AppSound,
+    PcMicrophone,
+    EchoCancel,
 }
 
 impl Key {
-    const ALL: [Key; 5] = [
+    const ALL: [Key; 8] = [
         Key::ClipboardSync,
         Key::LanternKeyboard,
         Key::Autoconnect,
         Key::ScreenOff,
         Key::Notifications,
+        Key::AppSound,
+        Key::PcMicrophone,
+        Key::EchoCancel,
     ];
 
     /// The key's name in the file.
@@ -86,6 +105,9 @@ impl Key {
             Key::Autoconnect => "autoconnect",
             Key::ScreenOff => "screen_off",
             Key::Notifications => "notifications",
+            Key::AppSound => "app_sound",
+            Key::PcMicrophone => "pc_microphone",
+            Key::EchoCancel => "echo_cancel",
         }
     }
 
@@ -96,6 +118,9 @@ impl Key {
             Key::Autoconnect => &mut settings.autoconnect,
             Key::ScreenOff => &mut settings.screen_off,
             Key::Notifications => &mut settings.notifications,
+            Key::AppSound => &mut settings.app_sound,
+            Key::PcMicrophone => &mut settings.pc_microphone,
+            Key::EchoCancel => &mut settings.echo_cancel,
         }
     }
 
@@ -107,6 +132,9 @@ impl Key {
             Key::Autoconnect => settings.autoconnect,
             Key::ScreenOff => settings.screen_off,
             Key::Notifications => settings.notifications,
+            Key::AppSound => settings.app_sound,
+            Key::PcMicrophone => settings.pc_microphone,
+            Key::EchoCancel => settings.echo_cancel,
         }
     }
 }
@@ -441,6 +469,9 @@ mod tests {
                 autoconnect: false,
                 screen_off: false,
                 notifications: true,
+                app_sound: true,
+                pc_microphone: true,
+                echo_cancel: true,
             }
         );
         let handle = SettingsHandle::new(Some(path.clone()));
@@ -527,6 +558,9 @@ mod tests {
                 autoconnect: false,
                 screen_off: false,
                 notifications: true,
+                app_sound: true,
+                pc_microphone: true,
+                echo_cancel: true,
             }
         );
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -539,6 +573,9 @@ mod tests {
                 autoconnect: false,
                 screen_off: false,
                 notifications: true,
+                app_sound: true,
+                pc_microphone: true,
+                echo_cancel: true,
             }
         );
         assert_eq!(parse("").unwrap(), (Settings::default(), vec![]));
@@ -633,6 +670,9 @@ mod tests {
                 autoconnect: false,
                 screen_off: false,
                 notifications: true,
+                app_sound: true,
+                pc_microphone: true,
+                echo_cancel: true,
             }
         );
         let text = std::fs::read_to_string(&path).unwrap();
@@ -740,7 +780,7 @@ mod tests {
     fn notifications_defaults_on_and_roundtrips() {
         assert!(Settings::default().notifications);
         assert_eq!(Key::Notifications.name(), "notifications");
-        assert_eq!(Key::ALL.len(), 5);
+        assert_eq!(Key::ALL.len(), 8);
         assert!(parse("clipboard_sync = false\n").unwrap().0.notifications);
         assert!(HEADER.contains(
             "# notifications: show a connected phone's notifications here (true/false; off \
@@ -840,5 +880,74 @@ mod tests {
             thread.join().unwrap();
         }
         assert!(load(&path).1.is_none());
+    }
+
+    #[test]
+    fn audio_keys_default_true() {
+        let d = Settings::default();
+        assert!(d.app_sound && d.pc_microphone && d.echo_cancel);
+        assert_eq!(Key::AppSound.name(), "app_sound");
+        assert_eq!(Key::PcMicrophone.name(), "pc_microphone");
+        assert_eq!(Key::EchoCancel.name(), "echo_cancel");
+        let (s, warnings) = parse("clipboard_sync = false\n").unwrap();
+        assert!(s.app_sound && s.pc_microphone && s.echo_cancel, "{s:?}");
+        assert!(warnings.is_empty());
+        // A wrong type: the default (on) plus a warning.
+        let (s, warnings) = parse("pc_microphone = 0\n").unwrap();
+        assert!(s.pc_microphone);
+        assert_eq!(
+            warnings,
+            vec!["pc_microphone must be true or false; using true".to_owned()]
+        );
+        // A fresh file holds all three, on.
+        let path = scratch().join("lantern").join("settings.toml");
+        ensure_file(&path).unwrap();
+        let table = std::fs::read_to_string(&path)
+            .unwrap()
+            .parse::<Table>()
+            .unwrap();
+        for key in ["app_sound", "pc_microphone", "echo_cancel"] {
+            assert_eq!(table.get(key), Some(&Value::Boolean(true)), "{key}");
+        }
+    }
+
+    #[test]
+    fn audio_keys_roundtrip() {
+        for key in [Key::AppSound, Key::PcMicrophone, Key::EchoCancel] {
+            let path = scratch().join("lantern").join("settings.toml");
+            let s = set(&path, key, false).unwrap();
+            assert!(!key.get(&s), "{}", key.name());
+            let (loaded, error) = load(&path);
+            assert_eq!(error, None);
+            assert_eq!(loaded, s);
+            assert!(!key.get(&loaded), "{}", key.name());
+            // Only that key moved.
+            for other in Key::ALL {
+                if other != key {
+                    assert_eq!(
+                        other.get(&loaded),
+                        other.get(&Settings::default()),
+                        "{} changed {}",
+                        key.name(),
+                        other.name()
+                    );
+                }
+            }
+            let handle = SettingsHandle::new(Some(path.clone()));
+            assert!(handle.toggle(key).unwrap(), "{}", key.name());
+            assert!(key.get(&handle.get()));
+            assert!(key.get(&load(&path).0));
+        }
+    }
+
+    #[test]
+    fn header_mentions_audio_keys() {
+        for line in [
+            "# app_sound: play window apps' sound on this PC (true/false; applies to windows opened afterwards).\n",
+            "# pc_microphone: use this PC's microphone in window apps (true/false; on applies to windows opened afterwards, off stops every PC microphone at once).\n",
+            "# echo_cancel: remove echo from the PC microphone (true/false; applies the next time a microphone opens).\n",
+        ] {
+            assert!(HEADER.contains(line), "{line}");
+        }
     }
 }

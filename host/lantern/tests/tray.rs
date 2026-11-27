@@ -363,6 +363,12 @@ async fn registers_and_serves_layout() {
             (4, ""),
             (5, "Sync clipboard"),
             (17, "Show phone notifications"),
+            (18, "Play window apps' sound on this PC (new windows)"),
+            (
+                19,
+                "Use this PC's microphone in window apps (on: new windows; off: at once)"
+            ),
+            (20, "Remove echo from the microphone"),
             (
                 6,
                 "Type with the Lantern keyboard (from the next connection)"
