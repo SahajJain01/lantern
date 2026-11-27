@@ -165,7 +165,10 @@ it was, the cap file removed, lanternd's environment put back (restart), the rea
 stopped, a default naming a test node put back, exactly its two module ids unloaded, the test
 apps uninstalled, the FIFO directory removed. The final cleanup (audio items in the run) and
 the preflight (audio items selected) unload any module naming the test sink or source,
-uninstall both test apps and remove the cap file and the FIFO directory. 55: the app's 1000 Hz
+uninstall both test apps and remove the cap file (before their lanternd restart, so no new helper
+session reads a leftover cap) and the test nodes and the FIFO directory (after it). Item 57
+records settings.toml's bytes in the suite's state file before its first edit; every run's
+preflight puts back a recorded leftover. 55: the app's 1000 Hz
 tone reaches the test sink (share >= 0.9), one `pw-cat --playback` naming the window's node, two
 more audio mixes on the phone, routed to the remote submix, the phone's audio settings table
 unchanged, nothing left after the close. 56: a `pw-cat --record` (and status `recording`, echo
@@ -312,6 +315,7 @@ step there. The clipboard still goes through the real session (lanternd's clipbo
 Klipper).
 """
 import argparse
+import base64
 import codecs
 import fcntl
 import itertools
@@ -3319,7 +3323,8 @@ class AudioRig:
     the defaults back) when either default changed, sets LANTERN_DEBUG_AUDIO_SINK/SOURCE through
     `manager_env` (lanternd restarts) and runs a SinkReader on sink.fifo and a SourceFeeder on
     source.fifo. Its exit (`exit_steps`, one cleanup block, each step guarded) undoes all of it;
-    `audio_leftovers` is the backstop of the final cleanup and the preflight."""
+    `audio_phone_leftovers` (before lanternd's restart) and `audio_pc_leftovers` (after it) are
+    the backstop of the final cleanup and the preflight."""
 
     def __init__(self, item, cap=None, apps=(TEST_APP,)):
         self.item, self.cap, self.apps = item, cap, tuple(apps)
@@ -3401,8 +3406,8 @@ class AudioRig:
             raise Fail(f"item {self.item}: loading the test sink and source changed the PC's "
                        "default output or input; put back, the item ends")
         env = manager_env(set={SINK_SEAM: TEST_SINK, SOURCE_SEAM: TEST_SOURCE})
+        self.env = env  # M4: owed before the change (a second __exit__ is harmless)
         env.__enter__()  # restores itself when its restart fails
-        self.env = env
         self.reader = SinkReader(d / "sink.fifo")
         self.reader.start()
         self.feeder = SourceFeeder(d / "source.fifo")
@@ -3504,11 +3509,31 @@ def left_loaded(ids):
             "then `pactl unload-module <id>` for each")
 
 
-def audio_leftovers():
-    """Backstop of the final cleanup (audio items in the run) and the preflight (audio items
-    selected): unloads every module whose arguments name the test sink or source, uninstalls
-    both test apps, removes the cap file and the FIFO directory. Each step guarded; returns one
-    line per thing removed or left."""
+def audio_phone_leftovers():
+    """Backstop, phone half (run before the final cleanup's and the preflight's lanternd
+    restart, so his next helper session never reads a leftover cap): uninstalls both test apps
+    and removes the cap file. Each step guarded; returns one line per thing removed or left."""
+    lines = []
+    for pkg in TEST_APPS:
+        try:
+            if uninstall_test_app(pkg):
+                lines.append(f"uninstalled {pkg} from {SERIAL}")
+        except Exception as e:
+            lines.append(f"could not check or uninstall {pkg} on {SERIAL}: {e}")
+    try:
+        out = adb("shell", f"if [ -e {AUDIO_CAP_FILE} ]; then rm -f {AUDIO_CAP_FILE}; "
+                           "echo removed; fi")
+        if "removed" in out:
+            lines.append(f"removed {AUDIO_CAP_FILE} from {SERIAL}")
+    except Exception as e:
+        lines.append(f"could not check or remove {AUDIO_CAP_FILE} on {SERIAL}: {e}")
+    return lines
+
+
+def audio_pc_leftovers():
+    """Backstop, PC half (run after that restart): unloads every module whose arguments name
+    the test sink or source, only once lanternd runs without the seams (M2), and removes the
+    FIFO directory. Each step guarded; returns one line per thing removed or left."""
     lines = []
     try:
         ids = test_module_ids(pactl("list", "short", "modules"))
@@ -3523,19 +3548,6 @@ def audio_leftovers():
                 lines.append(f"could not unload module {mid}: {e}")
     except Exception as e:
         lines.append(f"could not list PipeWire's modules for {TEST_SINK}/{TEST_SOURCE}: {e}")
-    for pkg in TEST_APPS:
-        try:
-            if uninstall_test_app(pkg):
-                lines.append(f"uninstalled {pkg} from {SERIAL}")
-        except Exception as e:
-            lines.append(f"could not check or uninstall {pkg} on {SERIAL}: {e}")
-    try:
-        out = adb("shell", f"if [ -e {AUDIO_CAP_FILE} ]; then rm -f {AUDIO_CAP_FILE}; "
-                           "echo removed; fi")
-        if "removed" in out:
-            lines.append(f"removed {AUDIO_CAP_FILE} from {SERIAL}")
-    except Exception as e:
-        lines.append(f"could not check or remove {AUDIO_CAP_FILE} on {SERIAL}: {e}")
     try:
         d = real_runtime_dir() / AUDIO_DIR
         if d.exists() and not d.is_symlink():
@@ -3545,6 +3557,65 @@ def audio_leftovers():
         lines.append(f"could not remove the FIFO directory: {e}")
     return lines
 
+
+SETTINGS_OWED = "audio_settings_owed"  # the suite state file's key (M7)
+
+
+def owe_settings(saved_file):
+    """M7, before item 57 edits settings.toml: its bytes (`saved_file`; None: absent) are
+    recorded in the suite's state file, so a run killed mid-item is healed by the next
+    preflight. A state file that can't be read is never overwritten: the item fails first."""
+    path = suite_state_file()
+    state, why = read_suite_state(path)
+    if state is None:
+        raise Fail(f"the suite's state file {path} is {why}; not editing settings.toml")
+    rec = ({"absent": True} if saved_file is None
+           else {"absent": False, "b64": base64.b64encode(saved_file).decode()})
+    write_suite_state(path, dict(state, **{SETTINGS_OWED: rec}))
+
+
+def settings_paid():
+    """settings.toml is his again: the record is dropped."""
+    path = suite_state_file()
+    state, why = read_suite_state(path)
+    if state is None:
+        raise Fail(f"the suite's state file {path} is {why}")
+    if SETTINGS_OWED in state:
+        write_suite_state(path, {k: v for k, v in state.items() if k != SETTINGS_OWED})
+
+
+def owed_settings_bytes(rec):
+    """(True, bytes or None) for a valid record, (False, None) otherwise."""
+    if not isinstance(rec, dict):
+        return False, None
+    if rec.get("absent") is True and set(rec) == {"absent"}:
+        return True, None
+    if rec.get("absent") is False and set(rec) == {"absent", "b64"} \
+            and isinstance(rec["b64"], str):
+        try:
+            return True, base64.b64decode(rec["b64"], validate=True)
+        except ValueError:
+            return False, None
+    return False, None
+
+
+def heal_settings():
+    """Preflight: settings.toml put back from the record a killed item 57 left (then dropped);
+    an invalid record is dropped untouched. Returns the lines to print."""
+    path = suite_state_file()
+    state, why = read_suite_state(path)
+    if state is None:
+        return [f"the suite's state file {path} is {why}; settings.toml not checked"]
+    if SETTINGS_OWED not in state:
+        return []
+    ok, saved = owed_settings_bytes(state[SETTINGS_OWED])
+    if not ok:
+        settings_paid()
+        return ["dropped an invalid settings.toml record from the suite's state file (not "
+                "acted on)"]
+    put_back_settings(settings_file(), saved)
+    settings_paid()
+    return ["put back settings.toml as item 57 found it (an earlier run was killed during it)"]
 
 # --- Plan 8a: the agent connection (`lantern mcp`) -------------------------------------------
 
@@ -7260,8 +7331,10 @@ class Suite:
         Then, with `app_sound = false` and `pc_microphone = false`, a reopened window reads sound
         and mic `off` ("off in Lantern settings"), the phone lists no more audio mixes, and the
         app's playback (amplitude 0: nothing heard on the phone) is not routed to the remote
-        submix. With both keys put back the reopened window is `on`/`on`. settings.toml is put
-        back on every path (and again by the rig). (echo_cancel: host tests; under the source
+        submix, and the mixes are read again after that run's end (a late rule). With both keys
+        put back the reopened window is `on`/`on`. settings.toml's bytes are recorded in the
+        suite's state file before the first edit (a killed run is healed by the next preflight)
+        and put back on every path (and again by the rig). (echo_cancel: host tests; under the source
         seam the canceller never starts.)"""
         with AudioRig(57) as rig:
             path, saved = settings_file(), rig.saved_settings
@@ -7277,6 +7350,7 @@ class Suite:
                 start_tone(TEST_APP, tag, rec_src=7, find_hz=440, secs=10)
                 wait_until("the capture runs, fed only by the test source", CHILD_WAIT,
                            lambda: mic_routed(win), interval=0.2)
+                owe_settings(saved)  # M7: before the first edit
                 write_settings(saved, {"pc_microphone": "false"})
                 wait_until("the capture ends after pc_microphone = false", CHILD_WAIT,
                            lambda: not children_of(pw_cat_children(), "record"), interval=0.2)
@@ -7303,6 +7377,9 @@ class Suite:
                 check(devs and str(REMOTE_SUBMIX) not in devs,
                       f"with app_sound off the app's play lines are routed to {devs}, want none "
                       f"to {REMOTE_SUBMIX}")
+                n = mixes_now(57)  # M5: again after the run's end (a late rule)
+                check(n == before, f"the phone lists {n} audio mixes after the app played with "
+                                   f"both settings off, want {before} (no rule)")
                 note(f"both off: sound and mic off, no rule, playback on dev {devs}")
                 close_test_window(w, win)
                 w = None
@@ -7316,7 +7393,10 @@ class Suite:
                 ok = True
             finally:
                 with cleanup_block():
-                    cleanup(ok, ("restore settings.toml", lambda: put_back_settings(path, saved)),
+                    def restore_settings():
+                        put_back_settings(path, saved)
+                        settings_paid()  # M7: only once the file is his again
+                    cleanup(ok, ("restore settings.toml", restore_settings),
                             ("stop the test app", lambda: stop_tone(TEST_APP)),
                             ("close the test window", lambda: w and close_test_window(w, win)))
 
@@ -8527,7 +8607,8 @@ AGENT_ITEMS = {"agent_reads_settings_tree", "agent_taps_and_goes_back",
                "agent_types_while_his_window_is_focused", "agent_clipboard",
                "agent_notifications", "agent_window_gets_no_audio"}
 # Window audio (55-60, all automatic): each runs inside an AudioRig; the final cleanup and the
-# preflight remove what a killed run left of it (audio_leftovers).
+# preflight remove what a killed run left of it (audio_phone_leftovers before their lanternd
+# restart, audio_pc_leftovers after it).
 AUDIO_ITEMS = {"window_sound_reaches_the_pc", "window_microphone_only_while_recording",
                "window_audio_settings_off", "agent_window_gets_no_audio",
                "helper_kill_leaves_no_audio_rule", "audio_rule_limit_is_reported"}
@@ -9066,6 +9147,15 @@ def final_cleanup(items, previous, running=False):
                     test_activity(False, phone)
                 except Exception as e:
                     print(f"WARNING: could not disable {phone}'s test screen: {e}", flush=True)
+        if AUDIO_ITEMS & set(items):
+            # M3: the test apps and the cap file go before lanternd's restart below.
+            try:
+                for line in audio_phone_leftovers():
+                    print(f"WARNING: {line} (a cleanup that should have removed it did not "
+                          "finish)", flush=True)
+            except Exception as e:
+                print(f"WARNING: could not check what the audio items left on the phone: {e}",
+                      flush=True)
         # No test seam outlives the run, whichever block that should have removed it was cut.
         seams = []
         try:
@@ -9099,10 +9189,10 @@ def final_cleanup(items, previous, running=False):
             except Exception as e:
                 print(f"WARNING: could not start {UNIT}: {e}", flush=True)
         if AUDIO_ITEMS & set(items):
-            # Last, with lanternd off the seams: no test module, test app, cap file or FIFO
-            # directory outlives the run, whichever rig exit was cut.
+            # Last, with lanternd off the seams: no test module or FIFO directory outlives the
+            # run, whichever rig exit was cut.
             try:
-                for line in audio_leftovers():
+                for line in audio_pc_leftovers():
                     print(f"WARNING: {line} (a cleanup that should have removed it did not "
                           "finish)", flush=True)
             except Exception as e:
@@ -9128,7 +9218,9 @@ def preflight(audio=False):
     """lanternd serves only SERIAL for the run, and no test seam a killed run left is active:
     removes any (with a WARNING), sets LANTERN_SERIAL, restarts lanternd when either changed.
     With `audio` (a window audio item selected) it also removes what a killed run left of an
-    AudioRig (`audio_leftovers`) and says so. Returns LANTERN_SERIAL's previous value, which the
+    AudioRig (the test apps and the cap file before its restart, the test nodes and the FIFO
+    directory after it) and says so. Any run first puts back a settings.toml that a killed item
+    57 recorded in the suite's state file (`heal_settings`). Returns LANTERN_SERIAL's previous value, which the
     run puts back at the end."""
     env = systemd_env()
     previous = env.get("LANTERN_SERIAL")
@@ -9137,14 +9229,22 @@ def preflight(audio=False):
         print(f"WARNING: removing {', '.join(leftovers)} from the systemd user environment "
               "(left by an earlier run that was killed)", flush=True)
         systemctl("unset-environment", *leftovers)
+    try:
+        for line in heal_settings():  # M7
+            print(f"WARNING: {line}", flush=True)
+    except Exception as e:
+        print(f"WARNING: could not check the settings.toml record: {e}", flush=True)
+    if audio:
+        # M3: before the restart, so the new helper session reads no leftover cap.
+        for line in audio_phone_leftovers():
+            print(f"WARNING: {line} (left by an earlier run that was killed)", flush=True)
     if previous != SERIAL:
         systemctl("set-environment", f"LANTERN_SERIAL={SERIAL}")
     if leftovers or previous != SERIAL:
         systemctl("restart", UNIT)
     if audio:
-        # After the restart: a lanternd still on the seams has no player left on the test sink
-        # that an unload could move to his real output.
-        for line in audio_leftovers():
+        # After the restart: only a lanternd off the seams lets the test nodes go (M2).
+        for line in audio_pc_leftovers():
             print(f"WARNING: {line} (left by an earlier run that was killed)", flush=True)
     return previous
 

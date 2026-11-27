@@ -6907,6 +6907,8 @@ class FakeAudioWorld:
         # G1: lanternd's own seams, and where its children are targeted and linked.
         self.seams = {dt.SINK_SEAM: dt.TEST_SINK, dt.SOURCE_SEAM: dt.TEST_SOURCE}
         self.player_target = dt.TEST_SINK
+        self.extra_mixes = 0
+        self.late_mixes = 0  # M5: rules that appear once an off window's app starts playing
         self.sound_link = "lantern-test-sink:playback_FL"
         self.mic_target = dt.TEST_SOURCE
 
@@ -6914,7 +6916,8 @@ class FakeAudioWorld:
     def mixes(self):
         if self.mixes_unreadable:
             return None
-        return self.BASE_MIXES + 2 * sum(1 for w in self.windows.values() if w["rule"])
+        return (self.BASE_MIXES + 2 * sum(1 for w in self.windows.values() if w["rule"])
+                + self.extra_mixes)
 
     def setting(self, key):
         text = self.settings.read_text() if self.settings.exists() else ""
@@ -6951,6 +6954,9 @@ class FakeAudioWorld:
             ex = dict(zip(args[6::3], args[7::3]))  # --ei/--es key value triples
             self.tone = {"pkg": args[4].split("/")[0], "tag": ex["tag"], "p": 0,
                          **{k: int(v) for k, v in ex.items() if k != "tag"}}
+            if any(w["pkg"] == self.tone["pkg"] and w["sound"]["state"] == "off"
+                   for w in self.windows.values()):
+                self.extra_mixes += self.late_mixes
             return "Starting service"
         if args[:3] == ("shell", "am", "force-stop"):
             if self.tone and self.tone["pkg"] == args[3]:
@@ -7175,6 +7181,9 @@ class FakeRigWorld:
             self.apks[pkg] = apk
         self.installed = set()
         self.seams = {}  # lanternd's own audio seams (None: lanternd not running)
+        self.cap_file = False
+        self.fail_after = None  # an adb call holding this takes effect, then raises (timeout)
+        self.env_enter_raises = False  # a signal right after the seams were set
 
     def adb(self, *args, timeout=20, serial=None):
         args = tuple(map(str, args))
@@ -7184,13 +7193,20 @@ class FakeRigWorld:
             raise dt.Fail(f"{self.fail_step} failed")
         if args[0] == "install":
             self.installed.add(next(p for p, a in self.apks.items() if str(a) == args[-1]))
+        if "echo 1 > /data/local/tmp/lantern-test-audio-cap" in text:
+            self.cap_file = True
+        if args[:4] == ("shell", "rm", "-f", dt.AUDIO_CAP_FILE):
+            self.cap_file = False
+        if self.fail_after and self.fail_after in text:
+            raise dt.Fail(f"adb {self.fail_after}: TimeoutExpired")
         if args[0] == "uninstall":
             self.installed.discard(args[1])
             return "Success\n"
         if args[:3] == ("shell", "pm", "list"):
             return "".join(f"package:{p}\n" for p in sorted(self.installed) if args[-1] in p)
         if args[0] == "shell" and "lantern-test-audio-cap" in text and "[ -e" in text:
-            return ""
+            was, self.cap_file = self.cap_file, False
+            return "removed\n" if was else ""
         return ""
 
     def pactl(self, *args, timeout=10):
@@ -7234,6 +7250,8 @@ class FakeRigWorld:
 
             def __enter__(self):
                 world.seams = dict(self.values)
+                if world.env_enter_raises:
+                    raise KeyboardInterrupt("signal 15")
                 return self
 
             def __exit__(self, *exc):
@@ -8095,6 +8113,129 @@ class AudioRouteTests(unittest.TestCase):
         self.assertIn("left lantern-test-sink", str(cm.exception))
         self.assertEqual(sorted(world.modules), [41, 42])
         self.assertEqual(world.installed, set())
+
+
+class AudioCleanupOrderTests(unittest.TestCase):
+    """Fix round 1, G3 (M3, M4, M5, M7)."""
+
+    def systemctl_into(self, world):
+        def systemctl(*args, check_rc=True):
+            world.calls.append(("systemctl",) + args)
+            return ""
+        return systemctl
+
+    def test_cap_and_apps_go_before_the_restart_and_nodes_after(self):
+        """M3, in the final cleanup and in the preflight."""
+        for where in ("final", "preflight"):
+            with self.subTest(where):
+                world = FakeRigWorld()
+                world.cap_file = True
+                world.installed = {dt.TEST_APP}
+                world.modules = {77: "sink_name=lantern-test-sink file=/x/sink.fifo"}
+                env = {"LANTERN_SERIAL": "other", dt.SINK_SEAM: dt.TEST_SINK}
+                out = io.StringIO()
+                with suite_process():
+                    sys.stdout = out
+                    with world.patches(systemctl=self.systemctl_into(world),
+                                       systemd_env=lambda: dict(env), NESTED=None,
+                                       heal_agent_leftovers=lambda: [],
+                                       stop_holders=lambda: None,
+                                       stop_agent_windows=lambda: None):
+                        if where == "final":
+                            dt.final_cleanup(["window_audio_settings_off"], "other")
+                        else:
+                            dt.preflight(audio=True)
+                calls = world.calls
+                restart = calls.index(("systemctl", "restart", dt.UNIT))
+                cap = next(i for i, c in enumerate(calls) if "lantern-test-audio-cap" in " ".join(c))
+                uninstall = calls.index(("adb", "uninstall", dt.TEST_APP))
+                unload = calls.index(("pactl", "unload-module", "77"))
+                self.assertLess(cap, restart)
+                self.assertLess(uninstall, restart)
+                self.assertGreater(unload, restart)
+                self.assertFalse(world.cap_file)
+                self.assertIn(dt.AUDIO_CAP_FILE, out.getvalue())
+
+    def test_seams_are_owed_before_the_environment_changes(self):
+        """M4: a signal right after manager_env set the seams still has the rig put them back."""
+        world = FakeRigWorld()
+        world.env_enter_raises = True
+        with world.patches(), self.assertRaises(KeyboardInterrupt):
+            with dt.AudioRig(55):
+                self.fail("the rig went on")
+        self.assertIn(("env exit",), world.calls)
+        self.assertEqual(world.seams, {})
+        self.assertEqual(world.modules, {})
+        self.assertEqual(world.installed, set())
+
+    def test_item_57_reads_the_mixes_again_after_the_silent_run(self):
+        """M5: a rule that shows only after the app played with both settings off fails 57."""
+        world = FakeAudioWorld()
+        world.late_mixes = 2
+        error = world.run(57)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("after the app played with both settings off", str(error))
+        self.assertEqual(world.settings.read_text(), "screen_off = true\n")
+
+    def test_item_57_records_settings_before_its_first_edit(self):
+        """M7: the original bytes are in the suite's state file before the first write and
+        dropped once the file is his again."""
+        original = b"screen_off = true\n# his \xc3\xa9 comment\n"
+        world = FakeAudioWorld()
+        world.settings.write_bytes(original)
+        seen = []
+        real_write = dt.write_settings
+
+        def spy(saved, values):
+            state = json.loads(world.state_path.read_text())
+            seen.append(state[dt.SETTINGS_OWED])
+            return real_write(saved, values)
+        self.assertIsNone(world.run(57, write_settings=spy))
+        import base64
+        self.assertEqual(seen[0], {"absent": False, "b64": base64.b64encode(original).decode()})
+        self.assertNotIn(dt.SETTINGS_OWED, json.loads(world.state_path.read_text()))
+        self.assertEqual(world.settings.read_bytes(), original)
+        # A state file that can't be read: the item fails before any edit.
+        world = FakeAudioWorld()
+        world.state_path.write_text("{not json")
+        error = world.run(57)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("not editing settings.toml", str(error))
+        self.assertEqual(world.settings.read_text(), "screen_off = true\n")
+        self.assertEqual(world.state_path.read_text(), "{not json")
+
+    def test_preflight_puts_back_a_recorded_leftover(self):
+        """M7: a run killed during item 57 (SIGKILL: no cleanup ran) is healed by the next
+        preflight; an absent original is removed again; an invalid record is dropped unused."""
+        import base64
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        settings, state = d / "settings.toml", d / "state.json"
+        quiet = dict(systemctl=lambda *a, **k: "", systemd_env=lambda: {"LANTERN_SERIAL": dt.SERIAL},
+                     settings_file=lambda: settings, suite_state_file=lambda: state,
+                     note=lambda m: None)
+        for rec, before, want in (
+                ({"absent": False, "b64": base64.b64encode(b"screen_off = true\n").decode()},
+                 "screen_off = true\npc_microphone = false\n", "screen_off = true\n"),
+                ({"absent": True}, "app_sound = false\n", None),
+                ({"absent": False, "b64": 7}, "app_sound = false\n", "app_sound = false\n")):
+            with self.subTest(rec=rec):
+                settings.write_text(before)
+                state.write_text(json.dumps({"post_notifications": {}, dt.SETTINGS_OWED: rec}))
+                out = io.StringIO()
+                with patched(dt, **quiet), contextlib.redirect_stdout(out):
+                    dt.preflight()
+                self.assertEqual(settings.read_text() if settings.exists() else None, want)
+                self.assertNotIn(dt.SETTINGS_OWED, json.loads(state.read_text()))
+                self.assertIn("post_notifications", json.loads(state.read_text()))
+                self.assertIn("WARNING", out.getvalue())
+        # No record: settings.toml untouched, nothing printed.
+        settings.write_text("app_sound = false\n")
+        state.write_text("{}")
+        out = io.StringIO()
+        with patched(dt, **quiet), contextlib.redirect_stdout(out):
+            dt.preflight()
+        self.assertEqual(settings.read_text(), "app_sound = false\n")
+        self.assertEqual(out.getvalue(), "")
 
 
 if __name__ == "__main__":
