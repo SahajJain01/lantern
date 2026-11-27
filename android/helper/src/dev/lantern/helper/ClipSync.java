@@ -143,13 +143,15 @@ final class ClipSync {
 
     /**
      * An agent is about to set {@code text} as the phone's clip: the next phone change, if it is
-     * that text, is its echo and is not sent. The PC's echo is forgotten (the agent's text
-     * replaces the PC's on the phone). Call before the clip is set.
+     * that text, is its echo and is not sent. The PC's echo is forgotten and a PC copy held
+     * while locked is dropped (the agent's text replaces the PC's on the phone, and the older
+     * copy must not land on top of it at the unlock). Call before the clip is set.
      */
     void agentWrites(String text) {
         synchronized (this) {
             agentEcho = text;
             lastFromHost = null;
+            held = null;
         }
     }
 

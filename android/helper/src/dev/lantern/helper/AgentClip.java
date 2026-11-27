@@ -131,13 +131,11 @@ final class AgentClip {
 
     /**
      * {@code clip_write{id, text}} received at {@code receivedAt} (this clock): sets {@code text}
-     * as the phone's clip unless the write is stale or the phone is locked.
+     * as the phone's clip unless the phone is locked or the write is stale, checked at the start
+     * and again right before the set (after the lock read).
      */
     void write(long id, String text, long receivedAt) {
-        long waited = clock.getAsLong() - receivedAt;
-        if (waited > WRITE_STALE_MS) {
-            log.accept("clip: agent write stale after waiting " + waited + " ms");
-            fail(id, "stale", STALE_WRITE);
+        if (stale(id, receivedAt)) {
             return;
         }
         if (Boolean.TRUE.equals(lock.read())) {
@@ -145,6 +143,9 @@ final class AgentClip {
             log.accept("clip: agent write: locked");
             fail(id, "locked", "phone locked");
             return;
+        }
+        if (stale(id, receivedAt)) {
+            return; // the lock read (dumpsys, up to 3 s) took it past the limit: checked right before the set
         }
         sync.agentWrites(text);
         try {
@@ -158,6 +159,17 @@ final class AgentClip {
         }
         log.accept("clip: agent write (" + text.length() + " chars) set on the phone");
         send.accept(Msg.of("clip_result").put("id", id));
+    }
+
+    /** Answers {@code stale} and returns true when the write is over {@link #WRITE_STALE_MS} past its receipt. */
+    private boolean stale(long id, long receivedAt) {
+        long waited = clock.getAsLong() - receivedAt;
+        if (waited <= WRITE_STALE_MS) {
+            return false;
+        }
+        log.accept("clip: agent write stale after waiting " + waited + " ms");
+        fail(id, "stale", STALE_WRITE);
+        return true;
     }
 
     /** {@code code} and {@code error} are fixed strings (an exception's class name at most). */

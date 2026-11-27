@@ -30,7 +30,12 @@ public final class AgentClipTest {
         AgentClip.Snapshot snapshot;
         Exception readThrows;
         Exception setThrows;
-        final LockState lock = new LockState(() -> lockDump, s -> { });
+        /** Moved onto {@link #now} by each lock read (a slow {@code dumpsys}). */
+        volatile long lockReadMs;
+        final LockState lock = new LockState(() -> {
+            now.addAndGet(lockReadMs);
+            return lockDump;
+        }, s -> { });
         final ClipSync sync = new ClipSync(toHost::add, t -> events.add("phone write"), heldWrites::add, lock,
             r -> { });
         final AgentClip.Board board = new AgentClip.Board() {
@@ -247,6 +252,45 @@ public final class AgentClipTest {
         eq(Arrays.asList("set 1"), ok.events, "set");
     }
 
+    /** A PC copy held while locked never lands on top of a later agent write after the unlock. */
+    static void held_pc_copy_does_not_overwrite_agent_write() throws Exception {
+        Rig r = new Rig();
+        r.lockDump = dump(1);
+        r.sync.fromHost("old pc copy"); // held: the phone is locked
+        r.lockDump = dump(0); // unlocked by hand; the poll has not noticed yet
+        r.clip.write(14, "agent text");
+        eq(1, r.only().fields().size(), "the write is set");
+        r.sync.phoneChanged("agent text", false, 21); // its listener fire: the echo
+        r.sync.unlocked(); // the poll notices the unlock
+        eq(Collections.emptyList(), r.heldWrites, "the older PC copy is not written over the agent's text");
+        eq(Collections.emptyList(), r.toHost, "nothing sent to the PC");
+    }
+
+    /** P1: a write that crosses the stale limit during its lock read sets nothing. */
+    static void stale_after_lock_read_sets_nothing() throws Exception {
+        Rig r = new Rig();
+        long at = r.now.get();
+        r.now.addAndGet(AgentClip.WRITE_STALE_MS - 1000); // fresh at the start
+        r.lockReadMs = 1001; // the dumpsys read takes it past the limit
+        r.clip.write(15, SECRET, at);
+        Msg m = r.only();
+        eq("stale", m.str("code"), "code");
+        eq(AgentClip.STALE_WRITE, m.str("error"), "error");
+        eq(Collections.emptyList(), r.events, "nothing set");
+        r.sync.phoneChanged(SECRET, false, 22);
+        eq(Arrays.asList(SECRET), r.toHost, "no echo armed by the stale write");
+        r.toHost.clear();
+        noSecretIn(r);
+        check(r.logs.contains("clip: agent write stale after waiting 5001 ms"), "logged: " + r.logs);
+        // Landing exactly on the limit after the read still sets.
+        Rig ok = new Rig();
+        long at2 = ok.now.get();
+        ok.now.addAndGet(AgentClip.WRITE_STALE_MS - 1000);
+        ok.lockReadMs = 1000;
+        ok.clip.write(16, "x", at2);
+        eq(Arrays.asList("set 1"), ok.events, "set at exactly 5000 ms");
+    }
+
     static void agent_clip_logs_sizes_only() throws Exception {
         Rig r = new Rig();
         r.snapshot = new AgentClip.Snapshot(SECRET, false);
@@ -329,6 +373,8 @@ public final class AgentClipTest {
             {"write_while_locked_writes_and_holds_nothing", (Case) AgentClipTest::write_while_locked_writes_and_holds_nothing},
             {"write_throw_clears_the_echo", (Case) AgentClipTest::write_throw_clears_the_echo},
             {"late_clip_write_is_stale_and_sets_nothing", (Case) AgentClipTest::late_clip_write_is_stale_and_sets_nothing},
+            {"held_pc_copy_does_not_overwrite_agent_write", (Case) AgentClipTest::held_pc_copy_does_not_overwrite_agent_write},
+            {"stale_after_lock_read_sets_nothing", (Case) AgentClipTest::stale_after_lock_read_sets_nothing},
             {"agent_clip_logs_sizes_only", (Case) AgentClipTest::agent_clip_logs_sizes_only},
             {"agent_clip_never_touches_settings", (Case) AgentClipTest::agent_clip_never_touches_settings},
         };
