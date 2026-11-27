@@ -3359,9 +3359,18 @@ async fn ask_with_no_saved_pin_shows_the_notice_and_waits_for_him() {
         rig.next_answer().await,
         waiting(4, unlock_detail::NO_SAVED_PIN)
     );
-    // The notice is shown again over the same one: replaced, not a second one.
-    assert_locked_notice(&rig, 2).await;
-    assert_eq!(notify_ids(&rig), [(first, 0), (first, first)]);
+    // Its notice is on screen: left as it is (G4, fix round 1).
+    assert_eq!(notify_ids(&rig), [(first, 0)]);
+    rig.assert_no_pin().await;
+    // No notice of it on screen (no notification server): the ask tries to show it and is
+    // answered all the same.
+    let mut rig = Rig::start(false, echo_prompt("1234")).await;
+    rig.send(agent_locked()).await;
+    rig.ask("s1", 5).await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(5, unlock_detail::NO_SAVED_PIN)
+    );
     rig.assert_no_pin().await;
 }
 
@@ -3594,12 +3603,9 @@ async fn repeated_asks_send_no_unlock() {
         );
     }
     rig.assert_no_pin().await;
+    // One notice, never stacked or re-raised by the asks (G4, fix round 1).
     let ids = notify_ids(&rig);
-    assert_eq!(ids.len(), 21, "{ids:?}");
-    assert!(
-        ids[1..].iter().all(|n| *n == (first, first)),
-        "a notice was stacked: {ids:?}"
-    );
+    assert_eq!(ids, [(first, 0)], "{ids:?}");
     assert!(!rig.calls().contains(&Call::Close(first)));
 }
 
@@ -3717,4 +3723,50 @@ async fn late_result_of_an_old_stretch_is_not_given_to_a_new_stretch_ask() {
     rig.ask("s1", 4).await;
     rig.send(result(true, None)).await;
     assert_eq!(rig.next_answer().await, unlocked_answer(4));
+}
+
+/// G4 (fix round 1): an agent's ask shows "Unlock your <phone>" only when no Lantern notice of
+/// that phone is on screen; it never replaces Plan 7's failure notices.
+#[tokio::test]
+async fn agent_ask_keeps_a_failure_notice() {
+    // The saved PIN was refused: "Lantern forgot it." stays.
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    let (summary, ..) = rig.notice(1).await;
+    assert_eq!(summary, "The saved PIN didn't unlock Test Phone");
+    for n in 1..=3 {
+        rig.ask("s1", n).await;
+        assert_eq!(
+            rig.next_answer().await,
+            waiting(n, unlock_detail::SAVED_PIN_TRIED)
+        );
+    }
+    assert_eq!(rig.notifies().len(), 1, "{:?}", rig.notifies());
+
+    // Unconfirmed: "Check the phone before trying again." stays.
+    let mut rig = saved_attempt_rig(SavedOpts {
+        attempt_limit: Duration::from_millis(300),
+        ..SavedOpts::with_items(item_2468())
+    })
+    .await;
+    assert_unconfirmed_notice(&rig, 1).await;
+    rig.ask("s1", 4).await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(4, unlock_detail::SAVED_PIN_TRIED)
+    );
+    assert_eq!(rig.notifies().len(), 1, "{:?}", rig.notifies());
+
+    // A typed PIN refused: "That PIN didn't unlock" with Try again stays.
+    let mut rig = typed_attempt_rig(SavedOpts::default()).await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    let (summary, ..) = rig.notice(2).await;
+    assert_eq!(summary, "That PIN didn't unlock Test Phone");
+    rig.ask("s1", 5).await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(5, unlock_detail::NO_SAVED_PIN)
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.notifies().len(), 2, "{:?}", rig.notifies());
 }

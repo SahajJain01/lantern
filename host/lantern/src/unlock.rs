@@ -941,7 +941,11 @@ impl Run {
             return;
         }
         let detail = stretch_detail(lock);
-        self.show_locked(&serial).await;
+        // Only when no notice of this phone is on screen: Plan 7's failure notices ("Lantern
+        // forgot it", "Check the phone before trying again", "Try again") stay as they are.
+        if lock.shown == 0 {
+            self.show_locked(&serial).await;
+        }
         self.answer_ask(ask, UnlockOutcome::Waiting, Some(detail));
     }
 
