@@ -89,7 +89,8 @@ pub(super) struct WinAudio {
     phone_sound: (AudioOn, Option<String>),
     phone_mic: (AudioOn, Option<String>),
     mic: Arc<HelperMic>,
-    /// A `recording{on}` was handed to the audio part and not ended yet.
+    /// The window's capture runs (its `Running` news arrived) and has not ended yet: only such
+    /// a capture gets a "capture ended" line (G2, A2).
     capturing: bool,
     /// Blocks dropped: undecodable, or before `opened` / with the sound half off.
     bad: u64,
@@ -191,6 +192,9 @@ impl Hub {
                 tracing::info!("audio: win={win} player ended why={why}");
             }
         } else if after.capture == PcState::Running && before.capture != PcState::Running {
+            if let Some(w) = self.audio.windows.get_mut(&win) {
+                w.capturing = true;
+            }
             let echo = after.echo.map(echo_state).map_or("off", |e| match e {
                 EchoState::On => "on",
                 EchoState::Off => "off",
@@ -200,7 +204,16 @@ impl Hub {
         } else if matches!(after.capture, PcState::Failed(_) | PcState::Refused(_))
             && after.capture != before.capture
         {
-            tracing::info!("audio: win={win} capture ended why={why}");
+            let ran = self
+                .audio
+                .windows
+                .get_mut(&win)
+                .is_some_and(|w| std::mem::take(&mut w.capturing));
+            if ran {
+                tracing::info!("audio: win={win} capture ended why={why}");
+            } else {
+                tracing::debug!("audio: win={win} capture did not start why={why}");
+            }
         }
     }
 
@@ -416,14 +429,15 @@ impl Hub {
             return;
         };
         if !on {
+            // Always: a capture still starting ends too (it never got its `Running`).
+            audio.recording(
+                win,
+                false,
+                echo_cancel,
+                w.mic.clone(),
+                std::time::Instant::now(),
+            );
             if std::mem::take(&mut w.capturing) {
-                audio.recording(
-                    win,
-                    false,
-                    echo_cancel,
-                    w.mic.clone(),
-                    std::time::Instant::now(),
-                );
                 tracing::info!("audio: win={win} capture ended why=recording off");
             }
             return;
@@ -445,8 +459,7 @@ impl Hub {
             }
             return;
         }
-        w.capturing = true;
-        // R5 (A-N2): the real clock.
+        // R5 (A-N2): the real clock. `capturing` is set by its `Running` news, not here.
         audio.recording(
             win,
             true,
@@ -525,11 +538,16 @@ mod tests {
     /// A hub with phone `A` on a helper queue of 64 nobody drains (unless the test does), the
     /// stub audio part (source seam) and one opened window of `com.x`.
     async fn rig(stubs: &Stubs) -> (Hub, mpsc::Receiver<Frame>, UnixStream, u32) {
+        rig_on(stubs, "lantern-test-source").await
+    }
+
+    /// [`rig`] with the capture's source seam set to `source`.
+    async fn rig_on(stubs: &Stubs, source: &str) -> (Hub, mpsc::Receiver<Frame>, UnixStream, u32) {
         let mut hub = Hub::new(None);
         let (tx, mut rx) = mpsc::channel(64);
         hub.session_up("A", tx, "sha");
         let mut config = stubs.config();
-        config.source = Some("lantern-test-source".into());
+        config.source = Some(source.into());
         hub.set_audio(Audio::new(config));
         let (mut window, theirs) = UnixStream::pair().unwrap();
         hub.add_client(theirs);
@@ -713,8 +731,9 @@ mod tests {
                         payload: vec![0; 6],
                     };
                     hub.on_helper("A", bad).await.unwrap();
-                    // An agent's or blocked window: here, a capture already ended twice over.
-                    hub.on_helper("A", control(99, Control::Recording { on: true }))
+                    // A mic-blocked window: its `recording{on}` is ignored, one line a minute.
+                    hub.audio.windows.get_mut(&win).unwrap().mic_blocked = true;
+                    hub.on_helper("A", control(win, Control::Recording { on: true }))
                         .await
                         .unwrap();
                 }
@@ -725,6 +744,47 @@ mod tests {
                     "{text}"
                 );
                 assert_eq!(log.count("DEBUG", "bad audio block dropped"), 1, "{text}");
+                assert_eq!(log.count("DEBUG", "recording ignored"), 1, "{text}");
+                assert_eq!(stubs.starts(), 0);
+            });
+        });
+    }
+
+    /// G2 (A2): a capture that never ran (refused at its start) logs no "capture ended" line,
+    /// neither at `recording{on:false}` nor at the window's close.
+    #[test]
+    fn a_capture_that_never_ran_logs_no_end() {
+        crate::test_log::logs(|log| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let stubs = Stubs::new();
+                let (mut hub, _rx, window, win) = rig_on(&stubs, "x.monitor").await;
+                hub.on_helper("A", control(win, Control::Recording { on: true }))
+                    .await
+                    .unwrap();
+                let pc = hub.audio.audio.as_ref().unwrap().state(win).capture;
+                assert!(matches!(pc, PcState::Refused(_)), "{pc:?}");
+                hub.on_helper("A", control(win, Control::Recording { on: false }))
+                    .await
+                    .unwrap();
+                hub.on_helper("A", control(win, Control::Recording { on: true }))
+                    .await
+                    .unwrap();
+                drop(window);
+                let event = timeout(Duration::from_secs(2), hub.next_event())
+                    .await
+                    .unwrap();
+                hub.on_client(event).await.unwrap();
+                assert!(
+                    hub.status().windows.is_empty(),
+                    "the window was not released"
+                );
+                let text = log.text();
+                assert_eq!(log.count("INFO", "capture ended"), 0, "{text}");
+                assert_eq!(log.count("INFO", "capture started"), 0, "{text}");
                 assert_eq!(stubs.starts(), 0);
             });
         });

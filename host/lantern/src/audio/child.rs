@@ -237,7 +237,7 @@ fn start_spawner(
             Ok(rt) => rt,
             Err(error) => {
                 // `rx` drops: every request fails with "the audio spawner is gone".
-                tracing::warn!(%error, "audio: the spawner's runtime could not be built");
+                tracing::warn!(error = %error.kind(), "audio: the spawner's runtime could not be built");
                 return;
             }
         };
