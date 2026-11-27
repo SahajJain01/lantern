@@ -12,8 +12,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub mod agent;
 
 pub use agent::{
-    code, AgentApp, AgentCall, AgentError, AgentPhone, AgentResult, AgentWindow, ShotPng, UiNode,
-    UiText, UiTreeError, UiTreeJson,
+    code, unlock_detail, AgentApp, AgentCall, AgentError, AgentNotif, AgentPhone, AgentResult,
+    AgentWindow, ClipText, LockRead, ShotPng, UiNode, UiText, UiTreeError, UiTreeJson,
+    UnlockOutcome,
 };
 
 /// Largest payload accepted on either side (8 MiB).
@@ -498,6 +499,46 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
+    /// Daemon -> helper, stream 0 only: read the phone's lock now (an agent's `unlock_phone`).
+    /// `id` is lanternd's request id, echoed by the [`Control::LockState`]. On a sure read of
+    /// locked with no locked stretch open, the helper also opens one with
+    /// [`LockReason::Agent`].
+    LockQuery {
+        id: u64,
+    },
+    /// Helper -> daemon, stream 0 only: the answer to the [`Control::LockQuery`] with this `id`.
+    LockState {
+        id: u64,
+        state: LockRead,
+    },
+    /// Daemon -> helper, stream 0 only: read the phone's clipboard for an agent. `id` is
+    /// lanternd's request id, echoed by the [`Control::ClipResult`].
+    ClipRead {
+        id: u64,
+    },
+    /// Daemon -> helper, stream 0 only: set the phone's clipboard to `text` (at most
+    /// [`MAX_CLIP`] bytes) for an agent. `id` is echoed by the [`Control::ClipResult`]. The text
+    /// is never logged; [`ClipText`]'s `Debug` prints its size.
+    ClipWrite {
+        id: u64,
+        text: ClipText,
+    },
+    /// Helper -> daemon, stream 0 only: the answer to the [`Control::ClipRead`] or
+    /// [`Control::ClipWrite`] with this `id`. A read's `text` (absent when the clipboard holds
+    /// none) and `sensitive` (absent when false); on failure `code`/`error` say why (`locked`,
+    /// `clip_unavailable`, `stale`, ...). A write's success has only `id`. Each optional field is
+    /// absent when `None`.
+    ClipResult {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<ClipText>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        sensitive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// A notification title or text: the bare string on the wire; Debug prints `NotifText(<n> bytes)`,
@@ -567,14 +608,16 @@ impl fmt::Debug for SecretPin {
 }
 
 /// Why the helper reported [`Control::Locked`]: a PC copy couldn't land / a phone copy read back
-/// empty (`clipboard`), an app failed to open (`open`) while the phone was locked, or the
-/// session came up with the phone surely locked (`session`, sent at most once per helper session).
+/// empty (`clipboard`), an app failed to open (`open`) while the phone was locked, the
+/// session came up with the phone surely locked (`session`, sent at most once per helper
+/// session), or an agent's [`Control::LockQuery`] read the phone surely locked (`agent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LockReason {
     Clipboard,
     Open,
     Session,
+    Agent,
 }
 
 /// What `lantern connect|disconnect` asks lanternd to do.
@@ -2532,5 +2575,327 @@ mod tests {
         assert_eq!(MAX_KEYCODE, 316);
         // A maximal PNG's base64 stays under one frame.
         const { assert!(MAX_SHOT_PNG.div_ceil(3) * 4 + 4096 <= MAX_PAYLOAD as usize) };
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Plan 8b: lock read, agent clipboard and notifications
+
+    fn secret_notif() -> AgentNotif {
+        AgentNotif {
+            key: "0123456789abcdef0123456789abcdef".into(),
+            pkg: "com.example.chat".into(),
+            user: 0,
+            label: None,
+            title: NotifText::new(SECRET.into()),
+            text: NotifText::new(SECRET.into()),
+            when: 1_794_960_000_000,
+        }
+    }
+
+    fn all_calls_8b() -> Vec<AgentCall> {
+        vec![
+            AgentCall::Unlock {
+                serial: "ZD222LMDFV".into(),
+            },
+            AgentCall::ReadClip {
+                serial: "20e9318".into(),
+            },
+            AgentCall::WriteClip {
+                serial: "20e9318".into(),
+                text: ClipText::new("Lantern test ✓ \"q\"".into()),
+            },
+            AgentCall::ListNotifs {
+                serial: "20e9318".into(),
+            },
+            AgentCall::OpenNotif {
+                serial: "20e9318".into(),
+                key: "0123456789abcdef0123456789abcdef".into(),
+            },
+        ]
+    }
+
+    fn all_results_8b() -> Vec<AgentResult> {
+        let mut labelled = secret_notif();
+        labelled.label = Some("Settings".into());
+        vec![
+            AgentResult::Unlock {
+                serial: "ZD222LMDFV".into(),
+                outcome: UnlockOutcome::Waiting,
+                detail: Some(unlock_detail::NO_SAVED_PIN.into()),
+            },
+            AgentResult::Unlock {
+                serial: "ZD222LMDFV".into(),
+                outcome: UnlockOutcome::Unlocked,
+                detail: None,
+            },
+            AgentResult::Unlock {
+                serial: "20e9318".into(),
+                outcome: UnlockOutcome::AlreadyUnlocked,
+                detail: None,
+            },
+            AgentResult::Clip {
+                serial: "20e9318".into(),
+                text: Some(ClipText::new("Lantern test ✓ \"q\"".into())),
+                sensitive: true,
+            },
+            AgentResult::Clip {
+                serial: "20e9318".into(),
+                text: None,
+                sensitive: false,
+            },
+            AgentResult::ClipWritten {
+                serial: "20e9318".into(),
+            },
+            AgentResult::Notifs {
+                serial: "20e9318".into(),
+                notifs: vec![secret_notif(), labelled],
+            },
+        ]
+    }
+
+    #[test]
+    fn agent_types_roundtrip_8b() {
+        for call in all_calls_8b() {
+            let c = Control::AgentCall { id: 7, call };
+            assert_eq!(Control::decode(&c.encode()).unwrap(), c);
+        }
+        for ok in all_results_8b() {
+            let c = Control::AgentReply {
+                id: 7,
+                ok: Some(ok),
+                err: None,
+            };
+            assert_eq!(Control::decode(&c.encode()).unwrap(), c);
+        }
+        let ops: Vec<String> = all_calls_8b()
+            .iter()
+            .map(|c| {
+                serde_json::to_value(c).unwrap()["op"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                "unlock",
+                "read_clip",
+                "write_clip",
+                "list_notifs",
+                "open_notif"
+            ]
+        );
+
+        let unlock = serde_json::to_string(&AgentResult::Unlock {
+            serial: "s".into(),
+            outcome: UnlockOutcome::AlreadyUnlocked,
+            detail: None,
+        })
+        .unwrap();
+        assert_eq!(
+            unlock,
+            r#"{"op":"unlock","serial":"s","outcome":"already_unlocked"}"#
+        );
+        assert!(!unlock.contains("detail"));
+        let clip = serde_json::to_string(&AgentResult::Clip {
+            serial: "s".into(),
+            text: None,
+            sensitive: false,
+        })
+        .unwrap();
+        assert_eq!(clip, r#"{"op":"clip","serial":"s","sensitive":false}"#);
+        assert!(!clip.contains("text"));
+        assert_eq!(
+            serde_json::to_string(&AgentResult::ClipWritten { serial: "s".into() }).unwrap(),
+            r#"{"op":"clip_written","serial":"s"}"#
+        );
+        let mut n = secret_notif();
+        n.title = NotifText::new("t".into());
+        n.text = NotifText::new("x".into());
+        assert_eq!(
+            serde_json::to_string(&n).unwrap(),
+            r#"{"key":"0123456789abcdef0123456789abcdef","pkg":"com.example.chat","user":0,"title":"t","text":"x","when":1794960000000}"#
+        );
+
+        let bare = Control::ClipResult {
+            id: 52,
+            text: None,
+            sensitive: false,
+            code: None,
+            error: None,
+        };
+        let s = String::from_utf8(bare.encode()).unwrap();
+        assert_eq!(s, r#"{"t":"clip_result","id":52}"#);
+        assert_eq!(Control::decode(s.as_bytes()).unwrap(), bare);
+        for c in [
+            Control::LockQuery { id: 51 },
+            Control::LockState {
+                id: 51,
+                state: LockRead::Unknown,
+            },
+            Control::ClipRead { id: 52 },
+            Control::ClipWrite {
+                id: 53,
+                text: ClipText::new("Lantern test".into()),
+            },
+            Control::ClipResult {
+                id: 53,
+                text: None,
+                sensitive: false,
+                code: Some(code::STALE.into()),
+                error: Some("stale".into()),
+            },
+        ] {
+            assert_eq!(Control::decode(&c.encode()).unwrap(), c);
+        }
+        assert_eq!(
+            Control::LockQuery { id: 1 }.encode(),
+            br#"{"t":"lock_query","id":1}"#
+        );
+        for (state, s) in [
+            (LockRead::Locked, "locked"),
+            (LockRead::Unlocked, "unlocked"),
+            (LockRead::Unknown, "unknown"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), s);
+        }
+        for (outcome, s) in [
+            (UnlockOutcome::Unlocked, "unlocked"),
+            (UnlockOutcome::AlreadyUnlocked, "already_unlocked"),
+            (UnlockOutcome::Waiting, "waiting"),
+        ] {
+            assert_eq!(serde_json::to_value(outcome).unwrap(), s);
+        }
+        assert_eq!(
+            [
+                code::LOCK_UNKNOWN,
+                code::UNLOCK_UNAVAILABLE,
+                code::CLIP_UNAVAILABLE,
+                code::NOTIFS_OFF,
+                code::NOTIFS_UNAVAILABLE,
+                code::NO_NOTIFICATION,
+            ],
+            [
+                "lock_unknown",
+                "unlock_unavailable",
+                "clip_unavailable",
+                "notifs_off",
+                "notifs_unavailable",
+                "no_notification",
+            ]
+        );
+    }
+
+    #[test]
+    fn lock_reason_agent_roundtrip() {
+        for (reason, s) in [
+            (LockReason::Agent, "agent"),
+            (LockReason::Clipboard, "clipboard"),
+            (LockReason::Open, "open"),
+            (LockReason::Session, "session"),
+        ] {
+            let json = format!(r#"{{"t":"locked","reason":"{s}"}}"#);
+            let c = Control::Locked { reason };
+            assert_eq!(String::from_utf8(c.encode()).unwrap(), json);
+            assert_eq!(Control::decode(json.as_bytes()).unwrap(), c);
+        }
+    }
+
+    #[test]
+    fn redacting_debug_8b() {
+        let cases = vec![
+            Control::ClipWrite {
+                id: 53,
+                text: ClipText::new(SECRET.into()),
+            },
+            Control::ClipResult {
+                id: 52,
+                text: Some(ClipText::new(SECRET.into())),
+                sensitive: true,
+                code: None,
+                error: None,
+            },
+            Control::AgentCall {
+                id: 7,
+                call: AgentCall::WriteClip {
+                    serial: "20e9318".into(),
+                    text: ClipText::new(SECRET.into()),
+                },
+            },
+            Control::AgentReply {
+                id: 7,
+                ok: Some(AgentResult::Clip {
+                    serial: "20e9318".into(),
+                    text: Some(ClipText::new(SECRET.into())),
+                    sensitive: false,
+                }),
+                err: None,
+            },
+            Control::AgentReply {
+                id: 7,
+                ok: Some(AgentResult::Notifs {
+                    serial: "20e9318".into(),
+                    notifs: vec![secret_notif()],
+                }),
+                err: None,
+            },
+        ];
+        for c in &cases {
+            for d in [format!("{c:?}"), format!("{c:#?}")] {
+                assert!(!d.contains(SECRET), "secret leaked through Debug");
+                assert!(!d.contains("5813"), "secret leaked through Debug");
+            }
+        }
+        assert_eq!(
+            format!("{:?}", ClipText::new(SECRET.into())),
+            "ClipText(21 bytes)"
+        );
+        let t = ClipText::new(SECRET.into());
+        assert_eq!((t.expose(), t.len(), t.is_empty()), (SECRET, 21, false));
+        assert!(ClipText::new(String::new()).is_empty());
+    }
+
+    #[test]
+    fn decode_error_quotes_nothing_8b() {
+        let write = Control::ClipWrite {
+            id: 53,
+            text: ClipText::new(SECRET.into()),
+        }
+        .encode();
+        let notifs = Control::AgentReply {
+            id: 7,
+            ok: Some(AgentResult::Notifs {
+                serial: "20e9318".into(),
+                notifs: vec![secret_notif()],
+            }),
+            err: None,
+        }
+        .encode();
+        // Cut inside the secret and right after it.
+        let at = |b: &[u8]| {
+            b.windows(SECRET.len())
+                .position(|w| w == SECRET.as_bytes())
+                .unwrap()
+        };
+        let (w, n) = (at(&write), at(&notifs));
+        // serde_json quotes a wrong-typed or unknown string value in its own message.
+        let wrong_write = format!(r#"{{"t":"clip_write","id":"{SECRET}","text":"x"}}"#);
+        let wrong_notif = String::from_utf8(notifs.clone())
+            .unwrap()
+            .replace("1794960000000", &format!("\"{SECRET}\""));
+        for bad in [
+            &write[..w + 10],
+            &write[..write.len() - 3],
+            &notifs[..n + 10],
+            &notifs[..notifs.len() - 3],
+            wrong_write.as_bytes(),
+            wrong_notif.as_bytes(),
+        ] {
+            let error = Control::decode(bad).unwrap_err().to_string();
+            assert!(!error.contains(SECRET), "{error}");
+            assert!(!error.contains("zq7"), "{error}");
+            assert!(!error.contains("5813"), "{error}");
+        }
     }
 }

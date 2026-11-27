@@ -346,6 +346,11 @@ fn op_name(call: &AgentCall) -> &'static str {
         AgentCall::Scroll { .. } => "scroll",
         AgentCall::Key { .. } => "key",
         AgentCall::Type { .. } => "type",
+        AgentCall::Unlock { .. } => "unlock",
+        AgentCall::ReadClip { .. } => "read_clip",
+        AgentCall::WriteClip { .. } => "write_clip",
+        AgentCall::ListNotifs { .. } => "list_notifs",
+        AgentCall::OpenNotif { .. } => "open_notif",
     }
 }
 
