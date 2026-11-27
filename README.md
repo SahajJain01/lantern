@@ -118,7 +118,11 @@ Build only: `python3 tools/build.py helper` (jar), `companion` (APK) or `all` (b
 `cargo build --release`). The companion is signed with a key created on first build at
 `~/.local/share/lantern/companion-signing.p12` (`LANTERN_COMPANION_KEY` overrides). The build
 pins that key's certificate into the helper, which links only to a companion signed with it.
-Tests: `cd host && cargo test`.
+Tests: `cd host && cargo test`. The KWin script's self-tests need node:
+`python3 -m unittest tools/test_kwin_script.py` finds it on `PATH`, then at `$LANTERN_NODE`; without
+it they skip with one line `KWIN SCRIPT TESTS SKIPPED: node not found` on stderr, and with
+`LANTERN_REQUIRE_NODE=1` they fail instead (the gate runs with `LANTERN_NODE` set and
+`LANTERN_REQUIRE_NODE=1`).
 
 ## Use
 
@@ -129,6 +133,7 @@ lantern open --phone 20e9318 com.android.settings   # on that phone (adb serial)
 lantern status                        # daemon state as JSON
 lantern disconnect [<serial>]         # switch the phone off in Lantern (phone restored); it stays off
 lantern connect [<serial>]            # switch it on and connect it
+lantern mcp                           # an MCP server on stdio for AI agents (see "AI agents (MCP)")
 ```
 
 You rarely need the command: once a phone has connected, every app on its launcher (each
@@ -429,6 +434,120 @@ name). An update of the same notification replaces the shown one.
   Plasma's, not Lantern's. Android may give Lantern a redacted text for one-time codes; Lantern
   shows what it gets.
 
+## AI agents (MCP)
+
+`lantern mcp` is a local [MCP](https://modelcontextprotocol.io) server over stdio (protocol
+2025-06-18, tools only). An AI agent on this PC that runs it can use your connected phones
+through Lantern windows, the way you do with the mouse and keyboard. It talks to lanternd, so
+lanternd must be running.
+
+**Register it:**
+- Claude Code: `claude mcp add lantern -- lantern mcp`
+- Hermes Agent (`~/.hermes/config.yaml`, key `mcp_servers`):
+
+  ```yaml
+  mcp_servers:
+    lantern:
+      command: lantern
+      args: [mcp]
+  ```
+- Any other MCP client: run `lantern mcp` as a stdio server (no arguments; it needs your
+  session's `XDG_RUNTIME_DIR` to find lanternd, which most clients pass on; without it every
+  call answers `not_connected`).
+
+**What an agent can do** (tools): list your phones (`list_phones`), connect or disconnect one
+(`connect_phone`, `disconnect_phone`), list a phone's apps (`list_apps`), open an app in its
+normal Lantern window (`open_app`; an app already open is reused; a window opened for an agent
+starts at your remembered size for that app but never changes it, even if you then click that
+app and work in the agent's window: a resize you make there is not remembered) and close a window
+(`close_window`), list the windows (`list_windows`), read a window's element tree (`read_tree`:
+each element's class, text, description, resource id, bounds and flags, from Android's
+accessibility API) and take its screenshot (`screenshot`, a PNG of what the window shows), and
+tap, long-press, swipe, scroll, press keys and type text in that window (`tap`, `long_press`,
+`swipe`, `scroll`, `press_key`, `type_text`). `type_text` adds the text to the end of the field
+the agent tapped: Lantern sets the field's text on the phone directly (through the same
+accessibility connection as the tree), not through the Lantern keyboard, so it works while you
+type in another program on the PC. It never takes the PC's keyboard focus; the phone's own focus
+may move to the agent's window for the moment of the type, and Lantern hands it back to your
+Lantern window of that phone right after. Like the other actions it waits while you use that
+phone (3 s after your last input in any of that phone's windows). Input of yours on that phone
+while the text waits keeps any other agent action off that phone until the phone answers; the
+phone sets nothing once a second has passed since it got the text, a set that does happen is
+reported to the agent as done, and Lantern then hands the phone's focus back to your window; an
+app that ignores this
+answers `not_applied`, and with no text field focused the agent is told to tap one first. In a
+password field the text replaces what is there. Coordinates are the window's pixels; an element
+from the last tree read can be named instead of a point (elements the window doesn't show, such
+as list rows scrolled out of view, are marked `offscreen` and must be scrolled into view first).
+Apps that draw their own content (games, maps, some web views) have little or no tree: the agent
+then works from the screenshot.
+
+**What it can't do, whatever the agent's settings:**
+- Act anywhere but the window it names: input goes only to that window's display on that
+  window's phone, never to the phone's own screen (display 0), never to another phone.
+- Take your keyboard focus: a window an agent opens comes up behind the window you are using,
+  without taking its focus (Lantern loads a small KWin script of its own while lanternd runs, and
+  unloads it when lanternd stops; it changes no KWin setting and touches only agents' windows;
+  if KWin refuses it, lanternd's log says so once and the window may take focus); if you are in
+  one of your Lantern windows of that phone, Lantern also gives that window the phone's focus back
+  right after the agent's window opens (with no Lantern window of that phone focused, the phone's
+  own focus may stay on the agent's window until it closes), and when an
+  agent acts in one window of a phone while you are typing in another window of that phone,
+  Lantern gives your window the phone's focus back when the action ends, so your next typing
+  lands there. If the action was stopped early (by your input), your next key, typed text or
+  scroll in your window first moves the phone's focus back to it; the keyboard takes about
+  300 ms to follow, so the first character or two right then may be lost.
+- Act while you are using that phone: any input of yours in any window of a phone pauses agent
+  actions on that phone for 3 s (the agent is told to retry); a gesture it was making is stopped
+  at once and its touch lifted, and text it was waiting to type is not set if the phone got it more than a second ago (a set the
+  phone makes before that is reported as done, and your window gets the phone's focus back after it). A mouse button or key you hold down counts as using the phone for
+  as long as you hold it, even with the mouse still, and the 3 s run from when you let go.
+  Reads (trees, screenshots, lists) keep working. (Only your mouse passing over a window without
+  a button pressed is not input: it may spoil an agent's long press or swipe, never your own.)
+- Press Home, power, volume, brightness, media, call, camera, assistant, app-switch or other keys
+  that act on the whole phone rather than the window (refused; see `docs/protocol.md`). Back,
+  Enter, Tab, arrows and the like work.
+- Read your PIN: no tool reads the phone's own screen, the lock screen, Lantern's PIN dialog or
+  KDE Wallet. A password field's text is never read.
+- Set Lantern up or remove it: setup, Remove and `lantern undo-setup` are not tools.
+
+**What it costs you:**
+- While an agent reads a tree, the phone's `accessibility_enabled` setting reads 1 and apps can
+  see accessibility as switched on (Android does that while a UiAutomation connection is up, and
+  puts it back after it closes; Lantern closes it about 2 s after the last read and never writes
+  the setting itself). An agent that reads the tree all the time keeps it on all the time.
+- Each time that connection closes, Android itself writes the phone's two screen-rotation
+  settings (`accelerometer_rotation`, `user_rotation`) back to how they were when it opened.
+  Normally that leaves them as you had them; but if you change auto-rotate on the phone while an
+  agent keeps reading, your change is undone at the close, and with rotation locked while an app
+  had turned the phone's own screen, the lock can end at that app's rotation. Lantern never
+  writes these settings (that would fight Android); set the rotation again on the phone if so.
+- Another project's UI test or `uiautomator` on the same phone crashes if it starts during those
+  seconds; the other way round, while such a tool runs, the agent's `read_tree` is refused "UI
+  automation is in use by another tool" (Lantern doesn't retry it by itself).
+- `disconnect_phone` is your per-phone choice, as if you had unticked the phone in the tray: the
+  phone stays switched off until you or an agent connects it again. `connect_phone` connects it
+  and it reconnects by itself from then on, as after your own Connect.
+- An agent can operate any app in a Lantern window, Settings included, so it can change a phone
+  setting through the Settings app. That is your agent harness's call (what you allow the agent
+  to do), not Lantern's.
+- Screenshots and trees go to the agent and from there to wherever the agent sends them (for a
+  cloud model, its provider). Lantern itself never logs or stores a tree's text, a screenshot or
+  typed text: its logs keep window ids, sizes and counts.
+- **Locked PC:** untested so far. lanternd doesn't know whether your PC is locked; an agent can
+  open a window while it is, and that window probably comes up and answers screenshots, showing
+  on your desktop when you unlock. The worst case is that `open_app` answers `timeout` after
+  20 s. The acceptance run (R7) checks it.
+- **Locked phone:** a PIN-locked phone answers `open_app` with `locked` and Lantern's usual
+  "Unlock your …" notice (or its saved PIN, Plan 7) appears; the agent can't unlock it. After the
+  unlock Lantern reopens the app, still as the agent's window (behind yours, not saving its size).
+- **Limits** an agent meets: a tree read waits up to 10 s, a screenshot 5 s (a maximised window
+  with a busy picture on a 4K screen can take longer: the agent then gets `timeout`, never a
+  hang), an open 20 s; at
+  most 2000 elements per tree (longer trees say `truncated`), a screenshot at most 5 MiB (bigger
+  ones are halved, up to twice); one action at a time per phone (a second one is `busy`); at most
+  16 agents connected at once, each with at most 8 requests waiting.
+
 ## What it does to your phone
 
 While a phone is connected (see [Phones](#phones-connect-autoconnect): you connect it, or it
@@ -550,7 +669,7 @@ reinstall or remove the companion with `adb uninstall dev.lantern.companion`).
 ## Acceptance test (real phone + KDE desktop)
 
 ```sh
-python3 tools/build.py install && python3 tools/device_test.py   # items 1–7, 9–13, 15–20, 22–23, 34–38, 40–41, unattended
+python3 tools/build.py install && python3 tools/device_test.py   # items 1–7, 9–13, 15–20, 22–23, 34–38, 40–41, 44–49, unattended
 python3 tools/device_test.py --manual                            # adds 8, 14, 21, 24–27, 33, 42–43: cable pulls, PIN, clicks
 python3 tools/device_test.py --pair --manual --only 28 29 30      # two phones at once (type the Motorola PIN if asked)
 python3 tools/device_test.py --pair --manual                     # also 31 (cable pull), 32 (PIN)
@@ -588,8 +707,18 @@ mid-session is logged, 38 notification access is granted and taken back when the
 a popup and on one in the notification history (manual: you click), 43 the saved PIN on the
 PIN-locked Motorola (manual: the suite ticks "Remember {phone}'s PIN", you type the PIN once,
 then Lantern unlocks the phone by itself after a lock and after a lanternd restart; the cleanup
-unticks the row and checks no item is left in KDE Wallet, which it reads only as item counts).
-Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
+unticks the row and checks no item is left in KDE Wallet, which it reads only as item counts),
+44–49 act as an AI agent through `lantern mcp`: 44 reads Settings' element tree (and checks
+`accessibility_enabled` goes back and another tool can use UiAutomation afterwards), 45 taps an
+entry, goes back and takes a screenshot, 46 types into the test screen, 47 your input pauses the
+agent, 48 an agent-opened window takes no keyboard focus (real, unlocked desktop), 49 another
+tool holding UiAutomation is reported as "in use" (the suite starts that holder itself and kills
+only it, by the pid its own shell printed). Each of 44–49 also checks that
+`accessibility_enabled` and both rotation settings read as before at its end; 44, 45 and 47–49
+refuse to start while Settings already has a Lantern window on the phone (close it first); 44
+and 49 print `SKIP … (cannot judge: …)` when one of your accessibility services is on, which is
+not a pass. If a run is killed, the next run's cleanup deletes item 44's dump file and closes
+only the exact agent windows it recorded (same lanternd run only). Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
 exactly two phones attached (`LANTERN_OTHER_SERIAL`, else the only other one) and puts both phones, both records
 and the settings back afterwards. Manual items print every step up front, never read the
 keyboard, and wait on what the suite can see (adb, `lantern status`, the lanternd journal,
@@ -632,7 +761,7 @@ frames while the Plasma session is locked, so the window items fail there; `--ne
 - `android/helper/`: the phone helper (Java, no Gradle; vendored scrcpy 5.0.1 wrappers).
 - `android/companion/`: the companion app (app list, Lantern keyboard; APK built without Gradle).
 - `host/proto/`: wire protocol (`docs/protocol.md`).
-- `host/lantern/`: daemon and window (Rust).
+- `host/lantern/`: daemon, window and `lantern mcp` (Rust).
 - `tools/`: `build.py` (build, install), `device_test.py` (acceptance).
 
 ## Roadmap
@@ -675,6 +804,13 @@ Plan 7 (saved phone PIN) is implemented on top of Plan 6, with its on-device acc
 do: **Remember {phone}'s PIN** keeps a phone's PIN in KDE Wallet, and Lantern unlocks that
 phone by itself once per locked spell, forgetting a PIN the phone rejects.
 
+Plan 8a (AI agents, part A) is implemented on top of Plan 7, with its on-device acceptance still
+to do: `lantern mcp`, a local MCP server through which an agent lists phones, apps and windows,
+opens and closes apps, reads a window's element tree, takes its screenshot and taps, swipes,
+scrolls, presses keys and types in that window. Plan 8b adds the PIN unlock as a tool, the
+clipboard and phone notifications for agents; Plan 8c (agents while the PC is locked) only if
+the acceptance shows it is needed.
+
 **Plan 4: integration (later)**
 - Drag and drop files from the PC to the phone, through Android share with a Downloads fallback.
 - Phone audio on the PC (one stream).
@@ -701,6 +837,8 @@ Not yet verified:
   from Plasma's notification history, a work-profile app's notification;
 - the saved PIN on a real phone and wallet (Plan 7's acceptance), including the first unlock
   after a phone reboot;
+- AI agents on real phones (Plan 8a's acceptance): trees and taps in Settings, a work-profile
+  app's tree, your typing after an agent action, an agent's window while the PC is locked;
 - app-initiated rotation on a real device;
 - long runs with 5–6 windows;
 - interactive play in games.

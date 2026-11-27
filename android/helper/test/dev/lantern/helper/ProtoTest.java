@@ -197,6 +197,89 @@ public final class ProtoTest {
             frameBytes(Proto.KIND_CONTROL, 0, new TestCodec().encode(built))), "frame bytes");
     }
 
+    /** lanternd's {@code ui_tree} request decodes on the helper (Task 1's golden). */
+    static void goldenUiTreeMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_ui_tree");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("ui_tree", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "ui_tree is a known type");
+        check(Msg.TYPES.contains("ui_tree_result"), "ui_tree_result is a known type");
+        eq(41L, m.num("id"), "id");
+        eq(3L, m.num("win"), "win");
+        eq(2, m.fields().size(), "id and win only");
+    }
+
+    /**
+     * A JSON object writer that escapes strings as the platform org.json does for the characters in
+     * the golden ({@code "} and {@code \}); TestCodec writes strings raw, which the escaped node
+     * list cannot survive.
+     */
+    private static byte[] encodeEscaped(Msg m) {
+        StringBuilder b = new StringBuilder("{");
+        UiTree.Writer.quote(b, "t");
+        b.append(':');
+        UiTree.Writer.quote(b, m.t);
+        for (java.util.Map.Entry<String, Object> e : m.fields().entrySet()) {
+            b.append(',');
+            UiTree.Writer.quote(b, e.getKey());
+            b.append(':');
+            if (e.getValue() instanceof String) {
+                UiTree.Writer.quote(b, (String) e.getValue());
+            } else {
+                b.append(e.getValue());
+            }
+        }
+        return b.append('}').toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** The helper's ui_tree_result (node list built by UiTree.Writer) is byte-identical to Rust's. */
+    static void goldenUiTreeResultMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_ui_tree_result");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        StringBuilder nodes = new StringBuilder("[");
+        UiTree.Writer.node(nodes, 0, -1, "android.widget.FrameLayout", null, null, null, new int[] {0, 0, 720, 1440}, "n");
+        nodes.append(',');
+        UiTree.Writer.node(nodes, 1, 0, "android.widget.TextView", "Lantern test \u2713 \"q\"", null, null,
+            new int[] {24, 96, 696, 160}, "cn");
+        nodes.append(']');
+        eq("[{\"i\":0,\"p\":-1,\"c\":\"android.widget.FrameLayout\",\"b\":[0,0,720,1440],\"f\":\"n\"},"
+            + "{\"i\":1,\"p\":0,\"c\":\"android.widget.TextView\",\"t\":\"Lantern test \u2713 \\\"q\\\"\",\"b\":[24,96,696,160],\"f\":\"cn\"}]",
+            nodes.toString(), "node list");
+        Msg built = Msg.of("ui_tree_result").put("id", 41L).put("win", 3).put("w", 720).put("h", 1440)
+            .put("nodes", nodes.toString()).put("truncated", Boolean.TRUE);
+        check(Arrays.equals(Files.readAllBytes(golden("control_ui_tree_result")),
+            frameBytes(Proto.KIND_CONTROL, 0, encodeEscaped(built))), "frame bytes");
+    }
+
+    /** lanternd's {@code ui_type} request decodes on the helper (design amendment 21). */
+    static void goldenUiTypeMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_ui_type");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("ui_type", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "ui_type is a known type");
+        check(Msg.TYPES.contains("ui_type_result"), "ui_type_result is a known type");
+        eq(43L, m.num("id"), "id");
+        eq(3L, m.num("win"), "win");
+        eq("vi\u1ec7 \u2713", m.str("text"), "text");
+        eq(3, m.fields().size(), "id, win and text only");
+    }
+
+    /** The helper's ui_type_result (as UiTree builds it) is byte-identical to Rust's. */
+    static void goldenUiTypeResultMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_ui_type_result");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        Msg built = Msg.of("ui_type_result").put("id", 43L).put("win", 3)
+            .put("error", "the field did not take the text").put("code", "not_applied");
+        check(Arrays.equals(Files.readAllBytes(golden("control_ui_type_result")),
+            frameBytes(Proto.KIND_CONTROL, 0, encodeEscaped(built))), "frame bytes");
+    }
+
     static void goldenNotifRemovedMatchesRust() throws Exception {
         Proto.Frame f = readOnly("control_notif_removed");
         eq(Proto.KIND_CONTROL, f.kind, "kind");
@@ -490,6 +573,10 @@ public final class ProtoTest {
             {"goldenNotifStateMatchesRust", (Case) ProtoTest::goldenNotifStateMatchesRust},
             {"goldenHelloNotificationsOff", (Case) ProtoTest::goldenHelloNotificationsOff},
             {"goldenBlurIsHostOnly", (Case) ProtoTest::goldenBlurIsHostOnly},
+            {"goldenUiTreeMatchesRust", (Case) ProtoTest::goldenUiTreeMatchesRust},
+            {"goldenUiTreeResultMatchesRust", (Case) ProtoTest::goldenUiTreeResultMatchesRust},
+            {"goldenUiTypeMatchesRust", (Case) ProtoTest::goldenUiTypeMatchesRust},
+            {"goldenUiTypeResultMatchesRust", (Case) ProtoTest::goldenUiTypeResultMatchesRust},
             {"validNotifKeyMatchesRust", (Case) ProtoTest::validNotifKeyMatchesRust},
             {"linkTypesAddLinkOnly", (Case) ProtoTest::linkTypesAddLinkOnly},
             {"newTypesAndLimits", (Case) ProtoTest::newTypesAndLimits},

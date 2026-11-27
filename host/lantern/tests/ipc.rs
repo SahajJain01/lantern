@@ -1676,7 +1676,9 @@ async fn open_of_other_phones_app_is_refused_after_sync() {
 // --- daemon control: Connect, Disconnect, Undo, Quit -----------------------------------------
 
 use lantern::daemon::companion;
-use lantern::daemon::control::{Command, ConnectEvent, Opener, PhoneView, UndoRunner, View};
+use lantern::daemon::control::{
+    Command, ConnectEvent, OpenFor, Opener, PhoneView, UndoRunner, View,
+};
 use lantern::daemon::phones::Timing;
 use lantern::settings::Settings;
 use lantern_proto::{DaemonCmd, PhoneState};
@@ -1698,6 +1700,8 @@ struct Ctl {
     opened: Arc<std::sync::Mutex<Vec<(String, String, u32)>>>,
     /// The activation token of each of those opens, in the same order.
     open_tokens: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    /// Whether each of those opens was marked as an agent's, in the same order.
+    open_agent: Arc<std::sync::Mutex<Vec<bool>>>,
     /// The daemon's settings (`autoconnect`), if it has any.
     settings: Option<SettingsHandle>,
     stop: Option<oneshot::Sender<()>>,
@@ -1840,13 +1844,19 @@ fn start_ctl_ports(
     let opens = opened.clone();
     let open_tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
     let tokens = open_tokens.clone();
+    let open_agent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let agent_flags = open_agent.clone();
     let opener: Opener = Arc::new(
-        move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
+        move |serial: &str, pkg: &str, user: u32, open_for: OpenFor<'_>| {
             opens
                 .lock()
                 .unwrap()
                 .push((serial.to_owned(), pkg.to_owned(), user));
-            tokens.lock().unwrap().push(token.map(str::to_owned));
+            tokens
+                .lock()
+                .unwrap()
+                .push(open_for.token().map(str::to_owned));
+            agent_flags.lock().unwrap().push(open_for.is_agent());
         },
     );
     let settings = opts.autoconnect.map(|autoconnect| {
@@ -1923,6 +1933,7 @@ fn start_ctl_ports(
         connect,
         opened,
         open_tokens,
+        open_agent,
         settings,
         stop: Some(stop),
         task,
@@ -2049,6 +2060,11 @@ impl Ctl {
 
     fn opened(&self) -> Vec<(String, String, u32)> {
         self.opened.lock().unwrap().clone()
+    }
+
+    /// For each open so far, whether it was marked as an agent's.
+    fn agent_flags(&self) -> Vec<bool> {
+        self.open_agent.lock().unwrap().clone()
     }
 
     async fn shutdown(mut self) {
@@ -2975,6 +2991,8 @@ async fn pending_connect_opens_once() {
     assert_eq!(helper.next_session().await, 0);
     ctl.ready("b").await;
     assert_eq!(ctl.opened(), [("b".into(), "com.x".into(), 0)]);
+    // His request: the window takes focus as before (item 48's marker is the agents' only).
+    assert_eq!(ctl.agent_flags(), [false]);
     // A blip and ready again: not opened again.
     ctl.offline("b");
     expect_bye(&mut helper).await;
@@ -3223,6 +3241,26 @@ async fn plain_connect_for_unplugged_phone_expires() {
     ctl.online("b");
     assert_eq!(ctl.event().await, plugged_in("b", "b"));
     assert_no_session(&mut helper).await;
+    ctl.shutdown().await;
+}
+
+/// Connect with an app for a phone that is already ready opens it at once, as his open: no
+/// token and not marked as an agent's (item 48: only an agent's open loses focus).
+#[tokio::test]
+async fn connect_and_open_on_a_ready_phone_is_not_an_agent_open() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let mut ctl = start_ctl_with(port, &["dev"], None, |_| {});
+    assert_eq!(helper.next_session().await, 0);
+    ctl.ready("dev").await;
+    ctl.command(connect_and_open("dev", "com.x", 10)).await;
+    let deadline = Instant::now() + STEP;
+    while ctl.opened().is_empty() {
+        assert!(Instant::now() < deadline, "the opener was never called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ctl.opened(), [("dev".into(), "com.x".into(), 10)]);
+    assert_eq!(*ctl.open_tokens.lock().unwrap(), [None]);
+    assert_eq!(ctl.agent_flags(), [false]);
     ctl.shutdown().await;
 }
 
@@ -5161,6 +5199,11 @@ async fn notif_click_spawns_the_opener_with_token() {
     }
     assert_eq!(ctl.opened(), [("dev".into(), "com.x".into(), 10)]);
     assert_eq!(*ctl.open_tokens.lock().unwrap(), [Some("tok".to_owned())]);
+    assert_eq!(
+        ctl.agent_flags(),
+        [false],
+        "a click is his open, not an agent's"
+    );
     helper.assert_quiet().await;
     ctl.shutdown().await;
 }

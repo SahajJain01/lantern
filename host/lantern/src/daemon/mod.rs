@@ -1,3 +1,4 @@
+pub mod agent_input;
 pub mod catalog;
 pub mod companion;
 pub mod control;
@@ -26,10 +27,11 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::adb::{track_devices, Adb, DeviceEvent};
+use crate::agent_focus::AgentFocus;
 use crate::clipboard::{PcClipboard, PcOffer};
 use crate::daemon::companion::Names;
 use crate::daemon::control::{
-    Command, ConnectEvent, Notifier, Opener, PhoneView, UndoRunner, View,
+    Command, ConnectEvent, Notifier, OpenFor, Opener, PhoneView, UndoRunner, View,
 };
 use crate::daemon::phones::{on_plug, OnPlug, Timing};
 use crate::daemon::runs::{PhoneRun, RunEvent, Runs};
@@ -317,6 +319,11 @@ pub struct Parts {
     pub notif_events: Option<mpsc::Sender<NotifEvent>>,
     /// Clicks on shown phone notifications.
     pub notif_clicks: Option<mpsc::Receiver<NotifClick>>,
+    /// Agent connections' limits (`lantern mcp`); tests pass smaller ones.
+    pub agent_limits: ipc::AgentLimits,
+    /// Lantern's KWin script for agents' windows (item 48), the one [`Parts::opener`] loads:
+    /// unloaded when the run loop ends (Quit, SIGINT, SIGTERM).
+    pub agent_focus: Option<AgentFocus>,
 }
 
 /// The parts of [`Parts`] the run loop itself uses.
@@ -371,8 +378,15 @@ where
         opener,
         notif_events,
         notif_clicks,
+        agent_limits,
+        agent_focus,
     } = parts;
     let mut hub = Hub::new(Some(listener));
+    hub.set_agent_limits(agent_limits);
+    // Fix 4 round 1: a window is an agent's when its process is an agent's spawn.
+    if let Some(focus) = &agent_focus {
+        hub.set_agent_pids(focus.clone());
+    }
     if let Some(events) = notif_events {
         hub.set_notif_events(events);
     }
@@ -413,6 +427,10 @@ where
         hub, offers, controls, configured, events, starter, stop, policy,
     )
     .await;
+    // Item 48: Lantern's KWin script goes with lanternd (Quit, SIGINT, SIGTERM).
+    if let Some(focus) = agent_focus {
+        focus.stop().await;
+    }
     if let Some(path) = path {
         let _ = std::fs::remove_file(path);
     }
@@ -850,6 +868,11 @@ where
         let mut queued: Vec<Command> = Vec::new();
         // A phone's session end the notifications channel couldn't take yet: wait for room.
         let ended_room = hub.ended_room();
+        // The earliest deadline of a waiting agent request.
+        let agent_deadline = hub.agent_deadline();
+        // While an agent release (pointer cancel, key up) is owed to a helper, the loop
+        // retries it on its own after this long (it is also retried after every arm below).
+        let owed_retry = hub.owed_retry();
         tokio::select! {
             why = &mut stop => quit = Some(why),
             cmd = async { commands.as_mut().expect("guarded").recv().await }, if commands.is_some() => {
@@ -1059,7 +1082,7 @@ where
                         if until > Instant::now() {
                             tracing::info!(serial, pkg, user, "opening the requested app");
                             if let Some(opener) = &opener {
-                                opener(&serial, &pkg, user, None);
+                                opener(&serial, &pkg, user, OpenFor::User { token: None });
                             }
                         } else {
                             tracing::info!(serial, pkg, "connect-and-open request expired");
@@ -1085,6 +1108,8 @@ where
                     if let Err(wedged) = hub.on_helper(&serial, frame).await {
                         wedged_ends(&runs, wedged, &mut ended);
                     }
+                    // An unlock reopens the agents' opens its lock blocked (fix 4, N0).
+                    open_for_agents(&mut hub, opener.as_ref());
                 }
                 RunEvent::Inbound(serial, Inbound::Ended(why)) => ended.push((serial, why)),
             },
@@ -1143,7 +1168,7 @@ where
                             Ok(ClickOutcome::Open) => {
                                 tracing::info!(serial, pkg, user, "phone notification click: opening its app");
                                 if let Some(opener) = &opener {
-                                    opener(&serial, &pkg, user, token.as_deref());
+                                    opener(&serial, &pkg, user, OpenFor::User { token: token.as_deref() });
                                 }
                             }
                             Ok(ClickOutcome::Dropped(why)) => {
@@ -1166,10 +1191,15 @@ where
                     Err(_) => tracing::debug!("notifications task gone; session ends dropped"),
                 }
             }
+            _ = tokio::time::sleep_until(agent_deadline.unwrap_or_else(Instant::now)), if agent_deadline.is_some() => {
+                hub.expire_agents();
+            }
+            _ = tokio::time::sleep(owed_retry.unwrap_or_default()), if owed_retry.is_some() => {}
             event = hub.next_event() => {
                 if let Err(wedged) = hub.on_client(event).await {
                     wedged_ends(&runs, wedged, &mut ended);
                 }
+                open_for_agents(&mut hub, opener.as_ref());
                 queued.extend(hub.take_commands());
                 for (serial, pkg, user) in hub.take_refused() {
                     let name = names.get(&serial).unwrap_or_else(|| serial.clone());
@@ -1194,6 +1224,16 @@ where
                         offers = None;
                     }
                 }
+            }
+        }
+        // After every arm (a deadline, a gone agent and any event can owe a release, and the
+        // retry timer lands here): owed releases go out now, not with the phone's next frame.
+        if hub.owed_retry().is_some() {
+            // A phone already found wedged this turn is not waited on twice (its session ends
+            // below, which drops what it owed).
+            let wedged_now: Vec<String> = ended.iter().map(|(s, _)| s.clone()).collect();
+            for wedged in hub.flush_all_owed(&wedged_now).await {
+                wedged_ends(&runs, wedged, &mut ended);
             }
         }
         if let Some(why) = quit {
@@ -1267,7 +1307,7 @@ where
                     let plugged = table.plugged(&serial);
                     let open = match (open, &opener, ready) {
                         (Some((pkg, user)), Some(opener), true) => {
-                            opener(&serial, &pkg, user, None);
+                            opener(&serial, &pkg, user, OpenFor::User { token: None });
                             None
                         }
                         (open, _, _) => open,
@@ -1490,29 +1530,66 @@ fn undo_runner() -> UndoRunner {
     })
 }
 
+/// Agents' `open_app`, and agents' opens the lock blocked once their phone is unlocked:
+/// spawned with no activation token (Decision 16), marked as the agent's so its window doesn't
+/// take keyboard focus (item 48) or write his saved size (amendment 18). Only here.
+fn open_for_agents(hub: &mut Hub, opener: Option<&Opener>) {
+    let opens = hub.take_agent_opens();
+    match opener {
+        Some(opener) => {
+            for (serial, pkg, user) in opens {
+                tracing::info!(serial, pkg, user, "opening an app for an agent");
+                opener(&serial, &pkg, user, OpenFor::Agent);
+            }
+        }
+        None if !opens.is_empty() => hub.fail_agent_opens(opens),
+        None => {}
+    }
+}
+
 /// The opener's child, `lantern open --phone S [--user N] -- pkg`, built by `base` (the desktop
 /// session's environment in production). A click's activation token goes into its environment
 /// only (the window passes it on to KWin); it is never an argument or logged. Without one, an
-/// inherited `XDG_ACTIVATION_TOKEN` is removed.
-fn open_command(
+/// inherited `XDG_ACTIVATION_TOKEN` is removed. An agent's open (`for_agent`) sets
+/// [`AGENT_WINDOW_ENV`](crate::window::AGENT_WINDOW_ENV), so its window never writes his saved
+/// size; his opens remove it. The unlock prompt's reopen of his blocked opens uses it too
+/// ([`crate::unlock::reopen_command`]).
+pub(crate) fn open_command(
     base: impl FnOnce(&Path, &[String]) -> std::process::Command,
     exe: &Path,
     serial: &str,
     pkg: &str,
     user: u32,
     token: Option<&str>,
+    for_agent: bool,
 ) -> std::process::Command {
     let mut command = base(exe, &unlock::reopen_args(pkg, user, Some(serial)));
     match token {
         Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),
         None => command.env_remove("XDG_ACTIVATION_TOKEN"),
     };
+    if for_agent {
+        command.env(crate::window::AGENT_WINDOW_ENV, "1");
+    } else {
+        command.env_remove(crate::window::AGENT_WINDOW_ENV);
+    }
     command
 }
 
+/// The KWin focus handle an open goes through: an agent's only (item 48). His opens (a click,
+/// connect-and-open, Connect with an app) keep KWin's focus as before.
+fn focus_for(open_for: OpenFor<'_>, focus: Option<&AgentFocus>) -> Option<AgentFocus> {
+    if open_for.is_agent() {
+        focus.cloned()
+    } else {
+        None
+    }
+}
+
 /// Opens a connect-and-open request's app: `lantern open --phone S [--user N] -- pkg`, not
-/// waiting for the window (as the unlock prompt's reopen does).
-fn opener() -> Option<Opener> {
+/// waiting for the window (as the unlock prompt's reopen does). An agent's open goes through
+/// `focus` (item 48: its window must not take keyboard focus); his opens never do.
+fn opener(focus: Option<AgentFocus>) -> Option<Opener> {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
@@ -1521,33 +1598,34 @@ fn opener() -> Option<Opener> {
         }
     };
     Some(Arc::new(
-        move |serial: &str, pkg: &str, user: u32, token: Option<&str>| {
+        move |serial: &str, pkg: &str, user: u32, open_for: OpenFor<'_>| {
             let exe = exe.clone();
             let (serial, pkg) = (serial.to_owned(), pkg.to_owned());
-            let token = token.map(str::to_owned);
+            let token = open_for.token().map(str::to_owned);
+            let for_agent = open_for.is_agent();
+            let focus = focus_for(open_for, focus.as_ref());
             tokio::spawn(async move {
                 // desktop::command's systemctl lookup blocks: keep it off the async workers.
                 let log_pkg = pkg.clone();
-                let spawned = tokio::task::spawn_blocking(move || {
-                    let command = open_command(
+                let built = tokio::task::spawn_blocking(move || {
+                    open_command(
                         |exe, args| crate::desktop::command(exe, args),
                         &exe,
                         &serial,
                         &pkg,
                         user,
                         token.as_deref(),
-                    );
-                    tokio::process::Command::from(command)
-                        .kill_on_drop(false)
-                        .spawn()
+                        for_agent,
+                    )
                 })
                 .await;
-                match spawned {
-                    Ok(Ok(mut child)) => {
-                        let _ = child.wait().await;
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, pkg = log_pkg, "could not open the requested app")
+                match built {
+                    Ok(command) => {
+                        if let Err(error) =
+                            crate::agent_focus::open_window(command, focus.as_ref()).await
+                        {
+                            tracing::warn!(%error, pkg = log_pkg, "could not open the requested app")
+                        }
                     }
                     Err(error) => tracing::warn!(%error, pkg = log_pkg, "open task failed"),
                 }
@@ -1615,7 +1693,11 @@ pub async fn run() -> Result<()> {
     let configured = std::env::var("LANTERN_SERIAL")
         .ok()
         .filter(|s| !s.is_empty());
-    let listener = ipc::bind(&ipc::runtime_dir()?)?;
+    let runtime_dir = ipc::runtime_dir()?;
+    let listener = ipc::bind(&runtime_dir)?;
+    // Item 48: Lantern's KWin script, loaded at the first agent open, unloaded when
+    // `serve_with` ends.
+    let focus = AgentFocus::session(runtime_dir.join("lantern"));
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
     let shutdown = async move {
@@ -1730,9 +1812,11 @@ pub async fn run() -> Result<()> {
         // (`CONNECT_OFFERED`), while the prompt's notifications get through.
         connect_events,
         connect_health,
-        opener: opener(),
+        opener: opener(Some(focus.clone())),
         notif_events,
         notif_clicks,
+        agent_limits: ipc::AgentLimits::default(),
+        agent_focus: Some(focus.clone()),
     };
     // Read at each session start: a changed `lantern_keyboard`, `screen_off` or
     // `notifications` applies from the next one.
@@ -1752,8 +1836,9 @@ pub async fn run() -> Result<()> {
         RetryPolicy::default(),
     )
     .await;
-    // Quit or a signal: the run loop dropped every event sender with the hub and the controls,
-    // so the prompts close their notices and end (decision 15).
+    // Quit or a signal (`serve_with` has unloaded Lantern's KWin script): the run loop dropped
+    // every event sender with the hub and the controls, so the prompts close their notices and
+    // end (decision 15).
     close_prompts(prompts, SHUTDOWN_NOTICES).await;
     result
 }
@@ -1778,6 +1863,17 @@ mod tests {
         let mut command = std::process::Command::new(exe);
         command.args(args);
         command
+    }
+
+    #[test]
+    fn only_an_agents_open_goes_through_the_kwin_script() {
+        let never: crate::agent_focus::Connector =
+            Arc::new(|| Box::pin(async { Err(zbus::Error::Unsupported) }));
+        let focus = AgentFocus::new(PathBuf::from("/nonexistent"), never);
+        assert!(focus_for(OpenFor::Agent, Some(&focus)).is_some());
+        assert!(focus_for(OpenFor::User { token: None }, Some(&focus)).is_none());
+        assert!(focus_for(OpenFor::User { token: Some("tok") }, Some(&focus)).is_none());
+        assert!(focus_for(OpenFor::Agent, None).is_none());
     }
 
     fn token_env(command: &std::process::Command) -> Vec<Option<String>> {
@@ -1809,7 +1905,7 @@ mod tests {
     #[test]
     fn opener_puts_the_token_in_the_environment_only() {
         let exe = Path::new("/usr/bin/lantern-test");
-        let with = open_command(plain, exe, "S1", "com.x", 10, Some("tok-123"));
+        let with = open_command(plain, exe, "S1", "com.x", 10, Some("tok-123"), false);
         let args: Vec<String> = with
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1820,13 +1916,39 @@ mod tests {
         );
         assert!(!args.iter().any(|a| a.contains("tok-123")));
         assert_eq!(token_env(&with), [Some("tok-123".to_owned())]);
-        let without = open_command(plain, exe, "S1", "com.x", 0, None);
+        let without = open_command(plain, exe, "S1", "com.x", 0, None, false);
         let args: Vec<String> = without
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, ["open", "--phone", "S1", "--", "com.x"]);
         assert_eq!(token_env(&without), [None], "an inherited token is removed");
+    }
+
+    /// Ruling on accept-fix3 Important 1: only an agent's open marks its window (in the
+    /// environment, not in the arguments, title or app_id), so the window never writes his
+    /// saved size; his opens carry no marker (an inherited one is removed).
+    #[test]
+    fn only_an_agents_open_marks_its_window() {
+        let exe = Path::new("/usr/bin/lantern-test");
+        let marker = |command: &std::process::Command| -> Vec<Option<String>> {
+            command
+                .get_envs()
+                .filter(|(k, _)| *k == crate::window::AGENT_WINDOW_ENV)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let agent = open_command(plain, exe, "S1", "com.x", 0, None, true);
+        let args: Vec<String> = agent
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["open", "--phone", "S1", "--", "com.x"]);
+        assert_eq!(marker(&agent), [Some("1".to_owned())]);
+        let his = open_command(plain, exe, "S1", "com.x", 0, Some("tok"), false);
+        assert_eq!(marker(&his), [None], "his window carries no agent marker");
+        let his = open_command(plain, exe, "S1", "com.x", 0, None, false);
+        assert_eq!(marker(&his), [None]);
     }
 
     /// Decision 15: quitting waits for the prompts to end, but never longer than its cap.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41, 44-50
     python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33, 42-43 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
@@ -12,7 +12,7 @@
     python3 tools/device_test.py --only 39                           # explicit: undo + set up again
     python3 tools/device_test.py --restore-permissions               # end of acceptance: undo grants
 
-Items (43; 27 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-32 only with --pair,
+Items (49; 33 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-32 only with --pair,
 31 and 32 also with --manual; 39 only when named in --only):
      1 session_starts_on_plug              11 title_is_label
      2 open_settings_creates_one_display   12 ime_unicode_text
@@ -47,7 +47,66 @@ Items (43; 27 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-
                                            41 notification_click_opens_its_app (real bus, test seam)
                                            42 notification_real_click (manual, Sahaj clicks)
                                            43 saved_pin_unlocks (manual, Motorola, Sahaj types once)
-A full automatic run prints `27/27 PASS` when everything passes.
+                                           44 agent_reads_settings_tree (lantern mcp)
+                                           45 agent_taps_and_goes_back (lantern mcp)
+                                           46 agent_types_into_test_screen (lantern mcp)
+                                           47 his_input_pauses_the_agent (lantern mcp)
+                                           48 agent_open_takes_no_focus (real desktop, unlocked)
+                                           49 ui_automation_in_use_by_another_tool (lantern mcp)
+                                           50 agent_types_while_his_window_is_focused (real desktop, unlocked)
+A full automatic run prints `33/33 PASS` when everything passes.
+
+Plan 8a items 44-50 (automatic, SERIAL) act as an AI agent: each runs `lantern mcp` on pipes
+(`McpClient`, argument vector `lantern mcp`, JSON-RPC 2.0 by line), opens its windows only through
+`open_app` and closes them in its cleanup (the final cleanup stops any `lantern open` an agent
+item caused that still runs). Tree texts and pictures stay in memory: nothing an agent reads is
+printed or logged. Each of 44-50 reads `accessibility_enabled`, `accelerometer_rotation` and
+`user_rotation` before it starts and, once Lantern's UiAutomation is released, fails if any of
+them differs from its before value at its end (Android writes the rotation keys back itself at
+each detach; the suite and the helper write none of them). 44, 45 and 47-50 refuse to start
+while Settings already has a Lantern window on the phone (its cleanup would close a window he
+opened). 44 reads Settings' tree (at least 50 elements, some with text, not truncated); within
+1 s after the read `accessibility_enabled` reads 1, 3 s after it the value it had before (the
+suite never writes it), then `uiautomator dump` works (its file deleted unread); the helper
+logged `ui: attached` and `ui: detached` and no element text. 45 taps the Battery entry (else
+Storage; neither: it fails touching nothing; both offscreen in a short window or not laid out
+at all: it scrolls them into view first), waits for another page, presses back, takes a
+screenshot (PNG header only) and checks display 0's focused app is unchanged (read before the
+scrolls). 46 types into the
+companion's test screen (enabled once the companion is ready on the current link, disabled in
+cleanup) and reads it back from the test screen's log line; the text must come through UI
+automation (the helper's `ui: type … done`, no keyboard commit; design amendment 21). 47 has "his" Settings window scroll
+(LANTERN_DEBUG_INPUT steps); once his first step is seen (plus 0.5 s for its frame to reach
+lanternd) an agent's tap on the test screen is refused `user_active` and its read_tree works; 4
+s after his last step the tap goes through (refuses a locked desktop without --nested). 48 (real
+desktop, unlocked; refuses --nested and a locked desktop) checks KWin's active window is
+unchanged by an agent's `open_app`. 49 refuses to start while any `uiautomator` runs on the
+phone, waits until Lantern's UiAutomation is released, starts another holder (`adb shell 'echo
+$$; exec uiautomator events'`, its output never read: the pid its own shell printed, kept across
+`exec`, must be listed by `pidof uiautomator`), checks read_tree is refused `ui_in_use` while the
+holder keeps running, kills that pid only and reads again within 5 s; cleanup kills only the
+holders it started, by their printed pid. 44 and 49 print `SKIP <n> <name> (cannot judge: …)`
+when `accessibility_enabled` already reads 1 (one of his accessibility services is on): their
+check can't see Lantern's attach and release then. That is not a pass (the summary then reads
+fewer than N/N PASS): Sahaj decides (switch the service off for a re-run, or accept it as
+unjudged). 50 (real desktop, unlocked) opens "his" Settings window as he does (`lantern open
+--phone`), makes it KWin's active window (by script; with --manual by his own click on its title
+bar after KWin's focus is reset to no window, so his window holds KWin's last input as in real
+use: a scripted activation is no input) and checks that after an agent opens the test screen
+the phone's focused display is his window's again within 5 s and stays there 2 s (fix 5 (a)),
+that the agent's typed text reaches its own window's test screen while his window is focused,
+through UI automation (design amendment 21: the focused display his window's again within 3 s
+after the type, lanternd's restore; the helper's `ui: type … done`, no keyboard commit; on a failure
+it prints the timeline and the helper's type lines, numbers only).
+Backstops: each agent item records in the suite's state file, before acting, what it owes (item
+44's dump file; the Settings/companion windows it opens: the ids its `open_app` answered or that
+came since its before-list, with lanternd's MainPID). The
+final cleanup (also of a later run, after a killed one) deletes an owed dump file and closes only
+those exact recorded window ids that are still that package on that phone while the same
+lanternd runs; a record without ids (an answer lost) is warned about, never closed by guess. The
+state file is validated and written atomically; one that can't be read is never treated as
+empty or overwritten: the items that write it fail first (the agent items' records, and the
+notification items' permission originals), touching nothing.
 
 Plan 7 item 43 (manual, the Motorola only, real session bus; refused before any change with
 --nested, without --manual, on a locked desktop, with Do Not Disturb on, for another phone, with
@@ -158,7 +217,8 @@ own steps, and so do items 25 and 26 and `two_phones` (--pair).
 Needs: lanternd installed as the systemd user unit (tools/build.py install), the phone
 (LANTERN_SERIAL, default 20e9318) authorized over USB, KWin's scripting D-Bus (qdbus6) and
 Klipper's D-Bus (items 13, 17, 21, 22). Opens only com.android.settings, org.lineageos.jelly and the
-companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29, 37, 40-42 and 43), each
+companion's test screen (enabled only during items 10, 12, 13, 17, 21, 22, 29, 37, 40-42, 43, 46
+and 47), each
 for a few seconds, and touches no other window. Items 13, 17, 21, 22 and 43 save the PC clipboard's text and put it back
 afterwards; items 17 and 18 also save ~/.config/lantern/settings.toml and restore it (or remove it
 if it was absent); item 18 restarts lanternd with the keyboard off and back on; item 19
@@ -230,6 +290,11 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 class Fail(Exception):
     pass
+
+
+class CannotJudge(Fail):
+    """The item can't judge its claim on this phone as it is (e.g. an accessibility service of
+    his is on): reported as SKIP with the reason, never as a PASS."""
 
 
 class Abort(Fail):
@@ -1081,6 +1146,30 @@ def suite_state_file():
     return Path(base) / "lantern-device-test" / "state.json"
 
 
+def write_suite_state(path, state):
+    """Writes the suite's state file atomically: a temp file in the same directory, fsync, then
+    os.replace, all inside cleanup_block() (a SIGTERM/SIGHUP is held across it), so an
+    interrupted write leaves the old file whole and no temp file behind."""
+    with cleanup_block():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        done = False
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(state, indent=1) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            done = True
+        finally:
+            with cleanup_block():
+                if not done:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+
+
 def record_original(state, serial, granted):
     """`state` with `serial`'s original POST_NOTIFICATIONS grant, unless one is recorded: the
     first item's read is the original, a later item's read is the suite's own grant."""
@@ -1095,16 +1184,16 @@ def post_permission(serial=None):
     """Grants the companion POST_NOTIFICATIONS (its TEST_NOTIFY posts need it) and returns
     whether it was granted before. The original is recorded in the suite's state file first.
     No item revokes it (R8: a revoke kills the companion's process mid-session); the run
-    sheet's final restore does, where it was not granted before."""
+    sheet's final restore does, where it was not granted before. A state file that can't be
+    used (unreadable, not JSON, a bad shape) is never treated as empty: that would record the
+    suite's own earlier grant as the original. It fails first, nothing read or granted (W4)."""
     serial = serial or SERIAL
-    granted = post_granted(adb("shell", "dumpsys", "package", COMPANION, serial=serial)) is True
     path = suite_state_file()
-    try:
-        state = json.loads(path.read_text())
-    except (OSError, ValueError):
-        state = {}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record_original(state, serial, granted), indent=1) + "\n")
+    state, why = read_suite_state(path)
+    if state is None:
+        raise Fail(f"cannot use the suite state file {path}: {why}; nothing granted")
+    granted = post_granted(adb("shell", "dumpsys", "package", COMPANION, serial=serial)) is True
+    write_suite_state(path, record_original(state, serial, granted))
     if not granted:
         adb("shell", "pm", "grant", "--user", "0", COMPANION, POST_NOTIFICATIONS, serial=serial)
         now = post_granted(adb("shell", "dumpsys", "package", COMPANION, serial=serial))
@@ -1825,6 +1914,20 @@ def phone_now(serial=None):
     return int(adb("shell", "date +%s", serial=serial).strip())
 
 
+def phone_ms_of(out):
+    """Epoch seconds with ms from a `date +%s%3N` output (13 digits), or None (a `date` that
+    doesn't know %3N)."""
+    out = (out or "").strip()
+    return int(out) / 1000 if re.fullmatch(r"\d{13}", out) else None
+
+
+def phone_now_ms(serial=None):
+    """The phone's clock (epoch seconds, ms precision; whole seconds if its `date` has no %3N),
+    the zero of item 50's timeline (logcat -v epoch times are ms too)."""
+    at = phone_ms_of(adb("shell", "date +%s%3N", serial=serial))
+    return at if at is not None else float(phone_now(serial))
+
+
 def logcat_since(since, tags, serial=None):
     """`(epoch, message)` for the given logcat tags, at or after phone time `since`."""
     out = []
@@ -2388,6 +2491,42 @@ const w = workspace.activeWindow || workspace.activeClient;
 print(TAG + " active=" + (w ? w.resourceClass : ""));
 """
 
+# Item 50 (automatic): makes "his" window KWin's active one by script. Unlike his click this is
+# no input: KWin's last input (its last interaction serial) stays with the window he used
+# before, and that app can still get an xdg-activation token with its own last input serial and
+# activate itself (KWin 6.6 `requestToken`/`mayActivate`; fix 7 round 1, scratch spike 3 of 3).
+# --manual runs item 50 by hand instead (UNFOCUS, then his click).
+ACTIVATE = FIND + """
+for (const w of wins) { workspace.activeWindow = w; print(TAG + " activated"); }
+"""
+
+# Item 50 by hand (--manual): leaves KWin with no active window (activateWindow(null) resets the
+# focus), so only his own click (or key) can make his window the active one again, and his window
+# then holds KWin's last input.
+UNFOCUS = """
+workspace.activeWindow = null;
+const w = workspace.activeWindow || workspace.activeClient;
+print(TAG + " active=" + (w ? w.resourceClass : ""));
+"""
+
+
+def his_click_activates(his_class):
+    """Item 50 by hand (--manual): resets KWin's focus to no window (UNFOCUS), asks Sahaj to click
+    his new Settings window's title bar and waits (MANUAL_WAIT) until his window is KWin's active
+    one. Fails at once if his window is still active after the reset (his click would make no
+    observable change). Another window activated meanwhile doesn't matter: only his input makes
+    his window active (Lantern's window asks for no activation)."""
+    lines = kwin(UNFOCUS, "lantern_unfocus")
+    check(lines and lines[0] != f"active={his_class}",
+          "his window is still KWin's active one after the focus reset (no window should be)")
+    ask(f"Click the title bar of your new Settings window ({SERIAL}) once now, not its content "
+        f"(a click there taps the phone); then leave the keyboard and mouse alone until item 50 "
+        f"ends.")
+    _, secs = wait_until("his click: his window KWin's active one", MANUAL_WAIT,
+                         lambda: active_class() == his_class, interval=0.3)
+    note(f"his window is KWin's active one by his click after {secs:.1f} s (it holds KWin's "
+         f"last input)")
+
 
 def kwin_on(pkg, js, name, serial=None, **subst):
     """Runs `js` on the windows of `pkg` on `serial` (default SERIAL): CLASS is its app_id
@@ -2397,6 +2536,796 @@ def kwin_on(pkg, js, name, serial=None, **subst):
     for k, v in subst.items():
         js = js.replace(k, str(v))
     return kwin(js, name)
+
+
+# --- Plan 8a: the agent connection (`lantern mcp`) -------------------------------------------
+
+MCP_CALL_WAIT = 40  # s: the longest a tool call may take (lantern mcp's own limits are shorter)
+MCP_PROTOCOL = "2025-06-18"
+MCP_CLOSE_WAIT = 3  # s lantern mcp gets to exit after its stdin closed; then it is killed
+# Item 44: the setting is read within this long after a tree read (the connection is held 2 s
+# after the last read), and again this long after it (released by then).
+A11Y_DURING = 1.0
+A11Y_SETTLE = 3.0
+# Item 49: a holder started while Lantern's connection is still attached crashes at start (S9),
+# so it waits for the release: the setting back to its original and this long since the last read.
+UI_RELEASED_AFTER = 3.0
+UI_DUMP_44 = "/data/local/tmp/lantern-ui-44.xml"
+# Item 45: Settings' top-page entries that open a sub-page and change nothing (spike S9's TARGETS).
+TARGETS = ("Battery", "Storage")
+# Item 45: when no target is on-screen (offscreen in a window shorter than the page, or not laid
+# out at all), the agent scrolls the content up this many times at most, SCROLL_NOTCHES_45 wheel notches each at
+# the window's centre, reading the tree after each.
+SCROLLS_45 = 6
+SCROLL_NOTCHES_45 = 3
+TEXT_46 = "lantern agent 46 ✓"
+TEXT_50 = "lantern agent 50"
+# Item 50: how long the phone's focused display must read his window's display after the agent
+# window's map (the move-back is allowed this long first), and how often it is read.
+HOLD_WAIT = 5.0
+HOLD_FOR = 2.0
+HOLD_EVERY = 0.5
+# Item 47: "his" window's input, one step every 2 s (the window's DEBUG_STEP).
+HIS_STEPS = "scroll:0.5,0.5,-1;scroll:0.5,0.5,1;scroll:0.5,0.5,-1;scroll:0.5,0.5,1"
+HIS_QUIET = 4.0  # s after his last step: lanternd's 3 s pause is over
+# When (time.time()) an earlier item's window last sent a synthetic input step to the phone, if
+# one did (item 47): lanternd pauses agents there for 3 s after it, so later agent items wait
+# until HIS_QUIET s after it before their first agent call (wait_after_synthetic_steps).
+LAST_SYNTHETIC_STEP = None
+HIS_SETTLE = 0.5  # s after his first step is logged before the agent's tap (well inside the pause)
+
+# What the agent items read, kept for the run (never printed): accessibility_enabled as it was
+# before the suite's first agent tree read, and when the last one ended (time.monotonic()).
+A11Y_ORIGINAL = None
+LAST_TREE_READ = None
+# `lantern open` processes an agent item's open_app made lanternd start ({pid: argv}): the final
+# cleanup stops any still running.
+AGENT_PIDS = {}
+# Item 49's holders: the phone pids their own shell printed (owed a kill until pidof no longer
+# lists them) and the local `adb shell` children that run them (owed a terminate and a reap).
+# Nothing else is ever killed (J1).
+HOLDER_PIDS = set()
+HOLDERS = []
+# The holder's phone command: its shell prints its own pid, then becomes uiautomator (`exec`
+# keeps the pid); the events (screen text) go to /dev/null on the phone, never to the PC.
+HOLDER_SHELL = "echo $$; exec uiautomator events >/dev/null 2>&1"
+HOLDER_START_WAIT = 15  # s for the holder's shell to print its pid
+# F2: the phone settings a UiAutomation connection changes or makes Android write. Android turns
+# accessibility_enabled on while it is attached, and restores accelerometer_rotation and
+# user_rotation itself at each detach (the helper writes none of them). Items 44-49 read all
+# three before and after, and fail if one differs from its before value at the end.
+KEPT_SETTINGS = (("secure", "accessibility_enabled"), ("system", "accelerometer_rotation"),
+                 ("system", "user_rotation"))
+KEPT_WAIT = 5.0  # s after the release for them to read as before
+KEPT_CONFIRM = 0.5  # s between a matching read and the read that confirms it
+
+
+def note_synthetic_steps(window):
+    """After `window` (a Window with LANTERN_DEBUG_INPUT steps) is closed: its last step's time
+    becomes LAST_SYNTHETIC_STEP. A log that can't be read counts as a step now (the window was
+    just closed, so it sent none later)."""
+    global LAST_SYNTHETIC_STEP
+    try:
+        sent = debug_steps_sent(window)
+    except Exception:
+        sent = [time.time()]
+    if sent:
+        last = max(sent)
+        LAST_SYNTHETIC_STEP = last if LAST_SYNTHETIC_STEP is None else max(LAST_SYNTHETIC_STEP, last)
+
+
+def wait_after_synthetic_steps():
+    """Before an agent item's first agent call: sleeps until HIS_QUIET s after an earlier item's
+    last synthetic step (lanternd's pause after his input is over by then); no sleep when no
+    earlier item sent one or it is long past."""
+    if LAST_SYNTHETIC_STEP is None:
+        return
+    left = LAST_SYNTHETIC_STEP + HIS_QUIET - time.time()
+    if left > 0:
+        note(f"waiting {left:.1f} s: an earlier item's input paused agents on the phone")
+        time.sleep(left)
+
+
+class McpClient:
+    """`lantern mcp` on pipes (argument vector `[LANTERN, "mcp"]`), as an AI agent runs it: one
+    JSON-RPC 2.0 request per line on its stdin, answers matched by id on its stdout, its logs in
+    the item's own file. Nothing it sends or gets is ever printed: tree texts and pictures stay
+    in memory. Use it as a context manager (or `start()`/`close()` in a cleanup step)."""
+
+    def __init__(self, tag):
+        self.log = LOG_DIR / f"{tag}-mcp.log"
+        self.p = None
+        self.f = None
+        self.next_id = 1
+        self.lines = None
+        self.early = {}
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        with cleanup_block():
+            self.close()
+
+    def start(self):
+        import queue
+        env = dict(os.environ, LANTERN_LOG="info", NO_COLOR="1")
+        self.f = open(self.log, "w")
+        self.p = subprocess.Popen([LANTERN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=self.f, env=env, text=True, encoding="utf-8")
+        self.lines = queue.Queue()
+        out, lines = self.p.stdout, self.lines
+
+        def pump():
+            for line in out:
+                lines.put(line)
+            lines.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        reply = self.request("initialize", {"protocolVersion": MCP_PROTOCOL, "capabilities": {},
+                                            "clientInfo": {"name": "device_test", "version": "1"}})
+        check("result" in reply, "lantern mcp refused initialize")
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _send(self, msg):
+        try:
+            self.p.stdin.write(json.dumps(msg) + "\n")
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            raise Fail("lantern mcp is gone (its stdin is closed)")
+
+    def request(self, method, params, timeout=None):
+        """The answer (a dict) to request `method` within `timeout` s (MCP_CALL_WAIT); other ids'
+        answers are kept for theirs."""
+        import queue
+        timeout = MCP_CALL_WAIT if timeout is None else timeout
+        rid = self.next_id
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        if rid in self.early:
+            return self.early.pop(rid)
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Fail(f"lantern mcp: no answer to {method} within {timeout} s")
+            try:
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                continue
+            if line is None:
+                raise Fail(f"lantern mcp exited (log {self.log.name})")
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                raise Fail("lantern mcp wrote a line that is not JSON-RPC")  # never printed
+            if msg.get("id") == rid:
+                return msg
+            self.early[msg.get("id")] = msg
+
+    def call(self, name, timeout=None, **args):
+        """Tool `name` with `args`: (ok, body). body is the first text item's JSON (for an error
+        `{"error", "message", "retry_ms"?}`); a screenshot's PNG (base64) is in body["png"]."""
+        reply = self.request("tools/call", {"name": name, "arguments": args}, timeout)
+        if "error" in reply:
+            raise Fail(f"lantern mcp: {name}: protocol error {reply['error'].get('code')}")
+        result = reply["result"]
+        body = {}
+        for item in result.get("content", []):
+            if item.get("type") == "text" and not body:
+                body = json.loads(item["text"])
+            elif item.get("type") == "image":
+                body["png"] = item.get("data", "")
+        if "png" in body and not result.get("isError"):
+            # The image comes first: merge the text item that follows it.
+            texts = [i for i in result["content"] if i.get("type") == "text"]
+            if texts:
+                body.update(json.loads(texts[0]["text"]))
+        return not result.get("isError"), body
+
+    def close(self):
+        if self.p is None:
+            return
+        try:
+            if self.p.stdin:
+                self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(MCP_CLOSE_WAIT)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait(3)
+        if self.f:
+            self.f.close()
+
+
+def tool_refusal(body):
+    """A tool error as `code: message` (lanternd's and lantern mcp's messages carry no screen
+    or typed text)."""
+    return f"{body.get('error')}: {body.get('message')}"
+
+
+def tool_ok(mcp, name, **args):
+    """Tool `name` that must succeed: its body."""
+    ok, body = mcp.call(name, **args)
+    check(ok, f"{name}: {tool_refusal(body)}")
+    return body
+
+
+def a11y_enabled(serial=None):
+    """`settings get secure accessibility_enabled` (read only; Lantern never writes it)."""
+    return adb("shell", "settings", "get", "secure", "accessibility_enabled",
+               serial=serial).strip()
+
+
+def kept_settings(serial=None):
+    """{key: value} of KEPT_SETTINGS (read only; values are small numbers or `null`)."""
+    return {key: adb("shell", "settings", "get", ns, key, serial=serial).strip()
+            for ns, key in KEPT_SETTINGS}
+
+
+def wait_ui_released():
+    """Sleeps until UI_RELEASED_AFTER s since the run's last agent tree read (Lantern's
+    UiAutomation connection is held 2 s after a read)."""
+    if LAST_TREE_READ is not None:
+        time.sleep(max(0.0, LAST_TREE_READ + UI_RELEASED_AFTER - time.monotonic()))
+
+
+def settings_before(serial=None):
+    """KEPT_SETTINGS as they were before Lantern attached, for check_settings_kept: the run's
+    original accessibility_enabled (an earlier item's read may still be attached now), and the
+    rotation keys read once that connection is released (its detach writes them)."""
+    wait_ui_released()
+    original = a11y_original()
+    if LAST_TREE_READ is not None:
+        wait_until("Lantern's UiAutomation connection released before the item", KEPT_WAIT,
+                   lambda: a11y_enabled(serial) == original, interval=0.5)
+    return {key: original if key == "accessibility_enabled"
+            else adb("shell", "settings", "get", ns, key, serial=serial).strip()
+            for ns, key in KEPT_SETTINGS}
+
+
+def check_settings_kept(before, serial=None):
+    """At the end of an agent item: once Lantern's UiAutomation connection is released
+    (UI_RELEASED_AFTER since the run's last tree read), every KEPT_SETTINGS key reads as in
+    `before` (from settings_before) within KEPT_WAIT s, twice KEPT_CONFIRM s apart (Android
+    restores the rotation keys just after it turns accessibility_enabled off); else Fail naming
+    each changed key with both values. A `before` without a value for every key is refused."""
+    keys = [key for _, key in KEPT_SETTINGS]
+    if sorted(before) != sorted(keys) or not all(before.values()):
+        raise Fail(f"can't judge the phone settings: no before value for "
+                   f"{[k for k in keys if not before.get(k)]} (a suite bug)")
+    wait_ui_released()
+    deadline = time.monotonic() + KEPT_WAIT
+    while True:
+        now = kept_settings(serial)
+        if now == before:
+            time.sleep(KEPT_CONFIRM)
+            now = kept_settings(serial)
+        if now == before:
+            note("phone settings as before the item: " + ", ".join(
+                f"{k}={v}" for k, v in now.items()))
+            return
+        if time.monotonic() >= deadline:
+            changed = ", ".join(f"{k} {before[k]!r} -> {now.get(k)!r}" for k in before
+                                if now.get(k) != before[k])
+            raise Fail(f"phone settings differ at the end of the item: {changed}")
+        time.sleep(0.5)
+
+
+def a11y_original():
+    """accessibility_enabled as it was before the suite's first agent tree read (read now if
+    there was none yet)."""
+    global A11Y_ORIGINAL
+    if A11Y_ORIGINAL is None:
+        A11Y_ORIGINAL = a11y_enabled()
+    return A11Y_ORIGINAL
+
+
+def read_tree(mcp, win):
+    """An agent `read_tree` of window `win`: (ok, body). Records the setting's original before
+    the run's first one and when each one ended."""
+    global LAST_TREE_READ
+    a11y_original()
+    try:
+        return mcp.call("read_tree", window=win)
+    finally:
+        with cleanup_block():
+            LAST_TREE_READ = time.monotonic()
+
+
+def tree_texts(tree):
+    """Every element's text and description (compared in memory, never printed)."""
+    out = set()
+    for e in tree.get("elements", []):
+        for k in ("text", "desc"):
+            if e.get(k):
+                out.add(e[k])
+    return out
+
+
+def element_with_text(tree, wants, visible=False):
+    """The id of the first element whose text is wants[0], else wants[1], ...; None. With
+    `visible`, elements read_tree marks offscreen (no visible area: a tap is refused) are
+    skipped."""
+    for want in wants:
+        for e in tree.get("elements", []):
+            if e.get("text") == want and not (visible and e.get("offscreen")):
+                return e["id"]
+    return None
+
+
+def editable_element(tree):
+    """The id of the first editable element, or None."""
+    for e in tree.get("elements", []):
+        if "editable" in e.get("flags", []):
+            return e["id"]
+    return None
+
+
+def page_changed(texts, top):
+    """A tree's texts are another page's: fewer than half of the top page's are on it."""
+    return bool(top) and len(texts & top) * 2 < len(top)
+
+
+def top_page_again(texts, top):
+    """The top page again: at least 90% of its texts (a summary such as the battery level may
+    have changed meanwhile)."""
+    return bool(top) and len(texts & top) * 10 >= len(top) * 9
+
+
+def video_size(w, h):
+    """The captured video size of a w x h display (align16 down, as lanternd's `video_size`)."""
+    align = lambda v: v if v < 16 else v & ~15
+    return align(w), align(h)
+
+
+def png_size(b64):
+    """(width, height) from a base64 PNG's IHDR (only the header is decoded); None if it is not a
+    PNG."""
+    import base64
+    head = base64.b64decode(b64[:44] + "=" * (-len(b64[:44]) % 4))
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def focused_app_display0(text):
+    """The `mFocusedApp=` line of display 0's section of `dumpsys window displays` (compared,
+    never printed), or None."""
+    display = None
+    for line in text.splitlines():
+        m = re.search(r"Display: mDisplayId=(\d+)", line)
+        if m:
+            display = int(m.group(1))
+            continue
+        if display == 0 and "mFocusedApp=" in line:
+            return line.strip()
+    return None
+
+
+def display0_focus():
+    return focused_app_display0(adb("shell", "dumpsys", "window", "displays", timeout=30))
+
+
+def top_focused_of(dump):
+    """`mTopFocusedDisplayId` of a `dumpsys window` text (the phone's focused display, where
+    keys and the Lantern keyboard go), or None."""
+    m = re.search(r"mTopFocusedDisplayId=(\d+)", dump or "")
+    return int(m.group(1)) if m else None
+
+
+def top_focused_display(serial=None):
+    return top_focused_of(adb("shell", "dumpsys", "window", timeout=30, serial=serial))
+
+
+# The helper's outcome line of an agent's `type_text` (design amendment 21: the text is set
+# through UI automation): the window id, an outcome word or an exception's class, and a time;
+# never the text. Whole lines only.
+UI_TYPE_LINE = re.compile(r"^ui: type win=(\d+) (done|no_field|not_applied|session_ended"
+                          r"|no window|failed \([\w.$]+\))(?: ms=\d+)?$")
+# The companion's keyboard commit lines (`ime op=commit ok=… len=…`, `ime op=commit dropped …`):
+# an agent's `type_text` must cause none (amendment 21: the keyboard takes no part).
+KEYBOARD_COMMIT = re.compile(r"^ime op=commit ")
+
+
+def ui_type_outcomes(lines, win):
+    """The outcomes of the helper's whole `ui: type` lines for window `win` in `lines`
+    ((epoch, message), logcat_since's), in order."""
+    out = []
+    for _, msg in lines:
+        m = UI_TYPE_LINE.match(msg)
+        if m and int(m.group(1)) == win:
+            out.append(m.group(2))
+    return out
+
+
+def keyboard_commits(lines):
+    """How many of `lines` ((epoch, message)) are the companion's keyboard commits."""
+    return sum(1 for _, msg in lines if KEYBOARD_COMMIT.match(msg))
+
+
+def through_ui_automation(since, win):
+    """Fails unless window `win`'s last `ui: type` line of the helper since phone time `since`
+    says `done` and the companion logged no keyboard commit since then (amendment 21)."""
+    outcomes = ui_type_outcomes(logcat_since(since, ["lantern"]), win)
+    check(outcomes[-1:] == ["done"], f"the helper logged no `ui: type win={win} done` (its type "
+                                     f"lines for that window: {outcomes}): the text did not come "
+                                     f"through UI automation")
+    commits = keyboard_commits(logcat_since(since, ["LanternCompanion"]))
+    check(not commits, f"the Lantern keyboard committed {commits} time(s) during the agent's "
+                       f"type: the text went through the keyboard")
+    note(f"through UI automation: `ui: type win={win} done`, no keyboard commit")
+
+
+def timeline_lines(marks, lines, since, tail=40):
+    """Item 50's timeline: every mark ((phone time, text): its focused-display reads) and the last
+    `tail` whole `ui: type` lines of the helper in `lines` at or after `since`, in time order, ms
+    from `since`. Nothing else of the log is printed."""
+    events = [(at, "timeline", text) for at, text in marks]
+    helper = [(at, msg) for at, msg in lines if at >= since and UI_TYPE_LINE.match(msg)]
+    events += [(at, "helper", msg) for at, msg in helper[-tail:]]
+    events.sort(key=lambda e: e[0])
+    return [f"{kind}: +{round((at - since) * 1000)} ms {text}" for at, kind, text in events]
+
+
+def lantern_open_pids(procs, pkg, serial=None):
+    """The `lantern open --phone <serial> … <pkg>` processes in `procs` ({pid: argv})."""
+    serial = serial or SERIAL
+    found = {}
+    for pid, argv in sorted(procs.items()):
+        if (len(argv) >= 4 and Path(argv[0]).name == "lantern" and argv[1] == "open"
+                and argv[-1] == pkg and "--phone" in argv
+                and argv[argv.index("--phone") + 1:argv.index("--phone") + 2] == [serial]):
+            found[pid] = argv
+    return found
+
+
+def update_agent_owed(change):
+    """Applies `change` (a function on the `agent_owed` dict: {"dumps": [serial], "windows":
+    [record]}) to the suite's state file (the one --restore-permissions uses), so what an agent
+    item still owes is known to the next run's cleanup when this run was killed. A state file
+    that can't be read is never overwritten (Fail); the write is atomic (write_suite_state)."""
+    path = suite_state_file()
+    state, why = read_suite_state(path)
+    if state is None:
+        raise Fail(f"the suite's state file {path} is {why}; not writing to it")
+    owed = state.get("agent_owed")
+    owed = dict(owed) if isinstance(owed, dict) else {}
+    for k in ("dumps", "windows"):
+        owed[k] = list(owed[k]) if isinstance(owed.get(k), list) else []
+    change(owed)
+    write_suite_state(path, dict(state, agent_owed=owed))
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def valid_window_record(rec):
+    """A window record a later run may act on: {key, item, serial: str, pkg: Settings' or the
+    companion's exact package, lanternd: int, ids: [int]} and nothing else."""
+    return (isinstance(rec, dict) and set(rec) == {"key", "item", "serial", "pkg", "lanternd",
+                                                   "ids"}
+            and isinstance(rec["key"], str) and isinstance(rec["item"], str)
+            and isinstance(rec["serial"], str) and rec["serial"]
+            and rec["pkg"] in (SETTINGS, COMPANION) and is_int(rec["lanternd"])
+            and isinstance(rec["ids"], list) and all(is_int(i) for i in rec["ids"]))
+
+
+def read_agent_owed():
+    """The state file's `agent_owed`: {"dumps": [serial], "windows": [record], "invalid": n}
+    with only valid entries (a dump serial a non-empty string, a window record as
+    valid_window_record); "invalid" counts the rest, which is never acted on."""
+    state, why = read_suite_state(suite_state_file())
+    if state is None:
+        raise Fail(f"the suite's state file is {why}")
+    owed = state.get("agent_owed") if isinstance(state.get("agent_owed"), dict) else {}
+    dumps = owed.get("dumps", [])
+    windows = owed.get("windows", [])
+    dumps = dumps if isinstance(dumps, list) else [None]  # not a list: one invalid entry
+    windows = windows if isinstance(windows, list) else [None]
+    good_dumps = [d for d in dumps if isinstance(d, str) and d]
+    good_windows = [w for w in windows if valid_window_record(w)]
+    return {"dumps": good_dumps, "windows": good_windows,
+            "invalid": len(dumps) - len(good_dumps) + len(windows) - len(good_windows)}
+
+
+def lanternd_pid():
+    """lanternd's MainPID ("" or "0" when it is not running). A window belongs to one lanternd
+    run: a restart closes every window."""
+    return systemctl("show", "-p", "MainPID", "--value", UNIT).strip()
+
+
+def window_ids(mcp, pkg, serial=None):
+    """The ids of `pkg`'s Lantern windows on `serial` (default SERIAL), from list_windows."""
+    serial = serial or SERIAL
+    body = tool_ok(mcp, "list_windows", serial=serial)
+    return sorted(w["win"] for w in body.get("windows", [])
+                  if w.get("pkg") == pkg and w.get("serial", serial) == serial)
+
+
+def set_record_ids(key, ids):
+    """The state file's window record `key` now owes exactly `ids` (dropped when empty)."""
+    def change(o):
+        for rec in list(o["windows"]):
+            if isinstance(rec, dict) and rec.get("key") == key:
+                if ids:
+                    rec["ids"] = sorted(ids)
+                else:
+                    o["windows"].remove(rec)
+    update_agent_owed(change)
+
+
+def agent_open(mcp, pkg, owed, item="an agent item"):
+    """An agent `open_app` of `pkg` on SERIAL: (window id, reused). Before it is sent, the ids of
+    `pkg`'s windows on SERIAL (list_windows) are kept in the item's `owed` entry (its before-set,
+    in memory only: only this item's own cleanup closes by it), and a record without ids is
+    written to the state file (item, phone, package, lanternd's pid). The answer's window id is
+    then recorded exactly; a later run closes only exact recorded ids. The `lantern open` process
+    lanternd started is also recorded (AGENT_PIDS)."""
+    now = lanternd_pid()
+    rec = {"key": f"{os.getpid()}-{time.monotonic_ns()}", "item": str(item), "serial": SERIAL,
+           "pkg": pkg, "lanternd": int(now) if now.isdigit() else 0, "ids": []}
+    entry = dict(rec, before=window_ids(mcp, pkg))
+    update_agent_owed(lambda o: o["windows"].append(rec))
+    owed.append(entry)
+    before = lantern_open_pids(proc_cmdlines(), pkg)
+    body = tool_ok(mcp, "open_app", serial=SERIAL, package=pkg)
+    win, reused = body["win"], body["reused"]
+    if not reused:
+        entry["ids"] = [win]
+        set_record_ids(rec["key"], [win])
+        for pid, argv in lantern_open_pids(proc_cmdlines(), pkg).items():
+            if pid not in before:
+                AGENT_PIDS[pid] = argv
+    else:
+        set_record_ids(rec["key"], [])
+    note(f"open_app {pkg}: window {win}" + (" (reused)" if reused else ""))
+    return win, reused
+
+
+def close_agent_window(mcp, win):
+    """close_window of a window the item opened; it must be gone from `lantern status`."""
+    body = tool_ok(mcp, "close_window", window=win)
+    check(body.get("win") == win, f"close_window answered for window {body.get('win')}")
+    wait_until(f"window {win} gone", 10,
+               lambda: all(w.get("id") != win for w in status().get("windows", [])),
+               interval=0.3)
+
+
+def close_windows(mcp, ids, key):
+    """Closes each of `ids` (guarded on its own); the state file's record `key` keeps exactly
+    the ids whose close failed. Raises the collected errors."""
+    errors, left = [], []
+    for win in ids:
+        try:
+            close_agent_window(mcp, win)
+            note(f"closed window {win}")
+        except Exception as e:
+            errors.append(f"window {win}: {e}")
+            left.append(win)
+    set_record_ids(key, left)
+    if errors:
+        raise Fail("; ".join(errors))
+
+
+def close_new_windows(mcp, entry):
+    """The item's own cleanup (same run): every window of the entry's package on its phone that
+    is not in its before-set is closed. Those exact ids (this run's list_windows diff) are
+    recorded first, so a later run closes only them if this run is killed or a close fails."""
+    new = [w for w in window_ids(mcp, entry["pkg"], entry["serial"])
+           if w not in entry["before"]]
+    set_record_ids(entry["key"], new)
+    close_windows(mcp, new, entry["key"])
+
+
+def agent_window_steps(get_mcp, owed):
+    """Cleanup steps: close the new windows of each entry the item owes (`owed`: the list
+    agent_open appends to), then stop its `lantern mcp`. Each step guarded on its own."""
+    steps = []
+    for entry in list(owed):
+        steps.append((f"close new {entry['pkg']} windows",
+                      lambda entry=entry: get_mcp() and close_new_windows(get_mcp(), entry)))
+    steps.append(("stop lantern mcp", lambda: get_mcp() and get_mcp().close()))
+    return steps
+
+
+def owe_dump():
+    update_agent_owed(lambda o: o["dumps"].append(SERIAL) if SERIAL not in o["dumps"] else None)
+
+
+def delete_dump(serial=None):
+    """`rm -f` of item 44's dump file (that exact path only) on `serial`; then it is no longer
+    owed."""
+    serial = serial or SERIAL
+    adb("shell", "rm", "-f", UI_DUMP_44, serial=serial)
+    update_agent_owed(lambda o: o["dumps"].remove(serial) if serial in o["dumps"] else None)
+
+
+def heal_agent_leftovers():
+    """Final cleanup backstop (also for an earlier run that was killed): item 44's dump file is
+    deleted on each phone it is owed on; each window record closes only its exact recorded ids
+    that are still its package on its phone, through a fresh `lantern mcp`, while the same
+    lanternd runs (after a restart its windows are gone and the record is dropped). A record
+    without ids (open_app's answer lost and no cleanup diff) is warned about and dropped, never
+    closed by guess; an invalid entry likewise. Each step guarded; returns the warnings."""
+    warnings = []
+    owed = read_agent_owed()
+    if owed["invalid"]:
+        warnings.append(f"dropped {owed['invalid']} invalid agent record(s) from the suite's "
+                        "state file (not acted on)")
+        keep = owed["dumps"], owed["windows"]
+        update_agent_owed(lambda o: o.update(dumps=list(keep[0]), windows=list(keep[1])))
+    for serial in owed["dumps"]:
+        try:
+            delete_dump(serial)
+            print(f"deleted item 44's dump file on {serial}", flush=True)
+        except Exception as e:
+            warnings.append(f"could not delete {UI_DUMP_44} on {serial}: {e}")
+    if not owed["windows"]:
+        return warnings
+    mcp = None
+    try:
+        now = lanternd_pid()
+        now = int(now) if now.isdigit() else 0
+        for rec in owed["windows"]:
+            try:
+                if not rec["ids"]:
+                    warnings.append(f"item {rec['item']} left a window record without window "
+                                    f"ids on {rec['serial']}; nothing closed, record dropped")
+                    set_record_ids(rec["key"], [])
+                    continue
+                if now == 0 or rec["lanternd"] != now:
+                    set_record_ids(rec["key"], [])
+                    continue
+                if mcp is None:
+                    mcp = McpClient("agent-backstop")
+                    mcp.start()
+                listed = window_ids(mcp, rec["pkg"], rec["serial"])
+                close_windows(mcp, [w for w in rec["ids"] if w in listed], rec["key"])
+            except Exception as e:
+                warnings.append(f"could not close item {rec['item']}'s windows: {e}")
+    finally:
+        with cleanup_block():
+            if mcp is not None:
+                mcp.close()
+    return warnings
+
+
+def stop_agent_windows():
+    """Final cleanup: every `lantern open` an agent item caused that still runs (same pid and
+    argument vector) is stopped."""
+    procs = proc_cmdlines()
+    for pid, argv in sorted(AGENT_PIDS.items()):
+        if procs.get(pid) == argv:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                print(f"stopped an agent-opened window (pid {pid})", flush=True)
+            except OSError as e:
+                print(f"WARNING: could not stop pid {pid}: {e}", flush=True)
+    AGENT_PIDS.clear()
+
+
+def uiautomator_pids(serial=None):
+    """The phone's `uiautomator` pids (`pidof uiautomator`): a set, empty when none runs. A read
+    that can't tell (adb failing, timing out, an odd answer) raises Fail ("cannot tell"); it is
+    never taken for "none"."""
+    args = ["adb", "-s", serial or SERIAL, "shell", "pidof", "uiautomator"]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(f"cannot tell which uiautomator runs (adb pidof: {type(e).__name__})")
+    words = r.stdout.split()
+    if r.returncode == 0 and words and all(w.isdigit() for w in words):
+        return {int(w) for w in words}
+    if r.returncode == 1 and not words and not r.stderr.strip():
+        return set()
+    raise Fail(f"cannot tell which uiautomator runs (adb pidof exit {r.returncode})")
+
+
+def first_line(stream, timeout):
+    """The first line `stream` gives within `timeout` s ("" at EOF or when it gives none)."""
+    import select
+    ready, _, _ = select.select([stream], [], [], timeout)
+    return stream.readline() if ready else ""
+
+
+def start_holder(serial=None):
+    """Another tool holding UiAutomation: `uiautomator events` started through HOLDER_SHELL.
+    Returns (the local `adb shell` child, the holder's phone pid as its own shell printed it).
+    Both are owed (HOLDERS, HOLDER_PIDS) before anything else can fail."""
+    p = subprocess.Popen(["adb", "-s", serial or SERIAL, "shell", HOLDER_SHELL],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True)
+    HOLDERS.append(p)
+    line = first_line(p.stdout, HOLDER_START_WAIT).strip()
+    check(line.isdigit(), "the uiautomator holder's shell printed no pid")
+    HOLDER_PIDS.add(int(line))
+    return p, int(line)
+
+
+def kill_phone_pid(pid, serial=None):
+    """`kill <pid>` on the phone; a pid already gone ("No such process") is not an error."""
+    try:
+        adb("shell", "kill", str(pid), serial=serial)
+    except Fail as e:
+        if "No such process" not in str(e):
+            raise
+
+
+def end_local(child):
+    """Terminates (then kills) and reaps a local child; forgets it in HOLDERS."""
+    if child is None:
+        return
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(3)
+    if child in HOLDERS:
+        HOLDERS.remove(child)
+
+
+def stop_holders():
+    """Every holder this run started and still owes: each phone pid its shell printed is killed
+    while pidof lists it and forgotten only once pidof no longer does (an unreadable pidof keeps
+    it owed); every local `adb shell` child is terminated and reaped whatever happened before.
+    Nothing else is killed (J1)."""
+    errors = []
+    for pid in sorted(HOLDER_PIDS):
+        try:
+            if pid in uiautomator_pids():
+                kill_phone_pid(pid)
+                note(f"killed the uiautomator holder (pid {pid})")
+            wait_until(f"the holder (pid {pid}) gone", 5, lambda: pid not in uiautomator_pids(),
+                       interval=0.3)
+            HOLDER_PIDS.discard(pid)
+        except Exception as e:
+            errors.append(f"holder pid {pid}: {e}")
+    for child in list(HOLDERS):
+        try:
+            end_local(child)
+        except Exception as e:
+            errors.append(f"local adb child: {e}")
+    if errors:
+        raise Fail("; ".join(errors))
+
+
+def active_class():
+    """The resourceClass of KWin's active window (compared, never printed)."""
+    lines = kwin(ACTIVE, "lantern_active")
+    check(lines and lines[0].startswith("active="), "KWin did not report its active window")
+    return lines[0][len("active="):]
+
+
+def settings_windows(st, serial=None):
+    serial = serial or SERIAL
+    return [w for w in st.get("windows", [])
+            if w.get("pkg") == SETTINGS and w.get("phone", serial) == serial]
+
+
+def companion_ready_with_test_screen(timeout=30):
+    """The companion ready on the current link (every new link resets the test screen), then the
+    test screen enabled and listed."""
+    _, secs = wait_until("companion ready on the current link", timeout,
+                         lambda: (s := status()).get("serial") == SERIAL
+                         and s.get("companion") == "ready", interval=0.3)
+    note(f"companion ready ({secs:.1f} s)")
+    test_activity(True)
+    wait_until("test screen in the launcher", 5, test_activity_listed, interval=0.2)
+
+
+def debug_steps_sent(window):
+    """The UTC times of the `debug input` lines in a Window's log."""
+    out = []
+    for line in window.lines():
+        if ": debug input" in line:
+            out.append(datetime.fromisoformat(line.split()[0].replace("Z", "+00:00")).timestamp())
+    return out
 
 
 # --- the items -----------------------------------------------------------------------------
@@ -5063,6 +5992,530 @@ class Suite:
                 if ok and errors:
                     raise Fail("cleanup: " + "; ".join(errors))
 
+    # --- Plan 8a: AI agents through `lantern mcp` ----------------------------------------------
+
+    def agent_reads_settings_tree(self):
+        """Item 44 (automatic, SERIAL): an agent opens Settings and reads its tree (at least 50
+        elements, some with text, not truncated). Within 1 s after the read
+        accessibility_enabled reads 1 (Lantern's UiAutomation connection is attached; it is held
+        2 s after the last read), 3 s after it the value read before the item (the item never
+        writes it), and then `uiautomator dump` works (the connection was released); its file
+        is deleted unread. The helper logged `ui: attached` and `ui: detached` and no element
+        text (compared in memory, never printed)."""
+        mcp = None
+        wins = []
+        dumped = []  # the dump file is owed once its command may have run
+        ok = False
+        try:
+            wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (the "
+                                                  "agent would act in it): close it and run again")
+            wait_ui_released()
+            before = a11y_enabled()
+            a11y_original()
+            note(f"accessibility_enabled before the item: {before}")
+            if before == "1":
+                raise CannotJudge("accessibility_enabled is 1 before the item (an accessibility "
+                                  "service is on): Lantern's attach and release can't be seen")
+            since = phone_now()
+            kept = settings_before()  # F2
+            mcp = McpClient("agent-44")
+            mcp.start()
+            win, reused = agent_open(mcp, SETTINGS, wins, "44")
+            got, tree = read_tree(mcp, win)
+            done = time.monotonic()
+            check(got, f"read_tree: {tool_refusal(tree)}")
+            during = a11y_enabled()
+            took = time.monotonic() - done
+            check(took <= A11Y_DURING, f"the setting was read {took:.1f} s after the tree "
+                                       f"(more than {A11Y_DURING} s: can't judge); run again")
+            check(during == "1", f"accessibility_enabled read {during!r} right after the read, "
+                                 "want 1 (Lantern's connection attached)")
+            elements = tree.get("elements", [])
+            texts = tree_texts(tree)
+            note(f"tree: {len(elements)} elements, {len(texts)} distinct texts, "
+                 f"truncated={tree.get('truncated')}")
+            check(len(elements) >= 50, f"{len(elements)} elements (want at least 50)")
+            check(texts, "no element has text")
+            check(tree.get("truncated") is False, "the tree was truncated")
+            time.sleep(max(0.0, done + A11Y_SETTLE - time.monotonic()))
+            after = a11y_enabled()
+            check(after == before, f"accessibility_enabled reads {after!r} {A11Y_SETTLE:.0f} s "
+                                   f"after the read, want {before!r} (as before the item)")
+            owe_dump()
+            dumped.append(SERIAL)
+            out = adb("shell", "uiautomator", "dump", UI_DUMP_44, timeout=30)
+            check("dumped to" in out, "uiautomator dump exited 0 without saying it dumped "
+                                      "(its output is not printed)")
+            note("uiautomator dump worked: the connection was released")
+            helper = [m for _, m in logcat_since(since, ["lantern"])]
+            check("ui: attached" in helper, "the helper logged no `ui: attached`")
+            check("ui: detached" in helper, "the helper logged no `ui: detached`")
+            words = [t for t in texts if len(t) >= 4]
+            leaked = [m for _, m in logcat_since(since, ["lantern", "LanternCompanion"])
+                      if any(t in m for t in words)]
+            check(not leaked, f"{len(leaked)} helper/companion log line(s) hold element text "
+                              "(not printed)")
+            check_settings_kept(kept)
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, ("delete the dump file", lambda: dumped and delete_dump()),
+                        *agent_window_steps(lambda: mcp, wins))
+
+    def agent_taps_and_goes_back(self):
+        """Item 45 (automatic, SERIAL): an agent reads Settings' tree, taps the entry whose text
+        is Battery (else Storage). It taps only an entry the tree does not mark offscreen: while
+        neither is unmarked (offscreen, or not laid out at all), it scrolls the content up (at
+        most SCROLLS_45 times, reading the tree after each; none shows: fails, tapping nothing,
+        saying whether they were offscreen or not in the tree at all). It
+        then waits for a tree whose texts differ, presses back and waits for the top page's
+        texts again, then takes a screenshot (a PNG of the window's video size; header read
+        only). Display 0's focused app is read before the first scroll and is the same after
+        the scrolls and at the end (compared, never printed)."""
+        mcp = None
+        wins = []
+        ok = False
+        try:
+            wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (the "
+                                                  "agent would act in it): close it and run again")
+            kept = settings_before()  # F2
+            mcp = McpClient("agent-45")
+            mcp.start()
+            win, reused = agent_open(mcp, SETTINGS, wins, "45")
+            got, top = read_tree(mcp, win)
+            check(got, f"read_tree: {tool_refusal(top)}")
+            # Read before the first scroll: the scrolls are inside the display-0 check.
+            focus = display0_focus()
+            check(focus, "display 0's focused app could not be read")
+            # Acceptance 26 Nov: the tree also lists rows below a short window (marked
+            # offscreen; a tap on one is refused `outside`), and a list may lay out no rows
+            # below it at all: scroll until a target shows.
+            target = element_with_text(top, TARGETS, visible=True)
+            listed = bool(element_with_text(top, TARGETS))
+            scrolls = 0
+            while not target and scrolls < SCROLLS_45:
+                tool_ok(mcp, "scroll", window=win, x=top["width"] // 2, y=top["height"] // 2,
+                        dy=-SCROLL_NOTCHES_45)
+                scrolls += 1
+                got, top = read_tree(mcp, win)
+                check(got, f"read_tree after a scroll: {tool_refusal(top)}")
+                target = element_with_text(top, TARGETS, visible=True)
+                listed = listed or bool(element_with_text(top, TARGETS))
+            check(target or listed, f"neither {' nor '.join(TARGETS)} is in Settings' tree at "
+                                    f"all after {scrolls} scrolls (not even offscreen: the list "
+                                    "lays out no rows below the window, or the entries are "
+                                    "named differently); nothing was tapped")
+            check(target, f"{' and '.join(TARGETS)} are still offscreen after {scrolls} scrolls; "
+                          "nothing was tapped")
+            if scrolls:
+                note(f"scrolled {scrolls} time(s) to bring the target entry into view")
+                check(display0_focus() == focus,
+                      "display 0's focused app changed during the scrolls (not printed)")
+            top_texts = tree_texts(top)
+            tool_ok(mcp, "tap", window=win, element=target)
+            note("tapped the target entry")
+
+            def page(test):
+                got, t = read_tree(mcp, win)
+                return got and test(tree_texts(t), top_texts)
+            _, secs = wait_until("a sub-page's tree", 10, lambda: page(page_changed),
+                                 interval=0.5)
+            note(f"another page {secs:.1f} s after the tap")
+            tool_ok(mcp, "press_key", window=win, key="back")
+            _, secs = wait_until("the top page again", 10, lambda: page(top_page_again),
+                                 interval=0.5)
+            note(f"the top page again {secs:.1f} s after back")
+            listed = [w for w in tool_ok(mcp, "list_windows", serial=SERIAL)["windows"]
+                      if w["win"] == win]
+            check(listed, f"window {win} is not listed")
+            want = video_size(listed[0]["w"], listed[0]["h"])
+            shot = tool_ok(mcp, "screenshot", window=win)
+            scale = shot.get("scale") or 1
+            size = png_size(shot.get("png", ""))
+            note(f"screenshot {shot.get('width')}x{shot.get('height')} scale {scale}, PNG {size}")
+            check((shot.get("width"), shot.get("height")) == want,
+                  f"screenshot size {shot.get('width')}x{shot.get('height')}, want {want}")
+            check(size == (-(-want[0] // scale), -(-want[1] // scale)),
+                  f"PNG {size}, want {want} / {scale}")
+            check(display0_focus() == focus, "display 0's focused app changed (not printed)")
+            check_settings_kept(kept)
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, *agent_window_steps(lambda: mcp, wins))
+
+    def agent_types_into_test_screen(self):
+        """Item 46 (automatic, SERIAL): with the companion ready on the current link and its
+        test screen enabled, an agent opens it, taps its editable field (from the tree) and types
+        TEXT_46; the test screen logs it within 10 s; it came through UI automation (design
+        amendment 21): the helper logged `ui: type win=<its window> done` and the Lantern keyboard
+        committed nothing; no line of the helper's or the companion's log holds it. Cleanup
+        disables the test screen."""
+        mcp = None
+        wins = []
+        ok = False
+        try:
+            wait_ready(15)
+            companion_ready_with_test_screen()
+            since = phone_now()
+            kept = settings_before()  # F2
+            mcp = McpClient("agent-46")
+            mcp.start()
+            win, reused = agent_open(mcp, COMPANION, wins, "46")
+            check(test_activity_listed(), "the test screen was disabled again after it was "
+                                          "enabled (a new companion link resets it); run again")
+
+            def field():
+                got, tree = read_tree(mcp, win)
+                return got and editable_element(tree)
+            target, _ = wait_until("the test screen's editable field", 10, field, interval=0.5)
+            tool_ok(mcp, "tap", window=win, element=target)
+            tool_ok(mcp, "type_text", window=win, text=TEXT_46)
+            want = f"text={TEXT_46}"
+            _, secs = wait_until("the test screen logs the typed text", 10,
+                                 lambda: want in [m for _, m in logcat_since(since, ["LanternTest"])],
+                                 interval=0.5)
+            note(f"LanternTest: {want} after {secs:.1f} s")
+            through_ui_automation(since, win)
+            leaked = [m for _, m in logcat_since(since, ["lantern", "LanternCompanion"])
+                      if TEXT_46 in m or "agent 46" in m]
+            check(not leaked, f"{len(leaked)} helper/companion log line(s) hold the typed text")
+            check_settings_kept(kept)
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, *agent_window_steps(lambda: mcp, wins),
+                        ("disable the test screen", lambda: test_activity(False)))
+
+    def his_input_pauses_the_agent(self):
+        """Item 47 (automatic, SERIAL; refuses a locked desktop without --nested, where debug
+        steps never start): "his" Settings window (`lantern open --phone SERIAL`) scrolls four
+        times, 2 s apart; meanwhile an agent's tap on the companion's test screen (opened through
+        open_app) is refused user_active and its read_tree works; 4 s after his last step the
+        tap goes through."""
+        check(NESTED or not desktop_locked(),
+              "item 47 needs an unlocked desktop (his window's debug steps never start on a "
+              "locked one): unlock it or run with --nested")
+        mcp = None
+        his = None
+        wins = []
+        ok = False
+        try:
+            wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (his "
+                                                  "steps would go to it): close it and run again")
+            companion_ready_with_test_screen()
+            kept = settings_before()  # F2
+            mcp = McpClient("agent-47")
+            mcp.start()
+            win, reused = agent_open(mcp, COMPANION, wins, "47")
+            check(test_activity_listed(), "the test screen was disabled again after it was "
+                                          "enabled (a new companion link resets it); run again")
+            listed = [w for w in tool_ok(mcp, "list_windows", serial=SERIAL)["windows"]
+                      if w["win"] == win]
+            check(listed, f"window {win} is not listed")
+            x, y = listed[0]["w"] // 2, listed[0]["h"] // 2
+            his = Window(SETTINGS, "agent-47-his", phone=SERIAL,
+                         debug_input=("focus;" if NESTED else "") + HIS_STEPS)
+            wait_until("his window opened", 15,
+                       lambda: abort_if(his.p.poll() is not None, "his window exited")
+                       or his.find("opened"))
+
+            def his_steps(n):
+                abort_if(his.p.poll() is not None, "his window exited")
+                return len(sent := [t for t in debug_steps_sent(his)]) >= n and sent
+            wait_until("his first step", 15, lambda: his_steps(1 + bool(NESTED)), interval=0.05)
+            time.sleep(HIS_SETTLE)  # his first step's frame reaches lanternd (logged just before)
+            got, body = mcp.call("tap", window=win, x=x, y=y)
+            check(not got and body.get("error") == "user_active",
+                  "an agent tap while he scrolls was not refused user_active: "
+                  + ("it went through" if got else tool_refusal(body)))
+            note(f"tap refused: user_active (retry_ms {body.get('retry_ms')})")
+            got, tree = read_tree(mcp, win)
+            check(got, f"read_tree during his input: {tool_refusal(tree)}")
+            note("read_tree during his input works")
+            sent, _ = wait_until("his last step", 20, lambda: his_steps(4 + bool(NESTED)),
+                                 interval=0.1)
+            time.sleep(max(0.0, sent[-1] + HIS_QUIET - time.time()))
+            got, body = mcp.call("tap", window=win, x=x, y=y)
+            check(got, f"the tap {HIS_QUIET:.0f} s after his last step: {tool_refusal(body)}")
+            note(f"the tap goes through {HIS_QUIET:.0f} s after his last step")
+            check_settings_kept(kept)
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, ("close his window", lambda: his and his.kill()),
+                        ("note his last step", lambda: his and note_synthetic_steps(his)),
+                        *agent_window_steps(lambda: mcp, wins),
+                        ("disable the test screen", lambda: test_activity(False)))
+
+    def agent_open_takes_no_focus(self):
+        """Item 48 (automatic, SERIAL, real desktop unlocked; refuses --nested and a locked
+        desktop, and a Settings window already open, whose reuse would prove nothing): KWin's
+        active window is the same before and after an agent opens Settings (once KWin lists its
+        window); then close_window closes it. Its first agent call waits until HIS_QUIET s after
+        an earlier item's last synthetic step (item 47's), if any."""
+        check(not NESTED, "item 48 needs the real desktop (KWin's active window): run it "
+                          "without --nested")
+        check(not desktop_locked(), "item 48 needs the real desktop unlocked: unlock it")
+        mcp = None
+        wins = []
+        ok = False
+        try:
+            wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (a "
+                                                  "reuse proves nothing): close it and run again")
+            before = active_class()
+            kept = settings_before()  # F2
+            wait_after_synthetic_steps()  # item 47's input pauses agents on the phone
+            mcp = McpClient("agent-48")
+            mcp.start()
+            win, reused = agent_open(mcp, SETTINGS, wins, "48")
+            check(not reused, "open_app reused a window")
+            wait_until("KWin lists the window", 10,
+                       lambda: (d := kwin_on(SETTINGS, FIND, "lantern_count")) and "count=1" in d[0],
+                       interval=0.3)
+            check(active_class() == before, "the agent's window took the keyboard focus "
+                                            "(KWin's active window changed; not printed)")
+            note("KWin's active window unchanged")
+            close_agent_window(mcp, win)
+            note(f"close_window closed window {win}")
+            check_settings_kept(kept)
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, *agent_window_steps(lambda: mcp, wins))
+
+    def ui_automation_in_use_by_another_tool(self):
+        """Item 49 (automatic, SERIAL): once Lantern's UiAutomation connection is released
+        (accessibility_enabled back to its original, 3 s since the last agent read), another
+        tool holds UiAutomation (`uiautomator events`, found with `pidof uiautomator`); an
+        agent's read_tree is refused ui_in_use and the holder keeps running; killed by its pid,
+        read_tree works again within 5 s. Cleanup kills any uiautomator it started. Its first
+        agent call waits until HIS_QUIET s after an earlier item's last synthetic step (item
+        47's), if any: his input pauses agents on the phone for 3 s."""
+        mcp = None
+        wins = []
+        ok = False
+        try:
+            wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (the "
+                                                  "agent would act in it): close it and run again")
+            original = a11y_original()
+            if original == "1":
+                raise CannotJudge("accessibility_enabled was 1 before the agent items (an "
+                                  "accessibility service is on): the release can't be seen")
+            wait_after_synthetic_steps()  # item 47's input pauses agents on the phone
+            mcp = McpClient("agent-49")
+            mcp.start()
+            win, reused = agent_open(mcp, SETTINGS, wins, "49")
+
+            def released():
+                quiet = LAST_TREE_READ is None or time.monotonic() - LAST_TREE_READ >= UI_RELEASED_AFTER
+                return quiet and a11y_enabled() == original
+            _, secs = wait_until("Lantern's UiAutomation connection released", 15, released,
+                                 interval=0.5)
+            note(f"released ({secs:.1f} s)")
+            kept = settings_before()  # F2: after the release, before the holder or a read
+            check(not uiautomator_pids(), "a uiautomator is already running on the phone "
+                                          "(another tool): stop it and run again")
+            holder, hpid = start_holder()
+
+            def holding():
+                abort_if(holder.poll() is not None, "the uiautomator holder exited at start "
+                                                    "(was a UiAutomation connection still attached?)")
+                return hpid in uiautomator_pids()
+            wait_until("the uiautomator holder running", 15, holding, interval=0.3)
+            note(f"holder running (pid {hpid}, printed by its own shell)")
+            got, body = read_tree(mcp, win)
+            check(not got and body.get("error") == "ui_in_use"
+                  and "in use by another tool" in body.get("message", ""),
+                  "read_tree with another tool holding UiAutomation: "
+                  + ("it worked" if got else tool_refusal(body)))
+            note(f"read_tree refused: {tool_refusal(body)}")
+            check(holder.poll() is None and hpid in uiautomator_pids(),
+                  "the other tool's uiautomator stopped (Lantern must never take it over)")
+            kill_phone_pid(hpid)
+            wait_until("the holder gone", 5, lambda: hpid not in uiautomator_pids(), interval=0.3)
+            _, secs = wait_until("read_tree works again", 5, lambda: read_tree(mcp, win)[0],
+                                 interval=0.5)
+            note(f"read_tree works again {secs:.1f} s after the kill")
+            check_settings_kept(kept)
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, ("stop the uiautomator holder it started", stop_holders),
+                        *agent_window_steps(lambda: mcp, wins))
+
+    def agent_types_while_his_window_is_focused(self):
+        """Item 50 (automatic, SERIAL, real desktop unlocked; refuses --nested, a locked desktop
+        and a Settings window already open): "his" Settings window (`lantern open --phone
+        SERIAL`, as he opens it) is made KWin's active window (ACTIVATE; with --manual by his
+        click, `his_click_activates`); the phone's focused display
+        (`mTopFocusedDisplayId`) reads his window's display. An agent opens the companion's test
+        screen: KWin's active window stays his, and (a) within HOLD_WAIT s of KWin listing the
+        agent's window the phone's focused display is his again and stays so for HOLD_FOR s
+        (design amendments 19, 20). Then, whether (a) held or not (both are reported), (b) the
+        agent taps the test screen's field (the phone's focused display is his again within 3 s:
+        the tap's restore) and types TEXT_50 (design amendment 21: through UI automation; the set
+        may move the phone's focus to the agent's display for the moment of the type, and lanternd
+        hands it back): the focused display is his window's again within 3 s after the type, the
+        test screen logs the text within 10 s, the helper logged `ui: type win=<the agent's
+        window> done` and the Lantern keyboard committed nothing since before the type; KWin's
+        active window is still his; no helper or companion line holds the text. The phone's clock
+        (ms) is read before his window opens: the log is read from there, and the focused display
+        is read and timed after his window is active, after the agent's open ((a)'s wait done,
+        so the mark doesn't widen (a)'s limit), after the tap, immediately before the type, right
+        after it (a diagnostic) and after the type's restore. On a (b) failure the timeline is printed
+        with the helper's `ui: type` lines (whole-line matches only: a window id, an outcome and a
+        time, never text; the last 40). Cleanup closes his window and the agent's and disables
+        the test screen."""
+        check(not NESTED, "item 50 needs the real desktop (KWin's active window): run it "
+                          "without --nested")
+        check(not desktop_locked(), "item 50 needs the real desktop unlocked: unlock it")
+        mcp = None
+        his = None
+        wins = []
+        ok = False
+        failures = []
+        marks = []
+
+        def mark(label):
+            at = phone_now_ms()
+            display = top_focused_display()
+            text = f"{label}: focused display {display}"
+            marks.append((at, text))
+            note(f"timeline: +{round((at - since) * 1000)} ms {text}")
+            return at, display
+        try:
+            wait_ready(15)
+            check(not settings_windows(status()), "Settings already has a Lantern window (his "
+                                                  "window must be a new one): close it and run "
+                                                  "again")
+            companion_ready_with_test_screen()
+            kept = settings_before()  # F2
+            since = phone_now_ms()  # before his window: the log is read from here
+            his = Window(SETTINGS, "agent-50-his", phone=SERIAL)
+            opened, _ = wait_until("his window opened", 15,
+                                   lambda: abort_if(his.p.poll() is not None, "his window exited")
+                                   or his.find("opened"))
+            his_display = int(opened[-1][1].get("phone_display", -1))
+            check(his_display >= 0, "his window's log names no phone_display")
+            his_class = app_id_of(SETTINGS)
+            wait_until("KWin lists his window", 10,
+                       lambda: (d := kwin_on(SETTINGS, FIND, "lantern_count")) and "count=1" in d[0],
+                       interval=0.3)
+            if MANUAL_RUN:
+                his_click_activates(his_class)
+            else:
+                kwin_on(SETTINGS, ACTIVATE, "lantern_activate")
+            wait_until("his window KWin's active one", 5, lambda: active_class() == his_class,
+                       interval=0.3)
+            wait_until(f"the phone's focused display on his window's ({his_display})", 5,
+                       lambda: top_focused_display() == his_display, interval=0.3)
+            note(f"his window: display {his_display}, KWin's active window, the phone's focus")
+            mark("his window KWin's active")
+            wait_after_synthetic_steps()  # item 47's input pauses agents on the phone
+            mcp = McpClient("agent-50")
+            mcp.start()
+            win, reused = agent_open(mcp, COMPANION, wins, "50")
+            check(not reused, "open_app reused a window (a companion window was already open)")
+            check(test_activity_listed(), "the test screen was disabled again after it was "
+                                          "enabled (a new companion link resets it); run again")
+            wait_until("KWin lists the agent's window", 10,
+                       lambda: (d := kwin_on(COMPANION, FIND, "lantern_count"))
+                       and "count=1" in d[0], interval=0.3)
+            check(active_class() == his_class, "the agent's window took the keyboard focus "
+                                               "(KWin's active window is not his)")
+            try:
+                _, secs = wait_until(f"(a) the phone's focused display back on his window's "
+                                     f"({his_display}) after the agent's open", HOLD_WAIT,
+                                     lambda: top_focused_display() == his_display,
+                                     interval=HOLD_EVERY)
+                end = time.monotonic() + HOLD_FOR
+                while time.monotonic() < end:
+                    time.sleep(HOLD_EVERY)
+                    now = top_focused_display()
+                    check(now == his_display, f"(a) the phone's focused display moved to {now} "
+                                              f"after the agent's open (his window's is "
+                                              f"{his_display})")
+                note(f"(a) the phone's focus is his window's {secs:.1f} s after the agent's "
+                     f"window mapped and held {HOLD_FOR:g} s; KWin's active window is his")
+            except Fail as e:
+                failures.append(str(e))
+                note(f"(a) FAILED: {e}; going on with (b)")
+            # After (a)'s wait, so the mark's own reads don't widen (a)'s limit (fix 6 round 1).
+            mark("after the agent's open")
+
+            def field():
+                got, tree = read_tree(mcp, win)
+                return got and editable_element(tree)
+            target, _ = wait_until("the test screen's editable field", 10, field, interval=0.5)
+            tool_ok(mcp, "tap", window=win, element=target)
+            mark("after the tap")
+            try:
+                wait_until(f"the phone's focused display back on his window's ({his_display}) "
+                           f"after the tap", 3, lambda: top_focused_display() == his_display,
+                           interval=0.3)
+            except Fail as e:
+                failures.append(str(e))
+            type_at, before = mark("before the type")
+            tool_ok(mcp, "type_text", window=win, text=TEXT_50)
+            # The set may move the phone's focus to the agent's display for a moment (Android's
+            # accessibility action); lanternd hands it back after the type's result (amendment
+            # 21, fix 6 round 1). The immediate read is a diagnostic; the check is the hand-back.
+            _, after = mark("right after the type")
+            if after != before:
+                note(f"(b) the type moved the phone's focused display from {before} to {after}; "
+                     f"waiting for lanternd's restore")
+            try:
+                wait_until(f"(b) the phone's focused display back on his window's ({his_display}) "
+                           f"after the type", 3, lambda: top_focused_display() == his_display,
+                           interval=0.3)
+            except Fail as e:
+                failures.append(str(e))
+            mark("after the type's restore")
+            want = f"text={TEXT_50}"
+            try:
+                _, secs = wait_until("the test screen logs the typed text", 10,
+                                     lambda: want in [m for _, m in
+                                                      logcat_since(since, ["LanternTest"])],
+                                     interval=0.5)
+                note(f"(b) LanternTest: {want} after {secs:.1f} s")
+                try:
+                    through_ui_automation(type_at, win)
+                except Fail as e:
+                    failures.append(f"(b) {e}")
+            except Fail:
+                lines = logcat_since(since, ["lantern"])
+                if not ui_type_outcomes(lines, win):
+                    note(f"helper: no `ui: type win={win}` line since the read before his window")
+                for line in timeline_lines(marks, lines, since):
+                    note(line)
+                failures.append("(b) the agent's text never reached its window's test screen "
+                                f"while his window was focused (his window's display is "
+                                f"{his_display}; the timeline and the helper's type lines are "
+                                f"above)")
+            check(active_class() == his_class, "KWin's active window is not his after the "
+                                               "agent typed")
+            leaked = [m for _, m in logcat_since(since, ["lantern", "LanternCompanion"])
+                      if TEXT_50 in m or "agent 50" in m]
+            if leaked:
+                failures.append(f"{len(leaked)} helper/companion log line(s) hold the typed text")
+            try:
+                check_settings_kept(kept)
+            except Fail as e:
+                failures.append(str(e))
+            check(not failures, "; ".join(failures))
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, ("close his window", lambda: his and his.kill()),
+                        *agent_window_steps(lambda: mcp, wins),
+                        ("disable the test screen", lambda: test_activity(False)))
+
 ITEMS = [
     "session_starts_on_plug",
     "open_settings_creates_one_display",
@@ -5107,7 +6560,19 @@ ITEMS = [
     "notification_click_opens_its_app",
     "notification_real_click",
     "saved_pin_unlocks",
+    "agent_reads_settings_tree",
+    "agent_taps_and_goes_back",
+    "agent_types_into_test_screen",
+    "his_input_pauses_the_agent",
+    "agent_open_takes_no_focus",
+    "ui_automation_in_use_by_another_tool",
+    "agent_types_while_his_window_is_focused",
 ]
+# Plan 8a: the items that act as an AI agent through `lantern mcp` (all automatic).
+AGENT_ITEMS = {"agent_reads_settings_tree", "agent_taps_and_goes_back",
+               "agent_types_into_test_screen", "his_input_pauses_the_agent",
+               "agent_open_takes_no_focus", "ui_automation_in_use_by_another_tool",
+               "agent_types_while_his_window_is_focused"}
 # Run only when named in --only: they undo something the default run must not (39 removes and
 # re-sets up SERIAL).
 EXPLICIT = {"remove_takes_access_back"}
@@ -5438,7 +6903,7 @@ def restore_permissions():
         changed = True
     if changed:
         state["post_notifications"] = originals
-        path.write_text(json.dumps(state, indent=1) + "\n")
+        write_suite_state(path, state)
         print(f"entries left: {len(originals)}", flush=True)
     return rc
 
@@ -5458,8 +6923,9 @@ def manual_numbers():
 
 LOCKED_WARNING = ("WARNING: the Plasma session is locked; windows get no frames, so the window "
                   "items (4-6, 12, 13, 17, 22, 28-32) cannot pass, and items 40-42 get no "
-                  "notification popups (42 refuses); item 43 refuses. Unlock it or use --nested "
-                  "(40-43 refuse --nested).")
+                  "notification popups (42 refuses); item 43 refuses, and so do 48, 50 and 47 "
+                  "(47 not with --nested). Unlock it or use --nested (40-43, 48 and 50 refuse "
+                  "--nested).")
 
 
 class _Quiet:
@@ -5578,10 +7044,27 @@ def final_cleanup(items, previous, running=False):
                 close_click_windows()
             except Exception as e:
                 print(f"WARNING: could not close the click-opened windows: {e}", flush=True)
+        try:
+            for line in heal_agent_leftovers():
+                print(f"WARNING: {line}", flush=True)
+        except Exception as e:
+            print(f"WARNING: could not check what the agent items owe: {e}", flush=True)
+        if AGENT_ITEMS & set(items):
+            # Item 49's holder never outlives the run (by pid, only those it started), and
+            # no window lanternd opened for an agent item stays open.
+            try:
+                stop_holders()
+            except Exception as e:
+                print(f"WARNING: could not stop item 49's uiautomator: {e}", flush=True)
+            try:
+                stop_agent_windows()
+            except Exception as e:
+                print(f"WARNING: could not stop the agent-opened windows: {e}", flush=True)
         if {"catalogue_tracks_phone", "ime_unicode_text", "clipboard_both_ways",
             "clipboard_setting_off", "unlock_prompt", "swipe_phone_never_prompts",
             "phone_notification_shows", "notification_click_opens_its_app",
-            "notification_real_click", "saved_pin_unlocks"} & set(items):
+            "notification_real_click", "saved_pin_unlocks", "agent_types_into_test_screen",
+            "his_input_pauses_the_agent", "agent_types_while_his_window_is_focused"} & set(items):
             # The test screen is never left enabled; the suite's own test notifications are
             # cancelled first (only possible while it is enabled).
             left = final_notif_cleanup(POSTED.get(SERIAL, set()),
@@ -5662,7 +7145,9 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manual", action="store_true",
                     help=f"also run items {manual_numbers()} (31-32 with --pair; USB "
-                         "unplug/replug, typing the PIN, clicking Connect or a notification)")
+                         "unplug/replug, typing the PIN, clicking Connect or a notification); "
+                         "item 50 then waits for his click on his window instead of "
+                         "activating it by script")
     ap.add_argument("--restore-permissions", action="store_true",
                     help="revoke the companion's POST_NOTIFICATIONS where the suite granted it "
                          "(phones attached and disconnected in the tray, or lanternd not "
@@ -5745,11 +7230,13 @@ def main():
             try:
                 getattr(suite, name)()
                 ok, why = True, ""
+            except CannotJudge as e:  # not a pass, not a product failure
+                ok, why = None, f" (cannot judge: {e})"
             except Exception as e:  # any failure is this item's FAIL; the rest still run
                 ok, why = False, f": {type(e).__name__}: {e}"
-            results.append(ok)
-            print(f"{'PASS' if ok else 'FAIL'} {idx} {name} ({time.monotonic() - t0:.1f} s){why}",
-                  flush=True)
+            results.append(bool(ok))
+            word = "SKIP" if ok is None else "PASS" if ok else "FAIL"
+            print(f"{word} {idx} {name} ({time.monotonic() - t0:.1f} s){why}", flush=True)
             if not ok and suite.settings and suite.settings.p.poll() is None:
                 # Close the Settings window a failed item left open (KWin close = quit the app),
                 # then make sure its process is gone.

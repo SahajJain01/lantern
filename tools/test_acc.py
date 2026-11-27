@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -27,6 +28,7 @@ acc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acc)
 
 IME = acc.IME
+REAL_RUNTIME_DIR = acc.RUNTIME_DIR  # before setUpModule swaps in a scratch one
 GBOARD = "kbd.g/.G"
 SWIFT = "kbd.s/.S"
 LISTENER = "dev.lantern.companion/dev.lantern.companion.Notifs"
@@ -123,6 +125,7 @@ def end(w, s):
 
 def lanternd_start(w):
     w["up"] = True
+    w["mainpid"] = w.get("mainpid", 4000) + 1  # a new lanternd run
     pin = w["env"].get("LANTERN_SERIAL")
     for s, p in w["phones"].items():
         r = rec(w, s) or {}
@@ -161,8 +164,102 @@ def state_of(w, s):
     return "off" if r.get("off") else "waiting"
 
 
+def mcp_out(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def mcp_text(rid, body, error=False, image=None):
+    content = ([image] if image else []) + [{"type": "text", "text": json.dumps(body)}]
+    mcp_out({"jsonrpc": "2.0", "id": rid, "result": {"content": content, "isError": error}})
+
+
+def lantern_mcp():
+    """A fake `lantern mcp`: JSON-RPC lines on stdin, as the real one answers them (Decision 4:
+    a window id only once listed on this connection, an element id only from this connection's
+    latest tree of that window). The world's `mcp` holds the windows, the tree's elements, a
+    per-tool error and `hang`. Every request is logged as tool `mcp-rpc`."""
+    known, latest, snap = set(), {}, 0
+    for line in sys.stdin:
+        w = load()
+        m = w.get("mcp", {})
+        req = json.loads(line)
+        p = req.get("params") or {}
+        log("mcp-rpc", [req.get("method"), p.get("name"), json.dumps(p.get("arguments"))])
+        if "id" not in req:
+            continue
+        if m.get("hang") == "forever":  # a lantern mcp that ignores its stdin's end too
+            import time
+            time.sleep(60)
+        if m.get("hang"):
+            continue
+        rid = req["id"]
+        if req["method"] == "initialize":
+            mcp_out({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-06-18"}})
+            continue
+        name, args = p.get("name"), p.get("arguments") or {}
+        if name == "connect_phone":
+            mcp_out({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "x"}})
+            continue
+        if not w["up"]:
+            mcp_text(rid, {"error": "not_connected", "message": "lanternd is not running"}, True)
+            continue
+        if "window" in args and args["window"] not in known:
+            mcp_text(rid, {"error": "no_window", "message": "list windows again"}, True)
+            continue
+        if name in m.get("errors", {}):
+            mcp_text(rid, m["errors"][name], True)
+            continue
+        wins = m.get("windows", [])
+        if name == "list_windows":
+            known |= {x["win"] for x in wins}
+            mcp_text(rid, {"op": "windows", "windows": wins})
+        elif name == "list_phones":
+            mcp_text(rid, {"op": "phones", "phones": [
+                {"serial": s, "name": "phone", "state": state_of(w, s) or "unplugged",
+                 "locked": False, "windows": [x["win"] for x in wins if x["serial"] == s]}
+                for s in w["phones"]]})
+        elif name == "list_apps":
+            mcp_text(rid, {"op": "apps", "serial": args["serial"], "synced": True,
+                           "apps": m.get("apps", [])})
+        elif name == "open_app":
+            win = m.get("open_win", 7)
+            if m.get("track"):  # the sheet tests: lanternd's windows outlive this session
+                win = max([x["win"] for x in wins] + [6]) + 1
+                m["windows"] = wins + [{"win": win, "serial": args["serial"],
+                                        "pkg": args["package"], "user": args.get("user", 0),
+                                        "label": None, "w": 720, "h": 1440, "opened": True}]
+                save(w)
+            mcp_text(rid, {"op": "opened", "win": win, "reused": False})
+            known.add(win)
+        elif name == "close_window":
+            known.discard(args["window"])
+            if m.get("track"):
+                m["windows"] = [x for x in wins if x["win"] != args["window"]]
+                save(w)
+            mcp_text(rid, {"op": "closed", "win": args["window"]})
+        elif name == "read_tree":
+            snap += 1
+            latest[args["window"]] = snap
+            els = [dict(e, id=str(snap) + ":" + str(i)) for i, e in enumerate(m.get("tree", []))]
+            mcp_text(rid, {"window": args["window"], "snapshot": snap, "width": 720,
+                           "height": 1440, "truncated": False, "elements": els})
+        elif name == "screenshot":
+            mcp_text(rid, {"window": args["window"], "width": 720, "height": 1440, "scale": 1},
+                     image={"type": "image", "mimeType": "image/png", "data": m.get("png", "")})
+        else:
+            e = args.get("element")
+            if e is not None and e.split(":")[0] != str(latest.get(args["window"])):
+                mcp_text(rid, {"error": "stale_tree", "message": "read the tree again"}, True)
+                continue
+            mcp_text(rid, {"op": "done", "win": args["window"], "w": 720, "h": 1440})
+    return 0
+
+
 def lantern(argv):
     w = load()
+    if argv[:1] == ["mcp"]:
+        return lantern_mcp()
     if not w["up"]:
         sys.stderr.write("Error: lanternd is not running (cannot connect to /run/user/x/s)\n")
         return 1
@@ -212,6 +309,9 @@ def systemctl(argv):
     if cmd == "is-enabled":
         print(w["enabled"])
         return 0 if w["enabled"] == "enabled" else 1
+    if cmd == "show":  # `show -p MainPID --value lanternd`
+        print(w.get("mainpid", 4001) if w["up"] else 0)
+        return 0
     if cmd == "show-environment":
         print("PATH=/usr/bin:/bin")
         for k, v in w["env"].items():
@@ -272,12 +372,43 @@ def adb(argv):
     line = " ".join(rest[1:])  # what adb sends: its arguments joined with spaces
     if w.get("shell_silent"):
         return 0
-    r = subprocess.run(["/bin/sh", "-c", line], env=dict(
-        os.environ, PATH=w["phone_bin"] + ":/usr/bin:/bin", PHONE=s), capture_output=True,
-        text=True)
+    import re
+    if line.split()[:1] == ["kill"]:  # the phone shell's builtin kill: never run on the PC
+        log("phone:kill", line.split()[1:])
+        pids = p.get("uia_pids") or []
+        if len(line.split()) == 2 and line.split()[1].isdigit() and int(line.split()[1]) in pids \
+                and not w.get("kill_fails"):
+            pids.remove(int(line.split()[1]))
+            save(w)
+            return 0
+        sys.stderr.write("kill: " + " ".join(line.split()[1:]) + ": No such process\n")
+        return 1
+    path = ":".join((w["phone_bin"], w["trip"], "/usr/bin", "/bin"))  # tripwire before the PC's
+    r = subprocess.run(["/bin/sh", "-c", line], env=dict(os.environ, PATH=path, PHONE=s),
+                       capture_output=True, text=True)
     sys.stdout.write(r.stdout)
     sys.stderr.write(r.stderr)
     return r.returncode
+
+
+# `dumpsys accessibility` as AccessibilityUserState.dump writes it: user 0 with two bound
+# services (one entry per line after the first), user 10 with one.
+A11Y_DUMP = """ACCESSIBILITY MANAGER (dumpsys accessibility)
+
+currentUserId=0
+User state[
+     attributes:{id=0, touchExplorationEnabled=false, serviceHandlesDoubleTap=false}
+     shortcut key:{}
+     Bound services:{Service[label=Private Reader, feedbackType[FEEDBACK_SPOKEN], capabilities=1], 
+                     Service[label=net.example.private/.Helper, feedbackType[FEEDBACK_GENERIC]]}
+     Enabled services:{{net.example.private/.Reader}, {net.example.private/.Helper}}
+     Binding services:{}
+     Crashed services:{}
+User state[
+     attributes:{id=10, touchExplorationEnabled=false}
+     Bound services:{Service[label=Work Reader, feedbackType[FEEDBACK_SPOKEN]]}
+     Enabled services:{{com.example.work/.Reader}}
+]"""
 
 
 def phone(name, argv):
@@ -330,6 +461,10 @@ def phone(name, argv):
             return 0
         return 1
     if name == "ls":
+        if argv[0].startswith("/proc/"):  # procs: the helper's /proc/<pid>/task entries
+            for i in range(p.get("threads", 21)):
+                print(i + 1)
+            return 0
         if p["journal"] is not None:
             print(argv[0])
             return 0
@@ -340,6 +475,12 @@ def phone(name, argv):
         print(json.dumps(p["journal"]))
         return 0
     if name == "dumpsys":
+        if argv[:1] == ["accessibility"]:
+            if p.get("a11y_fails"):
+                sys.stderr.write("Can't find service: accessibility\n")
+                return 1
+            print(p.get("a11y_dump", A11Y_DUMP))
+            return 0
         print("Service host:")
         if p["post"] is not None:
             print("Packages:")
@@ -353,10 +494,33 @@ def phone(name, argv):
         print("1")
         return 0
     if name == "pidof":
+        if argv[:1] == ["uiautomator"]:
+            if p.get("uia_pids"):
+                print(" ".join(map(str, p["uia_pids"])))
+                return 0
+            return 1
         if p.get("companion_pid"):
             print(p["companion_pid"])
             return 0
         return 1
+    if name == "am":  # the companion's TEST_ACTIVITY broadcast
+        if p.get("no_companion"):
+            print("Broadcast completed: result=0")
+            return 0
+        p["test_screen"] = argv[argv.index("enabled") + 1] == "true"
+        save(w)
+        print("Broadcasting: Intent { act=dev.lantern.companion.TEST_ACTIVITY }")
+        print("Broadcast completed: result=1")
+        return 0
+    if name == "pm":  # query-activities of the companion's launcher entries
+        print("1 activities found:")
+        if p.get("test_screen") and not p.get("test_screen_stuck_off"):
+            print("  Activity #0: dev.lantern.companion/.TestActivity")
+        return 0
+    if name == "logcat":
+        for t in p.get("test_lines", []):
+            print("11-25 10:00:00.000  4000  4000 I LanternTest: " + t)
+        return 0
     if name == "input":  # `input keyevent KEYCODE_SLEEP`: the screen off, the phone locked
         p["locked"] = True
         save(w)
@@ -564,17 +728,47 @@ def busctl(argv):
     return 1
 
 
+def loginctl(argv):
+    """logind's sessions as `loginctl list-sessions --no-legend` and `show-session ID -p …`
+    print them. The world's `sessions` (default: one wayland session of this uid, unlocked);
+    `lock_after` N: the graphical sessions read LockedHint=yes from the Nth show-session on."""
+    w = load()
+    uid = str(os.getuid())
+    sessions = w.get("sessions", [{"id": "2", "User": uid, "Type": "wayland",
+                                   "LockedHint": "no"}])
+    if w.get("loginctl_fails"):
+        sys.stderr.write("Failed to connect to bus: No such file or directory\n")
+        return 1
+    if argv[:1] == ["list-sessions"]:
+        for x in sessions:
+            print("  " + x["id"] + " " + x["User"] + " u seat0 tty2")
+        return 0
+    if argv[:1] == ["show-session"]:
+        x = [x for x in sessions if x["id"] == argv[1]][0]
+        if "lock_after" in w:
+            w["lock_after"] -= 1
+            save(w)
+            if w["lock_after"] <= 0 and x["Type"] in ("wayland", "x11"):
+                x = dict(x, LockedHint="yes")
+        for k in argv[2:]:
+            if k != "-p" and k in x:
+                print(k + "=" + x[k])
+        return 0
+    return 1
+
+
 def main(tool):
     argv = sys.argv[1:]
     log(tool, argv)
     if tool.startswith("phone:"):
         sys.exit(phone(tool[6:], argv))
     sys.exit({"adb": adb, "lantern": lantern, "systemctl": systemctl, "journalctl": journalctl,
-              "python3": suite, "busctl": busctl}[tool](argv))
+              "python3": suite, "busctl": busctl, "loginctl": loginctl}[tool](argv))
 '''
 
-INPROC = ("adb", "lantern", "systemctl", "journalctl", "busctl", "python3")
-PHONE_TOOLS = ("settings", "ime", "pgrep", "ls", "cat", "dumpsys", "getprop", "pidof", "input")
+INPROC = ("adb", "lantern", "systemctl", "journalctl", "busctl", "python3", "loginctl")
+PHONE_TOOLS = ("settings", "ime", "pgrep", "ls", "cat", "dumpsys", "getprop", "pidof", "input",
+               "am", "pm", "logcat")
 
 
 def phone_state(stay="0", default=GBOARD, enabled=f"{GBOARD};-921088104;77:{SWIFT}",
@@ -586,10 +780,22 @@ def phone_state(stay="0", default=GBOARD, enabled=f"{GBOARD};-921088104;77:{SWIF
                                        "global/zen_mode": "0"}}
 
 
+# The stand-ins' interpreter: this process's own binary. Not sys.executable: Python started
+# without PATH (`env -i python3 ...`) leaves that empty, and an empty `#!` line made every
+# stand-in fail to start, so Python's subprocess went on down PATH to the PC's own tool.
+PYTHON = os.path.realpath("/proc/self/exe")
+
+
 class World:
     """A scratch fake world; `with World(...) as w:` runs acc in it (in-process)."""
 
-    def __init__(self, phones=None, up=True, enabled="enabled"):
+    def __init__(self, phones=None, up=True, enabled="enabled", tripwire=False):
+        self.tripwire = tripwire  # this test means to reach the tripwire
+        self.trip_mark = None
+        # the kernel reads 255 bytes of a `#!` line; a stand-in that can't start must not be
+        # possible (the tripwire would catch it, but the test would mean nothing)
+        assert os.path.isabs(PYTHON) and os.access(PYTHON, os.X_OK) and len(PYTHON) < 200, PYTHON
+        assert TRIP, "World needs the tripwire (setUpModule)"
         self.root = Path(tempfile.mkdtemp(prefix="acc-selftest-"))
         self.bin, self.phone_bin = self.root / "bin", self.root / "phone"
         self.home, self.dir = self.root / "home", self.root / "home/acceptance"
@@ -597,14 +803,14 @@ class World:
             d.mkdir(parents=True)
         (self.bin / "fakeworld.py").write_text(FAKEWORLD)
         for tool, where in [(t, self.bin) for t in ("adb", "lantern", "systemctl", "journalctl",
-                                                     "python3", "busctl")] + \
+                                                     "python3", "busctl", "loginctl")] + \
                 [(f"phone:{t}", self.phone_bin) for t in PHONE_TOOLS]:
             f = where / tool.split(":")[-1]
-            f.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(self.bin)!r})"
+            f.write_text(f"#!{PYTHON}\nimport sys\nsys.path.insert(0, {str(self.bin)!r})"
                          f"\nimport fakeworld\nfakeworld.main({tool!r})\n")
             f.chmod(0o755)
         self.world = self.root / "world.json"
-        self.save({"up": up, "enabled": enabled, "env": {}, "home": str(self.home),
+        self.save({"up": up, "enabled": enabled, "env": {}, "home": str(self.home), "trip": TRIP,
                    "phone_bin": str(self.phone_bin), "journal": [],
                    "phones": phones if phones is not None else {X: phone_state()}})
         self.patches = []
@@ -662,8 +868,13 @@ class World:
             rc = acc.main(["--dir", str(self.dir), *argv])
         return rc, out.getvalue()
 
+    def trip_hits(self):
+        """The tripwire's catches since this world was entered."""
+        return trip_hits()[self.trip_mark:]
+
     def __enter__(self):
-        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home),
+        self.trip_mark = len(trip_hits())
+        env = {"PATH": safe_path(self.bin), "HOME": str(self.home),
                "FAKE_WORLD": str(self.world)}
         self.patches = [mock.patch.dict(os.environ, env),
                         mock.patch.object(acc, "POLL", 0.01),
@@ -707,15 +918,87 @@ class World:
         for p in reversed(self.patches):
             p.stop()
         shutil.rmtree(self.root, ignore_errors=True)
+        if self.trip_mark is None:
+            return False
+        hits = self.trip_hits()
+        # this world's catches are judged here, not again at the module's end
+        lines = (Path(TRIP) / "hits.log").read_text().splitlines(True) if hits else []
+        if hits:
+            (Path(TRIP) / "hits.log").write_text("".join(lines[:self.trip_mark]))
+        self.trip_mark = None
+        if hits and not self.tripwire:
+            raise AssertionError(f"this test reached the PC's own tools: {hits}")
         return False
+
+
+# The tripwire: every PC tool acc.py or the suite could reach, as a script that records the call
+# and fails (exit 97, nothing run). Its directory comes right after a test's own stand-ins on
+# every PATH the self-tests build, before /usr/bin and /bin: a stand-in that can't run (a
+# Python's subprocess then tries the next PATH entry) or a tool the test didn't stand in for
+# lands here, never on the PC's own systemctl, adb or lanternd. The module fails at its end if
+# any test reached it without saying so (World(..., tripwire=True)).
+TRIP_TOOLS = ("adb", "lantern", "systemctl", "journalctl", "busctl", "loginctl", "python3",
+              "python", "notify-send", "kdialog", "gdbus", "dbus-send", "qdbus", "qdbus6",
+              "secret-tool", "kwallet-query", "kbuildsycoca6", "kwriteconfig6", "kreadconfig6",
+              "scrcpy", "pkill")
+TRIP = ""  # the tripwire's directory (setUpModule makes it)
+TRIP_EXIT = 97
+_module_patches = []
+
+
+def trip_hits():
+    """[tool, *args] of every call the tripwire caught so far."""
+    f = Path(TRIP) / "hits.log"
+    return [l.split("\x1f") for l in f.read_text().splitlines()] if f.exists() else []
+
+
+def safe_path(*dirs):
+    """PATH for a test's own stand-in directories: them, the tripwire, then the system."""
+    return ":".join([*map(str, dirs), TRIP, "/usr/bin", "/bin"])
+
+
+def setUpModule():
+    global TRIP
+    TRIP = tempfile.mkdtemp(prefix="acc-tripwire-")
+    hits = Path(TRIP) / "hits.log"
+    for tool in TRIP_TOOLS:
+        f = Path(TRIP) / tool
+        f.write_text(f"#!/bin/sh\n(IFS=$(printf '\\037'); printf '%s\\n' \"{tool}${{*:+$IFS$*}}\")"
+                     f" >> {shlex.quote(str(hits))}\n"
+                     f"echo 'TRIPWIRE: an acc self-test reached the PC'\"'\"'s own {tool};"
+                     f" nothing ran' >&2\nexit {TRIP_EXIT}\n")
+        f.chmod(0o755)
+    # acc.clean_env gives every child the user's runtime dir and session bus: under the
+    # self-tests that is a scratch runtime dir with no bus in it, so even a real systemctl,
+    # busctl or lantern that some future leak reached finds no session to command.
+    rt = Path(TRIP) / "run"
+    rt.mkdir(mode=0o700)
+    _module_patches[:] = [mock.patch.object(acc, "RUNTIME_DIR", str(rt))]
+    for p in _module_patches:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_module_patches):
+        p.stop()
+    hits = trip_hits()
+    shutil.rmtree(TRIP, ignore_errors=True)
+    if hits:
+        raise AssertionError(f"acc self-tests reached the PC's own tools: {hits}")
 
 
 WRITE_VERBS = {
     "phone:settings": lambda a: bool({"put", "delete"} & set(a)),
+    "phone:am": lambda a: True,  # the test screen's TEST_ACTIVITY broadcast
     "phone:ime": lambda a: a[:1] in (["set"], ["disable"], ["enable"]),
     "adb": lambda a: "reboot" in a or "kill-server" in a or "install" in a or "uninstall" in a,
-    "lantern": lambda a: a[:1] != ["status"],
-    "systemctl": lambda a: not set(a) & {"is-active", "is-enabled", "show-environment"},
+    # `lantern mcp` itself: its tools/calls are judged one by one (mcp-rpc)
+    "lantern": lambda a: a[:1] not in (["status"], ["mcp"]),
+    "mcp-rpc": lambda a: a[0] == "tools/call" and a[1] not in (
+        "list_phones", "list_apps", "list_windows", "read_tree", "screenshot"),
+    "systemctl": lambda a: not set(a) & {"is-active", "is-enabled", "show-environment", "show"},
+    "phone:kill": lambda a: True,
+    "loginctl": lambda a: a[:1] not in (["list-sessions"], ["show-session"]),
     "python3": lambda a: True,
     # only a property read (the wallet's Locked, the PC's Do Not Disturb) and SearchItems
     "busctl": lambda a: not ("get-property" in a
@@ -729,6 +1012,48 @@ def writes(calls):
 
 def two_phones(**kw):
     return {X: phone_state(**kw), M: phone_state(**kw)}
+
+
+class NoRealToolTests(unittest.TestCase):
+    """No self-test reaches the PC's own tools, his session bus or his lanternd."""
+
+    def test_the_stand_ins_run_when_python_was_started_without_a_path(self):
+        # `env -i python3 -m unittest ...` leaves sys.executable empty: the stand-ins' `#!` line
+        # was empty, none could start, and Python's subprocess went on down PATH to /usr/bin.
+        with mock.patch.object(sys, "executable", ""), World() as w:
+            rc, out = w.acc("run", "--", "adb", "devices")
+            self.assertEqual(rc, 0, out)
+            self.assertIn(["devices"], [c["argv"] for c in w.calls() if c["tool"] == "adb"])
+            self.assertEqual(w.trip_hits(), [])
+
+    def test_a_stand_in_that_cannot_start_lands_on_the_tripwire_not_the_pc(self):
+        with World(tripwire=True) as w:
+            (w.bin / "systemctl").write_text("#!\n")  # exec fails (ENOEXEC)
+            rc, out = w.acc("run", "--", "systemctl", "--user", "is-active", "lanternd")
+            self.assertEqual(rc, TRIP_EXIT, out)
+            self.assertIn("TRIPWIRE: an acc self-test reached the PC's own systemctl", out)
+            self.assertEqual(w.trip_hits(), [["systemctl", "--user", "is-active", "lanternd"]])
+
+    def test_a_tool_the_world_does_not_stand_in_for_lands_on_the_tripwire(self):
+        with World(tripwire=True) as w:
+            self.assertEqual(acc.run("secret-tool", "search", "x", "y")[0], TRIP_EXIT)
+            self.assertEqual(w.trip_hits(), [["secret-tool", "search", "x", "y"]])
+
+    def test_a_world_whose_test_reached_the_tripwire_unannounced_fails(self):
+        with self.assertRaises(AssertionError) as cm:
+            with World():
+                acc.run("secret-tool", "search", "x", "y")
+        self.assertIn("reached the PC's own tools: [['secret-tool', 'search', 'x', 'y']]",
+                      str(cm.exception))
+
+    def test_children_get_a_scratch_session_not_his(self):
+        env = acc.clean_env()
+        real = f"/run/user/{os.getuid()}"
+        self.assertNotEqual(env["XDG_RUNTIME_DIR"], real)
+        self.assertTrue(env["XDG_RUNTIME_DIR"].startswith(TRIP), env)
+        self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"],
+                         f"unix:path={env['XDG_RUNTIME_DIR']}/bus")
+        self.assertFalse(Path(env["XDG_RUNTIME_DIR"], "bus").exists())
 
 
 class AccTests(unittest.TestCase):
@@ -766,7 +1091,9 @@ class AccTests(unittest.TestCase):
                                           "XDG_RUNTIME_DIR": "/scratch/rt", "LANTERN_SERIAL": "Q",
                                           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dead"}):
             env = acc.clean_env()
-        rt = f"/run/user/{os.getuid()}"
+        # his runtime dir from the uid; the self-tests swap in a scratch one (setUpModule)
+        self.assertEqual(REAL_RUNTIME_DIR, f"/run/user/{os.getuid()}")
+        rt = acc.RUNTIME_DIR
         self.assertEqual(env["XDG_RUNTIME_DIR"], rt)
         self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={rt}/bus")
         for k in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "LANTERN_SERIAL"):
@@ -783,12 +1110,12 @@ class AccTests(unittest.TestCase):
 
     def test_run_gives_a_real_child_the_clean_environment(self):
         d = self.real_child('env; printf "List of devices attached\\r\\n"')
-        with mock.patch.dict(os.environ, {"PATH": f"{d}:/usr/bin:/bin", "LANTERN_SERIAL": "Q",
+        with mock.patch.dict(os.environ, {"PATH": safe_path(d), "LANTERN_SERIAL": "Q",
                                           "XDG_STATE_HOME": "/scratch/s",
                                           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dead"}):
             code, out, err = acc.run("adb", "devices")
         self.assertEqual(code, 0)
-        rt = f"/run/user/{os.getuid()}"
+        rt = acc.RUNTIME_DIR
         self.assertIn(f"DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus\n", out)
         self.assertIn(f"XDG_RUNTIME_DIR={rt}\n", out)
         self.assertNotIn("LANTERN_SERIAL", out)
@@ -801,9 +1128,11 @@ class AccTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, empty, True)
         hung = self.real_child("sleep 30")
         real_run = acc.run
-        for name, path in (("missing", empty), ("hung", hung)):
+        # missing: no adb anywhere on PATH (with /usr/bin on it, a PC that has adb there would
+        # run his own); hung: the stand-in first, then the tripwire and the system for `sleep`
+        for name, path in (("missing", str(empty)), ("hung", safe_path(hung))):
             with self.subTest(name), World() as w, \
-                    mock.patch.dict(os.environ, {"PATH": f"{path}:/usr/bin:/bin"}), \
+                    mock.patch.dict(os.environ, {"PATH": path}), \
                     mock.patch.object(acc, "run",
                                       lambda *a, timeout=30: real_run(*a, timeout=1)):
                 code, out, err = real_run("adb", "devices", timeout=1)
@@ -2566,6 +2895,1129 @@ class AccTests(unittest.TestCase):
         self.assertNotIn("kill $(pgrep -f 'tools/device_test[.]py')", sheet)
         # no raw journal read in the sheet: it would print his apps' packages
         self.assertNotIn("journalctl", sheet)
+
+
+# ---- Plan 8a: a11y, procs and mcp ---------------------------------------------------------------
+
+MARKER = f"acc-marker-{os.getpid()}-zq7"
+# A 64x48 PNG's signature and IHDR (the rest of the picture is never read).
+PNG64 = __import__("base64").b64encode(
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + (64).to_bytes(4, "big") + (48).to_bytes(4, "big")
+    + b"\x08\x02\x00\x00\x00" + b"\x00" * 40).decode()
+PRIVATE_PKG = "net.example.private"
+SETTINGS_WIN = {"win": 3, "serial": X, "pkg": "com.android.settings", "user": 0,
+                "label": "Settings", "w": 720, "h": 1440, "opened": True}
+PRIVATE_WIN = {"win": 5, "serial": X, "pkg": PRIVATE_PKG, "user": 10, "label": MARKER,
+               "w": 720, "h": 1440, "opened": True}
+TREE = [{"class": "android.widget.FrameLayout", "bounds": [0, 0, 720, 1440], "flags": []},
+        {"class": "android.widget.TextView", "text": MARKER, "desc": MARKER, "res": MARKER,
+         "bounds": [0, 0, 720, 100], "flags": ["clickable"]},
+        {"class": "android.widget.TextView", "text": "Battery", "bounds": [0, 100, 720, 200],
+         "flags": ["clickable"]},
+        {"class": "android.widget.EditText", "text": "Cancel", "bounds": [0, 200, 720, 300],
+         "flags": ["editable", "password"]},
+        {"class": "android.widget.Button", "text": "Cancel", "bounds": [0, 300, 720, 400],
+         "flags": ["clickable"]}]
+
+
+def mcp_world(**mcp):
+    """A world with the Xiaomi connected (ready, its record known) and lantern mcp's state."""
+    w = World(two_phones())
+    w.__enter__()
+    w.record(X, live=True)
+    w.record(M)
+    w.fake("start", X)
+    w.update(lambda d: d.update(mcp=dict({"windows": [SETTINGS_WIN, PRIVATE_WIN],
+                                          "tree": TREE, "png": PNG64}, **mcp))
+             or d["phones"][X]["settings"].update({"secure/accessibility_enabled": "0",
+                                                   "system/accelerometer_rotation": "1",
+                                                   "system/user_rotation": "0"}))
+    return w
+
+
+class Plan8aTests(unittest.TestCase):
+
+    def setUp(self):
+        self.w = mcp_world()
+        self.addCleanup(self.w.__exit__, None, None, None)
+
+    def mcp(self, *argv):
+        return self.w.acc("mcp", *argv)
+
+    def rpc(self):
+        """The (method, tool, arguments) lantern mcp got, in order."""
+        return [(c["argv"][0], c["argv"][1], json.loads(c["argv"][2]))
+                for c in self.w.calls() if c["tool"] == "mcp-rpc"]
+
+    def tools_called(self):
+        return [t for m, t, _ in self.rpc() if m == "tools/call"]
+
+    def lantern_argvs(self):
+        return [c["argv"] for c in self.w.calls() if c["tool"] == "lantern"]
+
+    def assertNoPrivate(self, out):
+        for word in (MARKER, PRIVATE_PKG, "Private", "net.example", "label", "Reader"):
+            self.assertNotIn(word, out)
+
+    # a11y
+    def test_a11y_prints_the_setting_and_a_count_never_a_service_name(self):
+        rc, out = self.w.acc("a11y", X)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines(), [f"{X} accessibility_enabled: 0",
+                                            f"{X} bound services: 2",
+                                            f"{X} accelerometer_rotation: 1",
+                                            f"{X} user_rotation: 0"])
+        self.assertNoPrivate(out)
+        adb = [c["argv"] for c in self.w.calls() if c["tool"] == "adb"]
+        self.assertEqual(adb, [["-s", X, "shell", "settings get secure accessibility_enabled"
+                                f" && echo {acc.END}"],
+                               ["-s", X, "shell", f"dumpsys accessibility && echo {acc.END}"],
+                               ["-s", X, "shell", "settings get system accelerometer_rotation"
+                                f" && echo {acc.END}"],
+                               ["-s", X, "shell", "settings get system user_rotation"
+                                f" && echo {acc.END}"]])
+        self.assertEqual(writes(self.w.calls()), [])
+
+    def test_a11y_both_outcomes_garbage_and_adb_errors(self):
+        dump = A11Y_DUMP_FOR_TESTS
+        cases = {
+            "on, none bound": ({"secure/accessibility_enabled": "1"},
+                               {"a11y_dump": dump.replace(
+                                   dump[dump.index("Bound services:{"):
+                                        dump.index("     Enabled services:")],
+                                   "Bound services:{}\n")}, 0, ["1", "0"]),
+            "absent": ({"secure/accessibility_enabled": "null"}, {}, 2, ["UNKNOWN", "2"]),
+            "garbage value": ({"secure/accessibility_enabled": "7"}, {}, 2, ["UNKNOWN", "2"]),
+            "garbage dump": ({}, {"a11y_dump": "Service[label=" + MARKER + "]"}, 2,
+                             ["0", "UNKNOWN"]),
+            "cut list": ({}, {"a11y_dump": dump[:dump.index("Service[label=net")]
+                              + "\n     Enabled services:{}"}, 2, ["0", "UNKNOWN"]),
+            "no user 0": ({}, {"a11y_dump": dump.replace("{id=0,", "{id=3,")}, 2,
+                          ["0", "UNKNOWN"]),
+            "dumpsys fails": ({}, {"a11y_fails": True}, 2, ["0", "UNKNOWN"]),
+        }
+        for name, (settings, phone, want_rc, words) in cases.items():
+            with self.subTest(name):
+                self.w.update(lambda d: (d["phones"][X]["settings"].update(settings),
+                                         d["phones"][X].update(phone)))
+                rc, out = self.w.acc("a11y", X)
+                self.assertEqual(rc, want_rc, out)
+                lines = out.splitlines()
+                self.assertTrue(lines[0].startswith(f"{X} accessibility_enabled: {words[0]}"),
+                                out)
+                self.assertTrue(lines[1].startswith(f"{X} bound services: {words[1]}"), out)
+                self.assertNoPrivate(out)
+                self.w.update(lambda d: (d["phones"][X]["settings"].update(
+                    {"secure/accessibility_enabled": "0"}), [d["phones"][X].pop(k, None) for k in
+                                                              ("a11y_dump", "a11y_fails")]))
+        self.w.update(lambda d: d.update(adb_broken=True))
+        rc, out = self.w.acc("a11y", X)
+        self.assertEqual(rc, 2, out)
+        self.assertEqual([l.split(": ")[1].split()[0] for l in out.splitlines()],
+                         ["UNKNOWN"] * 4)
+        self.assertNotIn("Traceback", out)
+
+    def test_procs_counts_the_helpers_threads_and_uiautomator_pids(self):
+        rc, out = self.w.acc("procs", X)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines(), [f"{X} helper threads: 21 (pid 4321)",
+                                            f"{X} uiautomator: NONE"])
+        adb = [c["argv"] for c in self.w.calls() if c["tool"] == "adb"]
+        self.assertEqual(adb[0], ["-s", X, "shell", acc.HELPER_THREADS])
+        self.assertIn("pgrep -f '^app_process / dev[.]lantern[.]helper[.]Main serve '",
+                      acc.HELPER_THREADS)  # never the Cleanup or --forget process
+        self.w.update(lambda d: d["phones"][X].update(threads=27, uia_pids=[555, 556]))
+        rc, out = self.w.acc("procs", X)
+        self.assertEqual(out.splitlines(), [f"{X} helper threads: 27 (pid 4321)",
+                                            f"{X} uiautomator: pids 555 556"])
+        rc, out = self.w.acc("procs", M)  # no session there
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{M} helper threads: NO HELPER", out)
+        self.w.update(lambda d: d.update(adb_broken=True))
+        rc, out = self.w.acc("procs", X)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("helper threads: UNKNOWN", out)
+        self.assertIn("uiautomator: UNKNOWN", out)
+        self.assertEqual(writes(self.w.calls()), [])
+
+    # mcp: the session's shape
+    def test_mcp_runs_lantern_mcp_with_its_argument_vector_and_lists_windows_first(self):
+        self.assertEqual(acc.MCP_ARGV, ("lantern", "mcp"))
+        self.w.clear_calls()
+        rc, out = self.mcp("read_tree", '{"window": 3}')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines(), [
+            "read_tree: ok", "window 3: nodes 5, with text 4, truncated false, size 720x1440"])
+        self.assertEqual(self.lantern_argvs(), [["mcp"], ["status"]])
+        self.assertEqual([(m, t) for m, t, _ in self.rpc()], [
+            ("initialize", None), ("notifications/initialized", None),
+            ("tools/call", "list_windows"), ("tools/call", "read_tree")])
+        self.assertNoPrivate(out)
+
+    def test_mcp_without_list_windows_first_would_be_no_window(self):  # the fake is faithful
+        self.w.clear_calls()
+        s = None
+        with mock.patch.dict(os.environ, {"FAKE_WORLD": str(self.w.world)}):
+            s = acc.McpSession(10)
+            try:
+                s.initialize()
+                ok, body, _ = s.call("read_tree", {"window": 3})
+            finally:
+                s.close()
+        self.assertFalse(ok)
+        self.assertEqual(body["error"], "no_window")
+
+    def test_mcp_never_prints_a_text_label_or_another_apps_package(self):
+        self.w.update(lambda d: d["mcp"].update(apps=[
+            {"pkg": PRIVATE_PKG, "user": 10, "label": MARKER, "work": True},
+            {"pkg": "com.android.settings", "user": 0, "label": "Settings", "work": False},
+            {"pkg": MARKER + ".x", "user": 0, "label": MARKER, "work": False}]))
+        outs = {}
+        for argv in (["list_phones"], ["list_windows"], ["list_apps", json.dumps({"serial": X})],
+                     ["read_tree", '{"window": 5}'], ["screenshot", '{"window": 3}']):
+            rc, out = self.mcp(*argv)
+            self.assertEqual(rc, 0, out)
+            self.assertNoPrivate(out)
+            self.assertNotIn(PNG64[:12], out)
+            outs[argv[0]] = out
+        self.assertIn(f"  {X} ready locked=false windows=3,5", outs["list_phones"])
+        self.assertIn(f"  {M} waiting locked=false windows=none", outs["list_phones"])
+        self.assertIn(f"  window 3 {X} user 0 com.android.settings 720x1440 opened=true",
+                      outs["list_windows"])
+        self.assertIn(f"  window 5 {X} user 10 another app 720x1440 opened=true",
+                      outs["list_windows"])
+        self.assertIn("apps: 3 (user 0: 2, user 10: 1), synced=true", outs["list_apps"])
+        self.assertIn("window 3: png 64x48, scale 1, size 720x1440", outs["screenshot"])
+
+    def test_mcp_prints_a_serial_only_when_a_device_record_names_it(self):
+        (self.w.home / ".local/state/lantern/devices" / f"{M}.json").unlink(missing_ok=True)
+        rc, out = self.mcp("list_phones")
+        self.assertIn(f"  {X} ready", out)
+        self.assertIn("  ? waiting", out)
+        self.assertNotIn(M, out)
+
+    def test_mcp_read_only_tools_send_nothing_else_and_write_nothing(self):
+        self.w.clear_calls()
+        for argv in (["list_phones"], ["list_windows", json.dumps({"serial": X})],
+                     ["list_apps", json.dumps({"serial": X})], ["read_tree", '{"window": 3}'],
+                     ["screenshot", '{"window": 3}']):
+            self.assertEqual(self.mcp(*argv)[0], 0)
+        self.assertEqual(set(self.tools_called()), set(acc.MCP_READ_ONLY))
+        self.assertEqual(writes(self.w.calls()), [])
+
+    # mcp: each result word
+    def test_mcp_each_result_word(self):
+        self.w.update(lambda d: d["mcp"].update(errors={"tap": {
+            "error": "user_active", "message": MARKER, "retry_ms": 1200}}))
+        rc, out = self.mcp("tap", '{"window": 3, "x": 10, "y": 20}')
+        self.assertEqual((rc, out.strip()), (1, "tap: user_active (retry_ms 1200)"))
+        self.w.update(lambda d: d["mcp"].update(errors={"read_tree": {
+            "error": "ui_in_use", "message": "UI automation is in use by another tool"}}))
+        rc, out = self.mcp("read_tree", '{"window": 3}')
+        self.assertEqual((rc, out.strip()), (1, "read_tree: ui_in_use"))
+        self.w.update(lambda d: d["mcp"].update(errors={"read_tree": {"error": MARKER}}))
+        rc, out = self.mcp("read_tree", '{"window": 3}')
+        self.assertEqual((rc, out.strip()), (1, "read_tree: ?"))
+        self.w.update(lambda d: d["mcp"].pop("errors"))
+        self.w.clear_calls()
+        rc, out = self.mcp("tap", '{"window": 9, "x": 1, "y": 1}')
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(out.startswith("NO WINDOW: lanternd lists no window 9"), out)
+        self.assertEqual(self.tools_called(), ["list_windows"])
+        rc, out = self.mcp("press_key", '{"window": 3, "key": "back"}')
+        self.assertEqual(out.splitlines(), ["press_key: ok", "window 3 done, size 720x1440"])
+        rc, out = self.mcp("close_window", '{"window": 3}')
+        self.assertEqual(out.splitlines(), ["close_window: ok", "window 3 closed"])
+        for argv in (["connect_phone", json.dumps({"serial": X})], ["no_such_tool"],
+                     ["read_tree", "not json"], ["read_tree", "[3]"],
+                     ["read_tree", '{"window": "3"}'], ["list_apps", '{"serial": "-x;y"}']):
+            with self.subTest(argv):
+                rc, out = self.mcp(*argv)
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith("REFUSED: "), out)
+        self.w.update(lambda d: d.update(up=False))
+        rc, out = self.mcp("list_phones")
+        self.assertEqual((rc, out.strip()), (1, "list_phones: not_connected"))
+
+    def test_mcp_refuses_a_phone_that_is_not_ready(self):
+        self.w.clear_calls()
+        for argv in (["list_apps", json.dumps({"serial": M})],
+                     ["open_app", json.dumps({"serial": M, "package": "com.android.settings"})],
+                     ["list_apps", json.dumps({"serial": "QQQ"})]):
+            with self.subTest(argv):
+                rc, out = self.mcp(*argv)
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith("ABSENT: "), out)
+        self.assertNotIn(["mcp"], self.lantern_argvs())  # no session was even started
+        # a window's phone: the session lists it, then the phone must be ready
+        self.w.update(lambda d: d["mcp"]["windows"].append(dict(SETTINGS_WIN, win=8, serial=M)))
+        self.w.clear_calls()
+        rc, out = self.mcp("tap", '{"window": 8, "x": 1, "y": 1}')
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith(f"ABSENT: {M} is waiting in lanternd"), out)
+        self.assertEqual(self.tools_called(), ["list_windows"])
+        self.w.fake("end", X)  # the Xiaomi's session ends: its window 3 is refused too
+        self.w.clear_calls()
+        rc, out = self.mcp("read_tree", '{"window": 3}')
+        self.assertTrue(out.startswith("ABSENT: "), out)
+        self.assertEqual(self.tools_called(), ["list_windows"])
+
+    def test_mcp_a_hung_lantern_mcp_is_answered_by_the_tools_own_limit(self):
+        for hang in (True, "forever"):
+            with self.subTest(hang=hang):
+                self.w.update(lambda d: d["mcp"].update(hang=hang))
+                t0 = __import__("time").monotonic()
+                rc, out = self.mcp("list_phones", "--secs", "1")
+                took = __import__("time").monotonic() - t0
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith("TIMEOUT: `lantern mcp` did not answer "
+                                               "initialize within 1 s"), out)
+                self.assertLess(took, 10)
+
+    def test_mcp_a_missing_lantern_is_a_word(self):
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            rc, out = self.mcp("list_phones")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(out.strip(), "UNKNOWN: `lantern mcp` could not start "
+                                      "(FileNotFoundError)")
+
+    # --element-text
+    def test_mcp_element_text_reads_the_tree_in_the_same_session_and_prints_only_the_id(self):
+        self.w.clear_calls()
+        rc, out = self.mcp("tap", '{"window": 3}', "--element-text", "Cancel")
+        self.assertEqual(rc, 0, out)
+        # the password field with that text is skipped: element 4, not 3
+        self.assertEqual(out.splitlines(), [
+            "element 1:4 (by text, from a tree read in this session)", "tap: ok",
+            "window 3 done, size 720x1440"])
+        rpc = [(t, a) for m, t, a in self.rpc() if m == "tools/call"]
+        self.assertEqual(rpc, [("list_windows", {}), ("read_tree", {"window": 3}),
+                               ("tap", {"window": 3, "element": "1:4"})])
+        # the marker's own element: picked, and the text is still not printed
+        rc, out = self.mcp("long_press", '{"window": 3, "ms": 2000}', "--element-text", MARKER)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("element 1:1 ", out)
+        self.assertNoPrivate(out)
+
+    def test_mcp_element_text_without_a_match_touches_nothing(self):
+        self.w.clear_calls()
+        rc, out = self.mcp("tap", '{"window": 3}', "--element-text", "Batt")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(out.startswith("NO ELEMENT: window 3's tree has no element with that "
+                                       "text; nothing sent"), out)
+        self.assertNotIn("Batt", out)
+        self.assertEqual(self.tools_called(), ["list_windows", "read_tree"])
+        self.w.update(lambda d: d["mcp"].update(errors={"read_tree": {"error": "ui_in_use"}}))
+        rc, out = self.mcp("tap", '{"window": 3}', "--element-text", "Battery")
+        self.assertEqual((rc, out.strip()), (1, "NO ELEMENT: read_tree: ui_in_use; nothing sent"))
+        for argv in (["tap", '{"window": 3, "x": 1}', "--element-text", "Battery"],
+                     ["read_tree", '{"window": 3}', "--element-text", "Battery"],
+                     ["tap", '{"window": 3}', "--element-text", ""]):
+            with self.subTest(argv):
+                rc, out = self.mcp(*argv)
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith("REFUSED: "), out)
+
+    # --package-file
+    def test_mcp_package_file_reaches_only_lantern_mcps_stdin(self):
+        pkg = PRIVATE_PKG + ".work"
+        self.w.dir.mkdir(parents=True, exist_ok=True)
+        (self.w.dir / "r2-package").write_text(pkg + "\n")
+        self.w.clear_calls()
+        rc, out = self.mcp("open_app", json.dumps({"serial": X, "user": 10}), "--package-file",
+                           "r2-package")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines(), ["open_app: ok", "window 7 reused=false"])
+        self.assertNotIn(pkg, out)
+        self.assertNoPrivate(out)
+        for c in self.w.calls():
+            if c["tool"] != "mcp-rpc":
+                self.assertNotIn(pkg, json.dumps(c["argv"]), c)
+        self.assertEqual(self.lantern_argvs(), [["status"], ["mcp"]])
+        opened = [a for m, t, a in self.rpc() if t == "open_app"]
+        self.assertEqual(opened, [{"serial": X, "user": 10, "package": pkg}])  # through stdin
+        # the absolute path of the same file is fine too
+        self.assertEqual(self.mcp("open_app", json.dumps({"serial": X}), "--package-file",
+                                  str(self.w.dir / "r2-package"))[0], 0)
+
+    def test_mcp_package_file_refusals_print_nothing_of_the_file(self):
+        self.w.dir.mkdir(parents=True, exist_ok=True)
+        (self.w.dir / "bad").write_text(MARKER + " two words\n")
+        outside = self.w.root / "outside"
+        outside.write_text(PRIVATE_PKG)
+        cases = [["open_app", json.dumps({"serial": X}), "--package-file", "bad"],
+                 ["open_app", json.dumps({"serial": X}), "--package-file", str(outside)],
+                 ["open_app", json.dumps({"serial": X}), "--package-file", "../outside"],
+                 ["open_app", json.dumps({"serial": X}), "--package-file", "missing"],
+                 ["open_app", json.dumps({"serial": X, "package": "a.b"}), "--package-file",
+                  "bad"],
+                 ["list_apps", json.dumps({"serial": X}), "--package-file", "bad"]]
+        self.w.clear_calls()
+        for argv in cases:
+            with self.subTest(argv):
+                rc, out = self.mcp(*argv)
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith("REFUSED: "), out)
+                self.assertNoPrivate(out)
+        self.assertNotIn(["mcp"], self.lantern_argvs())
+
+    # test-screen and test-text (R6)
+    def test_test_screen_on_and_off_read_back(self):
+        rc, out = self.w.acc("test-screen", X, "on")
+        self.assertEqual((rc, out.strip()), (0, f"{X} TEST SCREEN ON"))
+        am = [c["argv"] for c in self.w.calls() if c["tool"] == "adb" and "am broadcast" in
+              c["argv"][-1]]
+        self.assertEqual(am, [["-s", X, "shell", "am broadcast --user 0 -n "
+                               "dev.lantern.companion/.LinkReceiver -a "
+                               "dev.lantern.companion.TEST_ACTIVITY --es enabled true"]])
+        self.assertTrue(self.w.phone(X)["test_screen"])
+        rc, out = self.w.acc("test-screen", X, "off")
+        self.assertEqual((rc, out.strip()), (0, f"{X} TEST SCREEN OFF"))
+        self.assertFalse(self.w.phone(X)["test_screen"])
+        # on only while the phone is ready; off works on any attached phone
+        rc, out = self.w.acc("test-screen", M, "on")
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith(f"ABSENT: {M} is waiting"), out)
+        self.assertNotIn("test_screen", self.w.phone(M))
+        self.assertEqual(self.w.acc("test-screen", M, "off")[0], 0)
+        self.w.update(lambda d: d["phones"][X].update(test_screen_stuck_off=True))
+        rc, out = self.w.acc("test-screen", X, "on")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MISMATCH", out)
+        self.w.update(lambda d: d["phones"][X].update(no_companion=True))
+        rc, out = self.w.acc("test-screen", X, "off")
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith("UNKNOWN: "), out)
+
+    def test_test_text_says_seen_only_for_the_last_line_and_prints_no_other_text(self):
+        self.assertEqual(self.w.acc("test-text", X, "r6 one two")[0], 1)
+        self.w.update(lambda d: d["phones"][X].update(test_lines=[
+            "notif=x display=3", "text=" + MARKER, "text=r6 one", "text=r6 one two"]))
+        rc, out = self.w.acc("test-text", X, "r6 one two")
+        self.assertEqual((rc, out.strip()), (0, f"{X} SEEN: the test screen's last text is "
+                                               "'r6 one two'"))
+        rc, out = self.w.acc("test-text", X, "r6 one")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NOT SEEN", out)
+        self.w.update(lambda d: d["phones"][X].update(test_lines=["text=r6 one two",
+                                                                  "text=" + MARKER]))
+        rc, out = self.w.acc("test-text", X, "r6 one two")
+        self.assertEqual(rc, 1, out)
+        self.assertNoPrivate(out)
+        adb = [c["argv"] for c in self.w.calls() if c["tool"] == "adb"]
+        self.assertIn(["-s", X, "shell", f"logcat -d -s LanternTest && echo {acc.END}"], adb)
+        self.assertEqual(writes(self.w.calls()), [])
+
+    # a11y: the rotation keys (final review F2), --record and --compare (step 1 and R10)
+    def test_a11y_records_its_four_values_once_and_compares_them(self):
+        rc, out = self.w.acc("a11y", X, "--record")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines()[-1], f"RECORDED: {X}: accessibility_enabled 0, bound "
+                                               "services 2, accelerometer_rotation 1, "
+                                               "user_rotation 0")
+        rc, out = self.w.acc("a11y", X, "--record")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("REFUSED", out)
+        self.assertIn("never overwritten", out)
+        rc, out = self.w.acc("a11y", X, "--compare")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines()[-1], f"{X} SAME AS RECORDED")
+        self.w.update(lambda d: d["phones"][X]["settings"].update(
+            {"system/user_rotation": "1"}))
+        rc, out = self.w.acc("a11y", X, "--compare")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{X} DIFFERS: user_rotation was 0, now 1", out)
+        self.assertNotIn("SAME AS RECORDED", out)
+        self.assertEqual(writes(self.w.calls()), [])  # nothing written to the phone
+        rc, out = self.w.acc("a11y", M, "--compare")  # nothing recorded for it
+        self.assertEqual(rc, 2, out)
+        self.assertIn("nothing recorded", out)
+
+    def test_a11y_absent_rotation_is_a_value_and_garbage_records_nothing(self):
+        self.w.update(lambda d: d["phones"][X]["settings"].update(
+            {"system/user_rotation": "null"}))
+        rc, out = self.w.acc("a11y", X)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{X} user_rotation: absent", out)
+        self.w.update(lambda d: d["phones"][X]["settings"].update(
+            {"system/accelerometer_rotation": "7"}))
+        rc, out = self.w.acc("a11y", X, "--record")
+        self.assertEqual(rc, 2, out)
+        self.assertIn(f"{X} accelerometer_rotation: UNKNOWN", out)
+        self.assertIn("NOT RECORDED", out)
+        self.assertFalse((self.w.dir / f"a11y-{X}.json").exists())
+        rc, out = self.w.acc("a11y", X, "--record", "--compare")
+        self.assertEqual(rc, 2, out)
+
+    def test_a11y_unknown_bound_services_still_records_and_compares_the_three_settings(self):
+        # Residual R-C (FD-N1): a dumpsys layout the tool doesn't know leaves the three settings
+        # recorded and judged; bound services alone is recorded as UNKNOWN and never compared.
+        self.w.update(lambda d: d["phones"][X].update({"a11y_dump": "no such layout"}))
+        rc, out = self.w.acc("a11y", X, "--record")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{X} bound services: UNKNOWN", out)
+        self.assertEqual(out.splitlines()[-1], f"RECORDED: {X}: accessibility_enabled 0, bound "
+                                               "services UNKNOWN, accelerometer_rotation 1, "
+                                               "user_rotation 0")
+        rc, out = self.w.acc("a11y", X, "--compare")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{X} bound services: not compared (unknown at R1)", out)
+        self.assertEqual(out.splitlines()[-1], f"{X} SAME AS RECORDED")
+        self.w.update(lambda d: d["phones"][X].pop("a11y_dump"))  # readable now: still skipped
+        rc, out = self.w.acc("a11y", X, "--compare")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines()[-1], f"{X} SAME AS RECORDED")
+        self.w.update(lambda d: d["phones"][X]["settings"].update(
+            {"system/user_rotation": "1"}))
+        rc, out = self.w.acc("a11y", X, "--compare")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{X} DIFFERS: user_rotation was 0, now 1", out)
+        self.assertNotIn("SAME AS RECORDED", out)
+        self.assertNotIn("DIFFERS: bound services", out)
+        self.assertEqual(writes(self.w.calls()), [])
+        # A setting UNKNOWN still records nothing.
+        self.w.update(lambda d: d["phones"][M].update({"a11y_dump": "no such layout"}))
+        self.w.update(lambda d: d["phones"][M]["settings"].update(
+            {"system/accelerometer_rotation": "7"}))
+        rc, out = self.w.acc("a11y", M, "--record")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("NOT RECORDED", out)
+        self.assertFalse((self.w.dir / f"a11y-{M}.json").exists())
+
+    # holder and kill-holder (R1b, the stop box, R10: the holder's own printed pid only)
+    def holder_log(self, *lines):
+        self.w.dir.mkdir(parents=True, exist_ok=True)
+        (self.w.dir / "holder.log").write_text("".join(l + "\n" for l in lines))
+
+    def test_holder_compares_the_pid_its_own_shell_printed_with_pidof(self):
+        cases = [([555], 0, f"{X} HOLDER PID 555: SAME PID (uiautomator: pids 555)"),
+                 ([555, 777], 1, f"{X} HOLDER PID 555: LISTED WITH OTHERS (uiautomator: pids "
+                                 "555 777)"),
+                 ([777], 1, f"{X} HOLDER PID 555: DIFFERENT PID (uiautomator: pids 777)"),
+                 ([], 1, f"{X} HOLDER PID 555: NOT RUNNING (uiautomator: NONE)")]
+        # a restarted holder appends: the last printed pid is the one that counts
+        self.holder_log("holder pid 111", "EXIT 0: adb -s x shell …", "holder pid 555")
+        for pids, want_rc, want in cases:
+            with self.subTest(pids=pids):
+                self.w.update(lambda d: d["phones"][X].update(uia_pids=pids))
+                rc, out = self.w.acc("holder", X)
+                self.assertEqual((rc, out.strip()), (want_rc, want))
+        self.assertEqual(writes(self.w.calls()), [])
+        for body in ("", "holder pid x\n", "holder pid 55 5\n"):
+            with self.subTest(body=body):
+                (self.w.dir / "holder.log").write_text(body)
+                rc, out = self.w.acc("holder", X)
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith(f"{X} NO HOLDER PID: "), out)
+        (self.w.dir / "holder.log").unlink()
+        rc, out = self.w.acc("holder", X)
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith(f"{X} NO HOLDER PID: "), out)
+        self.holder_log("holder pid 555")
+        self.w.update(lambda d: d.update(adb_broken=True))
+        rc, out = self.w.acc("holder", X)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("UNKNOWN", out)
+
+    def kills(self):
+        return [c["argv"] for c in self.w.calls() if c["tool"] == "phone:kill"]
+
+    def test_kill_holder_kills_only_the_pid_its_own_shell_printed(self):
+        self.holder_log("holder pid 555")
+        self.w.update(lambda d: d["phones"][X].update(uia_pids=[555, 777]))
+        self.w.clear_calls()
+        rc, out = self.w.acc("kill-holder", X)
+        self.assertEqual((rc, out.strip()), (0, f"{X} KILLED HOLDER PID 555 (uiautomator: pids "
+                                                "777)"))
+        self.assertEqual(self.kills(), [["555"]])
+        self.assertEqual(self.w.phone(X)["uia_pids"], [777])  # the other one untouched
+        # not listed (another pid, or none): nothing is killed
+        for pids, want_rc, word in (([777], 1, "NOTHING KILLED"), ([], 0, "NOTHING TO KILL")):
+            with self.subTest(pids=pids):
+                self.w.update(lambda d: d["phones"][X].update(uia_pids=pids))
+                self.w.clear_calls()
+                rc, out = self.w.acc("kill-holder", X)
+                self.assertEqual(rc, want_rc, out)
+                self.assertTrue(out.startswith(f"{X} {word}: holder pid 555 "), out)
+                self.assertEqual(self.kills(), [])
+        # no printed pid: nothing is killed, whatever pidof lists
+        self.holder_log("EXIT 1: adb …")
+        self.w.update(lambda d: d["phones"][X].update(uia_pids=[555]))
+        self.w.clear_calls()
+        rc, out = self.w.acc("kill-holder", X)
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.kills(), [])
+        # the kill fails, or the pid stays listed: NOT KILLED, said as such
+        self.holder_log("holder pid 555")
+        self.w.update(lambda d: d.update(kill_fails=True))
+        rc, out = self.w.acc("kill-holder", X)
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(out.startswith(f"{X} NOT KILLED: holder pid 555"), out)
+        self.assertEqual(self.w.phone(X)["uia_pids"], [555])
+
+    def test_kill_holder_is_not_read_only_and_holder_is(self):
+        self.assertIn("holder", acc.READ_ONLY)
+        self.assertNotIn("kill-holder", acc.READ_ONLY)
+
+    # locked (R7: the PC's lock state from logind, read only)
+    def test_locked_reads_the_lockedhint_of_this_users_graphical_session(self):
+        uid = str(os.getuid())
+        other = str(os.getuid() + 1)
+        cases = [
+            ([{"id": "2", "User": uid, "Type": "wayland", "LockedHint": "no"}], 1, "NOT LOCKED"),
+            ([{"id": "2", "User": uid, "Type": "wayland", "LockedHint": "yes"}], 0, "LOCKED"),
+            ([{"id": "c1", "User": uid, "Type": "tty", "LockedHint": "yes"},
+              {"id": "2", "User": uid, "Type": "wayland", "LockedHint": "no"}], 1, "NOT LOCKED"),
+            ([{"id": "3", "User": other, "Type": "wayland", "LockedHint": "yes"},
+              {"id": "2", "User": uid, "Type": "x11", "LockedHint": "no"}], 1, "NOT LOCKED"),
+            ([{"id": "c1", "User": uid, "Type": "tty", "LockedHint": "no"}], 2, "UNKNOWN"),
+            ([{"id": "2", "User": uid, "Type": "wayland", "LockedHint": "maybe"}], 2, "UNKNOWN"),
+            ([{"id": "2", "User": uid, "Type": "wayland"}], 2, "UNKNOWN"),
+        ]
+        for sessions, want_rc, word in cases:
+            with self.subTest(sessions=sessions):
+                self.w.update(lambda d: d.update(sessions=sessions))
+                rc, out = self.w.acc("locked")
+                self.assertEqual(rc, want_rc, out)
+                self.assertRegex(out.strip(), rf"^\d\d:\d\d:\d\d {word}\b")
+        self.w.update(lambda d: d.update(loginctl_fails=True))
+        rc, out = self.w.acc("locked")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("UNKNOWN", out)
+        self.assertEqual(writes(self.w.calls()), [])
+        self.assertIn("locked", acc.READ_ONLY)
+
+    def test_locked_wait_returns_once_locked_and_says_not_locked_at_its_end(self):
+        self.w.update(lambda d: d.update(lock_after=3))
+        rc, out = self.w.acc("locked", "--wait", "30")
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out.strip(), r"^\d\d:\d\d:\d\d LOCKED \(after \d+ s\)$")
+        self.w.update(lambda d: (d.pop("lock_after"), d.pop("sessions", None)))
+        rc, out = self.w.acc("locked", "--wait", "0.05")
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out.strip(), r"^\d\d:\d\d:\d\d NOT LOCKED \(waited \d+ s\)$")
+
+    # windows-save and windows-new (R1, R7, R10, the stop box: which windows came since)
+    def test_windows_new_lists_only_windows_since_the_save_and_marks_the_sheets_own(self):
+        self.w.update(lambda d: d["mcp"].update(track=True))
+        rc, out = self.w.acc("windows-save", "r1")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.strip(), "SAVED: windows-r1.json: 2 windows (3, 5), lanternd pid "
+                                      "4001")
+        rc, out = self.w.acc("windows-new", "r1")
+        self.assertEqual((rc, out.strip()), (0, "NO NEW WINDOWS since r1 (2 listed)"))
+        rc, out = self.mcp("open_app", json.dumps({"serial": X, "package":
+                                                   "com.android.settings"}))
+        self.assertIn("window 7 reused=false", out)
+        # a window that came another way (his own, or an open whose answer was lost)
+        self.w.update(lambda d: d["mcp"]["windows"].append(dict(PRIVATE_WIN, win=9)))
+        rc, out = self.w.acc("windows-new", "r1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.splitlines(), [
+            "NEW WINDOWS since r1: 2",
+            f"  window 7 {X} user 0 com.android.settings 720x1440 opened=true (opened by this "
+            "sheet)",
+            f"  window 9 {X} user 10 another app 720x1440 opened=true (not opened by this sheet)"])
+        self.assertNoPrivate(out)
+        # a lanternd restart closes every window: all listed now came after the save
+        self.w.update(lambda d: d.update(mainpid=5000))
+        rc, out = self.w.acc("windows-new", "r1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("lanternd restarted since r1", out)
+        self.assertIn("NEW WINDOWS since r1: 4", out)
+        self.assertIn("(not opened by this sheet)", out)  # ids of another lanternd run
+        self.assertEqual([c for c in writes(self.w.calls()) if c["tool"] != "mcp-rpc"], [])
+
+    def test_windows_save_never_overwrites_and_new_needs_a_save(self):
+        self.assertEqual(self.w.acc("windows-save", "r1")[0], 0)
+        rc, out = self.w.acc("windows-save", "r1")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("REFUSED", out)
+        rc, out = self.w.acc("windows-new", "r9")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("nothing saved", out)
+        for bad in ("../x", "a b", ""):
+            with self.subTest(bad=bad):
+                rc, out = self.w.acc("windows-save", bad)
+                self.assertEqual(rc, 2, out)
+        self.w.update(lambda d: d.update(up=False))
+        rc, out = self.w.acc("windows-new", "r1")
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith("UNKNOWN"), out)
+        self.assertIn("windows-new", acc.READ_ONLY)
+        self.assertNotIn("windows-save", acc.READ_ONLY)
+
+    # suite-state (R1: the suite's state file reads cleanly before the first item that writes it)
+    def test_suite_state_reads_cleanly_or_says_unreadable_and_never_touches_it(self):
+        f = self.w.home / ".local/state/lantern-device-test/state.json"
+        rc, out = self.w.acc("suite-state")
+        self.assertEqual((rc, out.strip()), (0, "SUITE STATE FILE: NONE (the suite starts a new "
+                                                "one)"))
+        f.parent.mkdir(parents=True)
+        f.write_text(json.dumps({"post_notifications": {X: False}, "agent_owed": {
+            "dumps": [], "windows": [{"key": "k", "item": "44"}]}}))
+        rc, out = self.w.acc("suite-state")
+        self.assertEqual((rc, out.strip()), (0, "SUITE STATE FILE: READS CLEANLY (1 permission "
+                                                "original, 1 agent record owed)"))
+        for body in ("{not json " + MARKER, "[1]", json.dumps({"post_notifications": [X]}),
+                     json.dumps({"post_notifications": {X: "no"}}),
+                     json.dumps({"agent_owed": [1]})):
+            with self.subTest(body=body):
+                f.write_text(body)
+                rc, out = self.w.acc("suite-state")
+                self.assertEqual(rc, 1, out)
+                self.assertTrue(out.startswith("SUITE STATE FILE: UNREADABLE ("), out)
+                self.assertNoPrivate(out)
+                self.assertNotIn(X, out)
+                self.assertEqual(f.read_text(), body)
+        self.assertIn("suite-state", acc.READ_ONLY)
+
+    def test_mcp_is_not_marked_read_only_as_a_whole(self):
+        self.assertNotIn("mcp", acc.READ_ONLY)
+        self.assertLessEqual({"a11y", "procs"}, acc.READ_ONLY)
+        self.assertEqual(set(acc.MCP_READ_ONLY) - set(acc.MCP_TOOLS), set())
+        self.assertNotIn("connect_phone", acc.MCP_TOOLS)
+        self.assertNotIn("disconnect_phone", acc.MCP_TOOLS)
+
+
+PREFIX8 = "python3 tools/acc.py --dir ~/lantern-acceptance-8a "
+
+
+def plan8a_sheet():
+    text = (HERE.parent / "docs/HANDOFF.md").read_text()
+    return text[text.index("### Plan 8a device acceptance"):
+                text.index("### Plan 7 device acceptance")]
+
+
+def plan8a_blocks(sheet):
+    return [b for b in re.findall(r"```sh\n(.*?)```", sheet, re.S)]
+
+
+def plan8a_steps(sheet):
+    """{"R0": text, "R1": text, "R1b": …} of the sheet's numbered steps."""
+    parts = re.split(r"(?m)^(R\d+[a-z]?)\. ", sheet)
+    return {parts[i]: parts[i + 1] for i in range(1, len(parts), 2)}
+
+
+def plan8a_argv(line):
+    """The acc.py argument vector of a sheet line, with the step's placeholders filled."""
+    import shlex
+    cmd = line.strip()[len(PREFIX8):].split(" | tee ")[0]
+    for k, v in (("<W>", "3"), ("<A>", "3"), ("<B>", "4"), ("<P>", "555")):
+        cmd = cmd.replace(k, v)
+    return shlex.split(cmd)
+
+
+def background_calls(line):
+    """The acc.py argument vectors inside one of the sheet's `sh -c '…'` lines (R6d, R7)."""
+    import shlex
+    out = []
+    for part in re.findall(r"\$A ((?:mcp|locked)[^>|]*)>", line.replace("<A>", "3")):
+        part = part.replace("$W", "3")
+        out.append([x.replace('\\"', '"') for x in shlex.split(part)])
+    return out
+
+
+class Plan8aSheetTests(unittest.TestCase):
+    """The Plan 8a run sheet in HANDOFF (§9 of the acceptance rules) and its runs in the fake
+    world."""
+
+    def test_where_things_stand_says_what_the_earlier_acceptances_are(self):
+        text = " ".join((HERE.parent / "docs/HANDOFF.md").read_text().split())
+        line = ("Plans 5, 6 and 7: device acceptance under way (25 Nov); results are recorded on "
+                "their own branches; merge order 5, 6, 7, then 8a")
+        self.assertIn(line, text)
+        self.assertIn(line, " ".join(plan8a_sheet().split()))
+        # The controller filled the test counts after the final review: no placeholder is left.
+        for name in ("<CARGO_COUNT>", "<HELPER_COUNT>", "<COMPANION_COUNT>", "<DEVICE_TEST_RAN>",
+                     "<ACC_RAN>"):
+            self.assertNotIn(name, text)
+        self.assertIn("938 passed, 0 failed, 1 ignored", text)
+        self.assertIn("Known minor issues", text)
+        # The final fix wave: the minors list is the one after the final review, and the Plan
+        # 5 + 6 status lines carried over from plan7 are dated (ruling D2).
+        self.assertIn("Plan 8a (after the final review", text)
+        self.assertNotIn("Plan 8a (before the final review", text)
+        self.assertIn("are as of 23 Nov; today's acceptance records its results on its own "
+                      "branches", text)
+
+    def test_every_acc_command_in_the_plan8a_sheet_parses(self):
+        sheet = plan8a_sheet()
+        lines = [l.strip() for b in plan8a_blocks(sheet) for l in b.splitlines() if l.strip()]
+        acc_lines = [l for l in lines if l.startswith(PREFIX8)]
+        self.assertGreater(len(acc_lines), 100)
+        ap = acc.parser()
+        for l in acc_lines:
+            argv = plan8a_argv(l)
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    a = ap.parse_args(argv)
+                except SystemExit:
+                    self.fail(f"the sheet's `{l}` does not parse")
+            if argv[0] == "mcp":
+                self.assertIn(a.tool, acc.MCP_TOOLS, l)
+                if a.json:
+                    self.assertIsInstance(json.loads(a.json), dict, l)
+                if a.element_text is not None:  # Settings' top page or a button label only
+                    self.assertIn(a.element_text, ("Battery", "Cancel"), l)
+        # the other lines: the timed gaps, R6d's and R7's background commands, reading their
+        # files and passA8a.log's result lines, deleting his package file
+        others = [l for l in lines if not l.startswith(PREFIX8)]
+        kinds = {}
+        for l in others:
+            kind = ("sleep" if re.fullmatch(r"sleep [0-9]", l) else
+                    "sh" if l.startswith("sh -c 'A=\"python3 tools/acc.py --dir "
+                                         "$HOME/lantern-acceptance-8a\"; ") else
+                    l)
+            kinds[kind] = kinds.get(kind, 0) + 1
+        self.assertEqual(kinds.pop("sh"), 2, others)  # R6d, R7
+        self.assertEqual(kinds.pop("sleep"), 7)  # R1b's two batches (5 each), R1b's kill, R3
+        self.assertEqual(kinds, {
+            "cat ~/lantern-acceptance-8a/r6d.txt": 1, "cat ~/lantern-acceptance-8a/r7.txt": 1,
+            "rm -f ~/lantern-acceptance-8a/r2-package": 1,
+            "grep -E '^(PASS|FAIL|SKIP) [0-9]|^[0-9]+/[0-9]+ PASS|holder running' "
+            "~/lantern-acceptance-8a/passA8a.log": 1})
+        sh = [l for l in others if l.startswith("sh -c")]
+        for l in sh:  # R6d's and R7's acc calls parse too
+            calls = background_calls(l)
+            self.assertGreater(len(calls), 0, l)
+            for argv in calls:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    a = ap.parse_args(argv)
+                if argv[0] == "mcp" and a.element_text is not None:
+                    self.assertIn(a.element_text, ("Battery", "Cancel"), l)
+        r7 = [c for c in background_calls(sh[1]) if c]
+        # R7: the lock is awaited first, then every call is between two lock reads
+        self.assertEqual(r7[0], ["locked", "--wait", "300"])
+        kinds = ["L" if c[0] == "locked" else "C" for c in r7[1:]]
+        self.assertEqual("".join(kinds), "LCLCLCLCL")
+        self.assertIn("|| exit 0", sh[1])
+
+    def test_the_sheet_reaches_phones_only_through_the_tool(self):
+        # The one `--manual` run allowed: item 50 by hand (its only person step is his click on
+        # his own window; fix 7 round 1), which selects no other manual item.
+        sheet = plan8a_sheet().replace("--only 50 --manual", "--only 50")
+        for word in ("journalctl", ".hermes", "adb logcat", "uiautomator dump", "secret-tool",
+                     "kwallet", "busctl", "adb reconnect", "kill-server", "settings put",
+                     "lantern connect", "--manual", "~/lantern-acceptance/"):
+            self.assertNotIn(word, sheet, word)
+        for b in plan8a_blocks(sheet):
+            for l in b.splitlines():
+                if re.search(r"\badb\b", l):
+                    self.assertIn(PREFIX8 + "run ", l)
+                self.assertNotRegex(l, r"\bkill\b(?!-holder)")  # kills only through kill-holder
+        serials = {s for s in re.findall(r"\b[A-Z0-9]{10}\b", sheet)
+                   if re.search(r"\d", s) and re.search(r"[A-Z]", s)}
+        self.assertEqual(serials, {M})
+        self.assertNotIn("--package-file", " ".join(
+            l for l in sheet.splitlines() if "cat " in l and "r2-package" in l))
+
+    def test_every_step_starts_with_attached_and_closes_what_it_opens(self):
+        steps = plan8a_steps(plan8a_sheet())
+        self.assertEqual(sorted(steps, key=lambda k: (int(re.sub(r"\D", "", k)), k)),
+                         ["R0", "R1", "R1b", "R2", "R3", "R4", "R5", "R6", "R6b", "R6c", "R6d",
+                          "R7", "R8", "R9", "R10"])
+        for name, text in steps.items():
+            cmds = [l.strip() for b in plan8a_blocks(text) for l in b.splitlines()
+                    if l.strip()]
+            with self.subTest(name):
+                if name in ("R0", "R9", "R10"):
+                    continue
+                self.assertTrue(cmds[0].startswith(PREFIX8 + "attached "), cmds[0])
+                opened = sum(" mcp open_app " in c for c in cmds)
+                closed = sum(" mcp close_window " in c for c in cmds)
+                self.assertEqual(opened, closed, name)
+                if " test-screen 20e9318 on" in " ".join(cmds):
+                    self.assertTrue(cmds[-1].endswith("test-screen 20e9318 off"), name)
+        box = " ".join(plan8a_sheet().split()).replace(" > ", " ")
+        box = box[box.index("**If you stop before the end**"):box.index("R0. **Tell")]
+        for words in ("`kill-holder 20e9318`", "`windows-new r1`", "close_window",
+                      "(opened by this sheet)", "test-screen 20e9318 off", "Then R10",
+                      "background command"):
+            self.assertIn(words, box)
+
+    def test_the_sheet_states_its_costs_and_rules(self):
+        sheet = " ".join(plan8a_sheet().split()).replace(" > ", " ")
+        for words in ("PIN attempts, per path: none planned", "nothing touches either clipboard",
+                      "~/lantern-acceptance-8a", "after the Plan 7 sheet",
+                      "`tests/mcp.rs` `end_to_end_tree_tap_by_element`",
+                      "skip that phone's part of the step", "`T1 − T0` and `T2 − T1` both 4 or "
+                      "more", "times the \"within 3 s\"", "long_press: user_active",
+                      "Plan 8c is written", "keep the refusal", "r6 one two",
+                      "This sheet never reads or writes `~/lantern-acceptance`",
+                      "the Plan 5 + 6 sheet's 9c",
+                      # Task 6's fix rounds: his hands off during the items, a holder a killed
+                      # run left ended only with his OK, item 49's holder pid checked
+                      "please don't open Settings or Lantern's test screen on the Xiaomi by hand",
+                      "item 49 refuses to start while any `uiautomator` runs on the phone",
+                      "only when he says no, end it by the pid `procs` printed",
+                      "Item 49's holder pid", "records `item 49: SAME PID`",
+                      "'echo holder pid $$; exec uiautomator events >/dev/null 2>&1'",
+                      # review R: I1 the holder's own pid, I2 the lock recorded, M3, M4, M5
+                      "this sheet only ever kills `N`",
+                      "a call counts only when the `locked` lines right before and right after "
+                      "it both read `LOCKED`", "`windows-new r7` lists R7's window even when the "
+                      "open's answer was lost", "\"cannot judge (an accessibility service is "
+                      "on)\"", "R3's Motorola part comes right after it",
+                      "before you open it, note what it is set to now",
+                      # S-N4, W4, F2, D2, F1, S1/D1
+                      "is not a pass", "switch that service off on the Xiaomi",
+                      "`suite-state`", "`UNREADABLE`: stop and show the controller",
+                      "accelerometer_rotation", "user_rotation", "the sheet never writes it",
+                      "expect `screenshot: timeout` there, not a hang",
+                      "while his button is down lanternd keeps the phone busy",
+                      "his first character or two after the press may be lost"):
+            self.assertIn(words, sheet)
+        steps = plan8a_steps(plan8a_sheet())
+        r0 = " ".join(steps["R0"].split()).replace(" > ", " ")
+        for words in ("open and close on your desktop", "No other project's UI test",
+                      "`accessibility_enabled`", "screen-rotation settings",
+                      "Nothing is typed into your apps"):
+            self.assertIn(words, r0)
+        # the records come first, the state file is read before the first suite run, and the
+        # window list is saved after the last restart (R1's install and suite runs)
+        r1 = [l.strip()[len(PREFIX8):] for b in plan8a_blocks(steps["R1"])
+              for l in b.splitlines() if l.strip().startswith(PREFIX8)]
+        self.assertLess(r1.index("a11y 20e9318 --record"), r1.index(
+            "run --log install8a.log -- python3 tools/build.py install"))
+        self.assertLess(r1.index("suite-state"), r1.index(
+            "run --log passA8a.log -- python3 -u tools/device_test.py --only 44 45 46 47 49"))
+        self.assertEqual(r1[-1], "windows-save r1")
+
+    # The sheet end to end in the fake world. Capitals are Sahaj's (or the background) acts.
+    def run_8a(self, w):
+        log = []
+        wins = {}
+
+        def acc_(*argv):
+            rc, out = w.acc(*argv)
+            log.append((" ".join(argv), rc, out))
+            m = re.search(r"^window (\d+) reused=false$", out, re.M)
+            if argv[0] == "mcp" and argv[1] == "open_app" and m:
+                wins["last"] = int(m.group(1))
+            return rc, out
+
+        def mcp(tool, **kw):
+            extra = kw.pop("extra", [])
+            return acc_("mcp", tool, json.dumps(kw), *extra)
+
+        def settle_x():
+            acc_("settle", X, "ready")
+
+        def lock(state):  # Sahaj locks or unlocks the PC
+            w.update(lambda d: d.update(sessions=[{"id": "2", "User": str(os.getuid()),
+                                                   "Type": "wayland", "LockedHint": state}]))
+
+        # R1
+        acc_("attached", X), acc_("attached", M)
+        acc_("record-pc"), acc_("record", X), acc_("record", M)
+        for s in (X, M):
+            acc_("procs", s)
+        for s in (X, M):
+            acc_("a11y", s, "--record")
+        acc_("suite-state")
+        acc_("run", "--log", "install8a.log", "--", "python3", "tools/build.py", "install")
+        acc_("phones")
+        acc_("run", "--log", "passA8a.log", "--", "python3", "-u", "tools/device_test.py",
+             "--only", "44", "45", "46", "47", "49")
+        settle_x()
+        acc_("run", "--log", "item48.log", "--", "python3", "-u", "tools/device_test.py",
+             "--only", "48", "50")
+        settle_x()
+        acc_("a11y", X, "--compare")
+        acc_("windows-save", "r1")
+        # R1b
+        acc_("attached", X)
+        mcp("open_app", serial=X, package="com.android.settings")
+        W = wins["last"]
+        acc_("a11y", X, "--compare"), acc_("procs", X)
+        (w.dir / "holder.log").write_text("holder pid 555\n")  # HOLDER_START (its own shell)
+        w.update(lambda d: d["phones"][X].update(uia_pids=[555]))
+        w.update(lambda d: d["mcp"].update(errors={"read_tree": {"error": "ui_in_use"}}))
+        acc_("holder", X)
+        for _ in range(2):
+            for _ in range(5):
+                self.assertEqual(mcp("read_tree", window=W)[1].strip(), "read_tree: ui_in_use")
+            acc_("procs", X)
+        w.update(lambda d: d["mcp"].pop("errors"))  # the reads work once the holder is gone
+        acc_("kill-holder", X)
+        self.assertEqual([c["argv"] for c in w.calls() if c["tool"] == "phone:kill"],
+                         [["555"]])  # its own printed pid, nothing else
+        acc_("a11y", X, "--compare"), acc_("procs", X)
+        mcp("read_tree", window=W), mcp("close_window", window=W)
+        # R2
+        acc_("attached", M)
+        rc, out = acc_("phones")
+        if f"{M} ready" not in out and not re.search(rf"{M}\s.*ready", out):
+            acc_("connect", M)
+        (w.dir / "r2-package").write_text(PRIVATE_PKG + ".work\n")  # PKGFILE
+        mcp("list_apps", serial=M)
+        acc_("mcp", "open_app", json.dumps({"serial": M, "user": 10}), "--package-file",
+             "r2-package")
+        W = wins["last"]
+        mcp("read_tree", window=W), mcp("close_window", window=W)
+        # R3 on both phones
+        for s in (X, M):
+            acc_("attached", s), acc_("a11y", s, "--compare")
+            mcp("open_app", serial=s, package="com.android.settings")
+            W = wins["last"]
+            mcp("read_tree", window=W), acc_("a11y", s), acc_("a11y", s, "--compare")
+            mcp("close_window", window=W)
+        # R5, R6, R6b, R6c, R6d, R7, R8 (R4 only with screen_off)
+        acc_("attached", X)
+        mcp("open_app", serial=X, package="com.android.settings")
+        W = wins["last"]
+        mcp("read_tree", window=W), acc_("mcp", "list_windows")
+        acc_("mcp", "tap", json.dumps({"window": W}), "--element-text", "Battery")
+        mcp("press_key", window=W, key="back"), mcp("close_window", window=W)
+        for step, text in (("R6", "r6 one two"), ("R6c", "r6c one two")):
+            acc_("attached", X), settle_x(), acc_("test-screen", X, "on")
+            mcp("open_app", serial=X, package="com.android.settings")
+            A = wins["last"]
+            mcp("open_app", serial=X, package="dev.lantern.companion")
+            B = wins["last"]
+            if step == "R6":
+                acc_("mcp", "tap", json.dumps({"window": A}), "--element-text", "Battery")
+            else:
+                w.update(lambda d: d["mcp"].update(errors={"long_press": {
+                    "error": "user_active", "message": "x", "retry_ms": 1500}}))  # HIS TYPING
+                acc_("mcp", "long_press", json.dumps({"window": A, "ms": 5000}),
+                     "--element-text", "Battery")
+                w.update(lambda d: d["mcp"].pop("errors"))
+            w.update(lambda d, t=text: d["phones"][X].update(test_lines=["text=" + t]))
+            acc_("test-text", X, text)
+            mcp("close_window", window=A), mcp("close_window", window=B)
+            acc_("test-screen", X, "off")
+        acc_("attached", X)
+        mcp("open_app", serial=X, package="com.android.settings")
+        W = wins["last"]
+        w.update(lambda d: d["mcp"].update(errors={"long_press": {
+            "error": "user_active", "message": "x", "retry_ms": 1500}}))  # HIS SCROLL
+        acc_("mcp", "long_press", json.dumps({"window": W, "ms": 5000}), "--element-text",
+             "Battery")
+        w.update(lambda d: d["mcp"].pop("errors"))
+        acc_("mcp", "tap", json.dumps({"window": W}), "--element-text", "Battery")
+        mcp("press_key", window=W, key="back"), mcp("close_window", window=W)
+        acc_("attached", X), settle_x(), acc_("test-screen", X, "on")  # R6d
+        mcp("open_app", serial=X, package="com.android.settings")
+        A = wins["last"]
+        mcp("open_app", serial=X, package="dev.lantern.companion")
+        B = wins["last"]
+        acc_("mcp", "scroll", json.dumps({"window": A, "dy": 0}), "--element-text", "Battery")
+        mcp("close_window", window=A), mcp("close_window", window=B)
+        acc_("test-screen", X, "off")
+        acc_("attached", X), acc_("windows-save", "r7")  # R7
+        lock("yes")  # HE LOCKS
+        acc_("locked", "--wait", "5"), acc_("locked")
+        w.update(lambda d: d["mcp"].update(errors={"open_app": {"error": "timeout"}}))
+        mcp("open_app", serial=X, package="com.android.settings")  # its answer is lost
+        w.update(lambda d: (d["mcp"].pop("errors"), d["mcp"]["windows"].append(
+            {"win": 40, "serial": X, "pkg": "com.android.settings", "user": 0, "label": None,
+             "w": 720, "h": 1440, "opened": True})))
+        acc_("locked")
+        lock("no")  # HE UNLOCKS
+        rc, out = acc_("windows-new", "r7")
+        for lost in re.findall(rf"^  window (\d+) {X} user 0 com\.android\.settings ", out, re.M):
+            mcp("close_window", window=int(lost))
+        acc_("attached", X)  # R8
+        mcp("open_app", serial=X, package="com.android.settings")
+        W = wins["last"]
+        acc_("mcp", "tap", json.dumps({"window": W}), "--element-text", "Cancel")
+        mcp("close_window", window=W)
+        # R10
+        acc_("env"), acc_("windows-new", "r1"), acc_("test-screen", X, "off")
+        acc_("holder", X), acc_("procs", X), acc_("procs", M)
+        w.clear_calls()
+        acc_("restore-flags")
+        w.quit()
+        acc_("wait-down", X, M), acc_("flags"), acc_("same3", X), acc_("same3", M)
+        r10_a11y = {s: acc_("a11y", s, "--compare") for s in (X, M)}
+        acc_("toml")
+        acc_("run", "--", "systemctl", "--user", "start", "lanternd")
+        acc_("reconnect"), acc_("choices"), acc_("unit")
+        return log, r10_a11y
+
+    def check_8a(self, w, log, r10_a11y):
+        last = {}
+        for cmd, rc, out in log:
+            last[cmd] = (rc, out)
+            self.assertNotIn("Traceback", out)
+            self.assertNotIn(PRIVATE_PKG, out)
+            if cmd.startswith("mcp"):
+                self.assertNotIn("UNKNOWN", out, cmd)
+                self.assertNotIn("ABSENT", out, cmd)
+                self.assertNotIn("NO WINDOW", out, cmd)
+                self.assertNotIn("NO ELEMENT", out, cmd)
+        self.assertEqual(last["choices"][0], 0, last["choices"][1])
+        self.assertEqual(last["unit"][0], 0, last["unit"][1])
+        for s, (rc, out) in r10_a11y.items():
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"{s} SAME AS RECORDED", out)
+        self.assertEqual(last["suite-state"][0], 0, last["suite-state"][1])
+        self.assertIn(f"{X} HOLDER PID 555: SAME PID", " ".join(
+            o for c, r, o in log if c == f"holder {X}"))
+        self.assertIn(f"{X} KILLED HOLDER PID 555", last[f"kill-holder {X}"][1])
+        self.assertTrue(last["windows-new r1"][1].startswith("NO NEW WINDOWS since r1"),
+                        last["windows-new r1"][1])
+        r7 = last["windows-new r7"][1]
+        self.assertIn(f"  window 40 {X} user 0 com.android.settings", r7)
+        self.assertIn("(not opened by this sheet)", r7)
+        self.assertTrue(last["locked --wait 5"][1].split()[1] == "LOCKED")
+        self.assertEqual(last[f"test-text {X} r6 one two"][0], 0)
+        self.assertEqual(last[f"test-text {X} r6c one two"][0], 0)
+        self.assertIn("long_press: user_active", " ".join(o for c, r, o in log
+                                                         if c.startswith("mcp long_press")))
+        self.assertEqual([c for c, r, o in log if "ui_in_use" in o].__len__(), 10)
+        self.assertIn(f"{X} uiautomator: NONE", last[f"procs {X}"][1])
+        self.assertFalse(w.phone(X).get("test_screen"))
+        self.assertEqual([x["win"] for x in w.load()["mcp"]["windows"]], [])
+        return last
+
+    def test_the_plan8a_sheet_xiaomi_waiting_motorola_live_ends_as_found(self):
+        with World(two_phones()) as w:
+            w.record(M, live=True)
+            w.record(X)
+            w.fake("start", M)
+            w.update(lambda d: (d.update(mcp={"windows": [], "tree": TREE, "png": PNG64,
+                                              "track": True}),
+                                [d["phones"][s]["settings"].update(
+                                    {"secure/accessibility_enabled": "0",
+                                     "system/accelerometer_rotation": "1",
+                                     "system/user_rotation": "0"}) for s in (X, M)]))
+            last = self.check_8a(w, *self.run_8a(w))
+            self.assertIn(f"{X}: AS FOUND: step 1 waiting", last["choices"][1])
+            self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+            restore = [c["argv"] for c in w.calls() if c["tool"] == "lantern"]
+            self.assertNotIn(["connect", X], restore)
+
+    def test_the_plan8a_sheet_xiaomi_live_motorola_off_ends_as_found(self):
+        with World(two_phones()) as w:
+            w.record(X, live=True)
+            w.fake("start", X)
+            w.record(M, off=True)
+            w.update(lambda d: (d.update(mcp={"windows": [], "tree": TREE, "png": PNG64,
+                                              "track": True}),
+                                [d["phones"][s]["settings"].update(
+                                    {"secure/accessibility_enabled": "0",
+                                     "system/accelerometer_rotation": "0",
+                                     "system/user_rotation": "1"}) for s in (X, M)]))
+            last = self.check_8a(w, *self.run_8a(w))
+            self.assertIn(f"{X}: AS FOUND: step 1 live", last["choices"][1])
+            self.assertIn(f"{M}: AS FOUND: step 1 off", last["choices"][1])
+            self.assertIn(f"{M}: SET OFF", last["restore-flags"][1])
+
+
+A11Y_DUMP_FOR_TESTS = None  # set below from the fake world's dump
+
+
+def _a11y_dump():
+    ns = {"__name__": "fakeworld_dump"}
+    src = FAKEWORLD[FAKEWORLD.index("A11Y_DUMP = "):FAKEWORLD.index("def phone(")]
+    exec(src, ns)
+    return ns["A11Y_DUMP"]
+
+
+A11Y_DUMP_FOR_TESTS = _a11y_dump()
 
 
 if __name__ == "__main__":

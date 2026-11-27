@@ -221,6 +221,17 @@ public final class Main {
                 CompanionLink l = companionRef[0];
                 return l != null && l.alive();
             }, router::displayOpen, DeviceTrampoline::start, notifOpenExec, Droid::log);
+            // Element trees (Plan 8a) and agents' type_text (amendment 21): through UiAutomation on
+            // lantern-ui, one at a time, attached only while requests come in (detached 2 s after
+            // the last one).
+            java.util.concurrent.ScheduledExecutorService uiExec =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "lantern-ui");
+                    t.setDaemon(true);
+                    return t;
+                });
+            UiTree uiTree = new UiTree(new DeviceUiSource(), router::sendSession,
+                android.os.SystemClock::elapsedRealtime, uiExec, Droid::log);
             router.setExtras(new Router.Extras() {
                 @Override
                 public void ime(int display, String op, String text) {
@@ -291,6 +302,17 @@ public final class Main {
                 public void notifOpen(int display, String key) {
                     notifOpener.open(display, key);
                 }
+
+                @Override
+                public void uiTree(long id, int win, int display, int w, int h) {
+                    uiTree.request(id, win, display, w, h);
+                }
+
+                @Override
+                public void uiType(long id, int win, int display, String text) {
+                    // An agent's type_text (amendment 21): the same connection and queue.
+                    uiTree.type(id, win, display, text);
+                }
             });
             router.setLabels((pkg, user) -> {
                 CompanionLink l = companionRef[0];
@@ -331,6 +353,10 @@ public final class Main {
             try {
                 router.run();
             } finally {
+                // First: waiting reads answered session_ended, the UiAutomation detached now (or by
+                // the running read as it ends; the executor lets it finish).
+                uiTree.close();
+                uiExec.shutdown();
                 lockWatch.close();
                 notifOpenExec.shutdownNow();
                 imeSender.shutdownNow();

@@ -17,6 +17,7 @@ pub mod keymap;
 pub mod outcome;
 pub mod render;
 pub mod resolve;
+pub mod shot;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::AsRawFd;
@@ -46,6 +47,7 @@ use geometry::{display_request, rotation_request, ResizeRequests, ResizedKind};
 use input::{InputState, Typed};
 use outcome::{Exit, Notice, OpenState};
 use render::Renderer;
+use shot::ShotServer;
 
 pub const DEFAULT_LOGICAL: (u32, u32) = (1280, 800);
 /// After `close`, how long to wait for `closed` before exiting anyway.
@@ -62,7 +64,7 @@ enum UserEvent {
     Fatal(String),
 }
 
-type Slot = Arc<Mutex<Option<Nv12Frame>>>;
+type Slot = Arc<Mutex<Option<Arc<Nv12Frame>>>>;
 
 // ---------------------------------------------------------------------------------------------
 // Remembered window sizes: ~/.local/state/lantern/windows.json = {"<key>": {"w":..,"h":..}}
@@ -94,9 +96,29 @@ fn remembered_size(key: &str) -> (u32, u32) {
     }
 }
 
-fn remember_size(key: &str, size: (u32, u32)) {
-    let Some(path) = sizes_path() else { return };
-    if let Err(error) = remember_size_in(&path, key, size) {
+/// The environment marker lanternd sets (to `1`) only on the `lantern open` it spawns for an
+/// agent ([`OpenFor::Agent`](crate::daemon::control::OpenFor)); his opens never carry it. It is
+/// not in the title or app_id, and the window removes it so its children don't inherit it.
+pub const AGENT_WINDOW_ENV: &str = "LANTERN_AGENT_WINDOW";
+
+/// Whether the marker's value says lanternd opened this window for an agent.
+fn opened_for_agent(marker: Option<std::ffi::OsString>) -> bool {
+    marker.is_some_and(|v| v == "1")
+}
+
+/// Saves a closing window's final size under `key` in `path`, unless it was opened for an
+/// agent: an agent's window may start at his saved size but never writes it (KWin may shrink
+/// it, the agent may resize it; neither is his choice). No final size (maximized or
+/// fullscreen) writes nothing.
+fn keep_final_size(path: Option<&Path>, key: &str, size: Option<(u32, u32)>, for_agent: bool) {
+    let (Some(path), Some(size)) = (path, size) else {
+        return;
+    };
+    if for_agent {
+        tracing::info!("agent window: its size is not remembered");
+        return;
+    }
+    if let Err(error) = remember_size_in(path, key, size) {
         tracing::warn!(%error, path = %path.display(), "could not remember window size");
     }
 }
@@ -126,8 +148,19 @@ fn remember_size_in(path: &Path, key: &str, (w, h): (u32, u32)) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // Socket threads
 
-fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot) {
+fn reader(sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot, shots: ShotServer) {
+    read_from(sock, |e| proxy.send_event(e).is_ok(), slot, shots)
+}
+
+/// The reader's loop: each event goes to `send` (false: the event loop is gone).
+fn read_from(
+    mut sock: UnixStream,
+    send: impl Fn(UserEvent) -> bool,
+    slot: Slot,
+    shots: ShotServer,
+) {
     let mut decoder: Option<Decoder> = None;
+    let mut route = Route::default();
     let mut decode_errors = 0u32;
     loop {
         let frame = match read_frame(&mut sock) {
@@ -151,17 +184,15 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot) {
                     match Decoder::new(codec) {
                         Ok(d) => decoder = Some(d),
                         Err(error) => {
-                            let _ = proxy.send_event(UserEvent::Fatal(format!(
-                                "decoder for {codec}: {error:#}"
-                            )));
+                            send(UserEvent::Fatal(format!("decoder for {codec}: {error:#}")));
                             return;
                         }
                     }
                 }
-                if proxy
-                    .send_event(UserEvent::Control(frame.stream, c))
-                    .is_err()
-                {
+                let Some(c) = route.control(frame.stream, c, &shots) else {
+                    continue;
+                };
+                if !send(UserEvent::Control(frame.stream, c)) {
                     return;
                 }
             }
@@ -177,8 +208,10 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot) {
                 match d.push(&pkt) {
                     Ok(frames) => {
                         if let Some(last) = frames.into_iter().last() {
+                            let last = Arc::new(last);
+                            shots.frame(last.clone());
                             let was_empty = slot.lock().unwrap().replace(last).is_none();
-                            if was_empty && proxy.send_event(UserEvent::FrameReady).is_err() {
+                            if was_empty && !send(UserEvent::FrameReady) {
                                 return;
                             }
                         }
@@ -194,7 +227,45 @@ fn reader(mut sock: UnixStream, proxy: EventLoopProxy<UserEvent>, slot: Slot) {
             Kind::Input => {}
         }
     }
-    let _ = proxy.send_event(UserEvent::Disconnected);
+    send(UserEvent::Disconnected);
+}
+
+/// Ends the reader thread: its blocked read returns end-of-stream. The reader holds the
+/// [`ShotServer`], whose clone of the writer's sender would otherwise keep the writer waiting
+/// after the window is gone.
+fn end_reader(sock: &UnixStream) {
+    let _ = sock.shutdown(std::net::Shutdown::Read);
+}
+
+/// The reader's view of its window: our stream is the one `opened` named.
+#[derive(Default)]
+struct Route {
+    win: Option<u32>,
+}
+
+impl Route {
+    /// What to do with a control from lanternd: `Some` goes on to the event loop; `None` was
+    /// consumed here. A `shot` for our own stream (after `opened`) goes to `shots`; one on
+    /// another stream or before `opened` is ignored. Neither reaches the event loop.
+    fn control(&mut self, stream: u32, c: Control, shots: &ShotServer) -> Option<Control> {
+        match c {
+            Control::Shot { id } => {
+                if self.win == Some(stream) {
+                    shots.request(stream, id);
+                } else {
+                    tracing::debug!(stream, id, win = ?self.win, "ignored shot (not our window, or before opened)");
+                }
+                None
+            }
+            Control::Opened { .. } => {
+                if self.win.is_none() {
+                    self.win = Some(stream);
+                }
+                Some(c)
+            }
+            c => Some(c),
+        }
+    }
 }
 
 fn writer(mut sock: UnixStream, rx: mpsc::Receiver<Frame>, done: mpsc::Sender<()>) {
@@ -210,7 +281,7 @@ fn writer(mut sock: UnixStream, rx: mpsc::Receiver<Frame>, done: mpsc::Sender<()
 // ---------------------------------------------------------------------------------------------
 // Debug input (smoke tests drive the real input path without a physical mouse)
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum DebugStep {
     /// Click at a fraction of the window.
     Tap(f64, f64),
@@ -223,6 +294,23 @@ enum DebugStep {
     /// What the window does on keyboard focus (for compositors that give none, e.g. headless).
     Focus,
     Close,
+}
+
+/// Never prints an input-method step's text: `Ime(Commit, 5 bytes)` (no typed text in `Debug`
+/// output).
+impl std::fmt::Debug for DebugStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DebugStep::Tap(x, y) => f.debug_tuple("Tap").field(x).field(y).finish(),
+            DebugStep::Scroll(x, y, v) => {
+                f.debug_tuple("Scroll").field(x).field(y).field(v).finish()
+            }
+            DebugStep::Key(code, ctrl) => f.debug_tuple("Key").field(code).field(ctrl).finish(),
+            DebugStep::Ime(op, text) => write!(f, "Ime({op:?}, {} bytes)", text.len()),
+            DebugStep::Focus => f.write_str("Focus"),
+            DebugStep::Close => f.write_str("Close"),
+        }
+    }
 }
 
 /// A `key:` step's argument: `Escape`, `Enter`, `Down`, `Up`, `Tab`, a letter or digit, or
@@ -269,10 +357,24 @@ fn parse_debug_steps(s: &str) -> Vec<DebugStep> {
         };
         match parsed {
             Some(p) => out.push(p),
-            None => tracing::warn!(step, "ignoring unknown LANTERN_DEBUG_INPUT step"),
+            // By length only: a mistyped `text:` step would carry its text.
+            None => tracing::warn!(
+                len = step.len(),
+                "ignoring unknown LANTERN_DEBUG_INPUT step"
+            ),
         }
     }
     out
+}
+
+/// Logs a debug step: its kind, and for an input-method step its op and length, never its text.
+fn log_debug_step(step: &DebugStep) {
+    match step {
+        DebugStep::Ime(op, text) => {
+            tracing::info!(step = %"ime", ?op, len = text.len(), "debug input")
+        }
+        other => tracing::info!(step = ?other, "debug input"),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -304,7 +406,7 @@ struct App {
     input: InputState,
     /// A PC input method's preedit is showing (sent as `ime{compose}`, not yet committed).
     preedit: bool,
-    last_frame: Option<Nv12Frame>,
+    last_frame: Option<Arc<Nv12Frame>>,
     closing: Option<Instant>,
     disconnected: Option<Instant>,
     exit_code: i32,
@@ -638,7 +740,7 @@ impl App {
             self.exit(el, 0);
         } else if self.window.is_some() {
             tracing::warn!("daemon connection closed: phone disconnected");
-            let frame = render::message_frame(self.last_frame.as_ref(), "Phone disconnected");
+            let frame = render::message_frame(self.last_frame.as_deref(), "Phone disconnected");
             if let (Some(r), Some(w)) = (self.renderer.as_mut(), self.window.as_ref()) {
                 r.upload(&frame);
                 w.request_redraw();
@@ -666,7 +768,7 @@ impl App {
     }
 
     fn run_debug_step(&mut self, step: DebugStep) {
-        tracing::info!(?step, "debug input");
+        log_debug_step(&step);
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1009,6 +1111,8 @@ pub fn run(id: &identity::Identity) -> Result<i32> {
         .filter(|t| !t.is_empty());
     std::env::remove_var("XDG_ACTIVATION_TOKEN");
     std::env::remove_var("DESKTOP_STARTUP_ID");
+    let for_agent = opened_for_agent(std::env::var_os(AGENT_WINDOW_ENV));
+    std::env::remove_var(AGENT_WINDOW_ENV);
 
     let sock_path = ipc::socket_path_in(&ipc::runtime_dir()?);
     if id.phone.is_none() {
@@ -1036,11 +1140,15 @@ pub fn run(id: &identity::Identity) -> Result<i32> {
     let slot: Slot = Arc::default();
     let (tx, rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
+    // Kept to end the reader (and so the shot server's sender) when the window exits.
+    let reader_end = sock.try_clone()?;
     {
         let (rsock, proxy, slot) = (sock.try_clone()?, event_loop.create_proxy(), slot.clone());
+        // The shot server answers on our stream through the writer.
+        let shots = ShotServer::new(tx.clone());
         std::thread::Builder::new()
             .name("ipc-read".into())
-            .spawn(move || reader(rsock, proxy, slot))?;
+            .spawn(move || reader(rsock, proxy, slot, shots))?;
         std::thread::Builder::new()
             .name("ipc-write".into())
             .spawn(move || writer(sock, rx, done_tx))?;
@@ -1080,12 +1188,16 @@ pub fn run(id: &identity::Identity) -> Result<i32> {
     };
     event_loop.run_app(&mut app).context("event loop")?;
 
-    if let Some(size) = app.final_size {
-        remember_size(&size_key, size);
-    }
+    keep_final_size(
+        sizes_path().as_deref(),
+        &size_key,
+        app.final_size,
+        for_agent,
+    );
     // Let the writer flush (e.g. our `close`), but never hang on a stuck daemon.
     let code = app.exit_code;
     drop(app);
+    end_reader(&reader_end);
     let _ = done_rx.recv_timeout(Duration::from_millis(500));
     Ok(code)
 }
@@ -1145,9 +1257,9 @@ mod tests {
             [
                 "Focus",
                 "Tap(0.5, 0.15)",
-                "Ime(Commit, \"Tiếng Việt 👍\")",
-                "Ime(Compose, \"việ\")",
-                "Ime(Finish, \"\")",
+                "Ime(Commit, 19 bytes)",
+                "Ime(Compose, 5 bytes)",
+                "Ime(Finish, 0 bytes)",
                 "Key(KeyC, true)",
                 "Key(KeyV, true)",
                 "Key(KeyA, false)",
@@ -1155,6 +1267,12 @@ mod tests {
                 "Close",
             ]
         );
+        // The texts themselves (the `Debug` above never shows them).
+        assert!(matches!(
+            &steps[2..4],
+            [DebugStep::Ime(ImeOp::Commit, a), DebugStep::Ime(ImeOp::Compose, b)]
+                if a == "Tiếng Việt 👍" && b == "việ"
+        ));
         // Text keeps inner spaces and commas.
         assert!(matches!(
             &parse_debug_steps("text:a, b")[..],
@@ -1202,6 +1320,46 @@ mod tests {
         assert_eq!(sizes.len(), 2);
         assert_eq!((sizes["com.a"].w, sizes["com.a"].h), (900, 700));
         assert_eq!((sizes["com.a:10"].w, sizes["com.a:10"].h), (500, 400));
+    }
+
+    /// Ruling on accept-fix3 Important 1: a window lanternd opened for an agent may start at his
+    /// saved size but never writes it, however it was resized before it closed; his own windows
+    /// still save theirs.
+    #[test]
+    fn an_agent_window_leaves_his_saved_size_untouched() {
+        let dir = std::env::temp_dir().join(format!("lantern-sizes-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("windows.json");
+        let key = "com.android.settings@20e9318";
+        remember_size_in(&path, key, (900, 900)).unwrap();
+        let saved = |path: &Path| {
+            let s = load_sizes(path)[key];
+            (s.w, s.h)
+        };
+        // KWin shrank the agent's window to 702 and it closed: his 900x900 stays.
+        keep_final_size(Some(&path), key, Some((900, 702)), true);
+        assert_eq!(saved(&path), (900, 900), "an agent window wrote his size");
+        // His own window still saves its final size (regression).
+        keep_final_size(Some(&path), key, Some((1000, 800)), false);
+        assert_eq!(
+            saved(&path),
+            (1000, 800),
+            "his window no longer saves its size"
+        );
+        // A maximized/fullscreen close (no final size) writes nothing either way.
+        keep_final_size(Some(&path), key, None, false);
+        assert_eq!(saved(&path), (1000, 800));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The marker lanternd sets only on an agent's open: exactly `1` counts.
+    #[test]
+    fn only_the_agent_marker_makes_an_agent_window() {
+        use std::ffi::OsString;
+        assert!(opened_for_agent(Some(OsString::from("1"))));
+        assert!(!opened_for_agent(None));
+        assert!(!opened_for_agent(Some(OsString::from(""))));
+        assert!(!opened_for_agent(Some(OsString::from("0"))));
     }
 
     #[test]
@@ -1252,5 +1410,183 @@ mod tests {
             (sizes["com.a:10@20e9318"].w, sizes["com.a:10@20e9318"].h),
             (500, 400)
         );
+    }
+
+    const SECRET: &str = "zq7-agent-secret-5813";
+
+    /// The folded minor: an `Ime` debug step is logged with its kind and length, never its text.
+    #[test]
+    fn debug_step_log_has_no_text() {
+        crate::test_log::logs(|log| {
+            log_debug_step(&DebugStep::Ime(ImeOp::Commit, SECRET.into()));
+            log_debug_step(&DebugStep::Ime(ImeOp::Compose, SECRET.into()));
+            log_debug_step(&DebugStep::Tap(0.5, 0.25));
+            let text = log.text();
+            assert!(!text.contains(SECRET), "typed text in the log");
+            assert!(!text.contains("zq7"), "typed text in the log");
+            assert_eq!(log.count("INFO", "debug input"), 3);
+            let ime = text.lines().filter(|l| l.contains("step=ime")).count();
+            assert_eq!(ime, 2, "{text}");
+            assert_eq!(log.count("INFO", &format!("len={}", SECRET.len())), 2);
+            assert_eq!(log.count("INFO", "op=Commit"), 1);
+            assert_eq!(log.count("INFO", "Tap(0.5, 0.25)"), 1);
+        });
+    }
+
+    /// A `shot` is answered only on our own window's stream after `opened`, and never reaches
+    /// the event loop; one on another stream or before `opened` is ignored with a debug line.
+    #[test]
+    fn shot_is_answered_only_on_our_stream_after_opened() {
+        let (tx, rx) = mpsc::channel();
+        let shots = ShotServer::new(tx);
+        let mut route = Route::default();
+        let opened = Control::Opened {
+            display: 5,
+            task: 6,
+            codec: "h265".into(),
+            w: 1080,
+            h: 2400,
+            moved: false,
+            label: None,
+            work: false,
+        };
+        crate::test_log::logs(|log| {
+            assert_eq!(route.control(3, Control::Shot { id: 1 }, &shots), None);
+            assert_eq!(
+                route.control(3, opened.clone(), &shots),
+                Some(opened.clone())
+            );
+            assert_eq!(route.control(4, Control::Shot { id: 2 }, &shots), None);
+            assert_eq!(route.control(3, Control::Shot { id: 3 }, &shots), None);
+            // Other controls still go to the event loop.
+            assert_eq!(
+                route.control(3, Control::Resized { w: 1, h: 2 }, &shots),
+                Some(Control::Resized { w: 1, h: 2 })
+            );
+            assert_eq!(log.count("DEBUG", "ignored shot"), 2, "{}", log.text());
+        });
+        drop(shots);
+        let replies: Vec<Frame> = rx.iter().collect();
+        assert_eq!(replies.len(), 1, "one reply, for id 3 only");
+        assert_eq!(replies[0].stream, 3);
+        assert!(matches!(
+            Control::decode(&replies[0].payload).unwrap(),
+            Control::ShotResult { id: 3, .. }
+        ));
+    }
+
+    /// W1 (T3-M2): `DebugStep`'s `Debug` never prints an input-method step's text, so a
+    /// `?step` anywhere cannot log it; (T3-M3) an unknown step is logged by its length, not its
+    /// text.
+    #[test]
+    fn debug_step_debug_and_unknown_step_log_have_no_text() {
+        for step in [
+            DebugStep::Ime(ImeOp::Commit, SECRET.into()),
+            DebugStep::Ime(ImeOp::Compose, SECRET.into()),
+        ] {
+            let shown = format!("{step:?} {step:#?}");
+            assert!(!shown.contains("zq7"), "Debug shows the text: {shown}");
+            assert!(
+                shown.contains(&format!("{} bytes", SECRET.len())),
+                "{shown}"
+            );
+        }
+        crate::test_log::logs(|log| {
+            let typo = format!("txt:{SECRET}");
+            assert!(parse_debug_steps(&format!("focus;{typo}")).len() == 1);
+            let text = log.text();
+            assert!(!text.contains("zq7"), "unknown step's text in the log");
+            assert_eq!(
+                log.count("WARN", "ignoring unknown LANTERN_DEBUG_INPUT step"),
+                1,
+                "{text}"
+            );
+            assert_eq!(log.count("WARN", &format!("len={}", typo.len())), 1);
+        });
+    }
+
+    /// W1: the reader hands a `shot` for its window to the shot server (its answer goes out on
+    /// the window's stream) and never forwards it to the event loop; everything else is.
+    #[test]
+    fn reader_routes_shot_to_the_shot_server() {
+        let (mut daemon, ours) = UnixStream::pair().unwrap();
+        let (tx, replies) = mpsc::channel();
+        let shots = ShotServer::new(tx);
+        let (events_tx, events) = mpsc::channel();
+        let reading = std::thread::spawn(move || {
+            let send = move |e: UserEvent| {
+                let seen = match e {
+                    UserEvent::Control(stream, c) => {
+                        format!("control {stream} {}", c.encode().len())
+                    }
+                    UserEvent::FrameReady => "frame".into(),
+                    UserEvent::Disconnected => "disconnected".into(),
+                    UserEvent::Fatal(_) => "fatal".into(),
+                };
+                events_tx.send(seen).is_ok()
+            };
+            read_from(ours, send, Slot::default(), shots);
+        });
+        let opened = Control::Opened {
+            display: 5,
+            task: 6,
+            codec: "h264".into(),
+            w: 720,
+            h: 1440,
+            moved: false,
+            label: None,
+            work: false,
+        };
+        let resized = Control::Resized { w: 1, h: 2 };
+        for (stream, c) in [
+            (3, opened.clone()),
+            (3, Control::Shot { id: 7 }),
+            (3, resized.clone()),
+        ] {
+            let frame = Frame {
+                kind: Kind::Control,
+                stream,
+                payload: c.encode(),
+            };
+            write_frame(&mut daemon, &frame).unwrap();
+        }
+        drop(daemon);
+        reading.join().unwrap();
+        let got: Vec<String> = events.iter().collect();
+        assert_eq!(
+            got,
+            [
+                format!("control 3 {}", opened.encode().len()),
+                format!("control 3 {}", resized.encode().len()),
+                "disconnected".to_owned(),
+            ],
+            "a shot reached the event loop, or another control did not"
+        );
+        // The shot server answered it on stream 3 with its id (no picture yet).
+        let reply = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.stream, 3);
+        assert!(matches!(
+            Control::decode(&reply.payload).unwrap(),
+            Control::ShotResult { id: 7, .. }
+        ));
+    }
+
+    /// The window's exit shuts the socket's read side, which ends the reader (and with it the
+    /// shot server's writer sender), so the writer can finish without waiting out its timeout.
+    #[test]
+    fn shutdown_read_ends_a_blocked_reader() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let reading = a.try_clone().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reading = reading;
+            let _ = tx.send(
+                read_frame(&mut reading)
+                    .map(|f| f.is_none())
+                    .unwrap_or(true),
+            );
+        });
+        end_reader(&a);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 }

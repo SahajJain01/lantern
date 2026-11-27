@@ -57,9 +57,9 @@ fn params_bytes(srgb_out: bool, c: Colour) -> [u8; 32] {
     b
 }
 
-/// CPU reference of the shader's conversion (8-bit YUV in, clamped 0..1 RGB out).
-#[cfg(test)]
-fn yuv_to_rgb(p: ColourParams, y: u8, u: u8, v: u8) -> [f32; 3] {
+/// CPU reference of the shader's conversion (8-bit YUV in, clamped 0..1 RGB out); the
+/// screenshot ([`super::shot`]) converts with it.
+pub fn yuv_to_rgb(p: ColourParams, y: u8, u: u8, v: u8) -> [f32; 3] {
     let n = |x: u8| x as f32 / 255.0;
     let yy = (n(y) - p.y_off) * p.y_scale;
     let cu = (n(u) - 128.0 / 255.0) * p.c_scale;

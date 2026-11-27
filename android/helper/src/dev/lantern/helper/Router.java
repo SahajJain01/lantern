@@ -122,6 +122,25 @@ public final class Router {
          */
         default void notifOpen(int display, String key) {
         }
+
+        /**
+         * {@code ui_tree{id, win}} for a live window: read the element tree of that window's
+         * {@code display} ({@code w}x{@code h} its current size) and answer
+         * {@code ui_tree_result} with this {@code id} on stream 0. Called on the control thread, so
+         * it must not block. The default replies nothing.
+         */
+        default void uiTree(long id, int win, int display, int w, int h) {
+        }
+
+        /**
+         * {@code ui_type{id, win, text}} for a live window (an agent's {@code type_text}, design
+         * amendment 21): set {@code text} into the input-focused field of that window's
+         * {@code display} through UiAutomation and answer {@code ui_type_result} with this
+         * {@code id} on stream 0. Called on the control thread, so it must not block. Never log
+         * the text. The default replies nothing.
+         */
+        default void uiType(long id, int win, int display, String text) {
+        }
     }
 
     /** The launcher label of {@code pkg} in {@code user} for {@code opened.label}, or null if unknown. */
@@ -399,11 +418,21 @@ public final class Router {
                 case "notif_open":
                     notifOpen(m);
                     return true;
+                case "ui_tree":
+                    uiTree(m);
+                    return true;
+                case "ui_type":
+                    uiType(m);
+                    return true;
                 default:
                     throw new ProtocolError(m.t + " is not valid on stream 0");
             }
         }
         switch (m.t) {
+            case "ui_tree":
+                throw new ProtocolError("bad ui_tree"); // stream 0 only
+            case "ui_type":
+                throw new ProtocolError("bad ui_type"); // stream 0 only
             case "open":
                 open(stream, m);
                 break;
@@ -494,9 +523,14 @@ public final class Router {
     }
 
     private Win live(int win, String what) {
+        return live(win, what, "ignored");
+    }
+
+    /** As {@link #live(int, String)}; {@code outcome} says in the log what is done instead. */
+    private Win live(int win, String what, String outcome) {
         Win wn = windows.get(win);
         if (wn == null || wn.closing.get()) {
-            log.accept("router: " + what + " for unknown or closing win=" + win + ", ignored");
+            log.accept("router: " + what + " for unknown or closing win=" + win + ", " + outcome);
             return null;
         }
         return wn;
@@ -648,6 +682,76 @@ public final class Router {
             extras.notifOpen(display, key);
         } catch (RuntimeException e) {
             log.accept("router: notif_open handler failed: " + e.getClass().getName());
+        }
+    }
+
+    /**
+     * {@code ui_tree{id, win}} on stream 0 (an agent's tree read). An {@code id} that is not an
+     * integer {@code >= 0}, or a {@code win} outside 1..MAX_INT, is the protocol error
+     * {@code "bad ui_tree"}, which never names the value. An unknown or closing window is answered
+     * here, {@code ui_tree_result{code:"no_window"}}, without calling the handler; otherwise
+     * {@link Extras#uiTree} gets the window's display and current size. A throwing handler is
+     * logged by class only.
+     */
+    private void uiTree(Msg m) throws ProtocolError {
+        Object idv = m.fields().get("id");
+        Object winv = m.fields().get("win");
+        if (!(idv instanceof Long) || (Long) idv < 0 || !(winv instanceof Long)
+                || (Long) winv < 1 || (Long) winv > Integer.MAX_VALUE) {
+            throw new ProtocolError("bad ui_tree");
+        }
+        long id = (Long) idv;
+        int win = (int) (long) (Long) winv;
+        Win wn = live(win, "ui_tree", "answered no_window");
+        if (wn == null) {
+            sendSession(Msg.of("ui_tree_result").put("id", id).put("win", win).put("w", 0).put("h", 0)
+                .put("error", "window not open").put("code", "no_window"));
+            return;
+        }
+        DisplayHandle d = wn.handle;
+        int display = d.displayId();
+        log.accept("router: ui_tree id=" + id + " win=" + win + " display=" + display);
+        try {
+            extras.uiTree(id, win, display, d.width(), d.height());
+        } catch (RuntimeException e) {
+            log.accept("router: ui_tree handler failed: " + e.getClass().getName());
+        }
+    }
+
+    /**
+     * {@code ui_type{id, win, text}} on stream 0 (an agent's {@code type_text}, design amendment
+     * 21). An {@code id} that is not an integer {@code >= 0}, a {@code win} outside 1..MAX_INT, or
+     * a {@code text} that is not a non-empty string of at most {@link Proto#MAX_IME_TEXT} UTF-8
+     * bytes is the protocol error {@code "bad ui_type"}, which never names the value. An unknown
+     * or closing window is answered here, {@code ui_type_result{code:"no_window"}}, without
+     * calling the handler; otherwise {@link Extras#uiType} gets the window's display. A throwing
+     * handler is logged by class only. Never logs the text.
+     */
+    private void uiType(Msg m) throws ProtocolError {
+        Object idv = m.fields().get("id");
+        Object winv = m.fields().get("win");
+        Object tv = m.fields().get("text");
+        if (!(idv instanceof Long) || (Long) idv < 0 || !(winv instanceof Long)
+                || (Long) winv < 1 || (Long) winv > Integer.MAX_VALUE
+                || !(tv instanceof String) || ((String) tv).isEmpty()
+                || utf8Length((String) tv) > Proto.MAX_IME_TEXT) {
+            throw new ProtocolError("bad ui_type");
+        }
+        long id = (Long) idv;
+        int win = (int) (long) (Long) winv;
+        String text = (String) tv;
+        Win wn = live(win, "ui_type", "answered no_window");
+        if (wn == null) {
+            sendSession(Msg.of("ui_type_result").put("id", id).put("win", win)
+                .put("error", "window not open").put("code", "no_window"));
+            return;
+        }
+        int display = wn.handle.displayId();
+        log.accept("router: ui_type id=" + id + " win=" + win + " display=" + display);
+        try {
+            extras.uiType(id, win, display, text);
+        } catch (RuntimeException e) {
+            log.accept("router: ui_type handler failed: " + e.getClass().getName());
         }
     }
 

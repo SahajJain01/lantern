@@ -1043,6 +1043,34 @@ pub mod capture {
         }
     }
 
+    /// `text` with the private buses' random numbers masked, for a check that no digits of a
+    /// secret were logged: every run of 32 or more lowercase hex digits (a bus GUID, which zbus
+    /// traces in each handshake as `Reading OK <guid>` and in addresses as `guid=<guid>`)
+    /// becomes `<guid>`, and this process's id in scratch paths (`lantern-bus-<pid>-<n>`)
+    /// becomes `<pid>`.
+    pub fn mask_bus_noise(text: &str) -> String {
+        let pid = format!("-{}-", std::process::id());
+        let text = text.replace(&pid, "-<pid>-");
+        let mut out = String::with_capacity(text.len());
+        let mut run = String::new();
+        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+        for c in text.chars().chain(std::iter::once('\n')) {
+            if hex(c) {
+                run.push(c);
+                continue;
+            }
+            if run.len() >= 32 {
+                out.push_str("<guid>");
+            } else {
+                out.push_str(&run);
+            }
+            run.clear();
+            out.push(c);
+        }
+        out.pop();
+        out
+    }
+
     /// `line` without a leading `2026-11-23T10:00:00.123456Z ` token, if it has one.
     pub fn strip_timestamp(line: &str) -> &str {
         let Some((first, rest)) = line.split_once(' ') else {

@@ -4,7 +4,7 @@ use tracing_subscriber::EnvFilter;
 const USAGE: &str =
     "usage: lantern daemon | lantern open [--phone <serial>] [--user <android-user>] <package> \
      | lantern status | lantern connect [<serial>] | lantern disconnect [<serial>] \
-     | lantern undo-setup [--serial <serial>]";
+     | lantern undo-setup [--serial <serial>] | lantern mcp";
 
 /// Exit statuses: 0 ok, 1 runtime failure, 2 usage error, 3 (`daemon` only) helper protocol
 /// mismatch, which `lanternd.service` does not restart.
@@ -65,6 +65,8 @@ fn cli() -> Result<u8> {
             };
             Ok(runtime(run(), |_| 1))
         }
+        // A local MCP server on stdin/stdout (logs on stderr) over lanternd's agent connection.
+        ["mcp"] => Ok(runtime(lantern::mcp::run(), |_| 1)),
         [cmd @ ("connect" | "disconnect"), rest @ ..] if rest.len() <= 1 => {
             use lantern::daemon::ipc;
             use lantern_proto::DaemonCmd;
@@ -96,7 +98,9 @@ fn cli() -> Result<u8> {
             }
             Ok(runtime(undo_setup(explicit), |_| 1))
         }
-        ["daemon", ..] | ["status", ..] | ["connect", ..] | ["disconnect", ..] => bail!("{USAGE}"),
+        ["daemon", ..] | ["status", ..] | ["connect", ..] | ["disconnect", ..] | ["mcp", ..] => {
+            bail!("{USAGE}")
+        }
         [other, ..] => bail!("unknown subcommand {other:?}; {USAGE}"),
         [] => bail!("{USAGE}"),
     }

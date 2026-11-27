@@ -60,6 +60,47 @@
 //!                     (notifications: true is omitted, so every other hello keeps its v1 bytes)
 //! control_blur.bin  : kind=Control(1), stream=1, Control::Blur
 //!                     payload = {"t":"blur"}  (host-only: window -> lanternd, never to the helper)
+//! control_agent.bin : kind=Control(1), stream=0, Control::Agent
+//!                     payload = {"t":"agent"}  (host-only: lantern mcp -> lanternd, first frame)
+//! control_agent_call.bin : kind=Control(1), stream=0,
+//!                     Control::AgentCall { id: 7, call: Tap { win: 3, x: 360, y: 512, size: Some([720, 1440]) } }
+//!                     payload = {"t":"agent_call","id":7,"call":{"op":"tap","win":3,"x":360,"y":512,"size":[720,1440]}}
+//!                     (host-only: lantern mcp -> lanternd)
+//! control_agent_reply_err.bin : kind=Control(1), stream=0,
+//!                     Control::AgentReply { id: 7, ok: None, err: Some(AgentError { code: "user_active",
+//!                                           msg: "user is using this phone", retry_ms: Some(1800) }) }
+//!                     payload = {"t":"agent_reply","id":7,"err":{"code":"user_active","msg":"user is using this phone","retry_ms":1800}}
+//!                     (host-only: lanternd -> lantern mcp)
+//! control_ui_tree.bin : kind=Control(1), stream=0, Control::UiTree { id: 41, win: 3 }
+//!                     payload = {"t":"ui_tree","id":41,"win":3}  (lanternd -> helper)
+//! control_ui_tree_result.bin : kind=Control(1), stream=0,
+//!                     Control::UiTreeResult { id: 41, win: 3, w: 720, h: 1440, nodes: Some(N),
+//!                                             truncated: true, error: None, code: None }
+//!                     N (the string value, itself JSON) =
+//!                     [{"i":0,"p":-1,"c":"android.widget.FrameLayout","b":[0,0,720,1440],"f":"n"},{"i":1,"p":0,"c":"android.widget.TextView","t":"Lantern test ✓ \"q\"","b":[24,96,696,160],"f":"cn"}]
+//!                     payload = {"t":"ui_tree_result","id":41,"win":3,"w":720,"h":1440,"nodes":"<N as a JSON string>","truncated":true}
+//!                     (helper -> lanternd; raw UTF-8 ✓, no \u escapes)
+//!                     On the phone the helper's org.json writes `/` as `\/` (every resource
+//!                     id has one), so its bytes then differ from this golden; the meaning is
+//!                     the same (Control::decode reads `\/` as `/`). The Java test matches the
+//!                     envelope with a test-only encoder, not the device's org.json.
+//! control_shot.bin  : kind=Control(1), stream=3, Control::Shot { id: 42 }
+//!                     payload = {"t":"shot","id":42}  (host-only: lanternd -> window)
+//! control_shot_result_err.bin : kind=Control(1), stream=3,
+//!                     Control::ShotResult { id: 42, w: 720, h: 1440, scale: 1, png: None,
+//!                                           error: Some("no picture yet"), code: Some("no_picture") }
+//!                     payload = {"t":"shot_result","id":42,"w":720,"h":1440,"scale":1,"error":"no picture yet","code":"no_picture"}
+//!                     (host-only: window -> lanternd. No golden holds a PNG.)
+//! control_ui_type.bin : kind=Control(1), stream=0,
+//!                     Control::UiType { id: 43, win: 3, text: "việ ✓" }
+//!                     payload = {"t":"ui_type","id":43,"win":3,"text":"việ ✓"}
+//!                     (lanternd -> helper; raw UTF-8, no \u escapes; design amendment 21)
+//! control_ui_type_result.bin : kind=Control(1), stream=0,
+//!                     Control::UiTypeResult { id: 43, win: 3,
+//!                                             error: Some("the field did not take the text"),
+//!                                             code: Some("not_applied") }
+//!                     payload = {"t":"ui_type_result","id":43,"win":3,"error":"the field did not take the text","code":"not_applied"}
+//!                     (helper -> lanternd; `done` is the same without error and code)
 //! input_pointer.bin : kind=Input(3), stream=1,
 //!                     InputEvent::Pointer { action: Move(2), id: 7, x: 0.25, y: 0.75, buttons: 1, pressure: 0.5 }
 //! input_key.bin     : kind=Input(3), stream=1,
@@ -183,7 +224,119 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
             "control_blur",
             frame_bytes(Kind::Control, 1, Control::Blur.encode()),
         ),
+        (
+            "control_agent",
+            frame_bytes(Kind::Control, 0, Control::Agent.encode()),
+        ),
+        (
+            "control_agent_call",
+            frame_bytes(Kind::Control, 0, agent_call().encode()),
+        ),
+        (
+            "control_agent_reply_err",
+            frame_bytes(Kind::Control, 0, agent_reply_err().encode()),
+        ),
+        (
+            "control_ui_tree",
+            frame_bytes(Kind::Control, 0, ui_tree().encode()),
+        ),
+        (
+            "control_ui_tree_result",
+            frame_bytes(Kind::Control, 0, ui_tree_result().encode()),
+        ),
+        (
+            "control_shot",
+            frame_bytes(Kind::Control, 3, shot().encode()),
+        ),
+        (
+            "control_ui_type",
+            frame_bytes(Kind::Control, 0, ui_type().encode()),
+        ),
+        (
+            "control_ui_type_result",
+            frame_bytes(Kind::Control, 0, ui_type_result().encode()),
+        ),
+        (
+            "control_shot_result_err",
+            frame_bytes(Kind::Control, 3, shot_result_err().encode()),
+        ),
     ]
+}
+
+fn agent_call() -> Control {
+    Control::AgentCall {
+        id: 7,
+        call: AgentCall::Tap {
+            win: 3,
+            x: 360,
+            y: 512,
+            size: Some([720, 1440]),
+        },
+    }
+}
+
+fn agent_reply_err() -> Control {
+    Control::AgentReply {
+        id: 7,
+        ok: None,
+        err: Some(AgentError {
+            code: "user_active".into(),
+            msg: "user is using this phone".into(),
+            retry_ms: Some(1800),
+        }),
+    }
+}
+
+fn ui_tree() -> Control {
+    Control::UiTree { id: 41, win: 3 }
+}
+
+const NODES: &str = r#"[{"i":0,"p":-1,"c":"android.widget.FrameLayout","b":[0,0,720,1440],"f":"n"},{"i":1,"p":0,"c":"android.widget.TextView","t":"Lantern test ✓ \"q\"","b":[24,96,696,160],"f":"cn"}]"#;
+
+fn ui_tree_result() -> Control {
+    Control::UiTreeResult {
+        id: 41,
+        win: 3,
+        w: 720,
+        h: 1440,
+        nodes: Some(UiTreeJson::new(NODES.into())),
+        truncated: true,
+        error: None,
+        code: None,
+    }
+}
+
+fn ui_type() -> Control {
+    Control::UiType {
+        id: 43,
+        win: 3,
+        text: UiText::new("việ ✓".into()),
+    }
+}
+
+fn ui_type_result() -> Control {
+    Control::UiTypeResult {
+        id: 43,
+        win: 3,
+        error: Some("the field did not take the text".into()),
+        code: Some(code::NOT_APPLIED.into()),
+    }
+}
+
+fn shot() -> Control {
+    Control::Shot { id: 42 }
+}
+
+fn shot_result_err() -> Control {
+    Control::ShotResult {
+        id: 42,
+        w: 720,
+        h: 1440,
+        scale: 1,
+        png: None,
+        error: Some("no picture yet".into()),
+        code: Some("no_picture".into()),
+    }
 }
 
 const K: &str = "0123456789abcdef0123456789abcdef";
@@ -461,6 +614,88 @@ fn golden_files_decode() {
                 assert_eq!(f.stream, 1);
                 assert_eq!(f.payload, br#"{"t":"blur"}"#);
                 assert_eq!(Control::decode(&f.payload).unwrap(), Control::Blur);
+            }
+            "control_agent" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(f.payload, br#"{"t":"agent"}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), Control::Agent);
+            }
+            "control_agent_call" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"agent_call","id":7,"call":{"op":"tap","win":3,"x":360,"y":512,"size":[720,1440]}}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), agent_call());
+            }
+            "control_agent_reply_err" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"agent_reply","id":7,"err":{"code":"user_active","msg":"user is using this phone","retry_ms":1800}}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), agent_reply_err());
+            }
+            "control_ui_tree" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(f.payload, br#"{"t":"ui_tree","id":41,"win":3}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), ui_tree());
+            }
+            "control_ui_tree_result" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    r#"{"t":"ui_tree_result","id":41,"win":3,"w":720,"h":1440,"nodes":"[{\"i\":0,\"p\":-1,\"c\":\"android.widget.FrameLayout\",\"b\":[0,0,720,1440],\"f\":\"n\"},{\"i\":1,\"p\":0,\"c\":\"android.widget.TextView\",\"t\":\"Lantern test ✓ \\\"q\\\"\",\"b\":[24,96,696,160],\"f\":\"cn\"}]","truncated":true}"#
+                        .as_bytes()
+                );
+                let c = Control::decode(&f.payload).unwrap();
+                assert_eq!(c, ui_tree_result());
+                let Control::UiTreeResult {
+                    nodes: Some(nodes), ..
+                } = c
+                else {
+                    unreachable!()
+                };
+                let nodes = nodes.parse().unwrap();
+                assert_eq!(nodes.len(), 2);
+                assert_eq!(
+                    nodes[1].t.as_ref().unwrap().expose(),
+                    "Lantern test ✓ \"q\""
+                );
+            }
+            "control_ui_type" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    r#"{"t":"ui_type","id":43,"win":3,"text":"việ ✓"}"#.as_bytes()
+                );
+                let c = Control::decode(&f.payload).unwrap();
+                assert_eq!(c, ui_type());
+                let Control::UiType { text, .. } = c else {
+                    unreachable!()
+                };
+                assert_eq!(text.expose(), "việ ✓");
+            }
+            "control_ui_type_result" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"ui_type_result","id":43,"win":3,"error":"the field did not take the text","code":"not_applied"}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), ui_type_result());
+            }
+            "control_shot" => {
+                assert_eq!(f.stream, 3);
+                assert_eq!(f.payload, br#"{"t":"shot","id":42}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), shot());
+            }
+            "control_shot_result_err" => {
+                assert_eq!(f.stream, 3);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"shot_result","id":42,"w":720,"h":1440,"scale":1,"error":"no picture yet","code":"no_picture"}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), shot_result_err());
             }
             _ => unreachable!(),
         }

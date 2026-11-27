@@ -15,6 +15,9 @@
 //!
 //! The helper side is never blocked by a client: each client has a bounded outbound queue, and a
 //! client that overflows it is dropped exactly as if it had disconnected (close = quit).
+//!
+//! A client whose first frame is `Control::Agent` is an agent (`lantern mcp`): it then sends
+//! `agent_call`s on stream 0 and gets one `agent_reply` per call (`ipc_agents.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
@@ -25,16 +28,17 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
 use lantern_proto::{
-    read_frame_async, valid_notif_key, write_frame_async, CompanionState, Control, DaemonCmd,
-    Frame, InputEvent, Kind, NotifStatus, NotifText, PhoneState, SessionState, StatusReport,
-    WindowInfo, MAX_CLIP, MAX_IME_TEXT, MAX_NOTIF_TEXT, MAX_NOTIF_TITLE,
+    read_frame_async, valid_notif_key, write_frame_async, AgentError, AgentResult, CompanionState,
+    Control, DaemonCmd, Frame, InputEvent, Kind, NotifStatus, NotifText, PhoneState, SessionState,
+    StatusReport, WindowInfo, MAX_CLIP, MAX_IME_TEXT, MAX_NOTIF_TEXT, MAX_NOTIF_TITLE,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{timeout, Instant};
 
+use super::agent_input::{counts_as_his_input, UserActivity};
 use super::catalog::{AppEntry, Catalog};
 use super::control::{Command, View};
 use super::registry::{Claim, Registry};
@@ -75,6 +79,56 @@ pub const CLICK_SESSION_GONE: &str = "session ended or replaced";
 /// A phone's notification state msg in status while `notifications` is off in the settings
 /// (the helper's own text for a hello with notifications off).
 pub const NOTIFS_OFF: &str = "notifications off in Lantern settings";
+
+/// How long lanternd waits for a helper's `ui_tree_result` (Decision 17), and for its
+/// `ui_type_result` (an agent's `type_text`, design amendment 21: same UiAutomation queue).
+pub const TREE_LIMIT: Duration = Duration::from_secs(10);
+/// How long lanternd waits for a window's `shot_result`.
+pub const SHOT_LIMIT: Duration = Duration::from_secs(5);
+/// How long an agent's `open_app` waits for its window's `opened`.
+pub const OPEN_LIMIT: Duration = Duration::from_secs(20);
+/// How long an agent's `close_window` waits for its window's release.
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+/// Agent actions on a phone wait this long after Sahaj's last input in any of its windows.
+pub const USER_PAUSE: Duration = Duration::from_secs(3);
+/// Agent connections open at once.
+pub const MAX_AGENTS: usize = 16;
+/// Requests one agent connection may have waiting at once.
+pub const MAX_INFLIGHT: usize = 8;
+/// While an agent release is owed to a helper, the run loop retries sending it this often.
+pub const OWED_RETRY: Duration = Duration::from_millis(100);
+/// An agent action may take its gesture's length plus this (an action without one: this).
+pub const ACT_MARGIN: Duration = Duration::from_secs(2);
+
+/// The agent limits (Decision 17); tests pass smaller ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentLimits {
+    pub tree: Duration,
+    pub shot: Duration,
+    pub open: Duration,
+    pub close: Duration,
+    pub user_pause: Duration,
+    pub max_agents: usize,
+    pub max_inflight: usize,
+    /// Tests only: every action's deadline is this, instead of its gesture's length plus
+    /// [`ACT_MARGIN`] (so a deadline can pass while a pointer is still pressed).
+    pub act_deadline: Option<Duration>,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        Self {
+            tree: TREE_LIMIT,
+            shot: SHOT_LIMIT,
+            open: OPEN_LIMIT,
+            close: CLOSE_LIMIT,
+            user_pause: USER_PAUSE,
+            max_agents: MAX_AGENTS,
+            max_inflight: MAX_INFLIGHT,
+            act_deadline: None,
+        }
+    }
+}
 
 /// What [`Hub::notif_click`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,12 +303,30 @@ pub struct HelperWedged {
 pub enum ClientEvent {
     Frame(u64, Frame),
     Gone(u64),
+    /// An agent request's task finished (Task 5's actions): answered by its `rid` only; an
+    /// `rid` no longer pending is dropped.
+    AgentDone {
+        rid: u64,
+        outcome: Result<AgentResult, AgentError>,
+    },
+}
+
+/// What a client is, by its first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientKind {
+    /// No first frame handled yet (or its window was released).
+    Pending,
+    /// A `lantern open` whose Open was accepted as this new window.
+    Window(u32),
+    /// A `lantern mcp` (first frame `agent`).
+    Agent,
 }
 
 struct Client {
     out: mpsc::Sender<Frame>,
-    /// The window this client owns, once its Open was accepted as new.
-    win: Option<u32>,
+    kind: ClientKind,
+    /// The connecting process's pid (`SO_PEERCRED`), when the kernel gave one.
+    pid: Option<u32>,
     reader: AbortHandle,
     writer: AbortHandle,
 }
@@ -407,6 +479,9 @@ fn log_catalogue(c: &Control) {
     }
 }
 
+#[path = "ipc_agents.rs"]
+mod agents;
+
 /// Routes frames between window clients and the live phones' helper sessions.
 pub struct Hub {
     listener: Option<UnixListener>,
@@ -450,9 +525,10 @@ pub struct Hub {
     prompt_gone: std::sync::atomic::AtomicBool,
     /// Windows that got `opened` (an `error` before it is a failed open).
     opened: HashSet<u32>,
-    /// Opens the lock blocked, oldest first, one per app and phone (serial, pkg, user, when):
-    /// reopened after an unlock of that phone.
-    reopens: Vec<(String, String, u32, Instant)>,
+    /// Opens the lock blocked, oldest first, one per app and phone (serial, pkg, user, for an
+    /// agent, when): reopened after an unlock of that phone, his by the unlock prompt, an
+    /// agent's by the run loop as an agent's (fix 4, N0).
+    reopens: Vec<(String, String, u32, bool, Instant)>,
     /// The connect prompt runs: an open for a phone that isn't connected is offered to it.
     connect_prompt: bool,
     /// The prompt's notifications get through (`None`: assume they do). Offers are made only
@@ -478,6 +554,16 @@ pub struct Hub {
     focused: Option<u32>,
     /// Clicks waiting for their window's `opened`, oldest first.
     clicks: Vec<WaitingClick>,
+    /// Agent requests, their ids and what the agents read (apps, window sizes).
+    agents: agents::AgentState,
+    agent_limits: AgentLimits,
+    /// Per phone, the window of the last frame lanternd forwarded or injected that moves the
+    /// phone's focus (any `focus`, his or the agent's pointer down, a restore), and when.
+    focused_on_phone: HashMap<String, (u32, Instant)>,
+    /// When Sahaj last used each phone (agent actions pause for `user_pause` after it).
+    user: UserActivity,
+    /// The agents' action tasks (aborted when the hub drops).
+    acts: JoinSet<()>,
 }
 
 impl Hub {
@@ -518,6 +604,11 @@ impl Hub {
             ended: BTreeMap::new(),
             focused: None,
             clicks: Vec::new(),
+            agents: agents::AgentState::default(),
+            agent_limits: AgentLimits::default(),
+            focused_on_phone: HashMap::new(),
+            user: UserActivity::default(),
+            acts: JoinSet::new(),
         }
     }
 
@@ -761,6 +852,9 @@ impl Hub {
         if let Some(catalog) = self.catalog.as_mut() {
             catalog.start_session(serial);
         }
+        self.agents
+            .apps
+            .insert(serial.to_owned(), agents::Apps::default());
         self.clip.add(serial);
         tracing::debug!(
             serial,
@@ -781,6 +875,11 @@ impl Hub {
     /// Its blocked opens wait for its next unlock. Every other phone's links, windows and
     /// state are left alone. Clients still waiting to send Open are kept.
     pub fn session_down(&mut self, serial: &str) {
+        // Before the windows are released (which would answer them `window_closed`).
+        self.agents_session_down(serial);
+        // The display goes with the session: nothing stays held or focused on it.
+        self.user.forget_phone(serial);
+        self.focused_on_phone.remove(serial);
         let wins: Vec<(u32, u64)> = self
             .windows
             .iter()
@@ -842,7 +941,8 @@ impl Hub {
     }
 
     /// Phone `serial`'s stretch ended in an unlock: the opens it blocked on that phone within
-    /// [`REOPEN_WITHIN`] go to the prompt to be reopened.
+    /// [`REOPEN_WITHIN`] are reopened: his go to the prompt ([`LockEvent::Reopen`]), an
+    /// agent's to the run loop, which spawns it as an agent's ([`Self::take_agent_opens`]).
     fn unlocked(&mut self, serial: &str) {
         if let Some(link) = self.link_mut(serial) {
             link.locked = false;
@@ -852,10 +952,20 @@ impl Hub {
             .filter(|(.., at)| at.elapsed() < REOPEN_WITHIN)
             .partition(|(s, ..)| s == serial);
         self.reopens = others;
-        let reopens: Vec<(String, u32)> = mine
-            .into_iter()
-            .map(|(_, pkg, user, _)| (pkg, user))
-            .collect();
+        let mut reopens: Vec<(String, u32)> = Vec::new();
+        for (serial, pkg, user, for_agent, _) in mine {
+            if for_agent {
+                tracing::info!(
+                    serial,
+                    pkg,
+                    user,
+                    "reopening an agent's app after the unlock"
+                );
+                self.agents.reopens.push((serial, pkg, user));
+            } else {
+                reopens.push((pkg, user));
+            }
+        }
         if !reopens.is_empty() {
             self.lock_event(LockEvent::Reopen {
                 serial: serial.to_owned(),
@@ -865,13 +975,19 @@ impl Hub {
     }
 
     /// Remembers `pkg`/`user` on phone `serial` for a reopen after its unlock (once per app;
-    /// stale ones go).
-    fn blocked_open(&mut self, serial: &str, pkg: String, user: u32) {
-        self.reopens.retain(|(s, p, u, at)| {
-            at.elapsed() < REOPEN_WITHIN && !(s == serial && *p == pkg && *u == user)
+    /// stale ones go). `for_agent`: the blocked window was an agent's open; when he and an
+    /// agent both opened the app while locked, his open wins (it reopens as his window).
+    fn blocked_open(&mut self, serial: &str, pkg: String, user: u32, for_agent: bool) {
+        let mut for_agent = for_agent;
+        self.reopens.retain(|(s, p, u, agent, at)| {
+            let same = s == serial && *p == pkg && *u == user;
+            if same && at.elapsed() < REOPEN_WITHIN {
+                for_agent &= *agent;
+            }
+            at.elapsed() < REOPEN_WITHIN && !same
         });
         self.reopens
-            .push((serial.to_owned(), pkg, user, Instant::now()));
+            .push((serial.to_owned(), pkg, user, for_agent, Instant::now()));
     }
 
     /// Sends `pin` to phone `serial`'s helper as one `unlock` frame on stream 0, only while
@@ -900,6 +1016,13 @@ impl Hub {
             self.not_sent(serial, session, handoff);
             return Ok(false);
         };
+        // A stopped agent action's releases go before the unlock (I-B). A helper that does
+        // not take them is wedged: the PIN is not sent.
+        if let Err(wedged) = self.flush_owed(serial).await {
+            drop(pin);
+            self.not_sent(serial, session, handoff);
+            return Err(wedged);
+        }
         let frame = control(0, Control::Unlock { pin: pin.secret() });
         drop(pin);
         // As `to_helper`, except that a closed queue counts as not sent (the session is
@@ -1057,8 +1180,9 @@ impl Hub {
     }
 
     /// The PC selection changed: its text goes to each live phone [`ClipFan::pc_changed`]
-    /// names, as `clip{text}` on stream 0. Every send is tried at once; helpers whose queue is
-    /// full then share one [`HELPER_SEND_TIMEOUT`] wait. Each one still full is returned, and
+    /// names, as `clip{text}` on stream 0, after the agent releases owed to that phone. Every
+    /// send is tried at once; helpers whose queue is full then share one [`HELPER_SEND_TIMEOUT`]
+    /// wait. Each one still full (or whose owed releases could not be sent) is returned, and
     /// only its session should end.
     pub async fn on_pc_clip(&mut self, offer: PcOffer) -> Vec<HelperWedged> {
         if !self.clip_on() {
@@ -1076,7 +1200,13 @@ impl Hub {
             return Vec::new();
         }
         let mut full = Vec::new();
+        let mut wedged = Vec::new();
         for (serial, text) in sends {
+            // Releases owed to that phone go before its clip too (S2).
+            if let Err(w) = self.flush_owed(&serial).await {
+                wedged.push(w);
+                continue;
+            }
             let Some(link) = self.link(&serial) else {
                 continue;
             };
@@ -1087,19 +1217,18 @@ impl Hub {
             }
         }
         if full.is_empty() {
-            return Vec::new();
+            return wedged;
         }
         let deadline = Instant::now() + HELPER_SEND_TIMEOUT;
-        join_all(full.into_iter().map(|(serial, helper, frame)| async move {
+        let still_full = join_all(full.into_iter().map(|(serial, helper, frame)| async move {
             match tokio::time::timeout_at(deadline, helper.send(frame)).await {
                 Ok(_) => None,
                 Err(_) => Some(HelperWedged { serial }),
             }
         }))
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+        .await;
+        wedged.extend(still_full.into_iter().flatten());
+        wedged
     }
 
     /// A `clip` from phone `serial`: onto the PC clipboard (the other phones get it when its
@@ -1276,6 +1405,8 @@ impl Hub {
                     win,
                     "phone notification click: notif_open"
                 );
+                // A stopped agent action's releases go first (I-B).
+                self.flush_owed(&serial).await?;
                 to_helper(
                     &serial,
                     &helper,
@@ -1368,6 +1499,7 @@ impl Hub {
                 win,
                 "phone notification click: notif_open"
             );
+            self.flush_owed(serial).await?;
             to_helper(
                 serial,
                 &helper,
@@ -1509,10 +1641,14 @@ impl Hub {
         self.link(serial).and_then(|link| link.companion.clone())
     }
 
-    /// Forgets window `win` (registry and status).
+    /// Forgets window `win` (registry and status); agents waiting on it are answered.
     fn release(&mut self, win: u32) {
+        self.agents_release(win);
+        // Nothing he held pressed in it keeps its phone busy (F1).
+        self.user.forget_window(win);
         if self.focused == Some(win) {
             self.focused = None;
+            self.agents_focus_changed();
         }
         self.opened.remove(&win);
         self.windows.remove(&win);
@@ -1547,6 +1683,12 @@ impl Hub {
     fn add_client(&mut self, stream: UnixStream) {
         self.next_cid += 1;
         let cid = self.next_cid;
+        // Whose process this is: a window of an agent's spawn is told apart by it.
+        let pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok());
         let (mut rd, mut wr) = stream.into_split();
         let (out, mut queue) = mpsc::channel::<Frame>(CLIENT_QUEUE);
         let events = self.events_tx.clone();
@@ -1602,7 +1744,8 @@ impl Hub {
             cid,
             Client {
                 out,
-                win: None,
+                kind: ClientKind::Pending,
+                pid,
                 reader: reader.abort_handle(),
                 writer: writer.abort_handle(),
             },
@@ -1627,16 +1770,24 @@ impl Hub {
     /// Drops a client now. A window it owned is closed on its phone (close = quit) and
     /// released.
     async fn drop_client(&mut self, cid: u64) -> Result<(), HelperWedged> {
+        if self.clients.get(&cid).map(|c| c.kind) == Some(ClientKind::Agent) {
+            self.drop_agent(cid);
+            return Ok(());
+        }
         let Some(client) = self.clients.remove(&cid) else {
             return Ok(());
         };
-        let win = client.win;
+        let win = match client.kind {
+            ClientKind::Window(win) => Some(win),
+            _ => None,
+        };
         client.kill();
         if let Some(win) = win {
             let helper = self.window_helper(win);
             self.release(win);
             tracing::info!(cid, win, "window client gone; closing window");
             if let Some((serial, helper)) = helper {
+                self.flush_owed(&serial).await?;
                 return to_helper(&serial, &helper, control(win, Control::Close)).await;
             }
         }
@@ -1648,28 +1799,121 @@ impl Hub {
         let (cid, frame) = match event {
             ClientEvent::Gone(cid) => return self.drop_client(cid).await,
             ClientEvent::Frame(cid, frame) => (cid, frame),
+            ClientEvent::AgentDone { rid, outcome } => {
+                self.agents_done(rid, outcome);
+                return Ok(());
+            }
         };
         let Some(client) = self.clients.get(&cid) else {
             return Ok(());
         };
-        let Some(win) = client.win else {
-            return self.on_open(cid, frame).await;
+        let win = match client.kind {
+            ClientKind::Pending => return self.on_open(cid, frame).await,
+            ClientKind::Agent => return self.on_agent(cid, frame).await,
+            ClientKind::Window(win) => win,
         };
         let (stream, kind) = (frame.stream, frame.kind);
-        // The focus rule: `focus` (forwarded below) marks this window focused; `blur` is
-        // host-only and ends here. Only this window's own blur clears it: another window's
-        // `focus` may have arrived before this late blur.
-        if stream == win && kind == Kind::Control {
+        let mut moves_focus = false;
+        if kind == Kind::Control {
             match Control::decode(&frame.payload) {
-                Ok(Control::Blur) => {
+                // The answer to an agent's screenshot: host-only, never forwarded, and never a
+                // protocol error (a stray one is dropped). Never formatted: it holds pixels.
+                Ok(Control::ShotResult {
+                    id,
+                    w,
+                    h,
+                    scale,
+                    png,
+                    error,
+                    code,
+                }) => {
+                    let failed = (error.is_some() || code.is_some()).then_some((error, code));
+                    self.agents_shot_result(cid, win, stream, id, (w, h, scale), png, failed);
+                    return Ok(());
+                }
+                // Tree reads and agents' typing go between lanternd and helpers only.
+                Ok(
+                    Control::UiTree { .. }
+                    | Control::UiTreeResult { .. }
+                    | Control::UiType { .. }
+                    | Control::UiTypeResult { .. },
+                ) => {
+                    tracing::debug!(
+                        cid,
+                        win,
+                        stream,
+                        t = control_type(&frame.payload),
+                        len = frame.payload.len(),
+                        "tree frame from a window; dropped"
+                    );
+                    return Ok(());
+                }
+                // The focus rule: `focus` (forwarded below) marks this window focused; `blur`
+                // is host-only and ends here. Only this window's own blur clears it: another
+                // window's `focus` may have arrived before this late blur.
+                Ok(Control::Blur) if stream == win => {
+                    // An agent window's map-time leave: the PC focus went back to his window,
+                    // and so does the phone's (fix 4, group B).
+                    if self.agents_hand_back(win).await? {
+                        return Ok(());
+                    }
                     if self.focused == Some(win) {
                         self.focused = None;
+                        self.agents_focus_changed();
                     }
                     tracing::debug!(cid, win, "window lost the focus");
                     return Ok(());
                 }
-                Ok(Control::Focus { .. }) => self.focused = Some(win),
+                Ok(Control::Focus { .. }) if stream == win => {
+                    self.agents_focus_from(win);
+                    self.focused = Some(win);
+                    self.agents_focus_changed();
+                    moves_focus = true;
+                }
                 _ => {}
+            }
+        }
+        // S1/D1: his key, `ime` or scroll on this window, when it has the PC focus, while the
+        // phone's focus is on another window (an agent action moved it and was stopped, or its
+        // restore dropped): `focus` for this window goes first.
+        let mut refocus = false;
+        if stream == win {
+            let serial = self.windows.get(&win).map(|(_, s)| s.clone());
+            if let Some(serial) = serial {
+                let event = (kind == Kind::Input)
+                    .then(|| InputEvent::decode(&frame.payload).ok())
+                    .flatten();
+                // His input: the phone is in use. Every running agent action on it stops (its
+                // pointer cancelled) before his frame is forwarded, in this same call.
+                if counts_as_his_input(&frame) {
+                    // He works in this window: a hand-back armed on it is over.
+                    self.agents.handback.remove(&win);
+                    self.user.mark(&serial, Instant::now());
+                    if let Some(event) = &event {
+                        self.user.track(&serial, win, event);
+                    }
+                    self.agents_his_input(&serial);
+                    let typing = match &event {
+                        Some(InputEvent::Key { .. } | InputEvent::Scroll { .. }) => true,
+                        Some(InputEvent::Pointer { .. }) => false,
+                        None => kind == Kind::Control,
+                    };
+                    // Only the window with the PC focus can type: a hover scroll over another
+                    // window (the wheel goes to the window under the cursor) moves no focus.
+                    refocus = typing
+                        && self.focused == Some(win)
+                        && self.phone_focus(&serial).is_some_and(|on| on != win);
+                }
+                let down = matches!(
+                    event,
+                    Some(InputEvent::Pointer {
+                        action: lantern_proto::PointerAction::Down,
+                        ..
+                    })
+                );
+                if moves_focus || down || refocus {
+                    self.focused_on_phone.insert(serial, (win, Instant::now()));
+                }
             }
         }
         match (stream == win)
@@ -1677,7 +1921,19 @@ impl Hub {
             .flatten()
         {
             Some(frame) => match self.window_helper(win) {
-                Some((serial, helper)) => to_helper(&serial, &helper, frame).await,
+                Some((serial, helper)) => {
+                    // A stopped action's releases go before his frame (I-B), then the focus
+                    // for his window (S1), all on the same path.
+                    self.flush_owed(&serial).await?;
+                    if refocus {
+                        tracing::debug!(win, "his input: phone focus back to his window");
+                        let focus = Control::Focus {
+                            activation_token: None,
+                        };
+                        to_helper(&serial, &helper, control(win, focus)).await?;
+                    }
+                    to_helper(&serial, &helper, frame).await
+                }
                 None => Ok(()),
             },
             None => {
@@ -1701,6 +1957,10 @@ impl Hub {
             tracing::debug!(cid, "status request");
             let report = Control::StatusReport(self.status());
             self.reply_and_finish(cid, control(0, report));
+            return Ok(());
+        }
+        if matches!(open, Some(Control::Agent)) {
+            self.agent_hello(cid);
             return Ok(());
         }
         if let Some(Control::Daemon { cmd, serial }) = open {
@@ -1794,10 +2054,15 @@ impl Hub {
         }
         match claim {
             Claim::New(win) => {
-                tracing::info!(cid, win, serial, pkg, user, "opening window");
+                // An agent's window: its process is one lanternd spawned for an agent.
+                let pid = self.clients.get(&cid).and_then(|client| client.pid);
+                let agents = self.agents_pid(pid);
+                tracing::info!(cid, win, serial, pkg, user, agents, "opening window");
                 if let Some(client) = self.clients.get_mut(&cid) {
-                    client.win = Some(win);
+                    client.kind = ClientKind::Window(win);
                 }
+                // Agents waiting for this app's spawn on this phone wait for this window.
+                self.agents_bind(&serial, &pkg, user, win, agents);
                 self.windows.insert(win, (cid, serial.clone()));
                 self.info.insert(
                     win,
@@ -1818,7 +2083,10 @@ impl Hub {
                     phone: None,
                 };
                 match self.link(&serial).map(|link| link.helper.clone()) {
-                    Some(helper) => to_helper(&serial, &helper, control(win, open)).await,
+                    Some(helper) => {
+                        self.flush_owed(&serial).await?;
+                        to_helper(&serial, &helper, control(win, open)).await
+                    }
                     None => Ok(()),
                 }
             }
@@ -1908,7 +2176,7 @@ impl Hub {
         match client.out.try_send(frame) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
-                tracing::warn!(cid, win = ?client.win, "client queue overflowed; dropping it");
+                tracing::warn!(cid, kind = ?client.kind, "client queue overflowed; dropping it");
                 self.drop_client(cid).await
             }
             Err(TrySendError::Closed(_)) => self.drop_client(cid).await,
@@ -1951,9 +2219,48 @@ impl Hub {
                     @ (Control::App { .. } | Control::AppsEnd { .. } | Control::AppRemoved { .. }),
                 ) => {
                     log_catalogue(&c);
+                    // Before `on_catalogue`, which returns at once without a `Catalog`.
+                    self.agents_catalogue(serial, &c);
                     self.on_catalogue(serial, c);
                 }
                 Ok(Control::Clip { text }) => self.on_phone_clip(serial, text),
+                Ok(Control::UiTreeResult {
+                    id,
+                    win,
+                    w,
+                    h,
+                    nodes,
+                    truncated,
+                    error,
+                    code,
+                }) => {
+                    let failed = (error.is_some() || code.is_some()).then_some((error, code));
+                    self.agents_tree_result(serial, id, win, w, h, nodes, truncated, failed);
+                }
+                Ok(Control::UiTypeResult {
+                    id,
+                    win,
+                    error,
+                    code,
+                }) => {
+                    let failed = (error.is_some() || code.is_some()).then_some((error, code));
+                    self.agents_type_result(serial, id, win, failed).await?;
+                }
+                // Host-only types never come from a helper (never formatted: type and size).
+                Ok(
+                    Control::Agent
+                    | Control::AgentCall { .. }
+                    | Control::AgentReply { .. }
+                    | Control::Shot { .. }
+                    | Control::ShotResult { .. }
+                    | Control::UiTree { .. }
+                    | Control::UiType { .. },
+                ) => tracing::debug!(
+                    serial,
+                    t = control_type(&frame.payload),
+                    len = frame.payload.len(),
+                    "host-only frame from a helper; dropped"
+                ),
                 Ok(Control::Notif {
                     key,
                     pkg,
@@ -2084,6 +2391,15 @@ impl Hub {
                     | Control::NotifRemoved { .. }
                     | Control::NotifState { .. }
                     | Control::NotifOpen { .. }
+                    | Control::UiTree { .. }
+                    | Control::UiTreeResult { .. }
+                    | Control::UiType { .. }
+                    | Control::UiTypeResult { .. }
+                    | Control::Agent
+                    | Control::AgentCall { .. }
+                    | Control::AgentReply { .. }
+                    | Control::Shot { .. }
+                    | Control::ShotResult { .. }
             )
         ) {
             tracing::debug!(
@@ -2091,7 +2407,7 @@ impl Hub {
                 stream = win,
                 t = control_type(&frame.payload),
                 len = frame.payload.len(),
-                "notification frame on a window stream; dropped"
+                "stream-0 or host-only frame on a window stream; dropped"
             );
             return Ok(());
         }
@@ -2107,9 +2423,22 @@ impl Hub {
         }
         let first_open =
             matches!(decoded, Some(Control::Opened { .. })) && !self.opened.contains(&win);
+        // An agent's open (its process is an agent's spawn).
+        let agents_open = first_open && self.agents_window(win);
+        // An `error` before `opened`: the helper's msg, or `None` when the lock was in the way.
+        let mut failed_open = match &decoded {
+            Some(Control::Error { msg, .. }) if !self.opened.contains(&win) => {
+                Some(Some(msg.clone()))
+            }
+            _ => None,
+        };
         match &decoded {
-            Some(Control::Opened { .. }) => {
+            Some(Control::Opened { w, h, .. }) => {
+                self.agents.sizes.insert(win, (*w, *h));
                 self.opened.insert(win);
+            }
+            Some(Control::Resized { w, h }) => {
+                self.agents.sizes.insert(win, (*w, *h));
             }
             // The open failed while the lock was in the way (the helper sends `locked{open}`
             // before this error): the client is told so and the app reopened after the unlock.
@@ -2119,6 +2448,8 @@ impl Hub {
                     && self.lock_events.is_some()
                     && !self.opened.contains(&win) =>
             {
+                // An agent's spawn: reopened as an agent's whether or not an agent still waits.
+                let for_agent = self.agents_window(win);
                 if let Some(info) = self.info.get(&win) {
                     tracing::info!(
                         cid,
@@ -2126,19 +2457,28 @@ impl Hub {
                         serial,
                         pkg = info.pkg,
                         user = info.user,
+                        for_agent,
                         "open blocked by the phone's lock"
                     );
-                    self.blocked_open(serial, info.pkg.clone(), info.user);
+                    let (pkg, user) = (info.pkg.clone(), info.user);
+                    self.blocked_open(serial, pkg, user, for_agent);
                 }
                 frame = control(win, Control::error(PHONE_LOCKED));
+                failed_open = Some(None);
             }
             _ => {}
+        }
+        if first_open {
+            self.agents_opened(win);
+        }
+        if let Some(msg) = failed_open {
+            self.agents_open_failed(win, msg);
         }
         if matches!(decoded, Some(Control::Closed { .. })) {
             tracing::info!(cid, win, "window closed by helper");
             self.release(win);
             if let Some(client) = self.clients.get_mut(&cid) {
-                client.win = None;
+                client.kind = ClientKind::Pending;
             }
             self.reply_and_finish(cid, frame);
             return Ok(());
@@ -2146,6 +2486,11 @@ impl Hub {
         self.send_to_client(cid, frame).await?;
         if first_open {
             self.opened_clicks(serial, win).await?;
+        }
+        // Android moved the phone's focus to the agent's display at the launch: his focused
+        // window of this phone gets it back (fix 4, group B).
+        if agents_open {
+            self.agents_focus_back_after_open(serial, win).await?;
         }
         Ok(())
     }
@@ -2200,7 +2545,7 @@ mod tests {
             })
         );
         lock(&mut hub, "a");
-        hub.blocked_open("a", "com.a".into(), 0);
+        hub.blocked_open("a", "com.a".into(), 0, false);
         hub.session_down("a");
         // Unlocked on the end of a's session.
         assert_eq!(
@@ -2216,7 +2561,7 @@ mod tests {
             })
         );
         lock(&mut hub, "b");
-        hub.blocked_open("b", "com.b".into(), 10);
+        hub.blocked_open("b", "com.b".into(), 10, false);
         hub.unlocked("b");
         assert_eq!(
             rx.try_recv(),
@@ -2247,6 +2592,43 @@ mod tests {
         );
         hub.unlocked("a");
         assert!(rx.try_recv().is_err(), "nothing left to reopen");
+    }
+
+    /// Fix 4 (N0): an agent's blocked open is reopened by the run loop as an agent's, not by
+    /// the prompt; when he and an agent both opened the app while locked, his open wins
+    /// whichever came last.
+    #[tokio::test]
+    async fn agents_blocked_opens_reopen_as_agents_and_his_wins() {
+        let mut hub = Hub::new(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.set_lock_events(tx);
+        let _a = link(&mut hub, "a");
+        rx.try_recv().unwrap();
+        hub.link_mut("a").unwrap().locked = true;
+        hub.blocked_open("a", "com.agent".into(), 0, true);
+        hub.blocked_open("a", "com.his".into(), 0, false);
+        hub.blocked_open("a", "com.both".into(), 0, true);
+        hub.blocked_open("a", "com.both".into(), 0, false);
+        hub.blocked_open("a", "com.both2".into(), 0, false);
+        hub.blocked_open("a", "com.both2".into(), 0, true);
+        assert!(hub.take_agent_opens().is_empty(), "before the unlock");
+        hub.unlocked("a");
+        assert_eq!(
+            rx.try_recv(),
+            Ok(LockEvent::Reopen {
+                serial: "a".into(),
+                apps: vec![
+                    ("com.his".into(), 0),
+                    ("com.both".into(), 0),
+                    ("com.both2".into(), 0)
+                ]
+            })
+        );
+        assert_eq!(
+            hub.take_agent_opens(),
+            [("a".to_owned(), "com.agent".to_owned(), 0)]
+        );
+        assert!(hub.take_agent_opens().is_empty(), "reopened once");
     }
 
     #[tokio::test]

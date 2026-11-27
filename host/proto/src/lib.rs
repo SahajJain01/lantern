@@ -9,6 +9,13 @@ use std::io::{self, ErrorKind, Read, Write};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod agent;
+
+pub use agent::{
+    code, AgentApp, AgentCall, AgentError, AgentPhone, AgentResult, AgentWindow, ShotPng, UiNode,
+    UiText, UiTreeError, UiTreeJson,
+};
+
 /// Largest payload accepted on either side (8 MiB).
 pub const MAX_PAYLOAD: u32 = 8 << 20;
 
@@ -26,6 +33,26 @@ pub const MAX_NOTIF_TITLE: usize = 1 << 10;
 
 /// Largest `notif.text`, in UTF-8 bytes (4 KiB).
 pub const MAX_NOTIF_TEXT: usize = 1 << 12;
+
+/// Most nodes in one element tree (`ui_tree_result`); the helper's walk stops there and says
+/// `truncated`.
+pub const MAX_UI_NODES: usize = 2000;
+
+/// Largest `t`/`d` of one tree node, in UTF-8 bytes (1 KiB); the helper cuts longer text on a
+/// character boundary.
+pub const MAX_UI_TEXT: usize = 1 << 10;
+
+/// Largest node list (`ui_tree_result.nodes`), in bytes of its JSON (3 MiB). The list travels as
+/// a JSON string, escaped again (Android's org.json also escapes `/`), so the frame stays within
+/// twice this plus the envelope, under [`MAX_PAYLOAD`].
+pub const MAX_UI_TREE: usize = 3 << 20;
+
+/// Largest screenshot PNG before base64 (5 MiB); the window halves a bigger picture, at most
+/// twice.
+pub const MAX_SHOT_PNG: usize = 5 << 20;
+
+/// Highest Android keycode an agent may send (`KEYCODE_*` ends at 316).
+pub const MAX_KEYCODE: u32 = 316;
 
 /// Length of a notification key (`notif.key`), in lowercase hex characters.
 pub const NOTIF_KEY_LEN: usize = 32;
@@ -193,6 +220,10 @@ fn yes() -> bool {
 
 fn is_true(b: &bool) -> bool {
     *b
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +411,93 @@ pub enum Control {
     /// Host-only (window -> daemon, on the window's stream): the window lost the keyboard focus.
     /// lanternd never forwards it to the helper.
     Blur,
+    /// Host-only (`lantern mcp` -> lanternd, stream 0, first frame): this connection is an agent.
+    /// It then sends [`Control::AgentCall`]s and gets [`Control::AgentReply`]s. Never sent to
+    /// the helper.
+    Agent,
+    /// Host-only (`lantern mcp` -> lanternd, stream 0): one request; `id` is `lantern mcp`'s own
+    /// counter, echoed by the [`Control::AgentReply`]. Never sent to the helper.
+    AgentCall {
+        id: u64,
+        call: AgentCall,
+    },
+    /// Host-only (lanternd -> `lantern mcp`, stream 0): the answer to the [`Control::AgentCall`]
+    /// with this `id`: exactly one of `ok` and `err` (each absent when `None`).
+    AgentReply {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<AgentResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        err: Option<AgentError>,
+    },
+    /// Daemon -> helper, stream 0: read the element tree of window `win`'s display. `id` is
+    /// lanternd's request id, echoed by the [`Control::UiTreeResult`].
+    UiTree {
+        id: u64,
+        win: u32,
+    },
+    /// Helper -> daemon, stream 0: the answer to the [`Control::UiTree`] with this `id`. `w`/`h`
+    /// are the display's size; `nodes` is the node list's JSON ([`UiTreeJson`]), `truncated`
+    /// (absent when false) says a cap or the walk's time limit cut it; on failure `nodes` is
+    /// absent and `error`/`code` say why. Each optional field is absent when `None`.
+    UiTreeResult {
+        id: u64,
+        win: u32,
+        w: u32,
+        h: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nodes: Option<UiTreeJson>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// Daemon -> helper, stream 0: an agent's `type_text` (design amendment 21). The helper sets
+    /// the text of the field that has input focus on window `win`'s display, through its
+    /// UiAutomation connection (never the keyboard, never moving a focus): the field's text plus
+    /// `text` (at most [`MAX_IME_TEXT`] bytes). `id` is lanternd's request id, echoed by the
+    /// [`Control::UiTypeResult`]. The text is never logged; [`UiText`]'s `Debug` prints its size.
+    UiType {
+        id: u64,
+        win: u32,
+        text: UiText,
+    },
+    /// Helper -> daemon, stream 0: the answer to the [`Control::UiType`] with this `id`. Without
+    /// `error` and `code` the field now ends with the text (`done`); else `code` says why
+    /// (`no_field`, `not_applied`, `ui_in_use`, ...). Each optional field is absent when `None`.
+    UiTypeResult {
+        id: u64,
+        win: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// Host-only (daemon -> window, on the window's stream): take a screenshot of the current
+    /// picture. `id` is lanternd's request id, echoed by the [`Control::ShotResult`].
+    Shot {
+        id: u64,
+    },
+    /// Host-only (window -> daemon, on the window's stream): the answer to the [`Control::Shot`]
+    /// with this `id`. `w`/`h` are the frame's size (the captured video size), `scale` (1, 2 or
+    /// 4; 1 when absent) how much the PNG was shrunk to fit [`MAX_SHOT_PNG`] (its own size is
+    /// `w/scale` by `h/scale`, rounded up); on failure `png` is absent and `error`/`code` say why.
+    /// Each optional field is absent when `None`.
+    ShotResult {
+        id: u64,
+        w: u32,
+        h: u32,
+        #[serde(default = "one")]
+        scale: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        png: Option<ShotPng>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
 }
 
 /// A notification title or text: the bare string on the wire; Debug prints `NotifText(<n> bytes)`,
@@ -1998,5 +2116,421 @@ mod tests {
             read_frame_async(&mut t).await.unwrap_err().kind(),
             ErrorKind::UnexpectedEof
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Agent, element-tree and screenshot messages
+
+    const SECRET: &str = "zq7-agent-secret-5813";
+
+    fn secret_node() -> UiNode {
+        UiNode {
+            i: 1,
+            p: 0,
+            c: SECRET.into(),
+            t: Some(UiText::new(SECRET.into())),
+            d: Some(UiText::new(SECRET.into())),
+            r: Some(SECRET.into()),
+            b: [24, 96, 696, 160],
+            f: "cn".into(),
+        }
+    }
+
+    fn all_calls() -> Vec<AgentCall> {
+        vec![
+            AgentCall::ListPhones,
+            AgentCall::Connect {
+                serial: "20e9318".into(),
+            },
+            AgentCall::Disconnect {
+                serial: "ZD222LMDFV".into(),
+            },
+            AgentCall::ListApps {
+                serial: "20e9318".into(),
+            },
+            AgentCall::OpenApp {
+                serial: "ZD222LMDFV".into(),
+                pkg: "com.android.settings".into(),
+                user: None,
+            },
+            AgentCall::OpenApp {
+                serial: "ZD222LMDFV".into(),
+                pkg: "com.android.settings".into(),
+                user: Some(10),
+            },
+            AgentCall::CloseWindow { win: 3 },
+            AgentCall::ListWindows { serial: None },
+            AgentCall::ListWindows {
+                serial: Some("20e9318".into()),
+            },
+            AgentCall::ReadTree { win: 3 },
+            AgentCall::Screenshot { win: 3 },
+            AgentCall::Tap {
+                win: 3,
+                x: 360,
+                y: 512,
+                size: None,
+            },
+            AgentCall::Tap {
+                win: 3,
+                x: -1,
+                y: 512,
+                size: Some([720, 1440]),
+            },
+            AgentCall::LongPress {
+                win: 3,
+                x: 1,
+                y: 2,
+                ms: 2000,
+                size: Some([720, 1440]),
+            },
+            AgentCall::Swipe {
+                win: 3,
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4,
+                ms: 300,
+                size: None,
+            },
+            AgentCall::Scroll {
+                win: 3,
+                x: 5,
+                y: 6,
+                dx: 0,
+                dy: -3,
+                size: None,
+            },
+            AgentCall::Key {
+                win: 3,
+                keycode: 66,
+            },
+            AgentCall::Type {
+                win: 3,
+                text: UiText::new("Lantern test ✓ \"q\"".into()),
+            },
+        ]
+    }
+
+    fn all_results() -> Vec<AgentResult> {
+        vec![
+            AgentResult::Phones {
+                phones: vec![AgentPhone {
+                    serial: "20e9318".into(),
+                    name: Some("Xiaomi 11T Pro".into()),
+                    state: PhoneState::Ready,
+                    locked: false,
+                    windows: vec![1, 3],
+                }],
+            },
+            AgentResult::Queued,
+            AgentResult::Apps {
+                serial: "ZD222LMDFV".into(),
+                synced: true,
+                apps: vec![AgentApp {
+                    pkg: "com.android.settings".into(),
+                    user: 10,
+                    label: "Settings".into(),
+                    work: true,
+                }],
+            },
+            AgentResult::Opened {
+                win: 3,
+                reused: true,
+            },
+            AgentResult::Closed { win: 3 },
+            AgentResult::Windows {
+                windows: vec![AgentWindow {
+                    win: 3,
+                    serial: "20e9318".into(),
+                    pkg: "com.android.settings".into(),
+                    user: 0,
+                    label: None,
+                    w: 720,
+                    h: 1440,
+                    opened: true,
+                }],
+            },
+            AgentResult::Tree {
+                win: 3,
+                w: 720,
+                h: 1440,
+                nodes: vec![
+                    UiNode {
+                        i: 0,
+                        p: -1,
+                        c: "android.widget.FrameLayout".into(),
+                        t: None,
+                        d: None,
+                        r: None,
+                        b: [0, 0, 720, 1440],
+                        f: "n".into(),
+                    },
+                    secret_node(),
+                ],
+                truncated: true,
+            },
+            AgentResult::Shot {
+                win: 3,
+                w: 720,
+                h: 1440,
+                scale: 2,
+                png: ShotPng::new("iVBORw0KGgo=".into()),
+            },
+            AgentResult::Done {
+                win: 3,
+                w: 720,
+                h: 1440,
+            },
+        ]
+    }
+
+    #[test]
+    fn agent_types_roundtrip() {
+        for call in all_calls() {
+            let c = Control::AgentCall { id: 7, call };
+            assert_eq!(Control::decode(&c.encode()).unwrap(), c);
+        }
+        for ok in all_results() {
+            let c = Control::AgentReply {
+                id: 7,
+                ok: Some(ok),
+                err: None,
+            };
+            assert_eq!(Control::decode(&c.encode()).unwrap(), c);
+        }
+        let err = Control::AgentReply {
+            id: 8,
+            ok: None,
+            err: Some(AgentError::new(code::BUSY, "busy")),
+        };
+        let s = String::from_utf8(err.encode()).unwrap();
+        assert_eq!(
+            s,
+            r#"{"t":"agent_reply","id":8,"err":{"code":"busy","msg":"busy"}}"#
+        );
+        assert_eq!(Control::decode(s.as_bytes()).unwrap(), err);
+        for c in [
+            Control::Agent,
+            Control::UiTree { id: 41, win: 3 },
+            Control::Shot { id: 42 },
+        ] {
+            assert_eq!(Control::decode(&c.encode()).unwrap(), c);
+        }
+        // Amendment 21: `ui_type_result` without error and code is `done`.
+        let done = Control::UiTypeResult {
+            id: 43,
+            win: 3,
+            error: None,
+            code: None,
+        };
+        let s = String::from_utf8(done.encode()).unwrap();
+        assert_eq!(s, r#"{"t":"ui_type_result","id":43,"win":3}"#);
+        assert_eq!(Control::decode(s.as_bytes()).unwrap(), done);
+        assert_eq!(
+            (code::NO_FIELD, code::NOT_APPLIED, code::STALE),
+            ("no_field", "not_applied", "stale")
+        );
+
+        let tap = serde_json::to_string(&AgentCall::Tap {
+            win: 3,
+            x: 360,
+            y: 512,
+            size: None,
+        })
+        .unwrap();
+        assert_eq!(tap, r#"{"op":"tap","win":3,"x":360,"y":512}"#);
+        assert!(!tap.contains("size"));
+        let open = serde_json::to_string(&AgentCall::OpenApp {
+            serial: "s".into(),
+            pkg: "p".into(),
+            user: None,
+        })
+        .unwrap();
+        assert_eq!(open, r#"{"op":"open_app","serial":"s","pkg":"p"}"#);
+        assert!(!open.contains("user"));
+        assert_eq!(
+            serde_json::to_string(&AgentCall::ListWindows { serial: None }).unwrap(),
+            r#"{"op":"list_windows"}"#
+        );
+        // An absent `scale` decodes as 1.
+        assert_eq!(
+            Control::decode(br#"{"t":"shot_result","id":1,"w":2,"h":3}"#).unwrap(),
+            Control::ShotResult {
+                id: 1,
+                w: 2,
+                h: 3,
+                scale: 1,
+                png: None,
+                error: None,
+                code: None,
+            }
+        );
+        // `t`/`d`/`r` are omitted when `None`, `truncated` when false.
+        let bare = UiNode {
+            i: 0,
+            p: -1,
+            c: "c".into(),
+            t: None,
+            d: None,
+            r: None,
+            b: [0, 0, 1, 1],
+            f: String::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&bare).unwrap(),
+            r#"{"i":0,"p":-1,"c":"c","b":[0,0,1,1],"f":""}"#
+        );
+        assert_eq!(
+            String::from_utf8(
+                Control::UiTreeResult {
+                    id: 1,
+                    win: 2,
+                    w: 3,
+                    h: 4,
+                    nodes: None,
+                    truncated: false,
+                    error: Some("ui unavailable".into()),
+                    code: Some(code::UI_UNAVAILABLE.into()),
+                }
+                .encode()
+            )
+            .unwrap(),
+            r#"{"t":"ui_tree_result","id":1,"win":2,"w":3,"h":4,"error":"ui unavailable","code":"ui_unavailable"}"#
+        );
+    }
+
+    #[test]
+    fn redacting_debug() {
+        let cases = vec![
+            Control::AgentCall {
+                id: 7,
+                call: AgentCall::Type {
+                    win: 3,
+                    text: UiText::new(SECRET.into()),
+                },
+            },
+            Control::UiType {
+                id: 43,
+                win: 3,
+                text: UiText::new(SECRET.into()),
+            },
+            Control::UiTreeResult {
+                id: 41,
+                win: 3,
+                w: 720,
+                h: 1440,
+                nodes: Some(UiTreeJson::new(
+                    serde_json::to_string(&vec![secret_node()]).unwrap(),
+                )),
+                truncated: false,
+                error: None,
+                code: None,
+            },
+            Control::AgentReply {
+                id: 7,
+                ok: Some(AgentResult::Tree {
+                    win: 3,
+                    w: 720,
+                    h: 1440,
+                    nodes: vec![secret_node()],
+                    truncated: false,
+                }),
+                err: None,
+            },
+            Control::ShotResult {
+                id: 42,
+                w: 720,
+                h: 1440,
+                scale: 1,
+                png: Some(ShotPng::new(SECRET.into())),
+                error: None,
+                code: None,
+            },
+            Control::AgentReply {
+                id: 7,
+                ok: Some(AgentResult::Shot {
+                    win: 3,
+                    w: 720,
+                    h: 1440,
+                    scale: 1,
+                    png: ShotPng::new(SECRET.into()),
+                }),
+                err: None,
+            },
+        ];
+        for c in &cases {
+            for d in [format!("{c:?}"), format!("{c:#?}")] {
+                assert!(!d.contains(SECRET), "secret leaked through Debug");
+                assert!(!d.contains("5813"), "secret leaked through Debug");
+            }
+        }
+        assert_eq!(
+            format!("{:?}", UiText::new(SECRET.into())),
+            "UiText(21 bytes)"
+        );
+        assert_eq!(
+            format!("{:?}", UiTreeJson::new(SECRET.into())),
+            "UiTreeJson(21 bytes)"
+        );
+        assert_eq!(
+            format!("{:?}", ShotPng::new(SECRET.into())),
+            "ShotPng(21 bytes)"
+        );
+        let d = format!("{:?}", secret_node());
+        assert!(d.contains("24, 96, 696, 160"), "bounds are printed: {d}");
+        assert!(d.contains("cn"), "flags are printed: {d}");
+    }
+
+    #[test]
+    fn decode_error_quotes_nothing() {
+        let full = Control::AgentCall {
+            id: 7,
+            call: AgentCall::Type {
+                win: 3,
+                text: UiText::new(SECRET.into()),
+            },
+        }
+        .encode();
+        let cut = &full[..full.len() - 3];
+        let wrong =
+            format!(r#"{{"t":"agent_call","id":7,"call":{{"op":"tap","win":"{SECRET}"}}}}"#);
+        let wrong_op = format!(r#"{{"t":"agent_call","id":7,"call":{{"op":"{SECRET}"}}}}"#);
+        for bad in [cut, wrong.as_bytes(), wrong_op.as_bytes()] {
+            let error = Control::decode(bad).unwrap_err().to_string();
+            assert!(!error.contains(SECRET), "{error}");
+            assert!(!error.contains("zq7"), "{error}");
+        }
+    }
+
+    #[test]
+    fn ui_tree_result_fits_max_payload() {
+        // The worst case for escaping: every byte of the list is one that JSON escapes again.
+        let nodes: String = "\"\\/".repeat(MAX_UI_TREE / 3 + 1)[..MAX_UI_TREE].to_owned();
+        assert_eq!(nodes.len(), MAX_UI_TREE);
+        let c = Control::UiTreeResult {
+            id: u64::MAX,
+            win: u32::MAX,
+            w: u32::MAX,
+            h: u32::MAX,
+            nodes: Some(UiTreeJson::new(nodes)),
+            truncated: true,
+            error: None,
+            code: None,
+        };
+        assert!(c.encode().len() <= MAX_PAYLOAD as usize);
+        // Android's org.json also escapes `/`: the Java side's bound is twice the list.
+        const { assert!(2 * MAX_UI_TREE + 4096 <= MAX_PAYLOAD as usize) };
+    }
+
+    #[test]
+    fn agent_caps() {
+        assert_eq!(MAX_UI_NODES, 2000);
+        assert_eq!(MAX_UI_TEXT, 1024);
+        assert_eq!(MAX_UI_TREE, 3 << 20);
+        assert_eq!(MAX_SHOT_PNG, 5 << 20);
+        assert_eq!(MAX_KEYCODE, 316);
+        // A maximal PNG's base64 stays under one frame.
+        const { assert!(MAX_SHOT_PNG.div_ceil(3) * 4 + 4096 <= MAX_PAYLOAD as usize) };
     }
 }
