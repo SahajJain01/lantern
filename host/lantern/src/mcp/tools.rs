@@ -7,11 +7,16 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use lantern_proto::{code, AgentCall, AgentError, AgentResult, UiNode, UiText, MAX_IME_TEXT};
+use lantern_proto::{
+    code, AgentCall, AgentError, AgentNotif, AgentResult, ClipText, UiNode, UiText, UnlockOutcome,
+    MAX_IME_TEXT,
+};
 use serde_json::{json, Map, Value};
 
 use crate::daemon::agent_input::{video_size, MS_ERROR, TAP_MS};
-use crate::daemon::ipc::{CLOSE_LIMIT, OPEN_LIMIT, SHOT_LIMIT, TREE_LIMIT};
+use crate::daemon::ipc::{
+    CLIP_LIMIT, CLOSE_LIMIT, LOCK_LIMIT, OPEN_LIMIT, SHOT_LIMIT, TREE_LIMIT, UNLOCK_LIMIT,
+};
 
 /// `lantern mcp` waits for lanternd this much longer than lanternd's own limit for the call.
 pub const MCP_MARGIN: Duration = Duration::from_secs(5);
@@ -26,6 +31,9 @@ pub const NOT_LISTED: &str = "lanternd restarted or this window was not listed; 
 /// `read_tree`'s note when no element has text or a description.
 pub const NO_TEXT_NOTE: &str =
     "the tree has no text; the app may draw its own content: use screenshot";
+/// `unlock_phone`'s note with `outcome: waiting`.
+pub const WAITING_NOTE: &str = "Lantern showed its unlock notice; the user unlocks the phone. \
+    Call unlock_phone again to check.";
 
 /// `press_key`'s key names and their Android keycodes.
 pub const KEYS: [(&str, u32); 16] = [
@@ -290,6 +298,51 @@ pub fn list() -> Value {
                     "text": {"type": "string", "description": "the text to type"}}),
             &["window", "text"]
         ),
+        tool(
+            "unlock_phone",
+            "Check whether a phone is unlocked and, if it is locked, wait for Lantern's own \
+              unlock (a saved PIN Lantern may try once); this can take up to 80 s. It never \
+              returns the PIN and never types one. outcome is already_unlocked, unlocked, or \
+              waiting: waiting means Lantern's unlock notice is on the user's desktop and the \
+              user unlocks the phone.",
+            json!({"serial": serial}),
+            &["serial"]
+        ),
+        tool(
+            "read_clipboard",
+            "Read the phone's clipboard only (never the PC's): its text, or null when it \
+              holds none. sensitive is true when the phone flags the clip as sensitive (e.g. a \
+              copied password). On a locked phone it answers locked with Lantern's unlock \
+              outcome.",
+            json!({"serial": serial}),
+            &["serial"]
+        ),
+        tool(
+            "write_clipboard",
+            "Set the phone's clipboard only, never the PC's, to the text (at most 1 MiB). On \
+              a locked phone nothing is written: it answers locked with Lantern's unlock \
+              outcome; retry once the phone is unlocked.",
+            json!({"serial": serial,
+                    "text": {"type": "string", "description": "the text to put on the phone's clipboard"}}),
+            &["serial", "text"]
+        ),
+        tool(
+            "list_notifications",
+            "List the phone's notifications that arrived since the phone connected and are \
+              still on the phone, oldest first: key, package, Android user, app label, title, \
+              text and when (ms since the epoch).",
+            json!({"serial": serial}),
+            &["serial"]
+        ),
+        tool(
+            "open_notification",
+            "Open a listed notification in its app's Lantern window (opening the window if \
+              the app has none; it takes no keyboard focus) and return that window's id, as \
+              open_app does.",
+            json!({"serial": serial,
+                    "key": {"type": "string", "description": "a notification key from list_notifications"}}),
+            &["serial", "key"]
+        ),
     ])
 }
 
@@ -301,7 +354,8 @@ pub const INSTRUCTIONS: &str = "Lantern shows Android phone apps as windows on t
     are window pixels, the same as the tree's bounds and the screenshot. Element ids are valid \
     only until the window's next read_tree or resize. When the phone's owner uses any of that \
     phone's windows, actions there are refused with user_active for a few seconds (retry_ms \
-    says when); reads keep working.";
+    says when); reads keep working. The phone's PIN is never available; unlock_phone only \
+    reports whether the phone got unlocked.";
 
 fn args_object(args: &Value) -> Result<&Map<String, Value>, ToolError> {
     match args {
@@ -601,12 +655,37 @@ pub fn call(name: &str, args: &Value, snaps: &mut Snapshots) -> Result<AgentCall
                 text: UiText::new(text),
             }
         }
+        "unlock_phone" => AgentCall::Unlock {
+            serial: string(args, "serial")?,
+        },
+        "read_clipboard" => AgentCall::ReadClip {
+            serial: string(args, "serial")?,
+        },
+        "write_clipboard" => {
+            let serial = string(args, "serial")?;
+            // lanternd checks the size (`too_large` over 1 MiB); the text is never quoted.
+            let text = match args.get("text") {
+                Some(Value::String(t)) if !t.is_empty() => t.clone(),
+                _ => return Err(bad("text must be a non-empty string")),
+            };
+            AgentCall::WriteClip {
+                serial,
+                text: ClipText::new(text),
+            }
+        }
+        "list_notifications" => AgentCall::ListNotifs {
+            serial: string(args, "serial")?,
+        },
+        "open_notification" => AgentCall::OpenNotif {
+            serial: string(args, "serial")?,
+            key: string(args, "key")?,
+        },
         _ => return Err(ToolError::UnknownTool),
     })
 }
 
 /// The tool names, in [`list`]'s order.
-pub const KNOWN: [&str; 15] = [
+pub const KNOWN: [&str; 20] = [
     "list_phones",
     "connect_phone",
     "disconnect_phone",
@@ -622,6 +701,11 @@ pub const KNOWN: [&str; 15] = [
     "scroll",
     "press_key",
     "type_text",
+    "unlock_phone",
+    "read_clipboard",
+    "write_clipboard",
+    "list_notifications",
+    "open_notification",
 ];
 
 /// Whether `call` names a window (it is then only sent on the connection whose window ids
@@ -635,6 +719,11 @@ pub fn names_window(call: &AgentCall) -> bool {
             | AgentCall::ListApps { .. }
             | AgentCall::OpenApp { .. }
             | AgentCall::ListWindows { .. }
+            | AgentCall::Unlock { .. }
+            | AgentCall::ReadClip { .. }
+            | AgentCall::WriteClip { .. }
+            | AgentCall::ListNotifs { .. }
+            | AgentCall::OpenNotif { .. }
     )
 }
 
@@ -646,8 +735,13 @@ pub fn limit(call: &AgentCall) -> Duration {
         // `type_text` waits in the helper's UiAutomation queue as a tree read does.
         AgentCall::ReadTree { .. } | AgentCall::Type { .. } => TREE_LIMIT,
         AgentCall::Screenshot { .. } => SHOT_LIMIT,
-        AgentCall::OpenApp { .. } => OPEN_LIMIT,
+        AgentCall::OpenApp { .. } | AgentCall::OpenNotif { .. } => OPEN_LIMIT,
         AgentCall::CloseWindow { .. } => CLOSE_LIMIT,
+        // A fresh lock read, then (locked) the wait for Plan 7's unlock outcome.
+        AgentCall::Unlock { .. } => LOCK_LIMIT + UNLOCK_LIMIT,
+        // A locked phone's clipboard call waits for the same outcome (Decision 5).
+        AgentCall::ReadClip { .. } | AgentCall::WriteClip { .. } => CLIP_LIMIT + UNLOCK_LIMIT,
+        AgentCall::ListNotifs { .. } => OTHER_LIMIT,
         AgentCall::Tap { .. } => ms(TAP_MS),
         AgentCall::LongPress { ms: m, .. } | AgentCall::Swipe { ms: m, .. } => ms(u64::from(*m)),
         _ => OTHER_LIMIT,
@@ -725,11 +819,56 @@ pub fn render(name: &str, result: Result<AgentResult, AgentError>, snaps: &mut S
             let info = json!({"window": win, "width": w, "height": h, "scale": scale});
             tool_result(vec![image, text_item(&info)], false)
         }
+        AgentResult::Unlock {
+            serial,
+            outcome,
+            detail,
+        } => {
+            let mut body = json!({"serial": serial, "outcome": outcome});
+            if let Some(detail) = detail {
+                body["detail"] = json!(detail);
+            }
+            if outcome == UnlockOutcome::Waiting {
+                body["note"] = json!(WAITING_NOTE);
+            }
+            tool_result(vec![text_item(&body)], false)
+        }
+        AgentResult::Clip {
+            serial,
+            text,
+            sensitive,
+        } => {
+            let text = text.as_ref().map(ClipText::expose);
+            let body = json!({"serial": serial, "text": text, "sensitive": sensitive});
+            tool_result(vec![text_item(&body)], false)
+        }
+        AgentResult::ClipWritten { serial } => tool_result(
+            vec![text_item(&json!({"serial": serial, "written": true}))],
+            false,
+        ),
+        AgentResult::Notifs { serial, notifs } => {
+            let list: Vec<Value> = notifs.iter().map(notif_json).collect();
+            let body = json!({"serial": serial, "notifications": list});
+            tool_result(vec![text_item(&body)], false)
+        }
+        // `open_notification`'s `Opened` is rendered as `open_app`'s (P4), below.
         other => {
             let value = serde_json::to_value(&other).unwrap_or(Value::Null);
             tool_result(vec![text_item(&value)], false)
         }
     }
+}
+
+/// One notification of `list_notifications`; `app` (the launcher label) only when known.
+fn notif_json(n: &AgentNotif) -> Value {
+    let mut v = json!({"key": n.key, "package": n.pkg, "user": n.user});
+    if let Some(label) = &n.label {
+        v["app"] = json!(label);
+    }
+    v["title"] = json!(n.title.expose());
+    v["text"] = json!(n.text.expose());
+    v["when"] = json!(n.when);
+    v
 }
 
 /// One element of snapshot `n` of a `w`×`h` window. An element with no visible area in it
@@ -766,7 +905,11 @@ fn element_json(n: u64, node: &UiNode, w: u32, h: u32) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lantern_proto::{AgentPhone, AgentWindow, PhoneState, ShotPng};
+    use crate::daemon::ipc::{CLIP_LIMIT, LOCK_LIMIT, UNLOCK_LIMIT};
+    use lantern_proto::{
+        AgentNotif, AgentPhone, AgentWindow, ClipText, NotifText, PhoneState, ShotPng,
+        UnlockOutcome,
+    };
 
     fn node(i: u32, p: i32, b: [i32; 4], t: Option<&str>, f: &str) -> UiNode {
         UiNode {
@@ -814,7 +957,7 @@ mod tests {
     fn tools_list_shapes() {
         let tools = list();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 20);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, KNOWN);
         for t in tools {
@@ -1496,5 +1639,355 @@ mod tests {
         assert_eq!(limit(&AgentCall::ListPhones), s(7));
         assert!(names_window(&AgentCall::Key { win: 1, keycode: 4 }));
         assert!(!names_window(&AgentCall::ListPhones));
+    }
+
+    // --- Plan 8b ---------------------------------------------------------------------------
+
+    fn serial_call(name: &str) -> AgentCall {
+        let mut snaps = Snapshots::default();
+        call(
+            name,
+            &json!({"serial": "dev", "text": "t", "key": "k"}),
+            &mut snaps,
+        )
+        .unwrap()
+    }
+
+    /// The five 8b tools: each schema an object with its `required`, in `KNOWN`'s order after
+    /// 8a's fifteen, and the descriptions say what the brief asks.
+    #[test]
+    fn tools_list_has_20() {
+        let tools = list();
+        let tools = tools.as_array().unwrap();
+        assert_eq!(tools.len(), 20);
+        assert_eq!(KNOWN.len(), 20);
+        let new = [
+            ("unlock_phone", vec!["serial"]),
+            ("read_clipboard", vec!["serial"]),
+            ("write_clipboard", vec!["serial", "text"]),
+            ("list_notifications", vec!["serial"]),
+            ("open_notification", vec!["serial", "key"]),
+        ];
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names[15..], new.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        for (name, required) in &new {
+            let t = tools.iter().find(|t| t["name"] == *name).unwrap();
+            let schema = &t["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            let got: Vec<String> = serde_json::from_value(schema["required"].clone()).unwrap();
+            assert_eq!(&got, required, "{name}");
+            for r in required {
+                assert_eq!(schema["properties"][r]["type"], "string", "{name} {r}");
+            }
+        }
+        let desc = |name: &str| {
+            tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let unlock = desc("unlock_phone");
+        for want in [
+            "never returns the PIN",
+            "80 s",
+            "waiting",
+            "unlock notice",
+            "desktop",
+        ] {
+            assert!(unlock.contains(want), "{want}: {unlock}");
+        }
+        let read = desc("read_clipboard");
+        for want in ["phone's clipboard", "sensitive"] {
+            assert!(read.contains(want), "{want}: {read}");
+        }
+        let write = desc("write_clipboard");
+        for want in ["phone's clipboard only", "never the PC's"] {
+            assert!(write.contains(want), "{want}: {write}");
+        }
+        let list_n = desc("list_notifications");
+        for want in ["since the phone connected", "still on the phone"] {
+            assert!(list_n.contains(want), "{want}: {list_n}");
+        }
+        let open_n = desc("open_notification");
+        for want in ["Lantern window", "window's id"] {
+            assert!(open_n.contains(want), "{want}: {open_n}");
+        }
+        assert!(INSTRUCTIONS.contains(
+            "The phone's PIN is never available; unlock_phone only reports whether the phone \
+             got unlocked."
+        ));
+        // The calls, and none of them names a window (they reach lanternd on any connection,
+        // also after a restart).
+        let calls = [
+            (
+                "unlock_phone",
+                AgentCall::Unlock {
+                    serial: "dev".into(),
+                },
+            ),
+            (
+                "read_clipboard",
+                AgentCall::ReadClip {
+                    serial: "dev".into(),
+                },
+            ),
+            (
+                "write_clipboard",
+                AgentCall::WriteClip {
+                    serial: "dev".into(),
+                    text: ClipText::new("t".into()),
+                },
+            ),
+            (
+                "list_notifications",
+                AgentCall::ListNotifs {
+                    serial: "dev".into(),
+                },
+            ),
+            (
+                "open_notification",
+                AgentCall::OpenNotif {
+                    serial: "dev".into(),
+                    key: "k".into(),
+                },
+            ),
+        ];
+        for (name, want) in calls {
+            let got = serial_call(name);
+            assert_eq!(got, want, "{name}");
+            assert!(!names_window(&got), "{name} names no window");
+        }
+        // A serial is required (and never quoted).
+        let mut snaps = Snapshots::default();
+        for (name, _) in &new {
+            let e = err_of(call(name, &json!({"serial": 5813}), &mut snaps));
+            assert_eq!(e.code, code::BAD_REQUEST, "{name}");
+            assert!(!e.msg.contains("5813"), "{name}: {}", e.msg);
+        }
+    }
+
+    #[test]
+    fn write_clipboard_needs_text() {
+        let secret = "zq7-agent-secret-5813";
+        let mut snaps = Snapshots::default();
+        for args in [
+            json!({"serial": "dev"}),
+            json!({"serial": "dev", "text": null}),
+            json!({"serial": "dev", "text": 5813}),
+            json!({"serial": "dev", "text": [secret]}),
+            json!({"serial": "dev", "text": {"t": secret}}),
+            json!({"serial": "dev", "text": ""}),
+        ] {
+            let e = err_of(call("write_clipboard", &args, &mut snaps));
+            assert_eq!(e.code, code::BAD_REQUEST, "{args}");
+            assert!(
+                e.msg.contains("text"),
+                "the error names no argument: {}",
+                e.msg
+            );
+            assert!(
+                !e.msg.contains(secret) && !e.msg.contains("5813"),
+                "the message quotes the value"
+            );
+        }
+        assert_eq!(
+            call(
+                "write_clipboard",
+                &json!({"serial": "dev", "text": secret}),
+                &mut snaps
+            ),
+            Ok(AgentCall::WriteClip {
+                serial: "dev".into(),
+                text: ClipText::new(secret.into())
+            })
+        );
+        // open_notification's key is a string too.
+        let e = err_of(call(
+            "open_notification",
+            &json!({"serial": "dev", "key": 5813}),
+            &mut snaps,
+        ));
+        assert!(
+            e.msg.contains("key") && !e.msg.contains("5813"),
+            "{}",
+            e.msg
+        );
+    }
+
+    fn unlock(outcome: UnlockOutcome, detail: Option<&str>) -> AgentResult {
+        AgentResult::Unlock {
+            serial: "dev".into(),
+            outcome,
+            detail: detail.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn render_unlock_waiting_has_the_note() {
+        let mut snaps = Snapshots::default();
+        let v = render(
+            "unlock_phone",
+            Ok(unlock(UnlockOutcome::Waiting, Some("no saved PIN"))),
+            &mut snaps,
+        );
+        assert_eq!(v["isError"], false);
+        assert_eq!(v["content"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            text_of(&v),
+            json!({"serial": "dev", "outcome": "waiting", "detail": "no saved PIN",
+                   "note": "Lantern showed its unlock notice; the user unlocks the phone. \
+                            Call unlock_phone again to check."})
+        );
+        let v = render(
+            "unlock_phone",
+            Ok(unlock(UnlockOutcome::AlreadyUnlocked, None)),
+            &mut snaps,
+        );
+        assert_eq!(
+            text_of(&v),
+            json!({"serial": "dev", "outcome": "already_unlocked"})
+        );
+        let v = render(
+            "unlock_phone",
+            Ok(unlock(UnlockOutcome::Unlocked, None)),
+            &mut snaps,
+        );
+        assert_eq!(text_of(&v), json!({"serial": "dev", "outcome": "unlocked"}));
+    }
+
+    #[test]
+    fn render_clip_null_text() {
+        let mut snaps = Snapshots::default();
+        let clip = |text: Option<&str>, sensitive| AgentResult::Clip {
+            serial: "dev".into(),
+            text: text.map(|t| ClipText::new(t.into())),
+            sensitive,
+        };
+        let v = render("read_clipboard", Ok(clip(None, false)), &mut snaps);
+        assert_eq!(v["isError"], false);
+        assert_eq!(
+            text_of(&v),
+            json!({"serial": "dev", "text": null, "sensitive": false})
+        );
+        let v = render(
+            "read_clipboard",
+            Ok(clip(Some("Lantern test clip"), true)),
+            &mut snaps,
+        );
+        assert_eq!(
+            text_of(&v),
+            json!({"serial": "dev", "text": "Lantern test clip", "sensitive": true})
+        );
+        let v = render(
+            "write_clipboard",
+            Ok(AgentResult::ClipWritten {
+                serial: "dev".into(),
+            }),
+            &mut snaps,
+        );
+        assert_eq!(text_of(&v), json!({"serial": "dev", "written": true}));
+    }
+
+    #[test]
+    fn render_notifications_shape() {
+        let mut snaps = Snapshots::default();
+        let n = |key: &str, label: Option<&str>, title: &str, when| AgentNotif {
+            key: key.into(),
+            pkg: "com.android.settings".into(),
+            user: 10,
+            label: label.map(str::to_owned),
+            title: NotifText::new(title.into()),
+            text: NotifText::new("Lantern test text".into()),
+            when,
+        };
+        let v = render(
+            "list_notifications",
+            Ok(AgentResult::Notifs {
+                serial: "dev".into(),
+                notifs: vec![
+                    n("k1", Some("Settings"), "Lantern test 1", 1000),
+                    n("k2", None, "Lantern test 2", 2000),
+                ],
+            }),
+            &mut snaps,
+        );
+        assert_eq!(v["isError"], false);
+        assert_eq!(
+            text_of(&v),
+            json!({"serial": "dev", "notifications": [
+                {"key": "k1", "package": "com.android.settings", "user": 10, "app": "Settings",
+                 "title": "Lantern test 1", "text": "Lantern test text", "when": 1000},
+                {"key": "k2", "package": "com.android.settings", "user": 10,
+                 "title": "Lantern test 2", "text": "Lantern test text", "when": 2000}]})
+        );
+        let v = render(
+            "list_notifications",
+            Ok(AgentResult::Notifs {
+                serial: "dev".into(),
+                notifs: vec![],
+            }),
+            &mut snaps,
+        );
+        assert_eq!(text_of(&v), json!({"serial": "dev", "notifications": []}));
+    }
+
+    /// P4: open_notification answers exactly open_app's result, and its window id is known
+    /// afterwards: a later `tap` on it passes the id check.
+    #[test]
+    fn open_notification_window_joins_the_known_set() {
+        let mut snaps = Snapshots::default();
+        snaps.observe(1);
+        assert_eq!(
+            err_of(call(
+                "tap",
+                &json!({"window": 9, "x": 1, "y": 1}),
+                &mut snaps
+            ))
+            .code,
+            code::NO_WINDOW
+        );
+        let v = render(
+            "open_notification",
+            Ok(AgentResult::Opened {
+                win: 9,
+                reused: true,
+            }),
+            &mut snaps,
+        );
+        assert_eq!(
+            text_of(&v),
+            json!({"op": "opened", "win": 9, "reused": true})
+        );
+        assert_eq!(
+            call("tap", &json!({"window": 9, "x": 1, "y": 1}), &mut snaps),
+            Ok(AgentCall::Tap {
+                win: 9,
+                x: 1,
+                y: 1,
+                size: None
+            })
+        );
+    }
+
+    #[test]
+    fn limits_8b() {
+        let s = Duration::from_secs;
+        assert_eq!(limit(&serial_call("unlock_phone")), s(8 + 80 + 5));
+        assert_eq!(limit(&serial_call("read_clipboard")), s(8 + 80 + 5));
+        assert_eq!(limit(&serial_call("write_clipboard")), s(8 + 80 + 5));
+        assert_eq!(limit(&serial_call("list_notifications")), s(2 + 5));
+        assert_eq!(limit(&serial_call("open_notification")), s(20 + 5));
+        assert_eq!(
+            limit(&serial_call("unlock_phone")),
+            LOCK_LIMIT + UNLOCK_LIMIT + MCP_MARGIN
+        );
+        assert_eq!(
+            limit(&serial_call("read_clipboard")),
+            CLIP_LIMIT + UNLOCK_LIMIT + MCP_MARGIN
+        );
+        assert_eq!(
+            limit(&serial_call("open_notification")),
+            OPEN_LIMIT + MCP_MARGIN
+        );
     }
 }

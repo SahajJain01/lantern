@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Lantern acceptance suite on a real phone + KDE Plasma (Wayland) desktop.
 
-    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41, 44-50
-    python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33, 42-43 (a person)
+    python3 tools/build.py install && python3 tools/device_test.py   # items 1-7, 9-13, 15-20, 22-23, 34-38, 40-41, 44-53
+    python3 tools/device_test.py --manual                            # also 8, 14, 21, 24-27, 33, 42-43, 54 (a person)
     python3 tools/device_test.py --only 12 13                        # by number or name
     python3 tools/device_test.py --nested                            # windows in a nested KWin
     python3 tools/device_test.py --state                             # print phone state
@@ -12,8 +12,8 @@
     python3 tools/device_test.py --only 39                           # explicit: undo + set up again
     python3 tools/device_test.py --restore-permissions               # end of acceptance: undo grants
 
-Items (49; 33 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-32 only with --pair,
-31 and 32 also with --manual; 39 only when named in --only):
+Items (54; 37 automatic, 8, 14, 21, 24-27, 33, 42, 43 and 54 only with --manual; 28-32 only with
+--pair, 31 and 32 also with --manual; 39 only when named in --only):
      1 session_starts_on_plug              11 title_is_label
      2 open_settings_creates_one_display   12 ime_unicode_text
      3 second_open_focuses                 13 clipboard_both_ways
@@ -54,7 +54,11 @@ Items (49; 33 automatic, 8, 14, 21, 24-27, 33, 42 and 43 only with --manual; 28-
                                            48 agent_open_takes_no_focus (real desktop, unlocked)
                                            49 ui_automation_in_use_by_another_tool (lantern mcp)
                                            50 agent_types_while_his_window_is_focused (real desktop, unlocked)
-A full automatic run prints `33/33 PASS` when everything passes.
+                                           51 agent_clipboard (lantern mcp)
+                                           52 agent_notifications (real bus and desktop, unlocked)
+                                           53 agent_unlock_when_unlocked (lantern mcp)
+                                           54 agent_unlock_pin_phone (manual, Motorola, Sahaj types once)
+A full automatic run prints `37/37 PASS` when everything passes.
 
 Plan 8a items 44-50 (automatic, SERIAL) act as an AI agent: each runs `lantern mcp` on pipes
 (`McpClient`, argument vector `lantern mcp`, JSON-RPC 2.0 by line), opens its windows only through
@@ -107,6 +111,25 @@ lanternd runs; a record without ids (an answer lost) is warned about, never clos
 state file is validated and written atomically; one that can't be read is never treated as
 empty or overwritten: the items that write it fail first (the agent items' records, and the
 notification items' permission originals), touching nothing.
+
+Plan 8b items 51-54 use the five tools Plan 8b adds to `lantern mcp`. 51 (refuses a phone that
+reads locked or unreadable) keeps the phone's clipboard as read_clipboard answers it in memory
+only (never printed; a clip marked sensitive or without plain text ends the item unjudged before
+any write), writes and reads back `lantern-agent-<tag>`, checks Klipper keeps his text, pastes it
+into the test screen (press_key 279) and checks the helper logged the write once and no phone
+copy to the PC; then the same with `clipboard_sync = false`. Its cleanup restores Klipper's text
+first, then settings.toml, then writes the phone's earlier text back. 52 (real desktop; refuses
+--nested and a locked desktop) lists a synthetic notification, opens it with open_notification
+(a new window owed like open_app's spawn; fires on a Lantern display, KWin's active window
+unchanged), then opens a second one in the same window. 53 calls unlock_phone on an unlocked
+phone (already_unlocked; the helper's `lock: agent query: unlocked`, no stretch). 54 (manual,
+the Motorola only; refused before any change on --nested, without --manual, for another phone,
+on a locked desktop, with Do Not Disturb, with the phone locked or unreadable, with "Remember
+<phone>'s PIN" on or clipboard sync off) locks the phone, gets `waiting` (no saved PIN) and one
+"Unlock your <phone>" notice, has Sahaj dismiss it (unlock_phone must not bring it back; the
+tray's Unlock row stays) and type the PIN once through the tray row; the suite never types a
+PIN. 51, 53 and 54 check that a stretch an agent's lock read opens logs `lock: phone locked
+(agent)` before `lock: agent query: locked` (locked{agent} before lock_state).
 
 Plan 7 item 43 (manual, the Motorola only, real session bus; refused before any change with
 --nested, without --manual, on a locked desktop, with Do Not Disturb on, for another phone, with
@@ -3328,6 +3351,122 @@ def debug_steps_sent(window):
     return out
 
 
+# --- Plan 8b: the agent's unlock, clipboard and notification tools (items 51-54) ------------
+
+# s the suite waits for unlock_phone, read_clipboard and write_clipboard: lantern mcp's own limit
+# for them is 8 + 80 + 5 s (a locked phone's call waits for Plan 7's unlock outcome).
+UNLOCK_CALL_WAIT = 100
+CLIP_PC_QUIET = 2.0  # item 51: s after an agent write that Klipper must still hold his text
+SETTINGS_APPLY = 3.0  # item 51: s for a settings.toml edit to apply (as item 17)
+DISMISS_WAIT = 600  # item 54: s it waits for his dismissal of the unlock notice (capped)
+UNLOCK_LOG_GRACE = 3.0  # item 54: s for `unlock: ok in` to follow a read of unlocked
+TEST_IDS_52 = (520, 521)  # item 52's test notification ids
+CLIP_TAG = "lantern-agent-"  # item 51's written texts start with this (never his text)
+PASTE_KEY = 279  # KEYCODE_PASTE
+
+
+def helper_lock_lines(since, serial=None):
+    """The helper's `lock: …` lines since phone time `since`, in order."""
+    return [m for _, m in logcat_since(since, ["lantern"], serial=serial) if m.startswith("lock: ")]
+
+
+def agent_stretch_problems(msgs):
+    """Ruling C2 over the helper's `lock: …` lines (in order): a stretch an agent's lock read
+    opens sends `locked{reason: agent}` (`lock: phone locked (agent)`) before that read's
+    `lock_state` (`lock: agent query: locked`). Returns what is wrong, in words: a read of
+    locked with no open stretch before it, or an agent stretch whose read never followed it."""
+    problems, open_, owed = [], False, False
+    for m in msgs:
+        if m.startswith("lock: phone locked ("):
+            open_ = True
+            owed = m == "lock: phone locked (agent)"
+        elif m.startswith("lock: phone unlocked"):
+            if owed:
+                problems.append("a stretch opened by an agent read (`lock: phone locked "
+                                "(agent)`) ended with no `lock: agent query: locked` after it")
+            open_ = owed = False
+        elif m.startswith("lock: agent query: "):
+            if m == "lock: agent query: locked" and not open_:
+                problems.append("`lock: agent query: locked` came with no `lock: phone locked "
+                                "(…)` before it: the read's lock_state went before locked{agent}")
+            owed = False
+    if owed:
+        problems.append("`lock: phone locked (agent)` with no `lock: agent query: locked` after "
+                        "it")
+    return problems
+
+
+def phone_listed_locked(mcp, serial=None):
+    """list_phones' `locked` for `serial` (default SERIAL): what an agent sees (`lantern status`
+    has no lock field). Fails when the phone is not listed."""
+    serial = serial or SERIAL
+    phones = [p for p in tool_ok(mcp, "list_phones").get("phones", []) if p.get("serial") == serial]
+    check(phones, f"list_phones does not list {serial}")
+    return phones[0].get("locked")
+
+
+def pc_clipboard():
+    """Klipper's text (compared, never printed)."""
+    text = klipper("getClipboardContents")
+    return text[:-1] if text.endswith("\n") else text
+
+
+def restorable(clip):
+    """A read_clipboard answer the item can write back: plain text, not marked sensitive."""
+    return clip.get("sensitive") is False and isinstance(clip.get("text"), str) \
+        and clip["text"] != ""
+
+
+def agent_open_notification(mcp, key, owed, item):
+    """An agent's open_notification of `key` (one of the run's synthetic notifications of the
+    companion) on SERIAL: (window id, reused). Owed as agent_open owes open_app's spawn: the
+    companion's window ids before it (in memory) and a record without ids in the state file
+    first, then the exact id it answered. The answer is open_app's (`win`, `reused`; P4)."""
+    now = lanternd_pid()
+    rec = {"key": f"{os.getpid()}-{time.monotonic_ns()}", "item": str(item), "serial": SERIAL,
+           "pkg": COMPANION, "lanternd": int(now) if now.isdigit() else 0, "ids": []}
+    entry = dict(rec, before=window_ids(mcp, COMPANION))
+    update_agent_owed(lambda o: o["windows"].append(rec))
+    owed.append(entry)
+    before = lantern_open_pids(proc_cmdlines(), COMPANION)
+    body = tool_ok(mcp, "open_notification", serial=SERIAL, key=key)
+    check(body.get("op") == "opened", f"open_notification answered {body.get('op')!r}, want "
+                                      "open_app's `opened`")
+    win, reused = body["win"], body["reused"]
+    if not reused:
+        entry["ids"] = [win]
+        set_record_ids(rec["key"], [win])
+        for pid, argv in lantern_open_pids(proc_cmdlines(), COMPANION).items():
+            if pid not in before:
+                AGENT_PIDS[pid] = argv
+    else:
+        set_record_ids(rec["key"], [])
+    note(f"open_notification: window {win}" + (" (reused)" if reused else ""))
+    return win, reused
+
+
+def synthetic_entry(mcp, title):
+    """The one list_notifications entry whose title is `title` (compared in memory), or None;
+    more than one ends the wait (Abort)."""
+    found = [n for n in tool_ok(mcp, "list_notifications", serial=SERIAL).get("notifications", [])
+             if n.get("title") == title]
+    abort_if(len(found) > 1, f"list_notifications lists {len(found)} entries with the test "
+                             "notification's title, want one")
+    return found[0] if found else None
+
+
+def notice_dismissed(mon, nid):
+    """He dismissed notice `nid`: a NotificationClosed for it with reason 2 (dismissed by the
+    user)."""
+    return [s for s in mon.signals() if s["member"] == "NotificationClosed" and s["id"] == nid
+            and s.get("reason") == 2]
+
+
+def notices_titled(mon, summary, since=0):
+    """Lantern's Notify calls titled `summary` among the monitor's calls from index `since`."""
+    return [c for c in mon.calls()[since:] if c["member"] == "Notify" and c["summary"] == summary]
+
+
 # --- the items -----------------------------------------------------------------------------
 
 class Suite:
@@ -6516,6 +6655,464 @@ class Suite:
                         *agent_window_steps(lambda: mcp, wins),
                         ("disable the test screen", lambda: test_activity(False)))
 
+    # --- Plan 8b: an agent's clipboard, notifications and unlock through `lantern mcp` -----
+
+    def agent_clipboard(self):
+        """Item 51 (automatic, SERIAL; refuses a phone that reads locked or whose lock state is
+        unreadable, before any change): an agent reads the phone's clipboard (kept in memory for
+        the restore, never printed; a clip marked sensitive or without plain text ends the item
+        unjudged before anything is written), writes `lantern-agent-<tag>` (Klipper still holds
+        his text CLIP_PC_QUIET s later, and again after the paste), reads it back (not
+        sensitive), opens the companion's test screen with open_app, taps its field and presses
+        key 279 (paste): the test screen logs the text within 10 s. The helper logged the
+        agent's write once, no phone copy to the PC and no line with the tag; no agent lock read
+        broke the stretch order (ruling C2). With `clipboard_sync = false` (settings.toml saved
+        and restored as item 17 does) a second write and read work and Klipper is unchanged.
+        Cleanup, each step guarded: Klipper's text, settings.toml, the phone's earlier text
+        written back (else it says the phone holds the test text), the window, the test
+        screen."""
+        locked = device_locked()
+        check(locked is not True, "item 51: the phone is locked: unlock it first")
+        check(locked is False, "item 51: the phone's lock state is unreadable (dumpsys trust)")
+        path = settings_file()
+        saved_file = path.read_bytes() if path.exists() else None
+        mcp = None
+        wins = []
+        pc = None  # Klipper's text, saved inside the try
+        prior = None  # the phone's clipboard as read_clipboard answered: memory only
+        wrote = []  # the phone's clipboard may hold the test text
+        tag = f"{os.getpid()}{int(time.time()) % 100000}"
+        text1, text2 = f"{CLIP_TAG}{tag}", f"{CLIP_TAG}{tag}-off"
+        ok = False
+        try:
+            wait_ready(15)
+            check(not companion_windows(status()), "a companion window is already open (the "
+                                                   "agent would act in it): close it and run "
+                                                   "again")
+            pc = pc_clipboard()
+            note(f"saved the PC clipboard text ({len(pc)} chars)")
+            note(f"{path}: " + (f"saved ({len(saved_file)} bytes)" if saved_file is not None
+                                else "absent"))
+            kept = settings_before()  # F2: the test screen's tree is read below
+            wait_after_synthetic_steps()  # an earlier item's input pauses agents on the phone
+            mcp = McpClient("agent-51")
+            mcp.start()
+            prior = tool_ok(mcp, "read_clipboard", timeout=UNLOCK_CALL_WAIT, serial=SERIAL)
+            if not restorable(prior):
+                raise CannotJudge("the phone's clipboard holds a clip marked sensitive or no "
+                                  "plain text, which the item could not put back; nothing was "
+                                  "written (copy some ordinary text on the phone, run again)")
+            note("read the phone's clipboard (kept in memory for the restore, not printed)")
+            since = phone_now()
+            # 1. The agent's write: the phone only, never the PC.
+            wrote.append(True)
+            body = tool_ok(mcp, "write_clipboard", timeout=UNLOCK_CALL_WAIT, serial=SERIAL,
+                           text=text1)
+            check(body.get("written") is True, "write_clipboard did not answer written: true")
+            time.sleep(CLIP_PC_QUIET)
+            check(pc_clipboard() == pc, f"Klipper's text changed within {CLIP_PC_QUIET:g} s of "
+                                        "the agent's write (it must reach the phone only)")
+            note(f"write_clipboard: written; Klipper unchanged {CLIP_PC_QUIET:g} s later")
+            # 2. Read back.
+            body = tool_ok(mcp, "read_clipboard", timeout=UNLOCK_CALL_WAIT, serial=SERIAL)
+            check(body.get("text") == text1 and body.get("sensitive") is False,
+                  "read_clipboard did not answer the written text with sensitive false")
+            note("read_clipboard: the written text, sensitive false")
+            # 3. Pasted on the phone: the test screen (enabled on the current link).
+            companion_ready_with_test_screen()
+            win, reused = agent_open(mcp, COMPANION, wins, "51")
+            check(test_activity_listed(), "the test screen was disabled again after it was "
+                                          "enabled (a new companion link resets it); run again")
+
+            def field():
+                got, tree = read_tree(mcp, win)
+                return got and editable_element(tree)
+            target, _ = wait_until("the test screen's editable field", 10, field, interval=0.5)
+            tool_ok(mcp, "tap", window=win, element=target)
+            tool_ok(mcp, "press_key", window=win, key=PASTE_KEY)
+            want = f"text={text1}"
+            _, secs = wait_until("the test screen logs the pasted text", 10,
+                                 lambda: want in [m for _, m in
+                                                  logcat_since(since, ["LanternTest"])],
+                                 interval=0.5)
+            note(f"LanternTest: {want} after {secs:.1f} s")
+            check(pc_clipboard() == pc, "Klipper's text changed by the end of the paste (the "
+                                        "agent's write must reach the phone only)")
+            # 4. The helper: the write once, no echo to the PC, no text.
+            helper = [m for _, m in logcat_since(since, ["lantern"])]
+            line = f"clip: agent write ({len(text1)} chars) set on the phone"
+            check(helper.count(line) == 1, f"the helper logged `{line}` {helper.count(line)} "
+                                           "times, want once")
+            echoes = [m for m in helper if m.startswith("clip: phone copy (")]
+            check(not echoes, f"the agent's write went to the PC: the helper logged {echoes}")
+            leaked = [m for m in helper if tag in m]
+            check(not leaked, f"{len(leaked)} helper log line(s) hold the written text")
+            problems = agent_stretch_problems([m for m in helper if m.startswith("lock: ")])
+            check(not problems, "; ".join(problems))
+            note(f"helper: `{line}` once, no phone copy to the PC, no line with the text")
+            # 5. With clipboard sync off: still the phone's clipboard only.
+            edit_settings(saved_file, "clipboard_sync", "false")
+            time.sleep(SETTINGS_APPLY)
+            body = tool_ok(mcp, "write_clipboard", timeout=UNLOCK_CALL_WAIT, serial=SERIAL,
+                           text=text2)
+            check(body.get("written") is True, "with clipboard_sync = false: write_clipboard "
+                                               "did not answer written: true")
+            body = tool_ok(mcp, "read_clipboard", timeout=UNLOCK_CALL_WAIT, serial=SERIAL)
+            check(body.get("text") == text2, "with clipboard_sync = false: read_clipboard did "
+                                             "not answer the second written text")
+            time.sleep(CLIP_PC_QUIET)
+            check(pc_clipboard() == pc, "Klipper's text changed with clipboard_sync = false")
+            note("clipboard_sync = false: write and read work, Klipper unchanged")
+            check_settings_kept(kept)
+            ok = True
+        finally:
+            with cleanup_block():
+                # His PC clipboard first, then his settings, then the phone's own clipboard.
+                def restore_pc():
+                    if pc is not None:
+                        klipper("setClipboardContents", pc)
+                        note("restored the PC clipboard text")
+
+                def restore_file():
+                    if saved_file is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(saved_file)
+                    note(f"settings.toml as before ({'absent' if saved_file is None else 'restored'})")
+
+                def restore_phone():
+                    if not wrote:
+                        return
+                    if prior is not None and restorable(prior):
+                        tool_ok(mcp, "write_clipboard", timeout=UNLOCK_CALL_WAIT, serial=SERIAL,
+                                text=prior["text"])
+                        note("wrote the phone's earlier clipboard text back")
+                    else:
+                        note("the phone's clipboard holds the test text")
+                cleanup(ok, ("restore the PC clipboard", restore_pc),
+                        ("restore settings.toml", restore_file),
+                        ("put the phone's clipboard back", restore_phone),
+                        *agent_window_steps(lambda: mcp, wins),
+                        ("disable the test screen", lambda: test_activity(False)))
+
+    def agent_notifications(self):
+        """Item 52 (automatic, SERIAL, real session bus and desktop unlocked; refuses --nested
+        and a locked desktop, where KWin's active window means nothing; Lantern's own popups of
+        the test notifications show on his desktop, and the item does not depend on them): with
+        the companion's test screen enabled and no companion window open, a synthetic
+        notification (`Lantern test 52 <marker>`) is listed by list_notifications within 10 s
+        (one entry with that title, compared in memory, and the companion's package);
+        open_notification of its key opens a new window (owed like open_app's spawn), the
+        intent fires on that Lantern display (not 0), KWin's active window is unchanged, and
+        within 5 s the key is no longer listed. A second one, with that window still open, is
+        opened in the same window (reused) and fires on the same display. Only the suite's own
+        synthetic notifications are ever opened. Cleanup: the window, the test notifications
+        cancelled, then the test screen."""
+        real_bus_only(52)
+        check(not desktop_locked(), "item 52 needs the real desktop unlocked (KWin's active "
+                                    "window): unlock it")
+        mcp = None
+        wins = []
+        posted = []  # the test notification ids it posted (each cancelled in its cleanup)
+        ok = False
+        try:
+            wait_ready(15)
+            check(not companion_windows(status()), "a companion window is already open "
+                                                   "(open_notification would reuse it): close "
+                                                   "it and run again")
+            self._notif_setup()
+            wait_after_synthetic_steps()  # open_notification is an action: his input pauses it
+            mcp = McpClient("agent-52")
+            mcp.start()
+            since = phone_now()
+            first_id, second_id = TEST_IDS_52
+
+            def listed(nid):
+                marker = new_marker()
+                title, text = synthetic(marker, 52)
+                posted.append(nid)
+                test_notify("post", nid, title, text, marker)
+                entry, secs = wait_until("list_notifications lists the test notification", 10,
+                                         lambda: synthetic_entry(mcp, title), interval=0.5)
+                check(entry.get("package") == COMPANION,
+                      f"the test notification is listed for {entry.get('package')!r}, want "
+                      f"{COMPANION}")
+                note(f"listed {secs:.1f} s after the post")
+                return marker, entry["key"]
+
+            def fired(marker):
+                ds, secs = wait_until(f"notif={marker} in logcat", 15,
+                                      lambda: notif_markers(since, marker), interval=0.5)
+                note(f"notif={marker} display={ds[0]} {secs:.1f} s after open_notification; the "
+                     f"phone's focused display: {top_focused_display()}")
+                return ds[0]
+            m1, key1 = listed(first_id)
+            before = active_class()
+            win, reused = agent_open_notification(mcp, key1, wins, "52")
+            check(not reused, "open_notification reused a window (no companion window was open)")
+            d = fired(m1)
+            check(d != "0" and d in display_ids(), f"the intent fired on display {d}, not a "
+                                                   "Lantern display")
+            check(active_class() == before, "the window open_notification opened took the "
+                                            "keyboard focus (KWin's active window changed; not "
+                                            "printed)")
+            wait_until("the opened notification no longer listed", 5,
+                       lambda: all(n.get("key") != key1 for n in tool_ok(
+                           mcp, "list_notifications", serial=SERIAL).get("notifications", [])),
+                       interval=0.5)
+            note("open_notification: a new window on a Lantern display, no focus taken, the key "
+                 "no longer listed")
+            # A second one while the window is open: the same window, the same display.
+            m2, key2 = listed(second_id)
+            win2, reused2 = agent_open_notification(mcp, key2, wins, "52")
+            check(reused2 and win2 == win, f"the second open_notification answered window "
+                                           f"{win2} (reused {reused2}), want window {win} reused")
+            d2 = fired(m2)
+            check(d2 == d, f"the second notification fired on display {d2}, not {d}")
+            check(active_class() == before, "KWin's active window changed after the second "
+                                            "open_notification (not printed)")
+            note(f"second open_notification: window {win} reused, display {d}")
+            ok = True
+        finally:
+            with cleanup_block():
+                # The window, then the cancels (the test screen must still be enabled), then the
+                # test screen.
+                cleanup(ok, *notif_cleanup_steps(
+                    restore=[], windows=agent_window_steps(lambda: mcp, wins), ids=posted,
+                    cancel=lambda i: test_notify("cancel", i),
+                    screen_off=lambda: test_activity(False)))
+
+    def agent_unlock_when_unlocked(self):
+        """Item 53 (automatic, SERIAL; refuses a phone that reads locked or whose lock state is
+        unreadable): unlock_phone answers already_unlocked (no detail, no note), twice; after
+        each call the helper's log has `lock: agent query: unlocked` and no `lock: phone
+        locked`, no agent lock read broke the stretch order (ruling C2), and list_phones does
+        not list the phone locked (`lantern status` has no lock field)."""
+        locked = device_locked()
+        check(locked is not True, "item 53: the phone is locked: unlock it first")
+        check(locked is False, "item 53: the phone's lock state is unreadable (dumpsys trust)")
+        mcp = None
+        ok = False
+        try:
+            wait_ready(15)
+            mcp = McpClient("agent-53")
+            mcp.start()
+            for n in (1, 2):
+                since = phone_now()
+                body = tool_ok(mcp, "unlock_phone", timeout=UNLOCK_CALL_WAIT, serial=SERIAL)
+                check(body.get("outcome") == "already_unlocked" and "detail" not in body
+                      and "note" not in body,
+                      f"call {n}: unlock_phone answered {body.get('outcome')!r} (detail "
+                      f"{body.get('detail')!r}), want already_unlocked alone")
+                lines, _ = wait_until("the helper's `lock: agent query: unlocked`", 5,
+                                      lambda: (got := helper_lock_lines(since))
+                                      and "lock: agent query: unlocked" in got and got,
+                                      interval=0.3)
+                stretch = [m for m in lines if m.startswith("lock: phone locked")]
+                check(not stretch, f"call {n}: the helper logged {stretch} (a read of an "
+                                   "unlocked phone opens no stretch)")
+                problems = agent_stretch_problems(lines)
+                check(not problems, f"call {n}: " + "; ".join(problems))
+                check(phone_listed_locked(mcp) is False,
+                      f"call {n}: list_phones lists the phone locked")
+                note(f"call {n}: already_unlocked; helper `lock: agent query: unlocked`, no "
+                     "stretch; list_phones: not locked")
+            ok = True
+        finally:
+            with cleanup_block():
+                cleanup(ok, ("stop lantern mcp", lambda: mcp and mcp.close()))
+
+    def agent_unlock_pin_phone(self):
+        """Item 54 (manual, the PIN-locked Motorola only, real session bus and desktop): refused
+        before any change with --nested, without --manual, for any other phone, on a locked
+        desktop, with Do Not Disturb on, with the phone locked or its lock state unreadable,
+        with its saved-PIN row on (the record's `remember_pin`; that path is the run sheet's B4)
+        or with clipboard sync off. 1: unlock_phone answers already_unlocked. 2: KEYCODE_SLEEP,
+        deviceLocked=1 within 15 s. 3: unlock_phone answers waiting (no saved PIN) with its
+        note; one "Unlock your <name>" notice; the helper's log has the stretch opened by the
+        agent's read (`lock: phone locked (agent)` before `lock: agent query: locked`, ruling
+        C2); list_phones lists the phone locked. 4: two more calls answer waiting; any later
+        notice replaces the first id; no `router: unlock requested`. 5: read_clipboard is refused
+        `locked` with `phone locked; unlock attempted: waiting`. 5a (Task 3 re-review A-N2):
+        Sahaj dismisses the notice; unlock_phone still answers waiting, the notice does not come
+        back and the tray's Unlock row is still there. 6: Sahaj types the PIN once through the
+        tray's Unlock row; the helper's `unlock: ok in` (Lantern's attempt; an unlock by hand
+        ends the item at once), then deviceLocked=0. 7: already_unlocked, and read_clipboard
+        answers. The item never types a PIN and sends no unlock of its own; it changes nothing on
+        the phone but its lock (if it fails before step 6 it says the phone is left locked)."""
+        check(not NESTED, "item 54 needs the real session bus and desktop (Lantern's unlock "
+                          "notice shows there): run it without --nested")
+        check(MANUAL_RUN, "item 54 needs Sahaj to type the PIN once: run it with --manual")
+        check(SERIAL == "ZD222LMDFV",
+              f"item 54 needs the PIN-locked Motorola: LANTERN_SERIAL=ZD222LMDFV (got {SERIAL})")
+        check(not desktop_locked(), "item 54: the Plasma session is locked, so no notification "
+                                    "popup shows; unlock it first")
+        dnd = do_not_disturb()
+        check(dnd is not True, "item 54: Do Not Disturb is on, so no notification popup shows; "
+                               "switch it off first")
+        if dnd is None:
+            note("Do Not Disturb: unreadable, not checked")
+        wait_ready(15)
+        phone = device_locked()
+        check(phone is not True, "item 54: the Motorola is locked: unlock it first")
+        check(phone is False, "item 54: the Motorola's lock state is unreadable (dumpsys trust)")
+        name = phone_label()
+        check(device_record().get("remember_pin") is not True,
+              f"item 54: \"Remember {name}'s PIN\" is on (the saved-PIN path is the run sheet's "
+              "B4): untick it in Lantern's tray menu first")
+        try:
+            sync = clipboard_sync_from(settings_file().read_text(errors="replace"))
+        except OSError:
+            sync = True
+        check(sync, "item 54: clipboard_sync is off in settings.toml: switch it on first")
+        want = f"Unlock your {name}"
+        unlock_label = f"Unlock {name}…".replace("_", "__")  # dbusmenu escapes mnemonics
+        mcp = None
+        monitor = None
+        locked_by_item = []
+        ok = False
+
+        def unlock(step):
+            body = tool_ok(mcp, "unlock_phone", timeout=UNLOCK_CALL_WAIT, serial=SERIAL)
+            note(f"step {step}: unlock_phone -> {body.get('outcome')}"
+                 + (f" ({body['detail']})" if body.get("detail") else ""))
+            return body
+
+        def no_notice_back(since, when):
+            back = notices_titled(monitor, want, since)
+            check(not back, f"{when}: unlock_phone brought back the dismissed {want!r} "
+                            f"({len(back)} Notify)")
+        try:
+            monitor = NotifyMonitor("54").__enter__()
+            mcp = McpClient("agent-54")
+            mcp.start()
+            # 1.
+            body = unlock(1)
+            check(body.get("outcome") == "already_unlocked",
+                  f"step 1: unlock_phone answered {body.get('outcome')!r}, want already_unlocked")
+            # 2.
+            since2 = phone_now()
+            locked_by_item.append(True)
+            adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
+            _, secs = wait_until("deviceLocked=1", 15, lambda: device_locked() is True,
+                                 interval=0.3)
+            note(f"step 2: phone locked {secs:.1f} s after KEYCODE_SLEEP")
+            # 3.
+            calls3 = len(monitor.calls())
+            body = unlock(3)
+            check(body.get("outcome") == "waiting" and body.get("detail") == "no saved PIN"
+                  and body.get("note"),
+                  f"step 3: unlock_phone answered {body.get('outcome')!r} (detail "
+                  f"{body.get('detail')!r}), want waiting (no saved PIN) with its note")
+            shown, secs = wait_until(f"Notify {want!r}", 10, lambda: [
+                c for c in notices_titled(monitor, want, calls3) if c["id"] is not None],
+                interval=0.2)
+            check(len(shown) == 1, f"step 3: {len(shown)} Notify {want!r}, want one")
+            nid = shown[0]["id"]
+            note(f"step 3: Notify {want!r} id={nid} {secs:.1f} s after the call")
+            lines = helper_lock_lines(since2)
+            opened = [m for m in lines if m.startswith("lock: phone locked (")]
+            check(opened[:1] == ["lock: phone locked (agent)"],
+                  f"step 3: the lock stretch was opened by {opened[0] if opened else 'nothing'!r}"
+                  ", not by the agent's lock read (`lock: phone locked (agent)`); don't copy on "
+                  "the PC during the item")
+            problems = agent_stretch_problems(lines)
+            check(not problems, "step 3: " + "; ".join(problems))
+            check(phone_listed_locked(mcp) is True, "step 3: list_phones does not list the phone "
+                                                    "locked")
+            note("step 3: helper `lock: phone locked (agent)` before `lock: agent query: "
+                 "locked`; list_phones: locked")
+            # 4.
+            for n in (2, 3):
+                body = unlock(4)
+                check(body.get("outcome") == "waiting",
+                      f"step 4: unlock_phone call {n} answered {body.get('outcome')!r}, want "
+                      "waiting")
+            time.sleep(QUIET)
+            stacked = [c for c in notices_titled(monitor, want, calls3)[1:]
+                       if c["replaces"] != nid]
+            check(not stacked, f"step 4: {len(stacked)} Notify {want!r} did not replace id {nid}")
+            sent = [m for _, m in logcat_since(since2, ["lantern"])
+                    if m == "router: unlock requested"]
+            check(not sent, "step 4: the helper logged `router: unlock requested` with no PIN "
+                            "typed")
+            note("step 4: waiting twice more; no second notice, no unlock sent")
+            # 5.
+            got, body = mcp.call("read_clipboard", timeout=UNLOCK_CALL_WAIT, serial=SERIAL)
+            if got:
+                raise Fail("step 5: read_clipboard on the locked phone answered its clipboard "
+                           "(not printed), want the error locked")
+            check(body.get("error") == "locked" and str(body.get("message", "")).startswith(
+                "phone locked; unlock attempted: waiting"),
+                f"step 5: read_clipboard: {tool_refusal(body)}, want locked: phone locked; "
+                "unlock attempted: waiting …")
+            note(f"step 5: read_clipboard -> {tool_refusal(body)}")
+            # 5a. A notice he dismissed stays dismissed; the tray's Unlock row stays.
+            ask(f"Dismiss '{want}' now: close its popup with its × (or, if the popup has gone, "
+                "remove it from the notification history, bell in the tray). Don't click "
+                "Enter PIN… on it.")
+
+            def dismissed():
+                abort_if(device_locked() is False, f"{name} was unlocked by hand during step 5a; "
+                                                   "unlock it only in step 6, through Lantern")
+                return notice_dismissed(monitor, nid)
+            _, secs = wait_until(f"{want!r} dismissed", DISMISS_WAIT, dismissed, interval=0.5)
+            note(f"step 5a: {want!r} dismissed ({secs:.1f} s)")
+            calls5 = len(monitor.calls())
+            body = unlock("5a")
+            check(body.get("outcome") == "waiting",
+                  f"step 5a: unlock_phone answered {body.get('outcome')!r}, want waiting")
+            time.sleep(QUIET)
+            no_notice_back(calls5, "step 5a")
+            rows = tray_rows(tray_name())
+            check(any(label == unlock_label for label, _ in rows.values()),
+                  f"step 5a: the tray's Unlock row ({unlock_label!r}) is gone after the dismissal")
+            note(f"step 5a: waiting, no notice brought back, tray row {unlock_label!r} there")
+            # 6. His one PIN entry, through Lantern's dialog.
+            no_notice_back(calls5, "step 6")  # again, later: a late Notify is caught too
+            since6 = phone_now()
+            ask(f"Click '{unlock_label}' in Lantern's tray menu (its notice was dismissed) and "
+                f"type the PIN once in Lantern's dialog (waiting up to {MANUAL_WAIT} s). Don't "
+                f"unlock {name} by hand.")
+
+            def lantern_unlocked():
+                def done():
+                    return [m for _, m in logcat_since(since6, ["lantern"])
+                            if m.startswith("unlock: ok in ")]
+                if done():
+                    return done()
+                if device_locked() is False:
+                    time.sleep(UNLOCK_LOG_GRACE)  # Lantern's own line follows its read
+                    abort_if(not done(), f"{name} was unlocked by hand (no `unlock: ok in` from "
+                                         "Lantern's attempt): unlock it only through Lantern's "
+                                         "dialog")
+                return done()
+            got, secs = wait_until("the helper's `unlock: ok in` (Lantern's attempt)",
+                                   MANUAL_WAIT, lantern_unlocked, interval=0.5)
+            note(f"step 6: helper {got[-1]!r} {secs:.1f} s after the step was printed")
+            wait_until("deviceLocked=0", 15, lambda: device_locked() is False, interval=0.3)
+            locked_by_item.clear()
+            note("step 6: deviceLocked=0")
+            # 7.
+            body = unlock(7)
+            check(body.get("outcome") == "already_unlocked",
+                  f"step 7: unlock_phone answered {body.get('outcome')!r}, want already_unlocked")
+            got, body = mcp.call("read_clipboard", timeout=UNLOCK_CALL_WAIT, serial=SERIAL)
+            if not got:
+                raise Fail(f"step 7: read_clipboard after the unlock: {tool_refusal(body)}")
+            note("step 7: read_clipboard answers (its text not printed)")
+            ok = True
+        finally:
+            with cleanup_block():
+                def lock_left():
+                    if locked_by_item and device_locked() is not False:
+                        note(f"{name} is left locked with its unlock notice open (or the tray's "
+                             f"{unlock_label!r} row): unlock it through Lantern's dialog")
+                cleanup(ok, ("stop lantern mcp", lambda: mcp and mcp.close()),
+                        ("stop the notification monitor",
+                         lambda: monitor and monitor.__exit__(None, None, None)),
+                        ("say what the phone's lock is left at", lock_left))
+
 ITEMS = [
     "session_starts_on_plug",
     "open_settings_creates_one_display",
@@ -6567,22 +7164,28 @@ ITEMS = [
     "agent_open_takes_no_focus",
     "ui_automation_in_use_by_another_tool",
     "agent_types_while_his_window_is_focused",
+    "agent_clipboard",
+    "agent_notifications",
+    "agent_unlock_when_unlocked",
+    "agent_unlock_pin_phone",
 ]
-# Plan 8a: the items that act as an AI agent through `lantern mcp` (all automatic).
+# Plan 8a: the items that act as an AI agent through `lantern mcp` and open windows through
+# agent_open's records (all automatic); Plan 8b's 51 and 52 too (53 and 54 open no window).
 AGENT_ITEMS = {"agent_reads_settings_tree", "agent_taps_and_goes_back",
                "agent_types_into_test_screen", "his_input_pauses_the_agent",
                "agent_open_takes_no_focus", "ui_automation_in_use_by_another_tool",
-               "agent_types_while_his_window_is_focused"}
+               "agent_types_while_his_window_is_focused", "agent_clipboard",
+               "agent_notifications"}
 # Run only when named in --only: they undo something the default run must not (39 removes and
 # re-sets up SERIAL).
 EXPLICIT = {"remove_takes_access_back"}
-# Need a person: pull the cable (8, 14, 24, 25, 31, 33), type the phone's PIN (21, 27, 32, 43),
-# click Connect (26, 33) or click a phone notification (42).
+# Need a person: pull the cable (8, 14, 24, 25, 31, 33), type the phone's PIN (21, 27, 32, 43,
+# 54), click Connect (26, 33) or click a phone notification (42).
 MANUAL = {"usb_yank", "usb_yank_restores_keyboard", "unlock_prompt",
           "autoconnect_on_remembers_off", "autoconnect_off_asks_on_plug",
           "connect_from_entry_opens_app", "unlock_prompt_at_connect", "unplug_one_keeps_other",
           "lock_one_keeps_other", "replug_keeps_requested_app", "notification_real_click",
-          "saved_pin_unlocks"}
+          "saved_pin_unlocks", "agent_unlock_pin_phone"}
 # Run only with --pair (inside `two_phones`); a --pair run selects only these.
 PAIR = {"two_phones_live", "clipboard_fans_out", "one_phone_failure_isolated",
         "unplug_one_keeps_other", "lock_one_keeps_other"}
@@ -6660,6 +7263,20 @@ STEPS = {
         "Then leave the phone alone until item 43 ends (steps 3 and 4): Lantern unlocks it by "
         "itself twice (once after a lanternd restart); don't unlock it yourself.",
         "Nothing to answer: the suite reads the journal, the phone and KDE Wallet's item count.",
+    ],
+    "agent_unlock_pin_phone": [
+        "Keep the Motorola (ZD222LMDFV) at hand and unlocked; \"Remember <phone>'s PIN\" off. An "
+        "agent (the suite, through lantern mcp) locks it and asks Lantern to unlock it; don't "
+        "copy on the PC during item 54, and don't unlock the phone by hand: only through "
+        "Lantern's dialog (an unlock by hand ends the item).",
+        "When item 54 prints '>>> Dismiss 'Unlock your <phone>' now', close that popup with its "
+        "× (or, once it has gone, remove it from the notification history, bell in the tray). "
+        "Don't click Enter PIN… on it.",
+        "When item 54 prints '>>> Click 'Unlock <phone>…' in Lantern's tray menu', click that "
+        "row (its notice was dismissed), click Enter PIN… if asked and type the PIN once. A "
+        "mistyped PIN counts toward the phone's lockout; 'Try again' on \"That PIN didn't unlock "
+        "<phone>\" brings the dialog back.",
+        "Nothing to answer: the suite reads the phone's log, its lock and Lantern's notices.",
     ],
 }
 
@@ -6923,9 +7540,9 @@ def manual_numbers():
 
 LOCKED_WARNING = ("WARNING: the Plasma session is locked; windows get no frames, so the window "
                   "items (4-6, 12, 13, 17, 22, 28-32) cannot pass, and items 40-42 get no "
-                  "notification popups (42 refuses); item 43 refuses, and so do 48, 50 and 47 "
-                  "(47 not with --nested). Unlock it or use --nested (40-43, 48 and 50 refuse "
-                  "--nested).")
+                  "notification popups (42 refuses); item 43 refuses, and so do 48, 50, 52, 54 "
+                  "and 47 (47 not with --nested). Unlock it or use --nested (40-43, 48, 50, 52 "
+                  "and 54 refuse --nested).")
 
 
 class _Quiet:
@@ -7064,7 +7681,8 @@ def final_cleanup(items, previous, running=False):
             "clipboard_setting_off", "unlock_prompt", "swipe_phone_never_prompts",
             "phone_notification_shows", "notification_click_opens_its_app",
             "notification_real_click", "saved_pin_unlocks", "agent_types_into_test_screen",
-            "his_input_pauses_the_agent", "agent_types_while_his_window_is_focused"} & set(items):
+            "his_input_pauses_the_agent", "agent_types_while_his_window_is_focused",
+            "agent_clipboard", "agent_notifications"} & set(items):
             # The test screen is never left enabled; the suite's own test notifications are
             # cancelled first (only possible while it is enabled).
             left = final_notif_cleanup(POSTED.get(SERIAL, set()),
