@@ -512,6 +512,10 @@ def phone(name, argv):
             if flag is not None:
                 print(' User "Owner" (id=0, flags=0x13) (current): trusted=0, trustManaged=0, '
                       f"deviceLocked={flag}, strongAuthRequired=0")
+            if t == "two_current":  # a dump with two current-user lines: not one sure read
+                for f in ("1", "0"):
+                    print(' User "Owner" (id=0, flags=0x13) (current): trusted=0, '
+                          f"trustManaged=0, deviceLocked={f}, strongAuthRequired=0")
             return 0
         if argv[:1] == ["accessibility"]:
             if p.get("a11y_fails"):
@@ -3913,6 +3917,49 @@ class PhoneLockTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertTrue(out.startswith(f"{X} NOT LOCKED after 0 s (last read: PHONE UNLOCKED)"),
                         out)
+        self.assertEqual(writes(self.w.calls()), [])
+
+    def test_wait_locked_never_counts_an_unknown_read_as_locked(self):
+        self.w.update(lambda d: d["phones"][X].update(trust="unlocked",
+                                                       trust_seq=["fails", "none", "two_current"]))
+        rc, out = self.w.acc("phone-lock", X, "--wait-locked", "0.3")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(out.startswith(f"{X} NOT LOCKED after "), out)
+
+    def test_two_current_user_lines_are_unknown_not_the_first(self):
+        self.w.update(lambda d: d["phones"][X].update(trust="two_current"))
+        rc, out = self.w.acc("phone-lock", X)
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith(f"{X} PHONE LOCK UNKNOWN (2 current-user"), out)
+
+    def test_record_once_then_compare_with_the_found_state(self):
+        rc, out = self.w.acc("phone-lock", X, "--compare")
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith(f"UNKNOWN: {X}: nothing recorded"), out)
+        self.w.update(lambda d: d["phones"][X].update(trust="fails"))
+        rc, out = self.w.acc("phone-lock", X, "--record")
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith(f"NOT RECORDED: {X}: PHONE LOCK UNKNOWN"), out)
+        self.w.update(lambda d: d["phones"][X].update(trust="locked"))
+        rc, out = self.w.acc("phone-lock", X, "--record")
+        self.assertEqual((rc, out.strip()), (0, f"RECORDED: {X} PHONE LOCKED"))
+        rc, out = self.w.acc("phone-lock", X, "--record")  # never overwritten
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith("REFUSED: "), out)
+        rc, out = self.w.acc("phone-lock", X, "--compare")
+        self.assertEqual((rc, out.strip()), (0, f"{X} AS FOUND: PHONE LOCKED"))
+        self.w.update(lambda d: d["phones"][X].update(trust="unlocked"))
+        rc, out = self.w.acc("phone-lock", X, "--compare")
+        self.assertEqual((rc, out.strip()),
+                         (1, f"{X} DIFFERS: found PHONE LOCKED, now PHONE UNLOCKED"))
+        self.w.update(lambda d: d["phones"][X].update(trust="fails"))
+        rc, out = self.w.acc("phone-lock", X, "--compare")
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith(f"{X} NOT COMPARED: PHONE LOCK UNKNOWN"), out)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for argv in (["--record", "--compare"], ["--record", "--wait-locked", "1"]):
+                rc, out = self.w.acc("phone-lock", X, *argv)
+                self.assertEqual(rc, 2, out)
         self.assertEqual(writes(self.w.calls()), [])
 
 

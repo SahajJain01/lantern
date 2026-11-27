@@ -62,7 +62,9 @@ opened) and prints `window=<id> reused=<yes|no>`; a window it opened is noted in
 them while Plan 7's attempt runs). An error result prints its code (and `retry_ms`) only.
 `phone-lock <serial> [--wait-locked S]` reads the phone's own lock from `dumpsys trust` (only the
 line of the current user; a work profile's line is never read): PHONE LOCKED, PHONE UNLOCKED or
-PHONE LOCK UNKNOWN; `--wait-locked` polls until it reads locked (NOT LOCKED after S s).
+PHONE LOCK UNKNOWN; `--wait-locked` polls until it reads locked (NOT LOCKED after S s; an
+UNKNOWN read never counts as locked); `--record` keeps the found word once (the sheet's B1) and
+`--compare` says AS FOUND or DIFFERS against it (B5); an UNKNOWN read is never recorded.
 
 The backup directory comes from --dir or LANTERN_ACC_DIR; without one the tool refuses. It must
 be outside the repository: the records name his keyboards and his notification listeners.
@@ -857,7 +859,37 @@ def phone_lock_word(serial):
 
 
 def cmd_phone_lock(a):
-    """Plan 8b: the phone's own lock now (read only); --wait-locked polls until it reads locked."""
+    """Plan 8b: the phone's own lock now (read only); --wait-locked polls until it reads locked;
+    --record keeps the word once (the sheet's B1, before anything), --compare says AS FOUND or
+    DIFFERS against it (B5). An UNKNOWN read is never recorded and never compared."""
+    if sum(bool(x) for x in (a.record, a.compare, a.wait_locked is not None)) > 1:
+        raise Refused("one of --record, --compare, --wait-locked")
+    f = path(f"phone-lock-{a.serial}.json")
+    if a.record or a.compare:
+        if a.record and f.exists():
+            raise Refused(f"{f.name} is already recorded ({read_json(f).get('time', '?')}); "
+                          "the found lock is never overwritten")
+        if a.compare and not f.exists():
+            print(f"UNKNOWN: {a.serial}: nothing recorded (B1's `phone-lock {a.serial} "
+                  "--record`)")
+            return 2
+        locked, word = phone_lock_word(a.serial)
+        if locked is None:
+            print(f"NOT RECORDED: {a.serial}: {word}; run it again" if a.record else
+                  f"{a.serial} NOT COMPARED: {word}")
+            return 2
+        if a.record:
+            DIR.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"word": word, "time": datetime.now().strftime(
+                "%Y-%m-%d %H:%M:%S")}) + "\n")
+            print(f"RECORDED: {a.serial} {word}")
+            return 0
+        was = read_json(f).get("word")
+        if was == word:
+            print(f"{a.serial} AS FOUND: {word}")
+            return 0
+        print(f"{a.serial} DIFFERS: found {was}, now {word}")
+        return 1
     if a.wait_locked is None:
         locked, word = phone_lock_word(a.serial)
         print(f"{a.serial} {word}")
@@ -2659,7 +2691,9 @@ def parser():
     add("phone-lock", cmd_phone_lock, "Plan 8b: the phone's own lock, dumpsys trust's "
         "current-user deviceLocked (read only)", "serial",
         ((("--wait-locked",), {"type": float, "help": "poll until it reads locked, at most this "
-                                                      "many seconds"})))
+                                                      "many seconds"})),
+        (("--record",), {"action": "store_true", "help": "keep the found word (once)"}),
+        (("--compare",), {"action": "store_true", "help": "against the found word"}))
     add("same3", cmd_same3, "his three settings now against step 1 (read only)", "serial")
     add("heal-check", cmd_heal_check, "3a: the session journal's keyboard originals (read only)",
         "serial")
