@@ -170,16 +170,22 @@ public final class Router {
         /**
          * Window {@code win} just opened ({@code opened} and its listeners are in place):
          * {@code sound}/{@code mic} are the open's wants (absent = true). Called on the control
-         * thread, so it must not block. A throwing hook is logged by class and never fails the
-         * open. The default does nothing.
+         * thread, so it must not block. Never called for a window that closed while it was
+         * opening; ordered with {@link #windowClosed} for the same window, which runs after it.
+         * A throwing hook is logged by class and never fails the open. The default does nothing.
          */
         default void windowOpened(int win, String pkg, int user, boolean sound, boolean mic) {
         }
 
         /**
          * Window {@code win} closed (any path: {@code close}, app exit, stream failure, teardown),
-         * after its display; called once, before its {@code closed} goes out. The default does
-         * nothing.
+         * after its display; called once, before its {@code closed} goes out, and only for a
+         * window whose {@link #windowOpened} ran (a window that closed while opening gets
+         * neither). Called on the thread that closes the window: the control thread
+         * ({@code close}, a failed resize, teardown) or the router's worker (app exit, a stream
+         * failure). It may wait for an audio send to that window already in flight, which may wait
+         * on the link like video; that wait is bounded by the link, like the {@code closed} write
+         * that follows. The default does nothing.
          */
         default void windowClosed(int win) {
         }
@@ -333,6 +339,13 @@ public final class Router {
         final int id;
         final AtomicBoolean closing = new AtomicBoolean();
         volatile DisplayHandle handle;
+        /**
+         * Orders the window's two audio hooks: {@code windowOpened} runs only while not closing,
+         * {@code windowClosed} only after it ran (fix round 1, G1).
+         */
+        final Object audioLock = new Object();
+        /** Guarded by {@link #audioLock}: {@code windowOpened} ran. */
+        boolean audioOpened;
         /** Video produced before Opened went out; flushed right after it. */
         private List<byte[]> pending = new ArrayList<>();
         private boolean ready;
@@ -622,10 +635,17 @@ public final class Router {
             submit(() -> send(win, Msg.of("resized").put("w", rw).put("h", rh)));
         }
         // After opened and the listeners: the window's audio (nothing it sends precedes opened).
-        try {
-            extras.windowOpened(win, pkg, user, sound, mic);
-        } catch (RuntimeException e) {
-            log.accept("router: windowOpened hook for win=" + win + " failed: " + e.getClass().getName());
+        // A close that already landed (app exit or a stream failure while opening) skips it, so
+        // no rule outlives the window; a close racing it waits on audioLock and releases after.
+        synchronized (wn.audioLock) {
+            if (!wn.closing.get()) {
+                wn.audioOpened = true;
+                try {
+                    extras.windowOpened(win, pkg, user, sound, mic);
+                } catch (RuntimeException e) {
+                    log.accept("router: windowOpened hook for win=" + win + " failed: " + e.getClass().getName());
+                }
+            }
         }
     }
 
@@ -1033,11 +1053,16 @@ public final class Router {
         } catch (RuntimeException e) {
             log.accept("router: close win=" + wn.id + " failed: " + e);
         }
-        // Every path, teardown included: the window's audio rules go with it.
-        try {
-            extras.windowClosed(wn.id);
-        } catch (RuntimeException e) {
-            log.accept("router: windowClosed hook for win=" + wn.id + " failed: " + e.getClass().getName());
+        // Every path, teardown included: the window's audio rules go with it. Only after its
+        // windowOpened (which a close during the open skips: closing is already set).
+        synchronized (wn.audioLock) {
+            if (wn.audioOpened) {
+                try {
+                    extras.windowClosed(wn.id);
+                } catch (RuntimeException e) {
+                    log.accept("router: windowClosed hook for win=" + wn.id + " failed: " + e.getClass().getName());
+                }
+            }
         }
         if (stopping) {
             return;

@@ -1984,6 +1984,87 @@ public final class RouterTest {
         }
     }
 
+    /** Extras wired to a real {@link WindowAudio} over WindowAudioTest's fakes, as Main wires them. */
+    static final class WiredAudio implements Router.Extras {
+        final WindowAudioTest.FakeBackend backend = new WindowAudioTest.FakeBackend();
+        final WindowAudioTest.FakeOut out = new WindowAudioTest.FakeOut();
+        final WindowAudio wa = new WindowAudio(backend, out, new WindowAudioTest.DirectExecutor(),
+            new WindowAudioTest.Threads(), l -> { });
+        volatile Rig rig;
+
+        @Override
+        public void ime(int display, String op, String text) {
+        }
+
+        @Override
+        public void clip(String text) {
+        }
+
+        @Override
+        public void windowOpened(int win, String pkg, int user, boolean sound, boolean mic) {
+            rig.event("windowOpened " + win);
+            wa.open(win, WindowAudioTest.PKG, 0, sound, mic);
+        }
+
+        @Override
+        public void windowClosed(int win) {
+            rig.event("windowClosed " + win);
+            wa.close(win);
+        }
+    }
+
+    /**
+     * Fix round 1 (G1, review A1): the app exits while its window is still opening (the poll's
+     * close lands between the window going live and the open's audio hook). The window's audio
+     * rules must not outlive it: no rule is registered and nothing is sent for it. A window opened
+     * the normal way still gets its rules, and its close releases them.
+     */
+    static void close_during_open_leaves_no_audio_rule() throws Exception {
+        WiredAudio a = new WiredAudio();
+        Rig[] self = {null};
+        try (Rig r = new Rig(rt -> {
+            rt.setExtras(a);
+            rt.setLabels((p, u) -> {
+                if (u == 7) { // window 3's open: its app quits now, and the poll closes it
+                    self[0].handles.get(3).vanished = true;
+                    try {
+                        Rig.await("the poll's close of window 3", 3000, () -> self[0].events.contains("close 3"));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return null;
+            });
+        })) {
+            self[0] = r;
+            a.rig = r;
+            r.hello();
+            r.send(3, "{\"t\":\"open\",\"pkg\":\"com.android.settings\",\"user\":7,\"w\":1280,\"h\":800,\"dpi\":160}");
+            boolean opened = false;
+            while (!opened) {
+                Proto.Frame f = r.frame();
+                check(f != null, "EOF before window 3's opened");
+                eq(3, f.stream, "stream");
+                opened = "opened".equals(CODEC.decode(f.payload).t);
+            }
+            r.open(4); // normal order
+            Rig.await("window 4's audio_state", 2000, () -> !a.out.to(4).isEmpty());
+            List<String> ev = new ArrayList<>(r.events);
+            check(ev.contains("close 3"), "window 3 closed: " + ev);
+            check(!ev.contains("windowOpened 3") && !ev.contains("windowClosed 3"), "window 3's audio hooks: " + ev);
+            eq(1L, a.backend.count("uid"), "only window 4 looked up a uid");
+            eq(0, a.out.to(3).size(), "nothing sent for window 3");
+            WindowAudioTest.isState(a.out.to(4).get(0), "on", "on", null, null);
+            r.send(4, "{\"t\":\"close\"}");
+            eq("closed", r.control(4).t, "closed 4");
+            eq(1, a.backend.soundOf(WindowAudioTest.UID).releases.get(), "window 4's sound rule released");
+            eq(1, a.backend.micOf(WindowAudioTest.UID).releases.get(), "window 4's mic rule released");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            a.wa.close();
+        }
+    }
+
     /** R1(f) and D2: Main's finally closes the window audio, then the device audio, right after the tree. */
     static void main_closes_window_audio_before_device_audio() throws Exception {
         String src = WindowAudioTest.source("Main.java");
@@ -2094,6 +2175,7 @@ public final class RouterTest {
             {"audio_state_from_the_host_is_a_protocol_error", (Case) RouterTest::audio_state_from_the_host_is_a_protocol_error},
             {"send_window_and_send_audio_refuse_a_closed_window", (Case) RouterTest::send_window_and_send_audio_refuse_a_closed_window},
             {"main_closes_window_audio_before_device_audio", (Case) RouterTest::main_closes_window_audio_before_device_audio},
+            {"close_during_open_leaves_no_audio_rule", (Case) RouterTest::close_during_open_leaves_no_audio_rule},
         };
         int failed = 0;
         for (Object[] c : cases) {
