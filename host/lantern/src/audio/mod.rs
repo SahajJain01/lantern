@@ -397,7 +397,7 @@ pub(crate) mod stubs {
 d='@DIR@'
 [ "$1" = --probe ] && exit 0
 n=1
-while ! (set -C; : > "$d/seq.$n") 2>/dev/null; do n=$((n+1)); done
+while ! (set -C; : > "$d/seq.$n") 2>/dev/null; do [ -d "$d" ] || exit 3; n=$((n+1)); done
 echo $$ >> "$d/pids"
 printf '%s\n' "$@" > "$d/.argv.$n" && mv "$d/.argv.$n" "$d/argv.$n"
 [ -e "$d/exit-now" ] && exit 0
@@ -565,7 +565,13 @@ esac
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
-            let _ = std::fs::remove_dir_all(&self.dir);
+            // A stub still starting may write one more file while the dir is removed.
+            for _ in 0..50 {
+                if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 

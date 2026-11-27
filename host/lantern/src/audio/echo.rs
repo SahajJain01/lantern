@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
-use tokio::process::Child;
+use super::child::Child;
 
 use super::{child, AudioConfig, Programs};
 
@@ -257,7 +257,12 @@ context.modules = [
                 })
                 .await;
                 assert!(on, "round {round}: {:?}", audio.state(3));
-                assert_eq!(stubs.pipewire_pids().len(), round);
+                // The stub `sources` still lists round 1's source: wait for this round's pid.
+                let n = wait(Duration::from_secs(5), || {
+                    stubs.pipewire_pids().len() == round
+                })
+                .await;
+                assert!(n, "round {round}: {:?}", stubs.pipewire_pids());
                 assert_eq!(
                     std::fs::read_to_string(&conf).unwrap(),
                     echo_conf(),
@@ -296,11 +301,12 @@ context.modules = [
             assert!(wait(Duration::from_secs(5), || stubs.argv(1).is_some()).await);
             let argv = stubs.argv(1).unwrap();
             assert!(!argv.contains(&"--target".to_string()), "{argv:?}");
-            let pw = stubs.pipewire_pids()[0];
-            assert!(
-                wait(Duration::from_secs(1), || !alive(pw)).await,
-                "canceller left"
-            );
+            // The canceller was ended (under load it may be killed before its stub wrote a pid).
+            let gone = wait(Duration::from_secs(1), || {
+                stubs.pipewire_pids().iter().all(|p| !alive(*p))
+            })
+            .await;
+            assert!(gone, "canceller left");
             stubs.assert_no_monitor();
         });
     }

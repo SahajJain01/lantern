@@ -3,21 +3,25 @@
 //! that forked, and tokio's worker and blocking threads come and go (a worker that ran
 //! `block_in_place` exits after its keep-alive), so a child forked on a caller's thread could be
 //! killed while lanternd lives. On the spawner thread the death signal fires only when the
-//! process dies (lanternd killed with `-9` included).
+//! process dies (lanternd killed with `-9` included). A child whose parent already changed
+//! between the fork and the `prctl` exits at once instead of running unowned.
 //!
-//! The child is a `tokio` child, killed (and reaped) when its handle is dropped. Its pipes and
-//! exit are driven by the spawner's own runtime, so they work from any runtime. A child whose
-//! parent already changed between the fork and the `prctl` exits at once instead of running
-//! unowned. Callers never wait on a fork: [`submit`] only queues the request.
+//! The spawner only forks (`std::process`) and reaps. The requester gets a [`Child`] whose pipes
+//! and exit (a pidfd) are registered with the requester's own runtime, so they never wait on the
+//! spawner. Dropping a [`Child`] kills it and hands it to the spawner to be reaped. Callers never
+//! wait on a fork: [`submit`] only queues the request.
 
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tokio::process::{Child, Command};
+use tokio::io::unix::AsyncFd;
+use tokio::io::AsyncReadExt;
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 
 /// A stop flag shared by a capture and the calls that stop it. `stop` returns only after any
@@ -45,19 +49,150 @@ impl Stop {
     }
 }
 
+/// A running audio child. Its stdin/stdout (when piped) and its exit are driven by the runtime
+/// that received it. Dropped while running: killed (SIGKILL) and reaped by the spawner.
+#[derive(Debug)]
+pub struct Child {
+    inner: Option<std::process::Child>,
+    exit: Option<AsyncFd<OwnedFd>>,
+    status: Option<ExitStatus>,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+}
+
+impl Child {
+    /// Wraps a fresh child on the calling (async) context's runtime.
+    fn adopt(mut raw: Raw) -> io::Result<Child> {
+        let mut child = raw.0.take().expect("a forked child");
+        let stdin = child.stdin.take().map(ChildStdin::from_std).transpose();
+        let stdout = child.stdout.take().map(ChildStdout::from_std).transpose();
+        let exit = exit_fd(child.id());
+        let mut this = Child {
+            inner: Some(child),
+            exit: None,
+            status: None,
+            stdin: None,
+            stdout: None,
+        };
+        // On any error `this` is dropped: killed and reaped.
+        this.stdin = stdin?;
+        this.stdout = stdout?;
+        this.exit = Some(exit?);
+        Ok(this)
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        self.inner.as_ref().map(|c| c.id())
+    }
+
+    /// Sends SIGKILL unless it has been reaped.
+    pub fn start_kill(&mut self) -> io::Result<()> {
+        match (&mut self.inner, self.status) {
+            (Some(child), None) => child.kill(),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.status.is_none() {
+            if let Some(child) = &mut self.inner {
+                self.status = child.try_wait()?;
+            }
+        }
+        Ok(self.status)
+    }
+
+    /// Waits (without blocking a thread) for the exit and reaps the child.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            let exit = self.exit.as_ref().expect("a pidfd");
+            exit.readable().await?.clear_ready();
+        }
+    }
+
+    /// Reads stdout to its end, then waits for the exit.
+    pub async fn wait_with_output(mut self) -> io::Result<Output> {
+        drop(self.stdin.take());
+        let mut stdout = Vec::new();
+        if let Some(mut out) = self.stdout.take() {
+            out.read_to_end(&mut stdout).await?;
+        }
+        let status = self.wait().await?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let Some(mut child) = self.inner.take() else {
+            return;
+        };
+        if self.status.is_some() {
+            return; // reaped
+        }
+        let _ = child.kill();
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        let _ = spawner().send(Job::Reap(child));
+    }
+}
+
+/// The child's pidfd registered (readable at its exit) with the current runtime.
+fn exit_fd(pid: u32) -> io::Result<AsyncFd<OwnedFd>> {
+    let fd = pidfd(pid)?;
+    // SAFETY: an `OwnedFd` stays open and refers to the same pidfd until the `AsyncFd` drops it.
+    Ok(unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }?)
+}
+
+fn pidfd(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open(2) with flags 0; on success the fd is ours to own.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh fd just returned by the kernel.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
 struct Request {
     program: PathBuf,
     args: Vec<OsString>,
     stdin: Stdio,
     stdout: Stdio,
     stop: Option<Arc<Stop>>,
-    reply: oneshot::Sender<io::Result<Child>>,
+    reply: oneshot::Sender<io::Result<Raw>>,
 }
 
-fn spawner() -> &'static mpsc::UnboundedSender<Request> {
-    static SPAWNER: OnceLock<mpsc::UnboundedSender<Request>> = OnceLock::new();
+/// A forked child on its way to its requester: killed and reaped if it is dropped there (a
+/// requester that was aborted meanwhile drops the reply unread).
+struct Raw(Option<std::process::Child>);
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = spawner().send(Job::Reap(child));
+        }
+    }
+}
+
+enum Job {
+    Spawn(Request),
+    Reap(std::process::Child),
+}
+
+fn spawner() -> &'static mpsc::UnboundedSender<Job> {
+    static SPAWNER: OnceLock<mpsc::UnboundedSender<Job>> = OnceLock::new();
     SPAWNER.get_or_init(|| {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
         std::thread::Builder::new()
             .name("lantern-audio-spawn".into())
             .spawn(move || {
@@ -68,8 +203,15 @@ fn spawner() -> &'static mpsc::UnboundedSender<Request> {
                 // Never returns: the sender lives in the static, so `recv` never ends, and the
                 // thread (the children's death-signal parent) lives as long as the process.
                 rt.block_on(async move {
-                    while let Some(req) = rx.recv().await {
-                        tokio::spawn(serve(req));
+                    while let Some(job) = rx.recv().await {
+                        match job {
+                            Job::Spawn(req) => {
+                                tokio::spawn(serve(req));
+                            }
+                            Job::Reap(child) => {
+                                tokio::spawn(reap(child));
+                            }
+                        }
                     }
                     std::future::pending::<()>().await
                 });
@@ -88,19 +230,40 @@ async fn serve(req: Request) {
     let result = if req.stop.as_ref().is_some_and(|s| s.is_stopped()) {
         Err(io::Error::from(io::ErrorKind::Interrupted))
     } else {
-        fork_here(&req.program, &req.args, req.stdin, req.stdout)
+        fork_here(&req.program, &req.args, req.stdin, req.stdout).map(|c| Raw(Some(c)))
     };
-    // A requester that is gone drops the child here: kill_on_drop kills and reaps it.
+    // A requester that is gone drops the reply here: the `Raw` kills and reaps the child.
     let _ = req.reply.send(result);
 }
 
-fn fork_here(program: &Path, args: &[OsString], stdin: Stdio, stdout: Stdio) -> io::Result<Child> {
-    let mut cmd = Command::new(program);
+/// Waits for a killed child's exit (its pidfd) and reaps it.
+async fn reap(mut child: std::process::Child) {
+    if let Ok(fd) = exit_fd(child.id()) {
+        loop {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            match fd.readable().await {
+                Ok(mut ready) => ready.clear_ready(),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.wait();
+}
+
+fn fork_here(
+    program: &Path,
+    args: &[OsString],
+    stdin: Stdio,
+    stdout: Stdio,
+) -> io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(program);
     cmd.args(args)
         .stdin(stdin)
         .stdout(stdout)
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     // SAFETY: getpid is async-signal-safe; read in the parent before the fork.
     let owner = unsafe { libc::getpid() };
     // SAFETY: the closure runs between fork and exec and calls only async-signal-safe
@@ -127,7 +290,8 @@ fn fork_here(program: &Path, args: &[OsString], stdin: Stdio, stdout: Stdio) -> 
 }
 
 /// Queues the start of `program` with `args` (stdin and stdout as given, stderr to null) on the
-/// spawner thread and returns at once; the future yields the child.
+/// spawner thread and returns at once; the future (awaited on the runtime that will drive the
+/// child) yields the child.
 pub fn submit<I, S>(
     program: &Path,
     args: I,
@@ -177,13 +341,15 @@ where
         stop,
         reply,
     };
-    let sent = spawner().send(req).is_ok();
+    let sent = spawner().send(Job::Spawn(req)).is_ok();
     async move {
         if !sent {
             return Err(io::Error::other("the audio spawner is gone"));
         }
-        rx.await
-            .unwrap_or_else(|_| Err(io::Error::other("the audio spawner is gone")))
+        let child = rx
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("the audio spawner is gone")))?;
+        Child::adopt(child)
     }
 }
 

@@ -8,8 +8,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::child::Child;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Child;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
