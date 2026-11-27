@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -247,6 +248,27 @@ def lantern_mcp():
         elif name == "screenshot":
             mcp_text(rid, {"window": args["window"], "width": 720, "height": 1440, "scale": 1},
                      image={"type": "image", "mimeType": "image/png", "data": m.get("png", "")})
+        # Plan 8b: the bodies are lantern mcp's `render` of each result (open_notification's
+        # is open_app's, ruling P4)
+        elif name == "unlock_phone":
+            body = dict({"serial": args["serial"]}, **m.get("unlock", {"outcome": "unlocked"}))
+            mcp_text(rid, body)
+        elif name == "read_clipboard":
+            clip = m.get("clip", {"text": None, "sensitive": False})
+            mcp_text(rid, dict({"serial": args["serial"]}, **clip))
+        elif name == "write_clipboard":
+            m["clip"] = {"text": args["text"], "sensitive": False}
+            save(w)
+            mcp_text(rid, {"serial": args["serial"], "written": m.get("written", True)})
+        elif name == "list_notifications":
+            mcp_text(rid, {"serial": args["serial"], "notifications": m.get("notifs", [])})
+        elif name == "open_notification":
+            if args.get("key") not in [n.get("key") for n in m.get("notifs", [])]:
+                mcp_text(rid, {"error": "no_notification", "message": "list again"}, True)
+                continue
+            win = m.get("open_win", 7)
+            mcp_text(rid, {"op": "opened", "win": win, "reused": m.get("notif_reused", False)})
+            known.add(win)
         else:
             e = args.get("element")
             if e is not None and e.split(":")[0] != str(latest.get(args["window"])):
@@ -475,6 +497,22 @@ def phone(name, argv):
         print(json.dumps(p["journal"]))
         return 0
     if name == "dumpsys":
+        if argv[:1] == ["trust"]:  # Plan 8b: phone-lock reads the (current) user's line only
+            seq = p.get("trust_seq")
+            t = seq.pop(0) if seq else p.get("trust", "locked" if p.get("locked") else "unlocked")
+            if seq is not None:
+                save(w)
+            if t == "fails":
+                sys.stderr.write("Can't find service: trust\n")
+                return 1
+            flag = {"locked": "1", "unlocked": "0"}.get(t)
+            print("Trust manager state:")
+            print(' User "Work profile" (id=10, flags=0x1030): trusted=0, trustManaged=0, '
+                  "deviceLocked=" + ("0" if flag == "1" else "1") + ", strongAuthRequired=0")
+            if flag is not None:
+                print(' User "Owner" (id=0, flags=0x13) (current): trusted=0, trustManaged=0, '
+                      f"deviceLocked={flag}, strongAuthRequired=0")
+            return 0
         if argv[:1] == ["accessibility"]:
             if p.get("a11y_fails"):
                 sys.stderr.write("Can't find service: accessibility\n")
@@ -995,7 +1033,8 @@ WRITE_VERBS = {
     # `lantern mcp` itself: its tools/calls are judged one by one (mcp-rpc)
     "lantern": lambda a: a[:1] not in (["status"], ["mcp"]),
     "mcp-rpc": lambda a: a[0] == "tools/call" and a[1] not in (
-        "list_phones", "list_apps", "list_windows", "read_tree", "screenshot"),
+        "list_phones", "list_apps", "list_windows", "read_tree", "screenshot",
+        "list_notifications"),
     "systemctl": lambda a: not set(a) & {"is-active", "is-enabled", "show-environment", "show"},
     "phone:kill": lambda a: True,
     "loginctl": lambda a: a[:1] not in (["list-sessions"], ["show-session"]),
@@ -3100,7 +3139,8 @@ class Plan8aTests(unittest.TestCase):
         self.w.clear_calls()
         for argv in (["list_phones"], ["list_windows", json.dumps({"serial": X})],
                      ["list_apps", json.dumps({"serial": X})], ["read_tree", '{"window": 3}'],
-                     ["screenshot", '{"window": 3}']):
+                     ["screenshot", '{"window": 3}'],
+                     ["list_notifications", json.dumps({"serial": X})]):
             self.assertEqual(self.mcp(*argv)[0], 0)
         self.assertEqual(set(self.tools_called()), set(acc.MCP_READ_ONLY))
         self.assertEqual(writes(self.w.calls()), [])
@@ -3580,6 +3620,302 @@ class Plan8aTests(unittest.TestCase):
         self.assertNotIn("disconnect_phone", acc.MCP_TOOLS)
 
 
+# ---- Plan 8b: the five tools through `acc.py mcp` ----------------------------------------------
+
+NOTIFS = [{"key": "0|" + PRIVATE_PKG + "|1|null|10123", "package": PRIVATE_PKG, "user": 0,
+           "app": MARKER, "title": MARKER, "text": MARKER + " body", "when": 1},
+          {"key": "0|com.android.settings|2|null|1000", "package": "com.android.settings",
+           "user": 0, "title": "Lantern test 8b", "text": MARKER, "when": 2}]
+
+
+class Plan8bTests(unittest.TestCase):
+    """`acc.py mcp` for unlock_phone, read_clipboard, write_clipboard, list_notifications and
+    open_notification: a result word and fixed counts, never a text, a title or a key."""
+
+    setUp = Plan8aTests.setUp
+    mcp, rpc, tools_called, lantern_argvs, assertNoPrivate = (
+        Plan8aTests.mcp, Plan8aTests.rpc, Plan8aTests.tools_called, Plan8aTests.lantern_argvs,
+        Plan8aTests.assertNoPrivate)
+
+    def test_the_five_tools_are_offered_and_only_list_notifications_is_read_only(self):
+        five = {"unlock_phone", "read_clipboard", "write_clipboard", "list_notifications",
+                "open_notification"}
+        self.assertLessEqual(five, set(acc.MCP_TOOLS))
+        self.assertEqual(five & set(acc.MCP_READ_ONLY), {"list_notifications"})
+        self.assertNotIn("mcp", acc.READ_ONLY)
+
+    def test_unlock_and_clipboard_wait_longer_than_lantern_mcp_does(self):
+        # lantern mcp waits up to 8 + 80 + 5 s for these three; the session's own limit is
+        # longer, else a slow Plan 7 attempt reads as TIMEOUT
+        ap = acc.parser()
+        for tool in ("unlock_phone", "read_clipboard", "write_clipboard"):
+            with self.subTest(tool):
+                a = ap.parse_args(["mcp", tool, json.dumps({"serial": X})])
+                self.assertGreaterEqual(acc.mcp_secs(a), 100)
+                self.assertGreaterEqual(acc.MCP_UNLOCK_SECS, 93 + 5)
+        for tool in ("list_phones", "list_notifications", "open_notification", "tap"):
+            with self.subTest(tool):
+                self.assertEqual(acc.mcp_secs(ap.parse_args(["mcp", tool])), acc.MCP_SECS)
+        a = ap.parse_args(["mcp", "unlock_phone", "--secs", "1"])
+        self.assertEqual(acc.mcp_secs(a), 1)  # an explicit limit stands
+        # and the session really gets it
+        seen = []
+        real = acc.McpSession
+
+        class Spy(real):
+            def __init__(s, secs):
+                seen.append(secs)
+                super().__init__(secs)
+        with mock.patch.object(acc, "McpSession", Spy):
+            self.assertEqual(self.mcp("unlock_phone", json.dumps({"serial": X}))[0], 0)
+            self.assertEqual(self.mcp("list_phones")[0], 0)
+        self.assertEqual(seen, [acc.MCP_UNLOCK_SECS, acc.MCP_SECS])
+
+    def test_unlock_phone_prints_each_outcome_and_only_a_fixed_detail(self):
+        cases = [({"outcome": "unlocked"}, ["outcome=unlocked", "detail=none"]),
+                 ({"outcome": "already_unlocked"}, ["outcome=already_unlocked", "detail=none"]),
+                 ({"outcome": "waiting", "detail": "no saved PIN", "note": MARKER},
+                  ["outcome=waiting", "detail=no saved PIN"]),
+                 ({"outcome": "waiting", "detail": "saved PIN already tried"},
+                  ["outcome=waiting", "detail=saved PIN already tried"]),
+                 ({"outcome": "waiting", "detail": "busy"}, ["outcome=waiting", "detail=busy"]),
+                 ({"outcome": "waiting", "detail": MARKER}, ["outcome=waiting", "detail=?"])]
+        for unlock, want in cases:
+            with self.subTest(unlock):
+                self.w.update(lambda d: d["mcp"].update(unlock=unlock))
+                self.w.clear_calls()
+                rc, out = self.mcp("unlock_phone", json.dumps({"serial": X}))
+                self.assertEqual((rc, out.splitlines()), (0, ["unlock_phone: ok"] + want))
+                self.assertNoPrivate(out)
+                self.assertEqual(self.tools_called(), ["unlock_phone"])
+                self.assertEqual(self.lantern_argvs(), [["status"], ["mcp"]])
+        self.w.update(lambda d: d["mcp"].update(unlock={"outcome": MARKER}))
+        rc, out = self.mcp("unlock_phone", json.dumps({"serial": X}))
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith("UNKNOWN: unlock_phone: "), out)
+        self.assertNoPrivate(out)
+        self.assertEqual(set(acc.UNLOCK_DETAILS), {
+            "no saved PIN", "saved PIN already tried", "wrong PIN", "unlock not confirmed",
+            "lock screen not reached", "lock state unknown", "busy", "unlock failed"})
+
+    def test_read_clipboard_prints_a_count_and_the_mark_never_the_text(self):
+        for clip, want in (({"text": MARKER, "sensitive": True},
+                            f"chars={len(MARKER)} sensitive=yes"),
+                           ({"text": "é" + MARKER, "sensitive": False},
+                            f"chars={len(MARKER) + 1} sensitive=no"),
+                           ({"text": None, "sensitive": False}, "empty"),
+                           ({"text": MARKER, "sensitive": "yes"},
+                            f"chars={len(MARKER)} sensitive=?")):
+            with self.subTest(clip):
+                self.w.update(lambda d: d["mcp"].update(clip=clip))
+                rc, out = self.mcp("read_clipboard", json.dumps({"serial": X}))
+                self.assertEqual((rc, out.splitlines()), (0, ["read_clipboard: ok", want]))
+                self.assertNoPrivate(out)
+
+    def test_write_clipboard_text_comes_from_a_file_and_reaches_only_lantern_mcps_stdin(self):
+        text = MARKER + " plain text\nsecond line"
+        self.w.dir.mkdir(parents=True, exist_ok=True)
+        (self.w.dir / "b2-clip").write_text(text)
+        self.w.clear_calls()
+        rc, out = self.mcp("write_clipboard", json.dumps({"serial": X}), "--text-file", "b2-clip")
+        self.assertEqual((rc, out.splitlines()), (0, ["write_clipboard: ok", "written"]))
+        self.assertNoPrivate(out)
+        sent = [a for m, t, a in self.rpc() if t == "write_clipboard"]
+        self.assertEqual(sent, [{"serial": X, "text": text}])
+        for c in self.w.calls():
+            if c["tool"] != "mcp-rpc":
+                self.assertNotIn(MARKER, json.dumps(c["argv"]), c)
+        self.assertEqual(self.lantern_argvs(), [["status"], ["mcp"]])
+        # a file of only a trailing newline's worth more: the newline an editor adds is dropped
+        (self.w.dir / "b2-clip").write_text(text + "\n")
+        self.mcp("write_clipboard", json.dumps({"serial": X}), "--text-file", "b2-clip")
+        self.assertEqual([a for m, t, a in self.rpc() if t == "write_clipboard"][-1]["text"], text)
+        # an answer that is not `written` is not taken for one
+        self.w.update(lambda d: d["mcp"].update(written="maybe"))
+        rc, out = self.mcp("write_clipboard", json.dumps({"serial": X}), "--text-file", "b2-clip")
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith("UNKNOWN: write_clipboard: "), out)
+        self.assertNoPrivate(out)
+
+    def test_write_clipboard_refusals_start_nothing_and_print_nothing_of_the_text(self):
+        self.w.dir.mkdir(parents=True, exist_ok=True)
+        (self.w.dir / "b2-clip").write_text(MARKER)
+        outside = self.w.root / "outside"
+        outside.write_text(MARKER)
+        cases = [["write_clipboard", json.dumps({"serial": X, "text": MARKER})],
+                 ["write_clipboard", json.dumps({"serial": X, "text": MARKER}), "--text-file",
+                  "b2-clip"],
+                 ["write_clipboard", json.dumps({"serial": X})],
+                 ["write_clipboard", json.dumps({"serial": X}), "--text-file", str(outside)],
+                 ["write_clipboard", json.dumps({"serial": X}), "--text-file", "../outside"],
+                 ["write_clipboard", json.dumps({"serial": X}), "--text-file", "missing"],
+                 ["read_clipboard", json.dumps({"serial": X}), "--text-file", "b2-clip"],
+                 ["open_app", json.dumps({"serial": X}), "--text-file", "b2-clip"]]
+        self.w.clear_calls()
+        for argv in cases:
+            with self.subTest(argv[1:]):
+                rc, out = self.mcp(*argv)
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith("REFUSED: "), out)
+                self.assertNoPrivate(out)
+        self.assertNotIn(["mcp"], self.lantern_argvs())
+
+    def test_list_notifications_prints_a_count_never_a_title_text_key_or_package(self):
+        self.w.update(lambda d: d["mcp"].update(notifs=NOTIFS))
+        self.w.clear_calls()
+        rc, out = self.mcp("list_notifications", json.dumps({"serial": X}))
+        self.assertEqual((rc, out.splitlines()), (0, ["list_notifications: ok",
+                                                      "notifications=2"]))
+        self.assertNoPrivate(out)
+        self.assertNotIn("Lantern test", out)
+        self.assertEqual(writes(self.w.calls()), [])
+        self.w.update(lambda d: d["mcp"].update(notifs=[]))
+        self.assertEqual(self.mcp("list_notifications", json.dumps({"serial": X}))[1].splitlines(),
+                         ["list_notifications: ok", "notifications=0"])
+
+    def test_open_notification_picks_by_title_in_the_same_session_and_prints_the_window(self):
+        self.w.update(lambda d: d["mcp"].update(notifs=NOTIFS))
+        self.w.dir.mkdir(parents=True, exist_ok=True)
+        self.w.clear_calls()
+        rc, out = self.mcp("open_notification", json.dumps({"serial": X}), "--notif-title",
+                           "Lantern test 8b")
+        self.assertEqual((rc, out.splitlines()), (0, ["open_notification: ok",
+                                                      "window=7 reused=no"]))
+        self.assertNoPrivate(out)
+        self.assertNotIn("|", out)  # no key
+        rpc = [(t, a) for m, t, a in self.rpc() if m == "tools/call"]
+        self.assertEqual(rpc, [("list_notifications", {"serial": X}),
+                               ("open_notification", {"serial": X, "key": NOTIFS[1]["key"]})])
+        for c in self.w.calls():  # the key names an app: only lantern mcp's stdin carries it
+            if c["tool"] != "mcp-rpc":
+                self.assertNotIn(PRIVATE_PKG, json.dumps(c["argv"]), c)
+        # a window this sheet opened is noted for the restore, as open_app's
+        self.assertEqual((self.w.dir / acc.OPENED).read_text().split()[0], "7")
+        # the marker's own notification: picked, and nothing of it printed
+        self.w.update(lambda d: d["mcp"].update(notif_reused=True, open_win=3))
+        rc, out = self.mcp("open_notification", json.dumps({"serial": X}), "--notif-title", MARKER)
+        self.assertEqual((rc, out.splitlines()), (0, ["open_notification: ok",
+                                                      "window=3 reused=yes"]))
+        self.assertEqual(len((self.w.dir / acc.OPENED).read_text().splitlines()), 1)
+
+    def test_open_notification_without_one_match_opens_nothing(self):
+        self.w.update(lambda d: d["mcp"].update(notifs=NOTIFS + [dict(NOTIFS[1], key="k3")]))
+        for title, want in (("Batt", "NO NOTIFICATION: no listed notification has that title; "
+                                     "nothing opened"),
+                            ("Lantern test 8b", "NO NOTIFICATION: 2 listed notifications have "
+                                                "that title; nothing opened")):
+            with self.subTest(title):
+                self.w.clear_calls()
+                rc, out = self.mcp("open_notification", json.dumps({"serial": X}),
+                                   "--notif-title", title)
+                self.assertEqual((rc, out.strip()), (1, want))
+                self.assertEqual(self.tools_called(), ["list_notifications"])
+        self.w.update(lambda d: d["mcp"].update(errors={"list_notifications": {
+            "error": "notifs_off", "message": MARKER}}))
+        rc, out = self.mcp("open_notification", json.dumps({"serial": X}), "--notif-title", "x")
+        self.assertEqual((rc, out.strip()),
+                         (1, "NO NOTIFICATION: list_notifications: notifs_off; nothing opened"))
+        self.w.update(lambda d: d["mcp"].pop("errors"))
+        self.w.clear_calls()
+        for argv in (["open_notification", json.dumps({"serial": X, "key": "k3"})],
+                     ["open_notification", json.dumps({"serial": X, "key": "k3"}),
+                      "--notif-title", "Lantern test 8b"],
+                     ["open_notification", json.dumps({"serial": X})],
+                     ["open_notification", json.dumps({"serial": X}), "--notif-title", ""],
+                     ["list_notifications", json.dumps({"serial": X}), "--notif-title", "x"]):
+            with self.subTest(argv):
+                rc, out = self.mcp(*argv)
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith("REFUSED: "), out)
+        self.assertNotIn(["mcp"], self.lantern_argvs())
+
+    def test_an_error_result_is_printed_as_its_code_only(self):
+        for tool, err, want in (
+                ("read_clipboard", {"error": "locked", "message":
+                                    "phone locked; unlock attempted: waiting (no saved PIN)"},
+                 "read_clipboard: locked"),
+                ("write_clipboard", {"error": "stale", "message": MARKER, "retry_ms": 500},
+                 "write_clipboard: stale (retry_ms 500)"),
+                ("write_clipboard", {"error": "user_active", "message": MARKER,
+                                     "retry_ms": 2100}, "write_clipboard: user_active "
+                                                        "(retry_ms 2100)"),
+                ("unlock_phone", {"error": "unlock_unavailable", "message": MARKER},
+                 "unlock_phone: unlock_unavailable"),
+                ("list_notifications", {"error": "notifs_unavailable", "message": MARKER},
+                 "list_notifications: notifs_unavailable"),
+                ("read_clipboard", {"error": MARKER}, "read_clipboard: ?")):
+            with self.subTest(tool=tool, err=err["error"]):
+                self.w.dir.mkdir(parents=True, exist_ok=True)
+                (self.w.dir / "t").write_text("x")
+                self.w.update(lambda d: d["mcp"].update(errors={tool: err}))
+                extra = ["--text-file", "t"] if tool == "write_clipboard" else []
+                rc, out = self.mcp(tool, json.dumps({"serial": X}), *extra)
+                self.assertEqual((rc, out.strip()), (1, want))
+                self.assertNoPrivate(out)
+                self.assertNotIn("phone locked", out)
+        self.w.update(lambda d: d["mcp"].pop("errors"))
+
+    def test_an_answer_of_the_wrong_shape_is_unknown(self):
+        self.w.update(lambda d: d["mcp"].update(clip={"sensitive": False}))  # no text key
+        rc, out = self.mcp("read_clipboard", json.dumps({"serial": X}))
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith("UNKNOWN: read_clipboard: "), out)
+        self.w.update(lambda d: d["mcp"].update(clip={"text": 5, "sensitive": False}))
+        rc, out = self.mcp("read_clipboard", json.dumps({"serial": X}))
+        self.assertEqual(rc, 2, out)
+
+    def test_the_five_tools_refuse_a_phone_that_is_not_ready(self):
+        self.w.clear_calls()
+        for tool in ("unlock_phone", "read_clipboard", "list_notifications"):
+            with self.subTest(tool):
+                rc, out = self.mcp(tool, json.dumps({"serial": M}))
+                self.assertEqual(rc, 2, out)
+                self.assertTrue(out.startswith(f"ABSENT: {M} is waiting"), out)
+        self.assertNotIn(["mcp"], self.lantern_argvs())
+
+
+class PhoneLockTests(unittest.TestCase):
+    """`phone-lock <serial> [--wait-locked S]`: the (current) user's deviceLocked from `dumpsys
+    trust`, read only (Plan 8b's B4 locks the Motorola and waits for the lock)."""
+
+    def setUp(self):
+        self.w = mcp_world()
+        self.addCleanup(self.w.__exit__, None, None, None)
+
+    def test_each_word_from_the_current_users_line_only(self):
+        for trust, rc, word in (("locked", 0, "PHONE LOCKED"), ("unlocked", 0, "PHONE UNLOCKED"),
+                                ("none", 2, "PHONE LOCK UNKNOWN"),
+                                ("fails", 2, "PHONE LOCK UNKNOWN")):
+            with self.subTest(trust):
+                self.w.update(lambda d: d["phones"][X].update(trust=trust))
+                self.w.clear_calls()
+                rc2, out = self.w.acc("phone-lock", X)
+                self.assertEqual(rc2, rc, out)
+                self.assertTrue(out.startswith(f"{X} {word}"), out)
+                self.assertNotIn("Traceback", out)
+                adb = [c["argv"] for c in self.w.calls() if c["tool"] == "adb"]
+                self.assertEqual(adb, [["-s", X, "shell", f"dumpsys trust && echo {acc.END}"]])
+                self.assertEqual(writes(self.w.calls()), [])
+        self.w.update(lambda d: d.update(adb_broken=True))
+        rc, out = self.w.acc("phone-lock", X)
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith(f"{X} PHONE LOCK UNKNOWN"), out)
+        self.assertIn("phone-lock", acc.READ_ONLY)
+
+    def test_wait_locked_polls_until_the_lock_and_says_when_it_never_comes(self):
+        self.w.update(lambda d: d["phones"][X].update(
+            trust_seq=["unlocked", "fails", "unlocked", "locked"]))
+        rc, out = self.w.acc("phone-lock", X, "--wait-locked", "5")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith(f"{X} PHONE LOCKED after "), out)
+        self.w.update(lambda d: d["phones"][X].update(trust="unlocked", trust_seq=[]))
+        rc, out = self.w.acc("phone-lock", X, "--wait-locked", "0.05")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(out.startswith(f"{X} NOT LOCKED after 0 s (last read: PHONE UNLOCKED)"),
+                        out)
+        self.assertEqual(writes(self.w.calls()), [])
+
+
 PREFIX8 = "python3 tools/acc.py --dir ~/lantern-acceptance-8a "
 
 
@@ -3623,7 +3959,12 @@ class Plan8aSheetTests(unittest.TestCase):
     world."""
 
     def test_where_things_stand_says_what_the_earlier_acceptances_are(self):
-        text = " ".join((HERE.parent / "docs/HANDOFF.md").read_text().split())
+        full = (HERE.parent / "docs/HANDOFF.md").read_text()
+        text = " ".join(full.split())
+        # Plan 8a's own lines: its bullet in "Where things stand" and its sheet (Plan 8b's block
+        # has placeholders of its own, filled after its final review)
+        plan8a_text = " ".join((full[full.index("- **Plan 8a** (`docs/superpowers/plans/2026-11-23"):
+                                     full.index("- The git remote is")] + plan8a_sheet()).split())
         line = ("Plans 5, 6 and 7: device acceptance under way (25 Nov); results are recorded on "
                 "their own branches; merge order 5, 6, 7, then 8a")
         self.assertIn(line, text)
@@ -3631,7 +3972,7 @@ class Plan8aSheetTests(unittest.TestCase):
         # The controller filled the test counts after the final review: no placeholder is left.
         for name in ("<CARGO_COUNT>", "<HELPER_COUNT>", "<COMPANION_COUNT>", "<DEVICE_TEST_RAN>",
                      "<ACC_RAN>"):
-            self.assertNotIn(name, text)
+            self.assertNotIn(name, plan8a_text)
         self.assertIn("938 passed, 0 failed, 1 ignored", text)
         self.assertIn("Known minor issues", text)
         # The final fix wave: the minors list is the one after the final review, and the Plan
@@ -4005,6 +4346,277 @@ class Plan8aSheetTests(unittest.TestCase):
             self.assertIn(f"{X}: AS FOUND: step 1 live", last["choices"][1])
             self.assertIn(f"{M}: AS FOUND: step 1 off", last["choices"][1])
             self.assertIn(f"{M}: SET OFF", last["restore-flags"][1])
+
+
+PREFIX8B = "python3 tools/acc.py --dir ~/lantern-acceptance-8b "
+
+
+def plan8b_sheet():
+    text = (HERE.parent / "docs/HANDOFF.md").read_text()
+    return text[text.index("### Plan 8b device acceptance"):
+                text.index("### Plan 8a device acceptance")]
+
+
+def plan8b_steps(sheet):
+    """{"B0": text, …, "B5": text} of the Plan 8b sheet's numbered steps."""
+    parts = re.split(r"(?m)^(B\d)\. ", sheet)
+    return {parts[i]: parts[i + 1] for i in range(1, len(parts), 2)}
+
+
+def plan8b_lines(text):
+    """The sheet's command lines, in order, from its ```sh blocks."""
+    return [l.strip() for b in plan8a_blocks(text) for l in b.splitlines() if l.strip()]
+
+
+def plan8b_argv(line):
+    import shlex
+    return shlex.split(line[len(PREFIX8B):])
+
+
+class Plan8bSheetTests(unittest.TestCase):
+    """The Plan 8b run sheet in HANDOFF (§9 of the acceptance rules) and its runs in the fake
+    world."""
+
+    def test_where_things_stand_and_the_placeholders(self):
+        text = " ".join((HERE.parent / "docs/HANDOFF.md").read_text().split())
+        for words in ("Plan 8a** was accepted and merged to local `main` (`87903fb`, 27 Nov), "
+                      "**except its run-sheet step R7**",
+                      "**Built on branch `plan8b-mcp`**", "**device acceptance not run yet**",
+                      "## Plan 8b decisions (Sahaj may override)",
+                      "- **All of Plan 8b on a device**", "- **Plan 8b (the ledger's deferred"):
+            self.assertIn(words, text)
+        # Only the controller's named placeholders, nothing else of that shape (a typo would stay)
+        self.assertEqual(set(re.findall(r"<[A-Z0-9_-]+_(?:COUNT|MINORS)>", text)) - {
+            "<CARGO_COUNT>", "<JVM_COUNT>", "<DT_COUNT>", "<ACC_COUNT>", "<8B-FINAL-MINORS>"},
+            set())
+
+    def test_every_command_of_the_sheet_parses_and_uses_its_own_directory(self):
+        lines = plan8b_lines(plan8b_sheet())
+        acc_lines = [l for l in lines if l.startswith("python3 tools/acc.py")]
+        self.assertGreater(len(acc_lines), 60)
+        ap = acc.parser()
+        tools = set()
+        for l in acc_lines:
+            self.assertTrue(l.startswith(PREFIX8B), l)
+            argv = plan8b_argv(l)
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    a = ap.parse_args(argv)
+                except SystemExit:
+                    self.fail(f"the sheet's `{l}` does not parse")
+            if argv[0] == "mcp":
+                tools.add(a.tool)
+                self.assertIn(a.tool, acc.MCP_TOOLS, l)
+                self.assertIsInstance(json.loads(a.json), dict, l)
+                self.assertNotIn("text", json.loads(a.json), l)  # never a text in argv
+                if a.tool in acc.MCP_UNLOCK_WAIT:
+                    self.assertGreaterEqual(acc.mcp_secs(a), 100, l)
+                if a.tool == "write_clipboard":
+                    self.assertIsNotNone(a.text_file, l)
+        self.assertLessEqual({"unlock_phone", "read_clipboard", "write_clipboard"}, tools)
+        others = [l for l in lines if not l.startswith("python3 tools/acc.py")]
+        self.assertEqual([l[:6] for l in others], ["sh -c "] * len(others), others)
+
+    def test_the_sheet_reaches_phones_only_through_the_tool_and_spares_the_shared_motorola(self):
+        sheet = plan8b_sheet()
+        lines = plan8b_lines(sheet)
+        for l in lines:
+            for bad in ("journalctl", "kill-server", "start-server", "adb reconnect", "reboot",
+                        "lantern-acceptance-8a", "~/lantern-acceptance ", "secret-tool",
+                        "kwallet", "busctl monitor", "--secs"):
+                self.assertNotIn(bad, l)
+        adb = [l for l in lines if " adb " in l or l.startswith("adb")]
+        self.assertEqual(adb, [PREFIX8B + "run -- adb -s ZD222LMDFV shell input keyevent "
+                               "KEYCODE_SLEEP"])
+        for words in ("never runs `adb kill-server`, `adb start-server`",
+                      "`adb reconnect` or a reboot", "never asks him to replug the Motorola",
+                      "the Motorola gate", "`TCS FREE` is needed",
+                      "whether a call is running on the Motorola",
+                      "never looks for, stops or restarts that"):
+            self.assertIn(words, " ".join(sheet.split()))
+        steps = plan8b_steps(sheet)
+        self.assertEqual(list(steps), ["B0", "B1", "B2", "B3", "B4", "B5"])
+        for b in ("B1", "B2", "B3", "B4"):
+            self.assertIn("Motorola gate first", " ".join(steps[b].split()), b)
+            self.assertTrue(plan8b_lines(steps[b])[0].startswith(PREFIX8B + "attached "), b)
+
+    def test_the_sheet_states_its_costs_and_rules(self):
+        sheet = " ".join(plan8b_sheet().split())
+        for words in ("Plan 8a's R1 baseline recorded 0", "takes **its own** baseline",
+                      "never against Plan 8a's", "If you stop before the end",
+                      "he types the PIN **once**", "Each re-run of item 54 costs one more",
+                      "**he types nothing**", "No step types a wrong PIN on purpose",
+                      "this sheet never switches the row on",
+                      "the saved-PIN path through an agent was not run on a phone",
+                      "--manual --only 54",
+                      "The operator does every click", "No cable is pulled in this sheet",
+                      "never interleaved with it", "zen 20e9318", "zen ZD222LMDFV",
+                      "Do Not Disturb", "`ATTEMPT IN FLIGHT`", "`choices` `AS FOUND` per phone",
+                      "the Remember row's state", "Check while you're there",
+                      "`KEYCODE_PASTE`", "`getPrimaryClip()`", "`dumpsys trust`",
+                      "while the PC is locked"):
+            self.assertIn(words, sheet)
+        b0 = " ".join(plan8b_steps(plan8b_sheet())["B0"].split()).replace(" > ", " ")
+        for words in ("type its PIN once", "never anywhere else", "never switches the row",
+                      "costs nothing when that PIN is right", "put back afterwards",
+                      "Your PC clipboard is not changed", "Test notifications pop up"):
+            self.assertIn(words, b0)
+
+    def run_gate(self, home, lockfile=None, pgrep_rc=1):
+        """The sheet's Motorola gate snippet with a scratch HOME and a stand-in pgrep, passed per
+        command (never exported)."""
+        gate = [l for l in plan8b_lines(plan8b_sheet()) if "tcs_login.lock" in l]
+        self.assertEqual(len(gate), 1)
+        binp = Path(home) / "bin"
+        binp.mkdir(exist_ok=True)
+        (binp / "pgrep").write_text(f"#!/bin/sh\nexit {pgrep_rc}\n")
+        (binp / "pgrep").chmod(0o755)
+        if lockfile is not None:
+            (Path(home) / ".hermes/state").mkdir(parents=True, exist_ok=True)
+            (Path(home) / ".hermes/state/tcs_login.lock").write_text(lockfile)
+        env = {"HOME": str(home), "PATH": f"{binp}:/usr/bin:/bin"}
+        r = subprocess.run(["sh", "-c", gate[0][len("sh -c "):].strip("'")], env=env,
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip()
+
+    def test_the_motorola_gate_snippet_says_free_only_when_nothing_holds_the_motorola(self):
+        import subprocess as sp
+        dead = sp.Popen(["true"])
+        dead.wait()
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as h:
+            self.assertEqual(self.run_gate(h), "TCS FREE")
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as h:
+            self.assertEqual(self.run_gate(h, f"{dead.pid} 1700000000\n"), "TCS FREE")
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as h:
+            self.assertEqual(self.run_gate(h, f"{os.getpid()} 1700000000\n"),
+                             f"TCS BUSY (pid {os.getpid()})")
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as h:
+            self.assertEqual(self.run_gate(h, pgrep_rc=0), "TCS BUSY (a tcs run)")
+
+    def test_the_seed_snippet_writes_exactly_the_disposable_text(self):
+        seed = [l for l in plan8b_lines(plan8b_sheet()) if "b2-seed'" in l or "> $HOME" in l]
+        self.assertEqual(len(seed), 1)
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as h:
+            (Path(h) / "lantern-acceptance-8b").mkdir()
+            subprocess.run(["sh", "-c", seed[0][len("sh -c "):].strip("'")],
+                           env={"HOME": h, "PATH": "/usr/bin:/bin"}, check=True, timeout=10)
+            text = (Path(h) / "lantern-acceptance-8b/b2-seed").read_text()
+        self.assertEqual(text, "lantern-acceptance-8b seed")
+        self.assertIn(f"chars={len(text)} sensitive=no", plan8b_sheet())
+
+    # The sheet end to end in the fake world, its own lines in its order. Capitals are Sahaj's,
+    # the phone's or Lantern's acts.
+    def run_8b(self, w, moto_step):
+        sheet = plan8b_sheet()
+        steps = plan8b_steps(sheet)
+        log = []
+
+        def acc_(argv):
+            rc, out = w.acc(*argv)
+            log.append((" ".join(argv), rc, out))
+            return rc, out
+
+        def lines(step, skip=()):
+            for l in plan8b_lines(steps[step]):
+                if l.startswith(PREFIX8B) and not any(s in l for s in skip):
+                    yield plan8b_argv(l)
+
+        for argv in lines("B1"):
+            acc_(argv)
+            if argv[:1] == ["phones"]:
+                for s in (X, M):
+                    if w.flags(s)["live"]:
+                        acc_(["settle", s, "ready"])
+        b2 = list(lines("B2", skip=("b2-seed",)))
+        for argv in b2:
+            rc, out = acc_(argv)
+            if argv[:1] == ["phones"] and not re.search(rf"{X}\s.*ready", out):
+                acc_(["connect", X])
+        if moto_step == "B3":
+            for argv in lines("B3"):
+                acc_(argv)
+        else:
+            for argv in lines("B4"):
+                if argv[:1] == ["phones"]:
+                    rc, out = acc_(argv)
+                    if not re.search(rf"{M}\s.*ready", out):
+                        acc_(["connect", M])
+                    continue
+                rc, out = acc_(argv)
+                if argv[:2] == ["mcp", "unlock_phone"]:  # LANTERN TYPES THE SAVED PIN
+                    w.update(lambda d: d["phones"][M].update(locked=False))
+                    w.update(lambda d: d["mcp"].update(unlock={"outcome": "already_unlocked"}))
+        b5 = list(lines("B5"))
+        quit_at = [a[0] for a in b5].index("restore-flags") + 1
+        for i, argv in enumerate(b5):
+            if i == quit_at:
+                w.quit()  # THE OPERATOR CLICKS QUIT
+            acc_(argv)
+        return log
+
+    def check_8b(self, w, log):
+        last = {}
+        for cmd, rc, out in log:
+            last[cmd] = (rc, out)
+            self.assertNotIn("Traceback", out, cmd)
+            self.assertNotIn(MARKER, out, cmd)
+            self.assertFalse(out.startswith(("UNKNOWN", "REFUSED", "BAD ENV", "ABSENT")),
+                             (cmd, out))
+        self.assertEqual(last["choices"][0], 0, last["choices"][1])
+        self.assertEqual(last["unit"][0], 0, last["unit"][1])
+        for s in (X, M):
+            rc, out = last[f"a11y {s} --compare"]
+            self.assertIn(f"{s} SAME AS RECORDED", out)
+        self.assertTrue(last["windows-new b1"][1].startswith("NO NEW WINDOWS since b1"),
+                        last["windows-new b1"][1])
+        self.assertFalse(w.phone(X).get("test_screen"))
+        self.assertIn("TEST SCREEN OFF", last[f"test-screen {X} off"][1])
+        return last
+
+    def world_8b(self, w, remember):
+        w.update(lambda d: (d.update(mcp={"windows": [], "tree": TREE, "png": PNG64,
+                                          "track": True,
+                                          "clip": {"text": MARKER, "sensitive": False}}),
+                            [d["phones"][s]["settings"].update(
+                                {"secure/accessibility_enabled": "0",
+                                 "system/accelerometer_rotation": "1",
+                                 "system/user_rotation": "0"}) for s in (X, M)]))
+        if remember:
+            w.update(lambda d: d.update(wallet={"items": {M: [
+                "/org/freedesktop/secrets/collection/kdewallet/7"]}}))
+
+    def test_the_plan8b_sheet_xiaomi_live_motorola_waiting_row_off_ends_as_found(self):
+        with World(two_phones()) as w:
+            w.record(X, live=True)
+            w.fake("start", X)
+            w.record(M)
+            self.world_8b(w, remember=False)
+            last = self.check_8b(w, self.run_8b(w, "B3"))
+            self.assertIn(f"{X}: AS FOUND: step 1 live", last["choices"][1])
+            self.assertIn(f"{M}: AS FOUND: step 1 waiting", last["choices"][1])
+            self.assertRegex(last["flags"][1], rf"(?m)^{M} .*remember_pin=False ")
+            restore = [c["argv"] for c in w.calls() if c["tool"] == "lantern"]
+            self.assertNotIn(["connect", M], restore)
+
+    def test_the_plan8b_sheet_xiaomi_waiting_motorola_live_row_on_ends_as_found(self):
+        with World(two_phones()) as w:
+            w.record(M, live=True, remember_pin=True)
+            w.fake("start", M)
+            w.record(X)
+            self.world_8b(w, remember=True)
+            log = self.run_8b(w, "B4")
+            last = self.check_8b(w, log)
+            self.assertIn(f"{X}: AS FOUND: step 1 waiting", last["choices"][1])
+            self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+            self.assertRegex(last["flags"][1], rf"(?m)^{M} .*remember_pin=True ")
+            self.assertIn(f"{M}: 1 saved", last[f"saved-pins {M}"][1])
+            got = [o for c, r, o in log if c.startswith("mcp unlock_phone")]
+            self.assertEqual([g.splitlines()[1] for g in got],
+                             ["outcome=unlocked", "outcome=already_unlocked"])
+            self.assertIn(f"{M} PHONE LOCKED after", last[f"phone-lock {M} --wait-locked 30"][1])
+            self.assertIn(f"{M} PHONE UNLOCKED", last[f"phone-lock {M}"][1])
+            sleeps = [c["argv"] for c in w.calls() if c["tool"] == "phone:input"]
+            self.assertEqual(sleeps, [["keyevent", "KEYCODE_SLEEP"]])
 
 
 A11Y_DUMP_FOR_TESTS = None  # set below from the fake world's dump

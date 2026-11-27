@@ -51,7 +51,7 @@ JSON objects tagged by `"t"` (snake_case). Example:
 | `companion` | `state`: one of `"ready"`, `"unavailable"`; optional `msg: string`. Helper → daemon, stream 0 |
 | `clip` | `text: string`. Stream 0, both directions |
 | `ime` | `op`: one of `"commit"`, `"compose"`, `"finish"`; `text: string` (`""` for `finish`). Window stream `N`, window → daemon → helper |
-| `locked` | `reason`: one of `"clipboard"`, `"open"`, `"session"`. Helper → daemon, stream 0 |
+| `locked` | `reason`: one of `"clipboard"`, `"open"`, `"session"`, `"agent"` (Plan 8b: only in answer to `lock_query`). Helper → daemon, stream 0 |
 | `unlocked` | none. Helper → daemon, stream 0 |
 | `unlock` | `pin: string` (4–16 ASCII digits). Daemon → helper, stream 0. Never logged, no golden vector |
 | `unlock_result` | `ok: bool`, optional `reason: string` (values under "Lock rules"). Helper → daemon, stream 0 |
@@ -60,6 +60,11 @@ JSON objects tagged by `"t"` (snake_case). Example:
 | `notif_open` | `key: string`, `win: u32` (the window whose display the notification's intent opens on). Daemon → helper, stream 0 |
 | `notif_state` | `state`: one of `"ready"`, `"unavailable"`; optional `msg: string`. Helper → daemon, stream 0 |
 | `blur` | none. Host-only: window → daemon on the window's stream `N`; lanternd never forwards it |
+| `lock_query` | `id: u64` (lanternd's request id). Daemon → helper, stream 0 (Plan 8b, "Lock rules") |
+| `lock_state` | `id: u64`, `state`: one of `"locked"`, `"unlocked"`, `"unknown"`. Helper → daemon, stream 0, the one answer to `lock_query` |
+| `clip_read` | `id: u64`. Daemon → helper, stream 0 (Plan 8b, an agent's read of the phone's clipboard) |
+| `clip_write` | `id: u64`, `text: string` (1 byte to `MAX_CLIP`). Daemon → helper, stream 0 (an agent's write). Text never logged |
+| `clip_result` | `id: u64`; on success optional `text: string` (a read; absent = the clipboard holds no text) and optional `sensitive: true` (absent = false); on failure `code: string` and `error: string`, no `text`. Helper → daemon, stream 0, the one answer to `clip_read`/`clip_write`. Text never logged |
 
 ## Session rules (phone helper)
 
@@ -130,7 +135,12 @@ keeps its bytes (the golden vectors are unchanged). Plan 4c adds only the `locke
 true), the host-only `blur` and the optional host-only `status_report.phones[].notifications`, all
 within v1 (see "Notifications"). Every existing golden vector keeps its bytes; the six new ones
 are `control_notif`, `control_notif_removed`, `control_notif_open`, `control_notif_state`,
-`control_hello_notifications_off` and `control_blur`.
+`control_hello_notifications_off` and `control_blur`. Plan 8b adds the stream-0 types
+`lock_query`, `lock_state`, `clip_read`, `clip_write` and `clip_result` and the `locked.reason`
+value `"agent"`, plus host-only `agent_call` ops and `agent_reply` results (see "Agents (MCP)"),
+all within v1. Every existing golden vector keeps its bytes; the eight new ones are listed under
+"Golden vectors". `build.py install` restarts lanternd, which ends every helper, so an old helper
+never meets these types.
 
 ## Text, clipboard, catalogue rules
 
@@ -202,6 +212,34 @@ are `control_notif`, `control_notif_removed`, `control_notif_open`, `control_not
   - Sends to the phones never block: lanternd `try_send`s to every live helper first; the helpers
     whose queue is full share one 1 s wait. A helper still full after that wait counts as wedged,
     and only its own session ends.
+- An agent's read and write (Plan 8b, `clip_read`/`clip_write` → `clip_result`, stream 0): they
+  are independent of `clipboard_sync` (both work with it off) and of the PC clipboard. Both run on
+  the helper's `lantern-clip` thread, one at a time behind the other clipboard work there.
+  - The read is a fresh `getPrimaryClip()`: the text (at most `MAX_CLIP`; more is `code:
+    "too_large"`, no text), or no `text` when the clipboard is empty or holds no text (an image, a
+    file link). A clip the phone marks sensitive (`IS_SENSITIVE`) **is returned**, with
+    `sensitive: true` (one helper constant, `AgentClip.RETURN_SENSITIVE`); clipboard sync still
+    never sends such a clip to the PC.
+  - The write sets the phone's clipboard only (`newPlainText`): lanternd sends nothing to the PC
+    clipboard, to other phones or to the fan-out memory. Its own change event is not sent to the
+    PC: `ClipSync` skips the one phone change that echoes the agent's text (a one-shot, not the
+    PC echo memory, so his own later copy of the same text on the phone is still sent; any other
+    change clears it). <WAVE-A: the rule for a change whose `ClipDescription` timestamp is 0, which
+    the stamp dedupe cannot drop, so a second fire of the agent's text is skipped too and never
+    sent to the PC.> An agent's write drops a PC copy the helper holds for after the unlock (the
+    agent's text is newer).
+  - A write more than 5 s (`WRITE_STALE_MS`, monotonic) past its receipt, checked when it starts
+    and again right before the set, sets nothing and is answered `code: "stale"` (lanternd answers
+    the agent `stale` with `retry_ms` 500, as 8a's `ui_type`).
+  - On a phone whose lock reads locked (`dumpsys trust`, a sure read) neither reads nor writes:
+    the helper opens the stretch as for any clipboard obstacle (`locked{reason:"clipboard"}`,
+    "Lock rules") and answers `code: "locked"`. Nothing is written or held for later. A read that
+    returns no clip while the lock can't be read is `code: "clip_unavailable"`.
+  - `error` on a failed `clip_result` names only an exception's class, never the text, and lanternd
+    never forwards it: it maps `code` to fixed agent messages. Neither side logs the text (the
+    helper logs `clip: agent read: <n> chars[, sensitive]` or the outcome word, and `clip: agent
+    write (<n> chars) set on the phone`; Rust holds it as `ClipText`, whose `Debug` prints `ClipText(<n>
+    bytes)`).
 
 ## Lock rules (PIN keyguard)
 
@@ -245,6 +283,14 @@ A work profile's own `deviceLocked` line is ignored.
   and its result is credited to it. That lock shows the plain "Unlock your {name}" notice until
   the result comes, where an automatic attempt otherwise shows none. A dialog still open when
   lanternd stops is killed.
+- `lock_query{id}` (Plan 8b, `unlock_phone`) asks the helper for one fresh read (`dumpsys
+  trust`, the same 3 s cap, on the `lantern-clip` thread). On a sure read of locked with no
+  stretch open the helper opens one with `locked{reason:"agent"}` (Plan 7's automatic attempt
+  then runs as for any reason); inside a stretch, or after the session's teardown, it sends no
+  `locked`. Then it answers `lock_state{id, state}`: `"locked"`, `"unlocked"`, or `"unknown"` (the
+  read failed or was not sure). The helper sends `"agent"` only in answer to `lock_query`, and
+  `locked` always goes before the `lock_state` that reports it. An `"agent"` stretch ends like any
+  other, on the helper's own poll.
 - During a stretch the helper re-reads the lock every 2 s. Only a successful read of unlocked
   (`deviceLocked=0`) ends it: the helper sends `unlocked` (the next obstacle starts a new
   stretch). An unknown read mid-stretch keeps polling. A session that ends mid-stretch sends no
@@ -381,6 +427,15 @@ comes back as `notif_open`.
 - `blur` is host-only: a window sends it to lanternd on its own stream when it loses the
   keyboard focus (it sends `focus` when it gains it). lanternd never forwards it, and it is not a
   helper type.
+- Agents (Plan 8b): lanternd keeps, per live session, the notifications forwarded during that
+  session and not yet removed, in memory only (never on disk, never in a log), fed before the
+  focused-window filter, so the app he has focused is listed too. At most `MAX_LISTED = 256` per
+  phone (the companion's own cap), oldest dropped first; an update replaces its entry in place.
+  The list is emptied when the session ends, when that phone's `notif_state` goes from `"ready"`
+  to `"unavailable"` (nothing listed could be opened any more), and when the `notifications`
+  setting reads off. An agent's open sends only `notif_open{key, win}` to the helper: **no
+  `focus` and no activation token** to the notification's window (Plan 6's click path, which
+  sends the click's token with `focus`, is unchanged). See "Agents (MCP)".
 - Titles and texts are never logged, on either side: no log line, journal, logcat, error message,
   panic or `Debug` output holds them, only sizes and counts (with `key`, `pkg`, `user`). The Rust
   `Control::Notif` holds them as `NotifText`, whose `Debug` prints `NotifText(<n> bytes)`. A
@@ -1022,7 +1077,8 @@ field is omitted when absent; `phones[].name` and `windows[].label` are `null` w
 `open_app {serial, pkg, user?}`; `close_window {win}`; `list_windows {serial?}`; `read_tree
 {win}`; `screenshot {win}`; `tap {win, x, y, size?}`; `long_press {win, x, y, ms, size?}`; `swipe
 {win, x1, y1, x2, y2, ms, size?}`; `scroll {win, x, y, dx, dy, size?}` (notches); `key {win,
-keycode}`; `type {win, text}`. Coordinates are whole pixels of the window (the phone display's
+keycode}`; `type {win, text}`; Plan 8b: `unlock {serial}`, `read_clip {serial}`, `write_clip
+{serial, text}`, `list_notifs {serial}`, `open_notif {serial, key}`. Coordinates are whole pixels of the window (the phone display's
 pixels: the tree's bounds and the screenshot use the same space). `size` is the `[w, h]` of the
 tree snapshot an element point came from; absent for a plain point.
 
@@ -1030,13 +1086,17 @@ tree snapshot an element point came from; absent for a plain point.
 disconnect); `apps {serial, synced, apps: [{pkg, user, label, work}]}`; `opened {win, reused}`;
 `closed {win}`; `windows {windows: [{win, serial, pkg, user, label|null, w, h, opened}]}`; `tree {win,
 w, h, nodes, truncated}`; `shot {win, w, h, scale, png}`; `done {win, w, h}` (every action; the
-window's size when lanternd answers).
+window's size when lanternd answers); Plan 8b: `unlock {serial, outcome, detail?}`, `clip {serial,
+text?, sensitive}`, `clip_written {serial}`, `notifs {serial, notifs: [{key, pkg, user, label?,
+title, text, when}]}` (`open_notif` answers `opened`).
 
 Error codes (`err.code`): `not_connected`, `no_phone`, `no_window`, `not_opened`, `user_active`
 (with `retry_ms`), `busy`, `too_many`, `timeout`, `stale_tree`, `outside`, `ui_in_use`,
 `ui_unavailable`, `no_content`, `locked`, `refused_key`, `no_field`, `not_applied`, `stale`
 (with `retry_ms`), `session_ended`, `window_closed`, `open_failed`, `not_on_phone`, `too_large`, `bad_request`
-(`keyboard_unavailable` is no longer sent: `type` needs no keyboard since amendment 21).
+(`keyboard_unavailable` is no longer sent: `type` needs no keyboard since amendment 21); Plan 8b:
+`lock_unknown`, `unlock_unavailable`, `clip_unavailable`, `notifs_off`, `notifs_unavailable`,
+`no_notification`.
 `msg` is for people and never quotes screen or typed text.
 
 ### Request ids (each reply goes only to the request with its id)
@@ -1079,7 +1139,9 @@ buttons, pressure 1.0); scroll is the existing scroll event at the point.
 most its own figure for the call (a tree 10 s, a screenshot 5 s, an open 20 s, a close 5 s, a
 gesture its `ms` + 1 s, a tap 50 ms + 1 s, a `type` 10 s, anything else 2 s)
 plus `MCP_MARGIN` 5 s, which is never shorter than lanternd's own limit; a stdin line is at most
-1 MiB (longer: `-32600` "message too large", the server goes on); stdin EOF waits at most 2 s for
+`MAX_MCP_LINE` = 6 × `MAX_CLIP` + 64 KiB (Plan 8b: so a `write_clipboard` of 1 MiB of text fits
+even when every byte is JSON-escaped to six; longer: `-32600` "message too large", the server
+goes on); stdin EOF waits at most 2 s for
 running calls, then exits 0. Its stdout carries only JSON-RPC; its logs (`mcp: call <tool>
 id=<rpc id> ok=<bool> ms=<t>`, never arguments or results) go to stderr.
 
@@ -1225,7 +1287,9 @@ down until its up or cancel (per pointer id and window; a cancel releases every 
 that window) and a key from its down until its up; while anything is held, actions answer
 `user_active` (`retry_ms` = the whole pause), and the 3 s run from the last release. A held entry
 is cleared when its window is released or the phone's session ends. Reads (`list_*`,
-`read_tree`, `screenshot`) and `connect` always run. A gesture already running when his input
+`read_tree`, `screenshot`) and `connect` always run. Plan 8b: `write_clipboard` and
+`open_notification` are actions (refused the same); `read_clipboard`, `list_notifications` and
+`unlock_phone` always run. A gesture already running when his input
 arrives is stopped by the hub before it
 forwards his frame: the agent's pointer gets a `Cancel` (id 1) and a pressed key its key up, sent
 to the helper ahead of his frame, and the action answers `user_active`. Any other stop after a
@@ -1306,6 +1370,79 @@ ALL_APPS 284, RECENT_APPS 312, and anything outside 1..=316. `lantern mcp`'s `pr
   display=…`, `ui: type win=<win> <done|no_field|not_applied|stale|session_ended|no window|failed
   (<class>)> [ms=<n>]` and `ui: type win=<win> stale after waiting <n> ms`; lanternd logs ids, the window, the phone and the code.
 
+### Unlock, clipboard and notifications (Plan 8b)
+
+Five more tools on the same agent connection, each one `agent_call` answered exactly once through
+the same waiting entries. None of them names a window, so `lantern mcp` sends them on whatever
+connection it has (after a lanternd restart they go to the new one; no window-id check).
+
+- **`unlock_phone {serial}` → `unlock {serial, outcome, detail?}`.** lanternd never makes an
+  attempt for an agent and never sees a PIN on this path. It sends `lock_query{id}` (the call's
+  request id, see "Request ids") and waits `LOCK_LIMIT` 8 s for `lock_state`: `unlocked` →
+  `outcome: "already_unlocked"`; `unknown` → `lock_unknown`; `locked` → it asks the unlock prompt
+  how the phone's lock stretch ends (an internal `AgentAsk` numbered by the request id) and waits
+  at most `UNLOCK_LIMIT` 80 s. The prompt answers `unlocked` when the stretch ends in an unlock
+  (Plan 7's saved PIN, a PIN he typed in Lantern's dialog, or his unlock by hand, seen on the
+  helper's 2 s poll), or `waiting` with a `detail` from a fixed list: `no saved PIN` (the stretch
+  had no automatic attempt), `saved PIN already tried` (its one automatic attempt was used before
+  this call), or how the attempt it waited for ended: `wrong PIN`, `unlock not confirmed`, `lock
+  screen not reached`, `lock state unknown`, `busy`, `unlock failed` (any other helper reason is
+  `unlock failed`). An attempt's result is credited only to asks of the stretch it belongs to; an
+  ask of a newer stretch whose saved PIN could not be tried because an older attempt still ran
+  gets `busy`. A result that belongs to no attempt (it came after its attempt's 60 s limit) gives
+  the asks waiting on the current one `unlock not confirmed`. With `waiting`, an agent's ask shows
+  "Unlock your <phone>" only when no Lantern notice for that phone is on screen (it never replaces
+  Plan 7's failure notices), so a Lantern unlock notice for that phone is on screen unless he
+  dismissed it, and the tray's Unlock row stays. The ask never starts a wallet lookup, never hands
+  a PIN on and never sends `unlock`. No prompt (lanternd started without a session bus) or a
+  prompt that has gone (its channels closed, an event refused): `unlock_unavailable` at once, also
+  for every ask still waiting. Not paused by his input (it injects nothing into a Lantern window).
+  The session's end answers `session_ended`; the 80 s pass answers `timeout` and a late answer is
+  dropped. `UNLOCK_LIMIT` covers wallet `OP_LIMIT` 10 s + `HANDOFF_WAIT` 2 s + `ATTEMPT_LIMIT` 60 s
+  ≈ 72 s plus a possible wait for the wallet's mutex; in the rare case that is not enough the agent
+  gets `timeout`, and a retry answers `waiting` (`saved PIN already tried`) or `unlocked`.
+- **`read_clipboard {serial}` → `clip {serial, text?, sensitive}`; `write_clipboard {serial, text}`
+  → `clip_written {serial}`.** lanternd sends `clip_read{id}` / `clip_write{id, text}` and waits
+  `CLIP_LIMIT` 8 s for `clip_result` (the helper's lock read is capped at 3 s and can queue behind
+  one other read on `lantern-clip`). A write is refused before it is sent: `user_active` while he
+  uses the phone, `bad_request` for empty text, `too_large` over `MAX_CLIP`. The helper's `locked`
+  makes lanternd wait for the unlock outcome as `unlock_phone` does (up to `UNLOCK_LIMIT`), then
+  answer the error `locked` with the message `phone locked; unlock attempted: unlocked` or `phone
+  locked; unlock attempted: waiting (<detail>)` (the prompt's detail as it is); without a prompt
+  at once `phone locked; Lantern's unlock prompt is not running`. Nothing was read or written: the
+  agent calls again. `stale` (a write that waited over 5 s on the phone) has `retry_ms` 500;
+  `too_large` and every other helper code map to fixed messages (`too_large` "the phone's clipboard
+  holds more than 1 MiB of text", else `clip_unavailable` "the phone's clipboard is
+  unavailable"); the helper's `error` text is never passed on. Reads are not paused. Nothing on
+  this path touches the PC clipboard, another phone or `clipboard_sync`.
+- **`list_notifications {serial}` → `notifs {serial, notifs}`**, oldest first (the list in
+  "Notifications"); `label` is the app's launcher label from the session's catalogue, absent
+  when unknown. `notifs_off` while the setting is off; `notifs_unavailable` while the phone's
+  `notif_state` is not ready (with the access note or the phone's `msg`). Not paused.
+- **`open_notification {serial, key}` → `opened {win, reused}`** (exactly `open_app`'s result).
+  `bad_request` for a key that is not 32 lowercase hex; `notifs_off`; `user_active` while he uses
+  the phone (an action); `no_notification` when no listed entry has that key. The app's window
+  open and opened: `notif_open{key, win}` to the helper, answer `reused: true`, nothing to that
+  window's client; then, when another of his Lantern windows of that phone has the PC focus,
+  lanternd gives that window the phone's focus back as at an agent action's end (`focus` for it to
+  the helper). No window: an agent's spawn as `open_app`'s (no token, Lantern's KWin script, one
+  spawn per app), and at the window's first `opened` lanternd sends `notif_open` if the key is
+  still listed (`reused: false`), else nothing and `no_notification` "the notification was removed
+  before its app opened; window <win> is open". <WAVE-A: his input on that phone between the call
+  and that `opened` refuses the deferred open `user_active` with `retry_ms`, and nothing is sent.>
+  An open that the phone's lock blocks answers `locked`; after the unlock lanternd reopens the app
+  as an agent's, but not the notification: the agent calls `open_notification` again. The
+  spawned window's failures answer as `open_app`'s.
+- Request ids: `lock_query.id`, `clip_read.id` and `clip_write.id` are lanternd's request id; the
+  reply echoes it and must come from the phone of the waiting entry, else it is dropped (debug,
+  id and serial).
+- Limits as `lantern mcp` waits for them (each lanternd's own plus `MCP_MARGIN` 5 s):
+  `unlock_phone`, `read_clipboard`, `write_clipboard` 8 + 80 + 5 = 93 s; `list_notifications` 2 +
+  5 s; `open_notification` `OPEN_LIMIT` 20 + 5 s.
+- Privacy: clipboard texts and notification titles and texts travel only in the agent's reply.
+  lanternd logs ids, serials, byte counts, `sensitive`, `key`/`pkg`/`user`/`win` and counts;
+  `lantern mcp` logs only the tool, its id, ok and the time.
+
 ### Old peers
 
 `build.py install` restarts lanternd, which ends every helper and window, so a new lanternd meets
@@ -1334,5 +1471,9 @@ The files: `control_open`, `control_open_token`, `control_opened_moved`, `contro
 nine: `control_agent`, `control_agent_call` (a `tap` with `size`), `control_agent_reply_err`
 (`user_active` with `retry_ms`), `control_ui_tree`, `control_ui_tree_result` (two nodes,
 `truncated`), `control_shot`, `control_shot_result_err` (`no_picture`), `control_ui_type` (a
-non-ASCII text) and `control_ui_type_result` (`not_applied`). None holds a PIN
+non-ASCII text) and `control_ui_type_result` (`not_applied`), and Plan 8b's eight:
+`control_locked_agent` (reason `agent`), `control_lock_query` (id 51), `control_lock_state` (id
+51, `locked`), `control_clip_read` (id 52), `control_clip_write` (id 53, a synthetic non-ASCII
+text), `control_clip_result` (id 52, the same text, `sensitive: true`), `control_clip_result_err`
+(id 53, `code: "locked"`) and `control_agent_reply_unlock` (`waiting`, `no saved PIN`). None holds a PIN
 (`unlock` has no golden), a real screen text or a PNG.
