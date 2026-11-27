@@ -32,7 +32,8 @@ pub const NOT_LISTED: &str = "lanternd restarted or this window was not listed; 
 pub const NO_TEXT_NOTE: &str =
     "the tree has no text; the app may draw its own content: use screenshot";
 /// `unlock_phone`'s note with `outcome: waiting`.
-pub const WAITING_NOTE: &str = "Lantern showed its unlock notice; the user unlocks the phone. \
+pub const WAITING_NOTE: &str = "Lantern has made the lock known: its unlock notice is shown \
+    unless the user dismissed it, and the tray's Unlock row remains. The user unlocks the phone. \
     Call unlock_phone again to check.";
 
 /// `press_key`'s key names and their Android keycodes.
@@ -304,8 +305,9 @@ pub fn list() -> Value {
               unlock; this can take up to 80 s. It never returns the PIN, and Lantern never \
               types a PIN for the agent: at most Lantern makes its one saved-PIN attempt (when \
               the user chose to save the PIN). outcome is already_unlocked, unlocked, or \
-              waiting: waiting means Lantern's unlock notice is on the user's desktop and the \
-              user unlocks the phone.",
+              waiting: waiting means Lantern has made the lock known: its unlock notice is \
+              shown on the user's desktop unless the user dismissed it, and the tray's Unlock \
+              row remains. Only the user unlocks the phone; call unlock_phone again to check.",
             json!({"serial": serial}),
             &["serial"]
         ),
@@ -1697,10 +1699,15 @@ mod tests {
             "one saved-PIN attempt",
             "80 s",
             "waiting",
-            "unlock notice",
-            "desktop",
+            "Lantern has made the lock known",
+            "unlock notice is shown on the user's desktop unless the user dismissed it",
+            "the tray's Unlock row remains",
+            "call unlock_phone again to check",
         ] {
             assert!(unlock.contains(want), "{want}: {unlock}");
+        }
+        for gone in ["notice is on the user's desktop"] {
+            assert!(!unlock.contains(gone), "{gone}: {unlock}");
         }
         let read = desc("read_clipboard");
         for want in [
@@ -1854,8 +1861,9 @@ mod tests {
         assert_eq!(
             text_of(&v),
             json!({"serial": "dev", "outcome": "waiting", "detail": "no saved PIN",
-                   "note": "Lantern showed its unlock notice; the user unlocks the phone. \
-                            Call unlock_phone again to check."})
+                   "note": "Lantern has made the lock known: its unlock notice is shown \
+                            unless the user dismissed it, and the tray's Unlock row remains. \
+                            The user unlocks the phone. Call unlock_phone again to check."})
         );
         let v = render(
             "unlock_phone",

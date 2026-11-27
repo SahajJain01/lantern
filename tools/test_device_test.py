@@ -5945,8 +5945,9 @@ class Fake8bWorld(FakeAgentWorld):
 
     def waiting(self, args):
         return {"serial": args["serial"], "outcome": "waiting", "detail": "no saved PIN",
-                "note": "Lantern showed its unlock notice; the user unlocks the phone. Call "
-                        "unlock_phone again to check."}
+                "note": "Lantern has made the lock known: its unlock notice is shown unless the "
+                        "user dismissed it, and the tray's Unlock row remains. The user unlocks the "
+                        "phone. Call unlock_phone again to check."}
 
     def locked_error(self):
         self.show_notice()

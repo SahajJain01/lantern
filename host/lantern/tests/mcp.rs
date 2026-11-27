@@ -563,10 +563,6 @@ async fn end_to_end_clipboard() {
     daemon.shutdown().await;
 }
 
-/// Fix round 1 F1: a `write_clipboard` of exactly `MAX_CLIP` bytes of worst-case text (each
-/// byte a control character, six bytes once JSON-escaped) fits `lantern mcp`'s line and reaches
-/// the helper whole; one byte more is answered `too_large` by lanternd, under the request's own
-/// id (not a `message too large` with a null id).
 /// How long a 6 MiB line may take through `lantern mcp` and lanternd (debug build, and the
 /// workspace's tests running in parallel): parsing, encoding and framing it is not instant.
 const BIG: Duration = Duration::from_secs(30);
@@ -586,6 +582,10 @@ async fn big_helper_control(helper: &mut FakeHelper) -> Control {
     }
 }
 
+/// Fix round 1 F1: a `write_clipboard` of exactly `MAX_CLIP` bytes of worst-case text (each
+/// byte a control character, six bytes once JSON-escaped) fits `lantern mcp`'s line and reaches
+/// the helper whole; one byte more is answered `too_large` by lanternd, under the request's own
+/// id (not a `message too large` with a null id).
 #[tokio::test]
 async fn write_clipboard_of_max_clip_reaches_lanternd() {
     let scratch = Scratch::new();
