@@ -1706,9 +1706,10 @@ mod tests {
         ] {
             assert!(unlock.contains(want), "{want}: {unlock}");
         }
-        for gone in ["notice is on the user's desktop"] {
-            assert!(!unlock.contains(gone), "{gone}: {unlock}");
-        }
+        assert!(
+            !unlock.contains("notice is on the user's desktop"),
+            "the old wording: {unlock}"
+        );
         let read = desc("read_clipboard");
         for want in [
             "phone's clipboard",
