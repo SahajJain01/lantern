@@ -583,7 +583,7 @@ async fn write_clipboard_of_max_clip_reaches_lanternd() {
     let Control::ClipWrite { id: rid, text: got } = helper_control(&mut helper).await else {
         panic!("the helper got something else than clip_write");
     };
-    assert!(got.expose() == &max, "the helper got another text");
+    assert!(got.expose() == max, "the helper got another text");
     let written = Control::ClipResult {
         id: rid,
         text: None,
