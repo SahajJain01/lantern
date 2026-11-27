@@ -4430,12 +4430,19 @@ class Plan8bSheetTests(unittest.TestCase):
                       "**except its run-sheet step R7**",
                       "**Built on branch `plan8b-mcp`**", "**device acceptance not run yet**",
                       "## Plan 8b decisions (Sahaj may override)",
-                      "- **All of Plan 8b on a device**", "- **Plan 8b (the ledger's deferred"):
+                      "- **All of Plan 8b on a device**", "- **Plan 8b (deferred after the final"):
             self.assertIn(words, text)
-        # Only the controller's named placeholders, nothing else of that shape (a typo would stay)
-        self.assertEqual(set(re.findall(r"<[A-Z0-9_-]+_(?:COUNT|MINORS)>", text)) - {
-            "<CARGO_COUNT>", "<JVM_COUNT>", "<DT_COUNT>", "<ACC_COUNT>", "<8B-FINAL-MINORS>"},
-            set())
+        # Fix round 2 (F2-R3, F2-R4): every placeholder filled, none of that shape left
+        self.assertEqual(re.findall(r"<[A-Z0-9_-]+[_-](?:COUNT|MINORS)>", text), [])
+        for words in ("`cargo test --workspace --offline` 1060 passed, 0 failed, 1 ignored",
+                      "host-JVM 449", "`tools/test_device_test.py` 291",
+                      "- **Plan 8b (deferred after the final review"):
+            self.assertIn(words, text)
+        self.assertRegex(text, r"`tools/test_acc.py` \d{3} \(")
+        for item in ("W-m1", "W-m2", "F2", "F3", "F4", "F6", "RR-1", "m-PC1", "m-PC2", "m-PC3",
+                     "T3-R1", "M3", "Task 1 m2", "`PhoneClipboard`'s listener-read and PC-write"):
+            self.assertIn(f"({item})" if not item.startswith("`") else item, text)
+        self.assertIn("Klipper's history keeps a leaked", text)
 
     def test_every_command_of_the_sheet_parses_and_uses_its_own_directory(self):
         lines = plan8b_lines(plan8b_sheet())
