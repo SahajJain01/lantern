@@ -489,7 +489,34 @@ Connect, or is switched on from its tray row. While connected it is kept awake, 
 selected, and its screen stays on unless `screen_off = true`. Each phone's apps are a top-level
 category in the launcher, named after the phone.
 
-### Window audio device acceptance (pending)
+### Window audio device acceptance (Motorola run 28 Nov 2026: passed; echo default open)
+
+**Result, 28 Nov 2026 03:02-04:22 (Motorola ZD222LMDFV, Android 16, Sahaj at the desk).**
+W1 records (found pinned by W56). W2 install EXIT 0 (the saved PIN unlocked once; no attempt in
+flight before any restart). W3 not run (Xiaomi off-limits). W4 items 55-60: all `1/1 PASS` after
+two suite fixes found on the phone: `95849ea` (the route run plays at amplitude 1 of 32767: the
+helper sends no all-zero block, so an amp 0 run never started the PC player) and `58f607d` (item
+56 records 8 s: the PC capture starts about 2 s after the phone reports the recording). Notes: 55
+share 1.000, 6 play lines dev=25; 56 6 of 8 rec lines fed; 57 settings restored; 58 no rule, no
+capture; 59 rules gone after the helper kill; 60 limit reported. `audio-leftovers` none left;
+`audio-defaults check` same. W5 (`bt-call-mode off` on his word): first call `CALL_SEEN yes`,
+`ONLY_SUBMIX yes`, `RECORDING_SEEN yes`; he heard the prompt but not his recording: the PC's
+default input was the laptop's internal mic at 10% (-60 dB). Retry on the headset mic at 60% (his
+pick): heard his recording clearly, no echo; watch verdicts all yes, `echo=on`. W6 `audio_leak.py
+measure`: FAIL (1 kHz leak -46.8 dB, with the canceller -80.3, reduction 33.5 dB; 3 kHz -47.2 /
+-55.1, reduction 7.9 dB). The `echo_cancel` default is his call (asked; left on meanwhile). W7:
+input put back (internal mic, 10%), `toml` SAME, leftovers none, flags as found, Quit (tray menu
+over D-Bus), `same3` SAME after a hand restore of `default_input_method` (Lantern's IME was left
+set after Quit; follow-up), lanternd started (active, as found), Motorola reconnected and live,
+W56's pin kept, the Motorola locked. W8: Sahaj keeps `bt-call-mode off` and drops Bluetooth from
+scope (a Bluetooth headset connects to the PC; Lantern carries the call over USB).
+
+**Defects found for a follow-up plan:** (1) each lanternd stop kills the adb server (it runs in
+lanternd's cgroup; `* daemon not running; starting now` at every start); three quick restarts
+wedged the Motorola's USB adb link at 03:14 (he replugged it). Spaced 45 s apart, it held. (2)
+After items 55-60 and a Quit, the Motorola's `default_input_method` stayed Lantern's IME. (3)
+`test_two_phones_refuses_before_changing_anything` reaches a real `qdbus6` when two phones are
+attached (test isolation; predates window audio).
 
 Not run yet. Run from this worktree (branch `hermes-subagent/subagent-work-default-w64-4d62de`,
 Plan 8b merged in), after the full gate passed and after the final review. Sahaj's scope (27 Nov
