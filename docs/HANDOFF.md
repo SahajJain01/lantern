@@ -58,8 +58,8 @@ Start here in a new session. Read this file, then `README.md`, then the spec
   thread and echo canceller plus `tools/audio_leak.py`, the test app `android/testaudio`) and
   Stretch 2 (Tasks 4–7: the wire, lanternd's per-window play and record with three settings, tray
   rows 18–20 and `windows[].audio`, device items 55–60, these docs and `acc.py`). Tasks 1–5 passed
-  review (Tasks 2, 4 and 5 after one fix round each); Task 6 is in its first fix round and Task 7
-  (these docs) awaits review, both before the final whole-branch review. What it adds:
+  review (Tasks 2, 4 and 5 after one fix round each); Task 6 after two fix rounds; Task 7 (these docs)
+  after its first fix round awaits re-review, then the final whole-branch review. What it adds:
   - Proto (v1, additions only): frame kind 4 (audio), `audio_state` and `recording` (helper →
     lanternd on a window stream), optional `open.sound`/`open.mic` (omitted when true), host-only
     `status_report.windows[].audio`; four new goldens, every old one unchanged.
@@ -492,23 +492,36 @@ category in the launcher, named after the phone.
 ### Window audio device acceptance (pending)
 
 Not run yet. Run from this worktree (branch `hermes-subagent/subagent-work-default-w64-4d62de`,
-Plan 8b merged in), after the full gate passed and after the Task 6 fix round and the final
-review. Sahaj's scope (27 Nov evening): **the Motorola only; the Xiaomi is off-limits.** The
-Xiaomi block (W3) is kept for a later run and is **not run in this acceptance (Xiaomi
-off-limits)**. It reads the item descriptions from `tools/device_test.py` (items 55–60) and
-follows the Plan 8b sheet's rules (one command per line, result words, `BAD ENV`, the approval
-gate, raw `adb` never, raw `journalctl` never) plus its own below.
+Plan 8b merged in), after the full gate passed and after the final review. Sahaj's scope (27 Nov
+evening): **the Motorola only; the Xiaomi is off-limits.** The Xiaomi block (W3) is kept for a
+later run and is **not run in this acceptance (Xiaomi off-limits)**. It reads the item
+descriptions from `tools/device_test.py` (items 55–60) and follows the Plan 8b sheet's rules (one
+command per line, result words, `BAD ENV`, the approval gate, raw `adb` never, raw `journalctl`
+never) plus its own below.
 
-**Its own backup directory: `~/lantern-acceptance-audio`**, a top-level directory of its own;
-this sheet never reads or writes `~/lantern-acceptance`, `~/lantern-acceptance-8a` or
-`~/lantern-acceptance-8b`. Every command is `python3 tools/acc.py --dir ~/lantern-acceptance-audio
-<subcommand>`, run from the worktree's top directory. Its files: W1's `t0.txt`, `before.tgz`
-(settings.toml included), `unit.txt`, `ZD222LMDFV.json`, `audio-defaults.json` (the PC's default
-sink and source names), two files the operator writes from its own notes with its file tool, never
-through a command line: `call-app.txt` (the call app's package, one line; never typed into an
-argument, a chat or this file) and `busy.json` (`{"lock_file": "<the TCS lock file's path>",
-"pattern": "<a pgrep -af regex for the TCS runs>"}`; nothing in the repository names its
-contents); and the logs `build.log`, `install.log`, `items55-60.log`, `leak.log`.
+**When, and the one order.** The Plan 8b sheet (run by workstream W56 from `.worktrees/plan8b`,
+its own backup directory `~/lantern-acceptance-8b`) may still be open on the Motorola, with
+lanternd installed from Plan 8b's build and pinned to the Motorola (`LANTERN_SERIAL=ZD222LMDFV`,
+W56's pin). This sheet never reads or writes `~/lantern-acceptance-8b` and never unsets W56's pin.
+Its own marks live in their own top-level directory, `~/lantern-acceptance-audio`. The one order:
+W1 (read only) any time; then, **before W2's install, before W4 and before W7's Quit, W56's
+go-ahead**: the coordinator relays from W56 that the Plan 8b sheet is finished or paused at a safe
+point; the operator writes that go-ahead (its time and words) into `w56-go.txt` in this sheet's
+backup directory with its file tool. Without it this sheet never installs, restarts or quits
+lanternd: it waits. After this sheet, W56's sheet resumes on the build this sheet installed (tell
+the coordinator so).
+
+**Its own backup directory: `~/lantern-acceptance-audio`.** This sheet never reads or writes
+`~/lantern-acceptance`, `~/lantern-acceptance-8a` or `~/lantern-acceptance-8b`. Every command is
+`python3 tools/acc.py --dir ~/lantern-acceptance-audio <subcommand>`, run from the worktree's top
+directory. Its files: W1's `t0.txt`, `before.tgz` (settings.toml included), `unit.txt`,
+`ZD222LMDFV.json`, `audio-defaults.json` (the PC's default sink and source names); files the
+operator writes from its own notes with its file tool, never through a command line:
+`call-app.txt` (the call app's package, one line; never typed into an argument, a chat or this
+file), `busy.json` (`{"lock_file": "<the TCS lock file's path>", "pattern": "<a pgrep -af regex
+for the TCS runs>"}`, both keys set, else `wait-free` refuses `BAD BUSY FILE`; nothing in the
+repository names its contents) and `w56-go.txt`; and the logs `build.log`, `install.log`,
+`item55.log` … `item60.log`, `leak.log`.
 
 **The tools for this sheet** (each prints result words, never a device name, a package or a raw
 dump, and exits non-zero on an unreadable fact):
@@ -517,84 +530,98 @@ dump, and exits non-zero on an unreadable fact):
 - `audio-watch --serial S --package-file call-app.txt --user 10 --secs T`: every 2 s, when it
   changed, `t=<s> mode=<…> inputs=<AUDIO_DEVICE_IN_…> outputs=<AUDIO_DEVICE_OUT_… that play>
   sound=<…> mic=<…> recording=<true|false> echo=<…>` (the window of that package and user from
-  `lantern status`); ends 20 s after the mode went back to `MODE_NORMAL` after a call, or at T;
-  then `CALL_SEEN yes|no`, `ONLY_SUBMIX yes|no`, `RECORDING_SEEN yes|no` (and `UNREAD: n` with
-  exit 2 when a fact could not be read; an unread moment of the call is never counted as seen).
-  It reads no stdin.
+  `lantern status`; `none` when no such window is open); ends 20 s after the mode went back to
+  `MODE_NORMAL` after a call, or at T; then `CALL_SEEN yes|no`, `ONLY_SUBMIX yes|no`,
+  `RECORDING_SEEN yes|no` (and `UNREAD: n` with exit 2 when a fact could not be read; an unread
+  moment of the call is never counted as seen). It reads no stdin.
 - `wait-free --serial S --busy busy.json -- <command>`: polls every 5 s until two reads 5 s
   apart find the phone's audio mode `MODE_NORMAL` (no call), the lock file's pid not running and
   no `pgrep -af` match; then runs the command in its place. An unreadable read is busy. `STILL
   BUSY after N s` (default 7200): nothing ran.
 - `audio-leftovers --serial S`: counts of test modules in PipeWire, the two test seams in the
   systemd user environment, the test apps on the phone, the helper's cap file, the suite's FIFO
-  directory and lanternd's `lantern-…` streams; `none left`, or what is left and the command that
-  removes it.
+  directory and lanternd's `lantern-…` streams; `none left`, or what is left and what removes it.
 - The rest as in the Plan 8b sheet (`attached`, `phones`, `record-pc`, `record`, `flags`, `env`,
-  `toml`, `restore-flags`, `wait-down`, `same3`, `reconnect`, `choices`, `unit`, `connect`,
-  `run`).
+  `toml`, `restore-flags`, `wait-down`, `same3`, `reconnect`, `choices`, `unit`, `run`).
 
 **Rules added for this sheet:**
-- **Every Motorola command that can start, stop or restart a Motorola session, or opens a window
-  on it, goes through `wait-free`** (the install, the items, the call window, lanternd's start at
-  W7). The Motorola carries Sahaj's call audio and supplies TCS codes: never during a call, never
-  while a TCS run holds it. This sheet never runs `adb kill-server`, `adb start-server`, `adb
-  reconnect` or a reboot, and never asks him to replug the Motorola.
+- **Every command that can start, stop or restart a Motorola session, or opens a window on it,
+  goes through `wait-free`**: the install, each item (one `wait-free` per item), the call window,
+  W7's `restore-flags`, the Quit (a `wait-free … -- … phones` line right before the click, which is
+  made only after its `FREE twice`), lanternd's start and `reconnect`. The Motorola carries Sahaj's
+  call audio and supplies TCS codes: never during a call, never while a TCS run holds it. This
+  sheet never runs `adb kill-server`, `adb start-server`, `adb reconnect` or a reboot, and never
+  asks him to replug the Motorola.
+- **W56's pin is the found state.** At W1, `record-pc` ending with exactly `SET:
+  LANTERN_SERIAL=ZD222LMDFV …` is W56's pin (another run's, not a leftover): write "found pinned"
+  down and go on. Any other `SET:` line (another value, a test seam) is a leftover: stop and ask.
+  From then on every `env` read must show what W1 found (`NO LANTERN_ VARIABLES`, or `SET:
+  LANTERN_SERIAL=ZD222LMDFV` when found pinned); the suite puts its pin back as it found it.
 - **Each of items 55–60 restarts lanternd at its start and at its end** (the suite points lanternd
   at a test sink and source for the item and back): every Lantern window closes (his work window
-  on the Motorola too) and the Motorola's session restarts, six times twice. Before the items
-  run, each checks lanternd's environment holds both test seams and that the window's player and
-  capture are linked only to the suite's test sink and source, and refuses otherwise (nothing
-  played, nothing recorded). Their test tones play only into that test sink; nothing plays on his
-  speakers or records his microphone. A lanternd the suite found stopped ends running.
-- **The approval gate:** a `systemctl --user start|stop|restart` from the operator's shell (the
-  suite's restarts included) can be held for his approval; nothing else in the step runs until
-  `phones` answers again, and the sheet never works around the gate.
+  on the Motorola too) and the Motorola's Lantern session restarts, twice per item. Before the
+  first tone or capture each item reads both test seams in lanternd's own environment and shows
+  the window's player linked only to the suite's test sink (the app plays at amplitude 0 until
+  then) and each capture only from the test source; a link anywhere else fails the item at once,
+  a route not shown refuses it (nothing played, nothing recorded). Their tones play only into
+  that test sink; nothing plays on his speakers or records his microphone. A lanternd the suite
+  found stopped (no unit MainPID and no `lantern daemon` process) ends running.
+- **The approval gate:** a `systemctl --user start|stop|restart` from the operator's own shell
+  (W7's start) can be held for his approval; nothing else in the step runs until `unit` shows
+  lanternd `active` again and `phones` answers, and the sheet never works around the gate. The
+  install's and the suite's restarts run inside their own child processes (`build.py`,
+  `device_test.py`), which the operator's gate never sees.
 - **No PIN is typed by this sheet.** The Motorola's PIN is asked only if it is locked when a step
   needs it unlocked (the items refuse a locked phone): he unlocks it himself on the phone (one PIN
   or a fingerprint) per such step. With his "Remember edge 50 pro's PIN" row on, Lantern may type
   the saved PIN once by itself at each Motorola session start while the phone is locked (Plan 7):
   free while that PIN is right. Count on the all-pass path: none if the phone stays unlocked; at
   most one per step W2, W4, W5 and W7 otherwise.
-- **The Xiaomi:** no command of this sheet names it except W3 (not run). If it is connected in
-  Lantern when W1 runs, the install and the items (each restart serves only the Motorola) leave it
-  disconnected: W7 reconnects it only with his word on the card.
+- **The Xiaomi:** no command of this sheet names it except W3 (not run). Under W56's pin it is not
+  served anyway; the sheet never connects or disconnects it.
 
 > **If you stop before the end** (any step, any reason), from the worktree, in this order:
 >
 > 1. A suite run still running: stop it as the Plan 5 + 6 sheet's "Stopping a suite run" says
->    (its cleanup removes the cap file, puts back settings.toml, restarts lanternd without the
->    seams, unloads its test modules and uninstalls the test apps).
-> 2. An `audio-watch` still running: stop it by its PID (it changes nothing).
-> 3. `audio-leftovers --serial ZD222LMDFV`, and run each command it prints (a module unload, the
->    test apps' uninstall, the cap file's removal, the FIFO directory's removal; for the seams:
->    `systemctl --user unset-environment LANTERN_DEBUG_AUDIO_SINK LANTERN_DEBUG_AUDIO_SOURCE`,
->    then `systemctl --user restart lanternd` through `wait-free`, which closes every Lantern
->    window). Read it again until `none left`.
-> 4. `toml`, and `toml --put-back` if it says `DIFFERENT` (his settings from W1).
+>    (its cleanup, held against signals: the test apps stopped, settings.toml as the item found
+>    it, the cap file removed, lanternd restarted without the seams, its test modules unloaded
+>    once lanternd runs without them, the test apps uninstalled; item 57's record in the suite's
+>    state file lets the next run's preflight put a leftover back only while the file still holds
+>    exactly what item 57 wrote).
+> 2. An `audio-watch` still running: stop it by its PID (it changes nothing). The background
+>    `lantern open` of W5: its window is his call app's; it closes at W7's Quit (or he closes it,
+>    which quits the app); stop the process by its PID only once its window is gone.
+> 3. `audio-leftovers --serial ZD222LMDFV`, and do what it prints (a module unload, the test apps'
+>    uninstall, the cap file's removal, the FIFO directory's removal; for the seams: unset them,
+>    then restart lanternd through a `wait-free` line, with W56's go-ahead, which closes every
+>    Lantern window). Read it again until `none left`.
+> 4. `toml`, and `toml --put-back` only on his word if it says `DIFFERENT` (his settings from W1).
 > 5. `audio-defaults check`: `defaults differ (…)`: he puts that default back in KDE's audio
 >    settings (the recorded names are in `audio-defaults.json`).
-> 6. Then W7 as written (each phone's choice as W1 found it; lanternd running if W1 found it
->    running).
-> 7. If W5's Bluetooth switch was made: ask him whether to switch his call audio back
->    (`bt-call-mode on`, his workaround's own command; Lantern never runs or touches it).
+> 6. Then W7 and W8 as written (each phone's choice as W1 found it; lanternd running if W1 found
+>    it running; W56's pin as W1 found it; his call audio's route as he had it before W5).
 >
 > Nothing here switches a Lantern option on; the three audio settings stay as W1 found them.
 
 W0. **Tell Sahaj first** (one message, a clarify card, before W1):
    > This checks window audio on your Motorola: an app in a Lantern window plays through the PC
-   > and records the PC's microphone. The Xiaomi is not used. What it costs you: Lantern restarts
-   > at the install and twice per test item (six items): every Lantern window closes, your work
-   > window on the Motorola too, and the Motorola's session restarts each time; I run them only
-   > while no call runs and no TCS run holds the phone, and I ask first whether the Motorola is
-   > free for about 10 minutes. The test tones play only into a test device on the PC, never your
-   > speakers. Then one Teams test call with you (about 5 minutes: you switch your call audio off
-   > the Bluetooth route for it), and one measurement with your earphones plugged in but out of
-   > your ears (it plays two short test tones into them). No PIN unless the Motorola is locked
-   > when a step needs it (you unlock it yourself). If the Xiaomi is connected in Lantern, the
-   > restarts leave it disconnected; I reconnect it at the end only if you say so. Everything ends
-   > as found; your three new audio settings are yours to keep or reset at the end.
-   - **Sahaj:** says go, and whether the Xiaomi should be reconnected at the end if it is
-     connected now. **PIN:** none.
+   > and records the PC's microphone. The Xiaomi is not used. **From the install on (step W2), any
+   > app you open in a Lantern window plays on the PC and uses the PC's default microphone while it
+   > records** (the tray's "Play window apps' sound on this PC" and "Use this PC's microphone in
+   > window apps" rows turn either off). A call app in a Lantern window while your Bluetooth call
+   > route (`bt-call-route`) is on would have both carrying its audio, so don't take a call in a
+   > Lantern window until we have done the test call. What it costs you: Lantern restarts at the
+   > install and twice per test item (six items): every Lantern window closes, your work window
+   > on the Motorola too, and the Motorola's Lantern session restarts each time; I run them only
+   > while no call runs and no TCS run holds the phone, after the Plan 8b run's go-ahead, and I
+   > ask first whether the Motorola is free for about 10 minutes. The test tones play only into a
+   > test device on the PC, never your speakers. Then one Teams test call with you (about 5
+   > minutes: you switch your call audio off the Bluetooth route for it), and one measurement with
+   > your earphones plugged in but out of your ears (it plays two short test tones into them). No
+   > PIN unless the Motorola is locked when a step needs it (you unlock it yourself). Everything
+   > ends as found, your Bluetooth call route included unless you say otherwise; your three new
+   > audio settings are yours to keep or switch off at the end.
+   - **Sahaj:** says go. **PIN:** none.
 
 W1. **Records** (read only on the phone; writes only the backup directory):
 
@@ -608,31 +635,34 @@ W1. **Records** (read only on the phone; writes only the backup directory):
    python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-leftovers --serial ZD222LMDFV
    ```
 
-   - `record-pc` must end `NO LANTERN_ VARIABLES` (a `SET: …` line is a leftover: stop and ask).
-     A `REFUSED` first run means an earlier attempt's records: show their time, and move
-     `~/lantern-acceptance-audio` aside only with his OK.
+   - `record-pc`: `NO LANTERN_ VARIABLES`, or exactly `SET: LANTERN_SERIAL=ZD222LMDFV …`: "found
+     pinned" (W56's pin, the rule above). Any other `SET:` line: stop and ask. Write down whether
+     it says lanternd `active` (W7 starts lanternd only then). A `REFUSED` first run means an
+     earlier attempt's records: show their time, and move `~/lantern-acceptance-audio` aside only
+     with his OK.
    - `record ZD222LMDFV`: `RECORDED: …` (`NOT RELEASED`: run it again in a few seconds). Write
-     down its `choice` (W7's target) and, from `phones`, whether the Xiaomi is listed `ready`
-     (W7 reconnects it only with his W0 word).
+     down its `choice` (W7's target).
    - `audio-defaults record`: `RECORDED: the default sink and source …`.
-   - `audio-leftovers`: `none left` (anything left is an earlier run's: run what it prints, with
+   - `audio-leftovers`: `none left` (anything left is an earlier run's: do what it prints, with
      his OK, before going on).
    - Then write `call-app.txt` and `busy.json` into the backup directory with the file tool, from
      the operator's own notes (never a command line, never the chat).
    - **Sahaj:** nothing. **PIN:** none.
 
-W2. **Build and install** (the install restarts lanternd; closes every Lantern window):
+W2. **Build and install** (W56's go-ahead in `w56-go.txt` first; the install restarts lanternd
+   and closes every Lantern window):
 
    ```sh
    python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log build.log -- python3 tools/build.py all
    python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log build.log -- python3 tools/build.py testaudio
    python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log install.log -- python3 tools/build.py install
    python3 tools/acc.py --dir ~/lantern-acceptance-audio phones
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio env
    ```
 
    - Each `EXIT 0`; `build.py testaudio` prints two `BUILT` lines (the test apps). The install
      runs only after `FREE twice …`; then `phones` lists the Motorola as W1 found it (`settle
-     ZD222LMDFV ready` if it was live).
+     ZD222LMDFV ready` if it was live); `env` as W1 found it.
    - **If it fails:** `EXIT` not 0: stop and report (the old build keeps running).
    - **Sahaj:** nothing. **PIN:** only if the Motorola connects locked (his saved PIN, if on).
 
@@ -647,31 +677,37 @@ W3. **The Xiaomi: not run in this acceptance (Xiaomi off-limits).** Kept for a l
    - Recorded as "W3 not run: the Xiaomi is off-limits"; everything on Android 17 stays
      unverified (below).
 
-W4. **Items 55–60 on the Motorola** (automatic; about 10 minutes; restarts lanternd twelve
-   times). First one clarify card: "Is the Motorola free for about 10 minutes? Your Lantern
-   windows will close." Only on his yes:
+W4. **Items 55–60 on the Motorola** (automatic; about 10 minutes; restarts lanternd twice per
+   item). W56's go-ahead still standing (ask the coordinator again if it was given more than an
+   hour ago), then one clarify card: "Is the Motorola free for about 10 minutes? Your Lantern
+   windows will close." Only on his yes, one item per line, each behind its own `wait-free`:
 
    ```sh
    python3 tools/acc.py --dir ~/lantern-acceptance-audio attached ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log items55-60.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only 55 56 57 58 59 60
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log item55.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only 55
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log item56.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only 56
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log item57.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only 57
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log item58.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only 58
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log item59.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only 59
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run --log item60.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only 60
    python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-leftovers --serial ZD222LMDFV
    python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-defaults check
    python3 tools/acc.py --dir ~/lantern-acceptance-audio env
    ```
 
-   - Expect `6/6 PASS`. Item notes to record: 55 the tone's share at the test sink, the window's
-     player gone after close; 56 no capture before the app records, one while it records (linked
-     only from the test source), none after; 57 the settings table unchanged and no rule with both
-     settings off; 58 no audio and no capture for an agent's window; 59 the rules gone within 2 s
-     of the helper's kill; 60 with the cap at 1 the second window opens with
+   - Expect `1/1 PASS` per item. Item notes to record: 55 the tone's share at the test sink, the
+     window's player gone after close; 56 no capture before the app records, one while it records
+     (linked only from the test source), none after; 57 the settings table unchanged and no rule
+     with both settings off; 58 no audio and no capture for an agent's window; 59 the rules gone
+     within 2 s of the helper's kill; 60 with the cap at 1 the second window opens with
      `the phone's limit of audio rules is reached`. **Item 60 note (R2):** Android answers `-1`
      for any failed registration, not only for no room; a `-1` there is reported as the limit
      either way, so a 60 that passes with a cap of 1 proves the refusal path, not the cause.
-   - `REFUSED: …` (a call, a locked phone, `pactl` not answering, an audio setting off, the
-     route not provable): nothing played or recorded; fix that and re-run the item alone
-     (`--only <n>`, its own `--log`). `audio-leftovers` `none left`; `audio-defaults check`
-     `defaults same`; `env` `NO LANTERN_ VARIABLES` (the suite put its seams and
-     `LANTERN_SERIAL` back as W1 found them).
+   - `SKIP <n> … (REFUSED: …)` (not attached, locked or unreadable, a call, a missing test APK,
+     `pactl` not answering, an audio setting off, the route not shown): nothing played or
+     recorded; fix that and re-run that item's line. `FAIL … linked to a non-test device`: stop
+     and report. `audio-leftovers` `none left`; `audio-defaults check` `defaults same`; `env` as
+     W1 found it.
    - **Sahaj:** keeps away from the Motorola's Lantern windows. **PIN:** only if the phone locks
      itself mid-run (an item then refuses: he unlocks it, the item is re-run).
 
@@ -681,7 +717,8 @@ W5. **The real call** (Motorola, with Sahaj; about 5 minutes).
    phone's call route on the PC's Bluetooth headset). Card: "For the test call your call audio
    must leave the Bluetooth route: may I run `bt-call-mode off` (or you do), and you switch
    Bluetooth between the phone and the PC off? To switch back afterwards: `bt-call-mode on` and
-   Bluetooth on." `bt-call-mode` is his own script (`~/.local/bin/bt-call-mode
+   Bluetooth on (I ask you at the end, W8)." Write down whether `bt-call-route` was on before
+   (W8's "as found"). `bt-call-mode` is his own script (`~/.local/bin/bt-call-mode
    on|off|restart|status`), not part of this repository: `acc.py` never runs it and no Lantern
    code touches it; the operator runs it only with his yes on that card, outside this sheet's
    tool. Then, in the background (`terminal(background=true)`), the call app's window (his own
@@ -698,6 +735,9 @@ W5. **The real call** (Motorola, with Sahaj; about 5 minutes).
    python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-watch --serial ZD222LMDFV --package-file call-app.txt --user 10 --secs 1200
    ```
 
+   - **The open worked** when the watch's first rows show the window (`sound=on` or
+     `sound=pending`). `sound=none mic=none`: the window is not listed; the open failed: stop the
+     watch by its PID, read the `lantern open` output, and do not go on to the call.
    Tell him (one message): "In the work window on your PC, Teams: Settings > Devices > Make a
    test call. Listen through your PC earphones, speak into the PC microphone, wait for the
    playback. Then tell me three answers: did you hear the prompt on the PC (yes/no), did you hear
@@ -714,7 +754,8 @@ W5. **The real call** (Motorola, with Sahaj; about 5 minutes).
      unread.
    - Also note (not measured, his impression): delay in conversation, crackles when the picture
      is busy; whether the phone's ringtone or an ordinary phone call behaved during the hold.
-   - His window stays open: he closes it or keeps it (closing it quits the app, close = quit).
+   - The window stays open until W7's Quit closes it (closing a window quits its app); he may
+     close it himself before.
    - **Sahaj:** the test call and three answers. **PIN:** none (the work profile may ask for its
      own unlock on the phone, his act).
 
@@ -737,55 +778,65 @@ W6. **The leak** (with Sahaj; decides the echo default). His earphones plugged i
    - **Sahaj:** earphones out of his ears when told; the tool plays two short tones into them.
      **PIN:** none.
 
-W7. **Restore** (also the end after any stop):
+W7. **Restore** (also the end after any stop; W56's go-ahead before the Quit):
 
    ```sh
    python3 tools/acc.py --dir ~/lantern-acceptance-audio toml
    python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-defaults check
    python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-leftovers --serial ZD222LMDFV
    python3 tools/acc.py --dir ~/lantern-acceptance-audio env
-   python3 tools/acc.py --dir ~/lantern-acceptance-audio restore-flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio restore-flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio phones
    ```
 
-   - `toml` `SAME` (the items put settings.toml back). His choice for the three new audio keys:
-     kept as they are now, or `toml --put-back` (the file as W1 found it). `defaults same`; `none
-     left`; `NO LANTERN_ VARIABLES`; `restore-flags` as the Plan 5 + 6 sheet's 9b.
-   - Then Lantern's **Quit** from the tray (the operator clicks it: screenshot, confirm the menu,
-     click Quit; a pinned suite run left the Motorola connected, and only Quit clears that).
-     Then:
+   - `toml` `SAME`; `DIFFERENT` means settings.toml changed during the run (an item restores
+     only the bytes it wrote; a change of his own is kept): show him, and `toml --put-back` only
+     on his word. His choice for the three new audio keys (absent keys mean on): kept as they are,
+     or switched off in the tray. `defaults same`; `none left`; `env` as W1 found it;
+     `restore-flags` as the Plan 5 + 6 sheet's 9b.
+   - Right after the last line's `FREE twice`: Lantern's **Quit** from the tray (the operator
+     clicks it: screenshot, confirm the menu, click Quit; a pinned suite run left the Motorola
+     connected, and only Quit clears that; it also closes W5's call window). Then:
 
    ```sh
    python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-down ZD222LMDFV
    python3 tools/acc.py --dir ~/lantern-acceptance-audio flags
    python3 tools/acc.py --dir ~/lantern-acceptance-audio same3 ZD222LMDFV
-   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run -- systemctl --user start lanternd
-   python3 tools/acc.py --dir ~/lantern-acceptance-audio reconnect
-   python3 tools/acc.py --dir ~/lantern-acceptance-audio choices
-   python3 tools/acc.py --dir ~/lantern-acceptance-audio unit
    ```
 
-   - `DOWN AND RELEASED`; `same3` `SAME`; the start through `wait-free` (the approval gate may
-     hold it); `reconnect` and `choices` `AS FOUND` for the Motorola; `unit` `SAME`.
-   - The Xiaomi: if W1's `phones` listed it `ready` and he said yes at W0:
+   - `DOWN AND RELEASED`; `same3` `SAME`. Then, **only if W1's `record-pc` said lanternd
+     `active`** (otherwise lanternd stays down, as found):
 
    ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance-audio connect 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio run -- systemctl --user start lanternd
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio unit
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio reconnect
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio choices
+   python3 tools/acc.py --dir ~/lantern-acceptance-audio env
    ```
 
-     ending `ready`; otherwise tell him it stays disconnected and that ticking its row in
-     Lantern's tray connects it.
-   - Tell him which phones are connected, the three audio settings' values, and anything left
-     different with the one action that gets it back. After the branch is merged, `rm -rf
-     ~/lantern-acceptance-audio` (it holds his records).
+   - The start through `wait-free` (the approval gate may hold it; go on only once `unit` says
+     `SAME`); `reconnect` and `choices` `AS FOUND` for the Motorola; `env` as W1 found it (W56's
+     pin kept). The Xiaomi: left as the run left it; it is never connected or disconnected here
+     (ticking its row in Lantern's tray connects it, his act).
+   - The final report to him comes after W8.
    - **Sahaj:** nothing unless a hand restore is needed. **PIN:** only if the Motorola reconnects
      locked (his saved PIN, if on).
 
-W8. **Last, only with his word, as its own step: `bt-call-mode off` stays.** If he accepts the
-   feature, his call audio stays off the Bluetooth route: `bt-call-mode off` (the workaround's
-   own off switch: it stops `bt-call-route.service` and clears the held route; the unit has no
-   install section, so nothing starts it again). If he does not accept it, or wants both for now:
-   `bt-call-mode on` puts it back as it was before W5. Lantern's code never reads, starts, stops
-   or deletes any of it; the operator runs the one command only on his word.
+W8. **His call audio's route, with his word, as its own step; default: as found.** If
+   `bt-call-route` was on before W5 (W5's note), the default is to put it back: `bt-call-mode on`
+   and Bluetooth between phone and PC on. Ask him on a card: "Keep your call audio on Lantern
+   (`bt-call-mode off` stays), or back to Bluetooth (`bt-call-mode on`)?" With his word only,
+   the operator runs the one command (outside `acc.py`; Lantern's code never reads, starts, stops
+   or deletes any of it). **Back to Bluetooth** (`bt-call-mode on`): if he keeps using call apps
+   in Lantern windows over Bluetooth, he unticks the tray rows "Play window apps' sound on this
+   PC" and "Use this PC's microphone in window apps" (else both routes carry the call's audio).
+   **Stays off** (he accepts the feature): `bt-call-mode off` stops `bt-call-route.service` and
+   clears the held route; the unit has no install section, so nothing starts it again.
+   Then the final report: which phones are connected, W56's pin as found, the three audio
+   settings' values, his call route, and anything left different with the one action that gets
+   it back. After the branch is merged, `rm -rf ~/lantern-acceptance-audio` (it holds his
+   records).
 
 W9. **A separate offer, with its own word:** removing the workaround's files,
    `~/.config/systemd/user/bt-call-route.service`, `~/.local/bin/bt-call-mode`,
@@ -800,7 +851,13 @@ W9. **A separate offer, with its own word:** removing the workaround's files,
 - `module-pipe-sink`/`-source` on his PipeWire, and that loading them leaves his defaults alone:
   W4 (the rig refuses and puts a changed default back; `audio-defaults check` after it). WirePlumber
   may remember a default the rig put back as a chosen one (Task 6 M8).
+- That `bt-call-route`'s held route leaves the audio mode at `MODE_NORMAL` (else `wait-free`
+  waits until `--secs`), and how items 55–60 behave while it holds the route: W4.
+- `lantern open` from the operator's background terminal getting a display: W5 (the watch's first
+  rows).
 - The echo canceller's effect: W6 (that it starts is verified on this PC).
+- What a running capture does when the default input changes mid-call (it follows it; a monitor is
+  checked only at the next recording start): not run.
 - Latency, drift over an hour-long call, the phone's ringtone and an ordinary phone call while
   rules are held: W5's notes, not measured.
 - That `-1` from Android always means "no room": not checkable; item 60 reports any `-1` as the
@@ -4929,8 +4986,9 @@ Lantern, so the phone display keeps that aspect and the PC window letterboxes in
     undone within it has no effect (README says so; the tray applies at once).
   - (Task 6 M6) Item 59's REFUSED for a helper-pid count other than one comes after its setup
     (undone, nothing stays changed). (M8) the rig's put-back of a default changed at module load
-    may make WirePlumber remember it as chosen, and a lanternd the suite found stopped ends
-    running (the run sheet records and checks the defaults).
+    may make WirePlumber remember it as chosen, and a lanternd the suite found stopped (no unit
+    MainPID and no `lantern daemon` process) ends running (the run sheet records and checks the
+    defaults, and its W7 starts lanternd only if W1 found it running).
 - **Plan 8b (deferred after the final review: every minor the task reviews, wave A's review and
   the final reviews called OK-TO-DEFER):**
   - Carried from the plan, in code it extends (none made worse): `LockWatch.checkNow`'s read and

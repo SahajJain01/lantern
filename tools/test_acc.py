@@ -5500,16 +5500,30 @@ class WindowAudioSheetTests(unittest.TestCase):
                            or "device_test.py" in l and "ZD222LMDFV" in l)
                 if touches:
                     self.assertTrue(l.startswith(WAIT_FREE_WA), (w_, l))
-        w4 = wa_lines(steps["W4"])
-        self.assertTrue(any("LANTERN_SERIAL=ZD222LMDFV" in l and "--only 55 56 57 58 59 60" in l
-                            for l in w4), w4)
-        # W3 (the Xiaomi) is kept but not run; no other step names the Xiaomi but W7's connect
+        # M6: one wait-free per item, each item alone, in order
+        w4 = [l for l in wa_lines(steps["W4"]) if "device_test.py" in l]
+        self.assertEqual(w4, [WAIT_FREE_WA + PREFIX_WA + f"run --log item{n}.log -- env "
+                              f"LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --only {n}"
+                              for n in range(55, 61)])
+        # W3 (the Xiaomi) is kept but not run; no other step names the Xiaomi (M8: no connect)
         for w_, text in steps.items():
-            if w_ not in ("W3", "W7"):
+            if w_ != "W3":
                 self.assertNotIn("20e9318", " ".join(wa_lines(text)), w_)
-        self.assertEqual([l for l in wa_lines(steps["W7"]) if "20e9318" in l],
-                         [PREFIX_WA + "connect 20e9318"])
         w1, w7 = wa_lines(steps["W1"]), wa_lines(steps["W7"])
+        # I3: every W7 line that changes the Motorola's session goes through wait-free, and the
+        # Quit is clicked right after a wait-free line
+        for l in w7:
+            if wa_argv(l)[0] in ("restore-flags", "reconnect", "connect") or "systemctl" in l:
+                self.assertTrue(l.startswith(WAIT_FREE_WA), l)
+        self.assertIn(WAIT_FREE_WA + PREFIX_WA + "restore-flags", w7)
+        self.assertIn(WAIT_FREE_WA + PREFIX_WA + "reconnect", w7)
+        quit_at = steps["W7"].index("**Quit**")
+        before = wa_lines(steps["W7"][:quit_at])
+        self.assertEqual(before[-1], WAIT_FREE_WA + PREFIX_WA + "phones")
+        # M7: lanternd is started only when W1 found it running
+        w7t = " ".join(steps["W7"].split())
+        self.assertLess(w7t.index("only if W1's `record-pc` said lanternd `active`"),
+                        w7t.index("systemctl --user start lanternd"))
         self.assertIn(PREFIX_WA + "audio-defaults record", w1)
         self.assertIn(PREFIX_WA + "audio-defaults check", w7)
         self.assertIn(PREFIX_WA + "audio-leftovers --serial ZD222LMDFV", w7)
@@ -5532,7 +5546,16 @@ class WindowAudioSheetTests(unittest.TestCase):
                       "`setLooper` on the audio policy included", "PASS:** `echo_cancel` stays on",
                       "FAIL** or **CANNOT_START:** a one-line follow-up commit",
                       "**NO_LEAK** or no measurement: the default stays open",
-                      "linked only to the suite's test sink and source",
+                      "linked only to the suite's test sink",
+                      "W56's go-ahead", "W56's pin is the found state",
+                      "would have both carrying its audio",
+                      "From the install on (step W2), any > app you open in a Lantern window "
+                      "plays on the PC and uses the PC's default microphone while it > records",
+                      "if he keeps using call apps in Lantern windows over Bluetooth, he unticks",
+                      "default: as found", "The final report to him comes after W8",
+                      "it closes at W7's Quit", "**The open worked**",
+                      "The install's and the suite's restarts run inside their own child "
+                      "processes",
                       "`rec` (his OBS recorder", "never typed into an argument",
                       "nothing in the repository names its contents"):
             self.assertIn(words, sheet)
@@ -5557,7 +5580,7 @@ class WindowAudioSheetTests(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^(\d+)\. ", amend), [str(i) for i in range(1, 18)])
 
     # The sheet end to end in the fake world, its own lines in its order (W3 skipped: not run).
-    def run_sheet(self, w, xiaomi_yes):
+    def run_sheet(self, w):
         steps = wa_steps(wa_sheet())
         log = []
         w.dir = w.home / "lantern-acceptance-audio"
@@ -5578,21 +5601,19 @@ class WindowAudioSheetTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         found = {}
+        w.found = found
         for step in ("W1", "W2", "W4", "W5", "W6", "W7"):
             for l in wa_lines(steps[step]):
                 argv = wa_argv(l)
-                if argv == ["connect", X] and not (xiaomi_yes and found.get(X) == "ready"):
-                    continue  # only when W1 listed it ready and he said yes at W0
                 if argv[:1] == ["wait-down"]:
                     w.quit()  # THE OPERATOR CLICKS QUIT
                 if argv[:1] == ["audio-watch"]:  # HE MAKES THE TEAMS TEST CALL
                     w.update(lambda d: d["phones"][M].update(audio_seq=[
                         audio_tick(), CALL, CALL, audio_tick()]))
                 rc, out = acc_(argv)
-                if step == "W1" and argv == ["phones"]:
-                    found = {s: st for s, st in re.findall(r"(?m)^(\S+)\s+(\w+)", out)}
-                    found = {s: ("ready" if re.search(rf"{s}\b.*\bready\b", out) else "other")
-                             for s in (X, M)}
+                if step == "W1" and argv == ["record-pc"]:
+                    found["active"] = "lanternd active" in out
+                    found["env"] = out.splitlines()[-1]
             if step == "W1":  # the operator's file tool, from its notes
                 (w.dir / "call-app.txt").write_text(CALL_APP + "\n")
                 (w.dir / "busy.json").write_text(json.dumps({
@@ -5613,6 +5634,10 @@ class WindowAudioSheetTests(unittest.TestCase):
         self.assertEqual(last["audio-defaults check"], (0, "defaults same\n"))
         self.assertEqual(last[f"audio-leftovers --serial {M}"][1].splitlines()[-1], "none left")
         self.assertEqual(last["toml"][0], 0)
+        # every env read after W1 shows what W1 found (W56's pin kept, or nothing)
+        for cmd, rc, out in log:
+            if cmd == "env":
+                self.assertEqual(out.splitlines()[-1], w.found["env"].split(" (")[0])
         watch = [o for c, r, o in log if c.startswith("audio-watch")][0]
         self.assertEqual(watch.splitlines()[-3:], ["CALL_SEEN yes", "ONLY_SUBMIX yes",
                                                    "RECORDING_SEEN yes"])
@@ -5628,18 +5653,32 @@ class WindowAudioSheetTests(unittest.TestCase):
             w.record(X, live=True)
             w.fake("start", X)
             w.record(M)
-            log = self.run_sheet(w, xiaomi_yes=True)
+            log = self.run_sheet(w)
             last = self.check(w, log)
             self.assertIn(f"{M}: AS FOUND: step 1 waiting", last["choices"][1])
-            self.assertTrue(w.flags(X)["live"])  # his W0 yes: reconnected at W7
-            self.assertIn(f"connect {X}", [c for c, r, o in log])
+            self.assertFalse(any(c.startswith("connect") for c, r, o in log))  # M8
+
+    def test_the_sheet_starting_pinned_keeps_w56s_pin(self):
+        """I2: W56's pin (LANTERN_SERIAL=the Motorola) found at W1 is the found state: recorded,
+        never refused as a leftover, and every env read to the end shows it."""
+        with World(two_phones()) as w:
+            w.record(M, live=True)
+            w.fake("start", M)
+            w.update(lambda d: d["env"].update(LANTERN_SERIAL=M))
+            log = self.run_sheet(w)
+            rpc = [o for c, r, o in log if c == "record-pc"][0]
+            self.assertEqual(rpc.splitlines()[-1].split(" (")[0], f"SET: LANTERN_SERIAL={M}")
+            last = self.check(w, log)
+            self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
+            self.assertEqual(last["env"], (1, f"SET: LANTERN_SERIAL={M}\n"))
+            self.assertEqual(w.load()["env"], {"LANTERN_SERIAL": M})
 
     def test_the_sheet_both_live_ends_as_found(self):
         with World(two_phones()) as w:
             for s in (X, M):
                 w.record(s, live=True)
                 w.fake("start", s)
-            log = self.run_sheet(w, xiaomi_yes=False)
+            log = self.run_sheet(w)
             last = self.check(w, log)
             self.assertIn(f"{M}: AS FOUND: step 1 live", last["choices"][1])
             # no word from him: the Xiaomi stays disconnected, never connected by the sheet
