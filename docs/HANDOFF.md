@@ -4343,10 +4343,11 @@ review rulings folded in (design amendments 23–27 hold the reasons):
 
 **As of 27 Nov:**
 
-A. **Plan 8b:** finish the reviews of Task 5 and these docs, merge wave A into `plan8b-mcp`, the
-   final whole-branch review and its fix wave, then fill the test counts in "Where things stand".
-B. **Plan 8b device acceptance** with Sahaj (see "Plan 8b device acceptance (pending)", B0–B5),
-   then record the results here in a separate docs commit, then merge Plan 8b.
+A. **Plan 8b:** the code and these docs are built and reviewed (Tasks 1–6, wave A, the final
+   whole-branch review and its code wave). Next: the 5 gate runs on `plan8b-mcp`.
+B. **Plan 8b device acceptance** with Sahaj, after his go-ahead (see "Plan 8b device acceptance
+   (pending)", B0–B5); record the results here in a separate docs commit; then merge Plan 8b into
+   local `main`.
 C. **Plan 8a's R7** (the locked PC), from the Plan 8a sheet, on its own; then **Plan 8c** only if
    R7 shows it is needed.
 
