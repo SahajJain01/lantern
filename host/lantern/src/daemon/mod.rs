@@ -415,6 +415,7 @@ where
     }
     let settings = settings.map(|settings| {
         hub.set_settings(settings.subscribe());
+        hub.set_mic_offs(settings.mic_offs());
         settings.subscribe()
     });
     let offers = clipboard.map(|clipboard| {

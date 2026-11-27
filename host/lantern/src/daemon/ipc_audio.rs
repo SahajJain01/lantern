@@ -103,6 +103,10 @@ pub(super) struct HubAudio {
     windows: HashMap<u32, WinAudio>,
     /// `pc_microphone` as of the last settings change seen.
     mic_was_on: bool,
+    /// The settings' count of `pc_microphone` off edges, and its value as last handled (G1: an
+    /// off→on pair coalesced into one "on" still counts as an off).
+    mic_offs: Option<Arc<AtomicU64>>,
+    mic_offs_seen: u64,
     /// Rate-limited drop lines: when each last logged, and how many since.
     quiet: HashMap<(&'static str, String), (Option<Instant>, u64)>,
 }
@@ -205,7 +209,14 @@ impl Hub {
     /// new windows and the next capture only.
     pub fn audio_settings_changed(&mut self) {
         let on = self.audio_setting(|s| s.pc_microphone);
-        if self.audio.mic_was_on && !on {
+        let offs = self
+            .audio
+            .mic_offs
+            .as_ref()
+            .map_or(0, |offs| offs.load(Ordering::SeqCst));
+        let missed = offs != self.audio.mic_offs_seen;
+        self.audio.mic_offs_seen = offs;
+        if (self.audio.mic_was_on && !on) || missed {
             if let Some(audio) = self.audio.audio.as_mut() {
                 audio.mic_off();
             }
@@ -238,6 +249,15 @@ impl Hub {
     /// Records `pc_microphone`'s value at the start (before any change is seen).
     pub(super) fn audio_settings_start(&mut self) {
         self.audio.mic_was_on = self.audio_setting(|s| s.pc_microphone);
+    }
+
+    /// The settings' count of `pc_microphone` off edges ([`SettingsHandle::mic_offs`]): an
+    /// off the hub never saw as a value (off→on before it ran) still stops every capture.
+    ///
+    /// [`SettingsHandle::mic_offs`]: crate::settings::SettingsHandle::mic_offs
+    pub fn set_mic_offs(&mut self, mic_offs: Arc<AtomicU64>) {
+        self.audio.mic_offs_seen = mic_offs.load(Ordering::SeqCst);
+        self.audio.mic_offs = Some(mic_offs);
     }
 
     /// Window `win` (a new open on `serial`): the `open`'s `(sound, mic)`. Both are off without

@@ -13,6 +13,7 @@
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -305,6 +306,16 @@ pub struct SettingsHandle {
     writing: Arc<Mutex<()>>,
     /// [`Self::fixed`]: no file; [`Self::set`] only publishes.
     fixed: bool,
+    /// How many times `pc_microphone` went from on to off, counted before the new value is
+    /// published: a reader that sees an off→on pair coalesced into "on" still sees the off.
+    mic_offs: Arc<AtomicU64>,
+}
+
+/// Counts an on→off edge of `pc_microphone` from `old` to `new` in `mic_offs`.
+fn count_mic_off(mic_offs: &AtomicU64, old: &Settings, new: &Settings) {
+    if old.pc_microphone && !new.pc_microphone {
+        mic_offs.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl SettingsHandle {
@@ -320,6 +331,7 @@ impl SettingsHandle {
             loaded,
             writing: Arc::default(),
             fixed: false,
+            mic_offs: Arc::default(),
         }
     }
 
@@ -332,6 +344,7 @@ impl SettingsHandle {
             loaded: None,
             writing: Arc::default(),
             fixed: true,
+            mic_offs: Arc::default(),
         }
     }
 
@@ -357,6 +370,12 @@ impl SettingsHandle {
         self.path.as_deref()
     }
 
+    /// The count of `pc_microphone` on→off edges, bumped before each such value is published
+    /// (shared by every clone). Never blocks.
+    pub fn mic_offs(&self) -> Arc<AtomicU64> {
+        self.mic_offs.clone()
+    }
+
     /// Writes `key` to the file ([`set`]) and publishes the result at once. Blocks on file IO
     /// (and on another thread's `set`).
     pub fn set(&self, key: Key, value: bool) -> Result<()> {
@@ -375,10 +394,13 @@ impl SettingsHandle {
         let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         if self.fixed {
             let mut value = false;
+            let mic_offs = &self.mic_offs;
             self.tx.send_modify(|settings| {
+                let old = settings.clone();
                 let field = key.field(settings);
                 *field = f(*field);
                 value = *field;
+                count_mic_off(mic_offs, &old, settings);
             });
             return Ok(value);
         }
@@ -388,6 +410,7 @@ impl SettingsHandle {
         let settings = update(path, key, f)?;
         let value = key.get(&settings);
         tracing::info!(key = key.name(), value, "setting changed");
+        count_mic_off(&self.mic_offs, &self.tx.borrow(), &settings);
         self.tx.send_replace(settings);
         // The file parsed, so any earlier error is gone.
         self.error.send_if_modified(|error| error.take().is_some());
@@ -397,11 +420,12 @@ impl SettingsHandle {
     /// Reloads the file whenever its mtime or length changes, checking every [`POLL`].
     /// Subscribers are woken only when a value (or the error) actually changed.
     pub fn spawn_poll(&self) -> tokio::task::JoinHandle<()> {
-        let (path, tx, errors, mut last) = (
+        let (path, tx, errors, mut last, mic_offs) = (
             self.path.clone(),
             self.tx.clone(),
             self.error.clone(),
             self.loaded,
+            self.mic_offs.clone(),
         );
         tokio::spawn(async move {
             let Some(path) = path else {
@@ -423,6 +447,7 @@ impl SettingsHandle {
                         return false;
                     }
                     tracing::info!(?settings, "settings file changed");
+                    count_mic_off(&mic_offs, current, &settings);
                     *current = settings;
                     true
                 });
@@ -949,5 +974,25 @@ mod tests {
         ] {
             assert!(HEADER.contains(line), "{line}");
         }
+    }
+
+    /// G1 (fix round 1): every on→off edge of `pc_microphone` is counted before it is
+    /// published, whichever way it comes (set, toggle, the fixed handle).
+    #[test]
+    fn mic_offs_count_each_off_edge() {
+        let path = scratch().join("lantern").join("settings.toml");
+        let handle = SettingsHandle::new(Some(path));
+        let offs = handle.mic_offs();
+        handle.set(Key::PcMicrophone, false).unwrap();
+        handle.set(Key::PcMicrophone, false).unwrap();
+        assert_eq!(offs.load(Ordering::SeqCst), 1, "off→off is no edge");
+        handle.set(Key::PcMicrophone, true).unwrap();
+        assert!(!handle.toggle(Key::PcMicrophone).unwrap());
+        assert_eq!(offs.load(Ordering::SeqCst), 2);
+        handle.set(Key::AppSound, false).unwrap();
+        assert_eq!(offs.load(Ordering::SeqCst), 2, "another key is no edge");
+        let fixed = SettingsHandle::fixed(Settings::default());
+        fixed.set(Key::PcMicrophone, false).unwrap();
+        assert_eq!(fixed.mic_offs().load(Ordering::SeqCst), 1);
     }
 }

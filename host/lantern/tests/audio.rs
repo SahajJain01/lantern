@@ -608,6 +608,42 @@ async fn pc_microphone_off_closes_captures_at_once() {
     daemon.shutdown().await;
 }
 
+/// G1 (fix round 1): `pc_microphone` off and on again before the hub runs (the watch coalesces
+/// the pair into "on"): the off still ends the running capture and blocks the window.
+#[tokio::test]
+async fn pc_microphone_off_and_on_before_the_hub_runs_still_stops_the_capture() {
+    let stubs = Stubs::new();
+    let handle = settings("");
+    let (daemon, mut helper) = audio_rig(&stubs, Some(handle.clone())).await;
+    let (_c1, w1) = opened_window(&daemon.sock, &mut helper, "com.example", None).await;
+    helper.send(recording(w1, true));
+    assert!(
+        until(Duration::from_secs(5), || stubs.started("--record").len()
+            == 1)
+        .await
+    );
+    let pid = stubs.pid(stubs.started("--record")[0]).unwrap();
+    assert!(until(Duration::from_secs(2), || alive(pid)).await);
+    // No await in between: the hub (same thread) sees only the final "on".
+    handle.set(Key::PcMicrophone, false).unwrap();
+    handle.set(Key::PcMicrophone, true).unwrap();
+    assert!(
+        until(Duration::from_secs(3), || !alive(pid)).await,
+        "the capture outlived an off the hub saw only as on"
+    );
+    helper.send(recording(w1, false));
+    helper.send(recording(w1, true));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        stubs.started("--record").len(),
+        1,
+        "the window was not blocked"
+    );
+    let a = win_audio(&daemon.sock, w1).await.unwrap();
+    assert_eq!(a.mic, half(AudioOn::Unavailable, Some(MIC_SETTING_OFF)));
+    daemon.shutdown().await;
+}
+
 /// D8: the setting goes off between a window's `open` and its `opened`: that window is
 /// blocked too (the audio part did not know it yet).
 #[tokio::test]
