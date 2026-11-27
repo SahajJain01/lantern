@@ -2065,16 +2065,23 @@ public final class RouterTest {
         }
     }
 
-    /** R1(f) and D2: Main's finally closes the window audio, then the device audio, right after the tree. */
+    /**
+     * R1(f), D2 and fix round 1 (G2): Main builds the backend through AudioSession.backend (tested in
+     * AudioSessionTest) inside a catch of every Throwable, and its finally shuts the audio down
+     * through AudioSession.close (window audio, the queued work, then the device) right after the
+     * tree.
+     */
     static void main_closes_window_audio_before_device_audio() throws Exception {
         String src = WindowAudioTest.source("Main.java");
         int tree = src.indexOf("uiTree.close();");
-        int wa = src.indexOf("closeWindowAudio(windowAudio.get());");
-        int da = src.indexOf("closeDeviceAudio(deviceAudio.get());");
+        int close = src.indexOf("AudioSession.close(windowAudio.get(), audioExec,");
         int next = src.indexOf("uiExec.shutdown();");
-        check(tree >= 0 && wa >= 0 && da >= 0 && next >= 0, "Main.java lacks the closes: " + tree + " " + wa + " " + da);
-        check(tree < wa && wa < da && da < next, "order uiTree < windowAudio < deviceAudio < uiExec: "
-            + tree + " " + wa + " " + da + " " + next);
+        check(tree >= 0 && close >= 0 && next >= 0, "Main.java lacks the close: " + tree + " " + close + " " + next);
+        check(tree < close && close < next, "order uiTree < audio < uiExec: " + tree + " " + close + " " + next);
+        check(src.contains("AudioSession.backend("), "the D2 decision is AudioSession's");
+        int start = src.indexOf("private static void startAudio(");
+        int end = src.indexOf("\n    }\n", start);
+        check(start >= 0 && src.substring(start, end).contains("catch (Throwable e)"), "startAudio catches every Throwable");
         check(src.contains("Executors.newSingleThreadExecutor("), "a single-thread audio exec");
         check(src.contains("\"lantern-audio\""), "named lantern-audio");
     }
