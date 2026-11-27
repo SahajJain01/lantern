@@ -2861,20 +2861,23 @@ def cmd_audio_watch(a):
 
 
 def busy_conditions(name):
-    """{"lock_file": str|None, "pattern": str|None} from the JSON file NAME in the backup
-    directory; Unknown when it can't be read or holds anything else."""
+    """{"lock_file": str, "pattern": str} from the JSON file NAME in the backup directory.
+    Refused (BAD BUSY FILE) when it is elsewhere, can't be read, or lacks either key or holds an
+    empty or non-string value or another key: the TCS check is never skipped."""
     f = Path(name).expanduser()
     f = (f if f.is_absolute() else DIR / f).resolve()
     if DIR not in f.parents:
-        raise Refused("--busy must name a file in the backup directory")
+        raise Refused("BAD BUSY FILE: --busy must name a file in the backup directory")
     try:
         d = json.loads(f.read_text())
     except (OSError, ValueError) as e:
-        raise Unknown(f"the busy file can't be read ({type(e).__name__})")
-    if not isinstance(d, dict) or set(d) - {"lock_file", "pattern"} or not all(
-            v is None or isinstance(v, str) and v for v in d.values()):
-        raise Unknown("the busy file is not {\"lock_file\": <path>, \"pattern\": <regex>}")
-    return {"lock_file": d.get("lock_file"), "pattern": d.get("pattern")}
+        raise Refused(f"BAD BUSY FILE: it can't be read ({type(e).__name__})")
+    keys = ("lock_file", "pattern")
+    if not isinstance(d, dict) or set(d) != set(keys) or not all(
+            isinstance(d[k], str) and d[k].strip() for k in keys):
+        raise Refused("BAD BUSY FILE: it must be {\"lock_file\": <path>, \"pattern\": <regex>}, "
+                      "both set")
+    return {k: d[k] for k in keys}
 
 
 def pid_alive(pid):
@@ -2902,7 +2905,7 @@ def busy_why(serial, busy):
     try:
         cond = busy_conditions(busy)
     except (Unknown, Refused) as e:
-        return f"busy file: {e}"
+        return str(e)
     if cond["lock_file"]:
         try:
             text = Path(cond["lock_file"]).expanduser().read_text()
@@ -2997,7 +3000,8 @@ def cmd_audio_leftovers(a):
         print(f"seam variables: {len(found)}")
         if found:
             left.append(f"systemctl --user unset-environment {' '.join(AUDIO_SEAMS)}, then "
-                        "systemctl --user restart lanternd (closes every Lantern window)")
+                        "restart lanternd through the sheet's wait-free line (it closes every "
+                        "Lantern window)")
 
     def apps():
         out = shell_read(s, "pm list packages dev.lantern.test.audio", "pm list packages")
@@ -3039,8 +3043,8 @@ def cmd_audio_leftovers(a):
         print(f"lantern streams: {n}")
         if n:
             left.append("lanternd's own players, captures or echo canceller: close the Lantern "
-                        "windows that play or record (or systemctl --user restart lanternd, "
-                        "which closes every Lantern window)")
+                        "windows that play or record (or restart lanternd through the sheet's "
+                        "wait-free line, which closes every Lantern window)")
     if unknown:
         print(f"UNKNOWN: {', '.join(unknown)} could not be read; nothing is said to be gone")
         return 2
@@ -3175,7 +3179,7 @@ def parser():
     add("test-text", cmd_test_text, "Plan 8a: whether the test screen's last typed text is "
         "exactly WANT (read only)", "serial", "want")
     add("audio-defaults", cmd_audio_defaults, "Window audio: the PC's default sink and source "
-        "(names never printed); record once (W1), check against it (read only)",
+        "(names never printed); record once into the backup directory (W1), check against it",
         ((("what",), {"choices": ["record", "check"]})))
     add("audio-watch", cmd_audio_watch, "Window audio W5: the phone's audio mode and routes and "
         "the window's audio words every 2 s, then CALL_SEEN, ONLY_SUBMIX, RECORDING_SEEN (read "
@@ -3202,7 +3206,7 @@ READ_ONLY = {"show", "phones", "flags", "env", "attached", "released", "wait-rel
              "wait-down", "settle", "zen", "same3", "heal-check", "listeners", "post", "pid",
              "unit", "pins", "journal", "choices", "wait-boot", "saved-pins", "a11y", "procs",
              "test-text", "holder", "locked", "windows-new", "suite-state", "phone-lock",
-             "audio-defaults", "audio-watch", "audio-leftovers"}
+             "audio-watch", "audio-leftovers"}
 
 
 def main(argv=None):

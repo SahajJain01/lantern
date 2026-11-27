@@ -5120,6 +5120,9 @@ class WindowAudioTests(unittest.TestCase):
         self.assertEqual(got, "EOF\n")
 
     def busy_file(self, w, **cond):
+        """busy.json with both keys (M2): the given ones, else a lock file that does not exist
+        and a pattern nothing matches (the fake pgrep answers from its sequence anyway)."""
+        cond = dict({"lock_file": str(w.root / "no-such.lock"), "pattern": "[n]o-match"}, **cond)
         w.dir.mkdir(parents=True, exist_ok=True)
         (w.dir / "busy.json").write_text(json.dumps(cond))
 
@@ -5212,7 +5215,7 @@ class WindowAudioTests(unittest.TestCase):
             (w.dir / "busy.json").write_text("{not json")
             rc, out, ran = self.wait_free(w, "--busy", "busy.json")
             self.assertEqual((rc, ran), (2, []))
-            self.assertIn("UNKNOWN: the busy file can't be read", out)
+            self.assertIn("REFUSED: BAD BUSY FILE: it can't be read", out)
             rc, out, ran = self.wait_free(w, "--busy", "missing.json")
             self.assertEqual((rc, ran), (2, []))
         with audio_world() as w:  # a lock file holding no pid is busy
@@ -5226,6 +5229,76 @@ class WindowAudioTests(unittest.TestCase):
             w.update(lambda d: d["phones"][M].update(attached=False))
             rc, out, ran = self.wait_free(w, "--secs", "0.05")
             self.assertEqual((rc, ran), (1, []))
+
+    def test_only_submix_needs_both_submix_devices_seen(self):
+        """M1: a call whose routes read empty (or only one side) proves nothing."""
+        for ins, outs in (([], []), ([], [OUT_SUB]), ([IN_SUB], [])):
+            call = audio_tick("MODE_IN_COMMUNICATION", ins, outs, rec=True)
+            with audio_world([audio_tick(), call, audio_tick()]) as w:
+                rc, out = self.watch(w)
+                self.assertEqual((rc, out.splitlines()[-2]), (1, "ONLY_SUBMIX no"), (ins, outs))
+
+    def test_audio_watch_ends_after_the_call_not_at_secs(self):
+        """M1: the tail after the call ends the watch (CALL_TAIL patched to 0 here): three
+        reads, not a run to --secs."""
+        with audio_world([audio_tick(), CALL, audio_tick()]) as w:
+            rc, out = self.watch(w, secs="5")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.mode_reads(w), 3)
+        with mock.patch.object(acc, "CALL_TAIL", 0.3):  # a real tail: more reads, still < secs
+            with audio_world([audio_tick(), CALL, audio_tick()]) as w:
+                rc, out = self.watch(w, secs="30")
+                self.assertEqual(rc, 0, out)
+                self.assertGreater(self.mode_reads(w), 3)
+
+    def test_a_ringtone_is_not_a_call(self):
+        """M1: MODE_RINGTONE (the phone ringing) is not counted as a call."""
+        ring = audio_tick("MODE_RINGTONE", [], ["AUDIO_DEVICE_OUT_SPEAKER"])
+        with audio_world([audio_tick(), ring, audio_tick()]) as w:
+            rc, out = self.watch(w, secs="3")
+            self.assertGreaterEqual(self.mode_reads(w), 3)  # the ringtone was read
+            self.assertIn("mode=MODE_RINGTONE", out)
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.splitlines()[-3], "CALL_SEEN no")
+        call = audio_tick("MODE_IN_CALL", [IN_SUB], [OUT_SUB], rec=True)
+        with audio_world([audio_tick(), call, audio_tick()]) as w:
+            self.assertEqual(self.watch(w)[0], 0)
+
+    def test_a_bad_busy_file_refuses_and_never_skips_the_tcs_check(self):
+        """M2: missing, null, empty or extra keys and a file outside the backup directory each
+        refuse (BAD BUSY FILE) before any wait; nothing is run."""
+        bad = ({}, {"pattern": "x"}, {"lock_file": "/x.lock"},
+               {"lock_file": None, "pattern": "x"}, {"lock_file": "/x.lock", "pattern": ""},
+               {"lock_file": "/x.lock", "pattern": "x", "other": "y"},
+               {"lock_file": "/x.lock", "pattern": 3}, ["/x.lock", "x"])
+        for doc in bad:
+            with audio_world() as w:
+                w.dir.mkdir(parents=True, exist_ok=True)
+                (w.dir / "busy.json").write_text(json.dumps(doc))
+                rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+                self.assertEqual((rc, ran), (2, []), doc)
+                self.assertTrue(out.startswith("REFUSED: BAD BUSY FILE: it must be"), out)
+                self.assertEqual(self.mode_reads(w), 0, doc)
+        with audio_world() as w:
+            outside = w.root / "busy.json"
+            outside.write_text(json.dumps({"lock_file": "/x.lock", "pattern": "x"}))
+            rc, out, ran = self.wait_free(w, "--busy", str(outside))
+            self.assertEqual((rc, ran), (2, []))
+            self.assertIn("BAD BUSY FILE: --busy must name a file in the backup directory", out)
+        with audio_world(pgrep_seq=[False, True]) as w:  # changed to bad mid-wait: busy
+            self.busy_file(w)
+            real = acc.busy_conditions
+            n = {"calls": 0}
+
+            def cond(name):
+                n["calls"] += 1
+                if n["calls"] == 3:
+                    (w.dir / "busy.json").write_text("{}")
+                return real(name)
+            with mock.patch.object(acc, "busy_conditions", cond):
+                rc, out, ran = self.wait_free(w, "--busy", "busy.json", "--secs", "0.5")
+            self.assertEqual((rc, ran), (1, []))
+            self.assertIn("BUSY: BAD BUSY FILE", out)
 
     def test_wait_free_runs_the_command_in_its_place_with_the_clean_environment(self):
         got = {}
@@ -5275,8 +5348,8 @@ class WindowAudioTests(unittest.TestCase):
             self.assertEqual(lines[7:11], [
                 "  pactl unload-module 20; pactl unload-module 21",
                 "  systemctl --user unset-environment LANTERN_DEBUG_AUDIO_SINK "
-                "LANTERN_DEBUG_AUDIO_SOURCE, then systemctl --user restart lanternd (closes "
-                "every Lantern window)",
+                "LANTERN_DEBUG_AUDIO_SOURCE, then restart lanternd through the sheet's "
+                "wait-free line (it closes every Lantern window)",
                 f"  adb -s {M} uninstall {TEST_APP}",
                 f"  adb -s {M} uninstall dev.lantern.test.audio.b"])
             self.assertEqual(lines[11], f"  adb -s {M} shell rm -f "
