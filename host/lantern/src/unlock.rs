@@ -1630,7 +1630,11 @@ pub async fn run(
     let mut requestable = true;
     loop {
         let expiry = run.next_expiry();
+        // Lock events first (C4): a tray click or notice action already queued behind its
+        // phone's `Locked` must find the stretch open. The other branches are edges or bounded
+        // per-stretch work, so the bias starves nothing.
         tokio::select! {
+            biased;
             event = events.recv() => {
                 let Some(event) = event else { break };
                 run.on_event(event, &exe).await;
@@ -1824,7 +1828,11 @@ mod agent_ask_tests {
 
     impl PrivateBus {
         fn start() -> Self {
-            let dir = std::env::temp_dir().join(format!("lantern-unit-bus-{}", std::process::id()));
+            // One dir per bus: the module's tests run in parallel in one process.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("lantern-unit-bus-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let config = dir.join("bus.conf");
@@ -1864,6 +1872,60 @@ mod agent_ask_tests {
             let _ = self.child.wait();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// C4: a tray click already queued together with its phone's `Locked` is honoured. The loop
+    /// takes lock events first, so the stretch is open when it reads the click. Both are queued
+    /// before `run` starts; an unbiased loop drops the click about 2 times in 7, so 30 rounds
+    /// fail almost surely without the bias.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_locked_comes_before_a_queued_tray_click() {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let bus = PrivateBus::start();
+            for round in 0..30 {
+                let conn = zbus::connection::Builder::address(bus.address.as_str())
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                let (events, events_rx) = mpsc::unbounded_channel();
+                let (request, requests) = Request::channel();
+                let (_view_tx, view) = watch::channel(View::default());
+                let (pins_tx, mut pins) = mpsc::channel::<PinFor>(1);
+                events
+                    .send(LockEvent::Locked {
+                        serial: "s1".into(),
+                        reason: LockReason::Session,
+                    })
+                    .unwrap();
+                request.ask("s1".into());
+                let prompt = Prompt {
+                    program: "/bin/echo".into(),
+                    args: vec!["2468".into()],
+                };
+                let task = tokio::spawn(run(
+                    conn,
+                    events_rx,
+                    requests,
+                    view,
+                    pins_tx,
+                    PathBuf::from("/bin/false"),
+                    prompt,
+                    None,
+                    None,
+                ));
+                let got = tokio::time::timeout(Duration::from_secs(3), pins.recv()).await;
+                task.abort();
+                let pin = got
+                    .unwrap_or_else(|_| panic!("round {round}: the queued click opened no dialog"))
+                    .expect("pins closed");
+                assert_eq!(pin.serial, "s1");
+                assert!(!pin.saved, "a dialog's PIN");
+                drop(events);
+            }
+        })
+        .await
+        .expect("the case did not finish within 120 s");
     }
 
     /// G5 (fix round 1): a lookup task that died (it never panics in Lantern; forced here)
