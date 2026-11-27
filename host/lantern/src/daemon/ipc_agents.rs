@@ -1176,9 +1176,11 @@ impl Hub {
         let reply = if clip {
             let msg = match outcome {
                 UnlockOutcome::Unlocked => "phone locked; unlock attempted: unlocked".to_owned(),
+                // The prompt's fixed detail as is (never re-mapped: `of` knows only the
+                // helper's reasons and would turn `no saved PIN` into `unlock failed`).
                 _ => format!(
                     "phone locked; unlock attempted: waiting ({})",
-                    lantern_proto::unlock_detail::of(detail)
+                    detail.unwrap_or("unlock failed")
                 ),
             };
             Err(error(code::LOCKED, msg))
@@ -2262,6 +2264,66 @@ mod tests {
 
     fn close(win: u32) -> Wait {
         Wait::Close { win }
+    }
+
+    /// The next reply on `ours` as an error: (code, msg).
+    async fn reply_err(ours: &mut UnixStream) -> (String, String) {
+        let frame = timeout(Duration::from_secs(2), read_frame_async(ours))
+            .await
+            .expect("no reply")
+            .unwrap()
+            .unwrap();
+        match Control::decode(&frame.payload).unwrap() {
+            Control::AgentReply { err: Some(e), .. } => (e.code, e.msg),
+            _ => panic!("not an error agent_reply"),
+        }
+    }
+
+    /// G1 (fix round 1): a clipboard call that found the phone locked carries the prompt's own
+    /// fixed detail, never re-mapped.
+    #[tokio::test]
+    async fn clip_locked_message_keeps_the_prompt_detail() {
+        use lantern_proto::unlock_detail::{NO_SAVED_PIN, SAVED_PIN_TRIED};
+        let mut hub = Hub::new(None);
+        let (cid, mut ours) = agent(&mut hub).await;
+        let cases = [
+            (
+                UnlockOutcome::Waiting,
+                Some(NO_SAVED_PIN),
+                "phone locked; unlock attempted: waiting (no saved PIN)",
+            ),
+            (
+                UnlockOutcome::Waiting,
+                Some(SAVED_PIN_TRIED),
+                "phone locked; unlock attempted: waiting (saved PIN already tried)",
+            ),
+            (
+                UnlockOutcome::Waiting,
+                Some("wrong PIN"),
+                "phone locked; unlock attempted: waiting (wrong PIN)",
+            ),
+            (
+                UnlockOutcome::Unlocked,
+                None,
+                "phone locked; unlock attempted: unlocked",
+            ),
+        ];
+        for (outcome, detail, want) in cases {
+            let wait = Wait::Unlock {
+                serial: "dev".into(),
+                clip: true,
+            };
+            let rid = hub.wait_for(cid, 1, Duration::from_secs(5), wait);
+            hub.agent_unlock(AgentUnlock {
+                ask: rid,
+                outcome,
+                detail,
+            });
+            assert_eq!(
+                reply_err(&mut ours).await,
+                (code::LOCKED.to_owned(), want.to_owned())
+            );
+        }
     }
 
     #[tokio::test]
