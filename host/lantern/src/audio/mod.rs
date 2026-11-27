@@ -182,6 +182,8 @@ enum What {
     Refused(&'static str),
     /// The capture's child could not start or stopped.
     Failed,
+    /// The child could not be started.
+    NotStarted(std::io::ErrorKind),
 }
 
 impl What {
@@ -192,6 +194,7 @@ impl What {
             What::Running(_) => "running",
             What::Refused(_) => "refused",
             What::Failed => "failed",
+            What::NotStarted(_) => "not started",
         }
     }
 }

@@ -2,12 +2,14 @@
 //! waits on the pipe. A write pending for `stuck` kills the child; a dead player is started
 //! again by a later block, at most once per `restart_every`.
 
+use std::future::Future;
+use std::io;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, ChildStdin};
+use tokio::process::Child;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
@@ -96,25 +98,10 @@ impl Player {
             self.last_start = Some(now);
             *seq += 1;
             let n = *seq;
-            match start(ctx, win, n, meta) {
-                Ok(live) => {
-                    tracing::debug!(win, n, "audio: PC player started");
-                    self.live = Some(live);
-                    self.state = PcState::Running;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        win,
-                        n,
-                        error = %e.kind(),
-                        retry_s = every.as_secs(),
-                        "audio: the PC player could not start"
-                    );
-                    self.state = PcState::Failed(PLAYER_FAILED);
-                    self.dropped += 1;
-                    return;
-                }
-            }
+            // Only queues the start: the spawner forks, the feeding task gets the child, and
+            // blocks arriving meanwhile wait in the ring.
+            self.live = Some(start(ctx, win, n, meta));
+            self.state = PcState::Running;
         }
         let live = self.live.as_ref().expect("a live player");
         live.ring.lock().unwrap().push(samples.to_vec());
@@ -141,32 +128,39 @@ impl Player {
         }
         self.end();
         self.state = PcState::Failed(PLAYER_FAILED);
-        tracing::warn!(
-            win = note.win,
-            n = note.n,
-            why = %note.what.label(),
-            dropped = self.dropped,
-            "audio: the PC player stopped"
-        );
+        if let What::NotStarted(error) = note.what {
+            tracing::warn!(
+                win = note.win,
+                n = note.n,
+                %error,
+                "audio: the PC player could not start; next try in a minute at the earliest"
+            );
+        } else {
+            tracing::warn!(
+                win = note.win,
+                n = note.n,
+                why = %note.what.label(),
+                dropped = self.dropped,
+                "audio: the PC player stopped"
+            );
+        }
     }
 }
 
-fn start(ctx: &Ctx, win: u32, n: u64, meta: &WindowMeta) -> std::io::Result<Live> {
+fn start(ctx: &Ctx, win: u32, n: u64, meta: &WindowMeta) -> Live {
     let config = &ctx.config;
     let props = props(meta, &format!("lantern-sound-{win}"));
     let args = player_args(&props, config.sink.as_deref());
-    let mut child = child::spawn(
+    let child = child::submit(
         &config.programs.pw_cat,
         &args,
         Stdio::piped(),
         Stdio::null(),
-    )?;
-    let stdin = child.stdin.take().expect("piped stdin");
+    );
     let ring = Arc::new(Mutex::new(Ring::new(PLAYER_RING)));
     let wake = Arc::new(Notify::new());
     let task = tokio::spawn(feed(
         child,
-        stdin,
         ring.clone(),
         wake.clone(),
         config.stuck,
@@ -174,20 +168,19 @@ fn start(ctx: &Ctx, win: u32, n: u64, meta: &WindowMeta) -> std::io::Result<Live
         win,
         n,
     ));
-    Ok(Live {
+    Live {
         n,
         ring,
         wake,
         task,
-    })
+    }
 }
 
-/// Writes the ring's blocks to the child in order until the child exits, its pipe breaks or a
-/// write stays pending for `stuck`; then kills and reaps it and reports why.
-#[allow(clippy::too_many_arguments)]
+/// Waits for the child, then writes the ring's blocks to it in order until the child exits,
+/// its pipe breaks or a write stays pending for `stuck`; then kills and reaps it and reports
+/// why.
 async fn feed(
-    mut child: Child,
-    mut stdin: ChildStdin,
+    child: impl Future<Output = io::Result<Child>>,
     ring: Arc<Mutex<Ring>>,
     wake: Arc<Notify>,
     stuck: Duration,
@@ -195,6 +188,15 @@ async fn feed(
     win: u32,
     n: u64,
 ) {
+    let send = |what| {
+        let _ = events.send(AudioEvent::Player(Note { win, n, what }));
+    };
+    let mut child = match child.await {
+        Ok(child) => child,
+        Err(e) => return send(What::NotStarted(e.kind())),
+    };
+    tracing::debug!(win, n, "audio: PC player started");
+    let mut stdin = child.stdin.take().expect("piped stdin");
     let what = loop {
         let block = ring.lock().unwrap().pop();
         match block {
@@ -214,7 +216,7 @@ async fn feed(
     drop(stdin);
     let _ = child.start_kill();
     let _ = child.wait().await;
-    let _ = events.send(AudioEvent::Player(Note { win, n, what }));
+    send(what);
 }
 
 #[cfg(test)]
@@ -385,20 +387,97 @@ mod tests {
                 let mut audio = Audio::new(config);
                 audio.opened(3, meta());
                 let now = Instant::now();
-                for i in 0..100u64 {
+                audio.sound(3, &block(0), now);
+                let failed = pump(&mut audio, Duration::from_secs(5), |a| {
+                    a.state(3).player == PcState::Failed(PLAYER_FAILED)
+                })
+                .await;
+                assert!(failed, "{:?}", audio.state(3));
+                for i in 1..100u64 {
                     let at = now + Duration::from_millis(i * 590);
                     audio.sound(3, &block(i as usize), at);
+                    pump(&mut audio, Duration::from_millis(1), |_| false).await;
                 }
                 pump(&mut audio, Duration::from_millis(100), |_| false).await;
                 assert_eq!(audio.state(3).player, PcState::Failed(PLAYER_FAILED));
                 assert_eq!(log.text().lines().count(), 1, "{}", log.text());
                 assert_eq!(log.count("WARN", "win=3"), 1);
                 audio.sound(3, &block(0), now + Duration::from_secs(61));
+                pump(&mut audio, Duration::from_secs(5), |_| {
+                    log.text().lines().count() >= 2
+                })
+                .await;
                 assert_eq!(log.text().lines().count(), 2, "{}", log.text());
                 assert_eq!(log.count("WARN", "win=3"), 2);
             });
         });
         let _ = std::fs::remove_dir(&empty);
+    }
+
+    /// The spawner, not the caller's thread, is the children's death-signal parent: a player
+    /// started from a thread that then exits lives on.
+    #[test]
+    fn player_outlives_the_thread_that_started_it() {
+        let stubs = Stubs::new();
+        stubs.write("no-read", "");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let audio = Arc::new(std::sync::Mutex::new(Audio::new(stubs.config())));
+        let handle = rt.handle().clone();
+        let starter = {
+            let audio = audio.clone();
+            std::thread::spawn(move || {
+                let _rt = handle.enter();
+                let mut audio = audio.lock().unwrap();
+                audio.opened(3, meta());
+                audio.sound(3, &block(0), Instant::now());
+            })
+        };
+        starter.join().unwrap(); // the starting thread is gone
+        rt.block_on(async {
+            assert!(wait(Duration::from_secs(5), || !stubs.pids().is_empty()).await);
+            let pid = stubs.pids()[0];
+            // Stays alive for well past the starter's exit.
+            let died = wait(Duration::from_millis(1200), || !alive(pid)).await;
+            assert!(!died, "the player died with the thread that started it");
+        });
+        drop(audio);
+        drop(rt);
+    }
+
+    /// `sound` never waits for a fork: with the spawner holding this stub's start, calls return
+    /// at once and the blocks are played once the child arrives.
+    #[test]
+    fn sound_returns_while_the_spawner_is_busy() {
+        let stubs = Stubs::new();
+        child::test_hold::set(&stubs.dir.join("pw-cat"), Duration::from_millis(600));
+        rt().block_on(async {
+            let mut audio = Audio::new(stubs.config());
+            audio.opened(3, meta());
+            let t0 = Instant::now();
+            let mut want = Vec::new();
+            for i in 0..3 {
+                audio.sound(3, &block(i), Instant::now());
+                want.extend(block(i));
+            }
+            assert!(
+                t0.elapsed() < Duration::from_millis(100),
+                "{:?}",
+                t0.elapsed()
+            );
+            assert_eq!(audio.state(3).player, PcState::Running);
+            assert_eq!(stubs.starts(), 0, "the hold did not hold");
+            let ok = wait(Duration::from_secs(5), || {
+                stubs.read("in.1").map(|b| b.len()) == Some(3 * BLOCK_BYTES)
+            })
+            .await;
+            assert!(ok, "the queued blocks were not played");
+            assert!(t0.elapsed() >= Duration::from_millis(600));
+            assert_eq!(stubs.read("in.1").unwrap(), want);
+        });
     }
 
     const SECRET: &str = "zq7-agent-secret-5813";

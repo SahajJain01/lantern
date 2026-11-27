@@ -50,6 +50,7 @@ pub(super) struct Echo {
     programs: Programs,
     conf_path: PathBuf,
     inner: Mutex<Inner>,
+    gate: tokio::sync::Mutex<()>,
 }
 
 struct Inner {
@@ -69,27 +70,38 @@ impl Echo {
                 users: 0,
                 child: None,
             }),
+            gate: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// Joins the canceller, starting it (conf rewritten) when none runs.
-    pub(super) fn acquire(self: &Arc<Self>) -> io::Result<Lease> {
-        let mut inner = self.inner.lock().unwrap();
-        // A canceller that died on its own is started again.
-        let exited = match inner.child.as_mut() {
-            Some(child) => !matches!(child.try_wait(), Ok(None)),
-            None => true,
+    /// Joins the canceller, starting it (conf rewritten) when none runs. Starts are serialized
+    /// by `gate`; the lease exists before the spawn is awaited, so a capture aborted meanwhile
+    /// gives its use back (and a child that arrives for nobody is dropped, i.e. killed).
+    pub(super) async fn acquire(self: &Arc<Self>) -> io::Result<Lease> {
+        let _gate = self.gate.lock().await;
+        let lease = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.users += 1;
+            Lease(self.clone())
         };
-        if exited {
-            inner.child = None;
+        let running = {
+            let mut inner = self.inner.lock().unwrap();
+            // A canceller that died on its own is started again.
+            match inner.child.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(None)),
+                None => false,
+            }
+        };
+        if !running {
             write_conf(&self.conf_path)?;
             let args = [OsStr::new("-c"), self.conf_path.as_os_str()];
-            let child = child::spawn(&self.programs.pipewire, args, Stdio::null(), Stdio::null())?;
+            let child =
+                child::spawn(&self.programs.pipewire, args, Stdio::null(), Stdio::null()).await?;
+            let mut inner = self.inner.lock().unwrap();
             tracing::debug!(users = inner.users, "audio: echo canceller started");
             inner.child = Some(child);
         }
-        inner.users += 1;
-        Ok(Lease(self.clone()))
+        Ok(lease)
     }
 }
 

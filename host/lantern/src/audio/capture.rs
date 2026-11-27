@@ -169,7 +169,7 @@ impl Capture {
                     "audio: PC capture refused: {why}"
                 );
             }
-            What::Failed | What::Exited | What::Stuck => {
+            What::Failed | What::Exited | What::Stuck | What::NotStarted(_) => {
                 self.state = PcState::Failed(CAPTURE_FAILED);
                 self.echo = None;
                 self.last_fail = Some(now);
@@ -241,7 +241,9 @@ impl Job {
             &args,
             Stdio::null(),
             Stdio::piped(),
-        ) {
+        )
+        .await
+        {
             Ok(child) => child,
             Err(e) => {
                 tracing::debug!(win = self.win, n = self.n, error = %e.kind(), "audio: PC capture could not start");
@@ -279,7 +281,7 @@ impl Job {
     /// Joins the canceller and waits up to `ec_ready` for its source: the target and lease
     /// when it appears, else no target (the default source) and `Unavailable`.
     async fn canceller(&self) -> (Option<String>, EchoUse, Option<Lease>) {
-        let lease = match self.echo.acquire() {
+        let lease = match self.echo.acquire().await {
             Ok(lease) => lease,
             Err(e) => {
                 tracing::warn!(win = self.win, n = self.n, error = %e.kind(), "audio: the echo canceller could not start");
@@ -326,7 +328,9 @@ impl Drop for Counts {
 
 /// `pactl` with `args`, its stdout when it exits 0 within [`TOOL_LIMIT`].
 async fn pactl(config: &AudioConfig, args: &[&str]) -> Option<String> {
-    let child = child::spawn(&config.programs.pactl, args, Stdio::null(), Stdio::piped()).ok()?;
+    let child = child::spawn(&config.programs.pactl, args, Stdio::null(), Stdio::piped())
+        .await
+        .ok()?;
     let out = tokio::time::timeout(TOOL_LIMIT, child.wait_with_output())
         .await
         .ok()?
