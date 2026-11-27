@@ -186,6 +186,16 @@ outcome.
 
 ## C. One phone audio stream
 
+> **2026-11-27:** Sahaj decided that the sound and the microphone of apps *in Lantern windows* go
+> through the PC per window, over Lantern's own link (design
+> `2026-11-27-lantern-window-audio-design.md`, spike S10, built right after Plans 8b and 8c). That
+> covers most of what this section was for, by a different mechanism (per-app audio rules, not the
+> whole-phone mix), and it carries calls, which this section could not. What remains here is the
+> sound of everything without a window (notification sounds, a player left running). Decision 6 is
+> answered for window apps (silent on the phone); decisions 5 and 7 are still open for the rest.
+> The audio frame kind sketched below is taken by that design for window streams; stream 0 stays
+> free for this section.
+
 **For Sahaj:** sound from the phone's apps (a video, a game, notification sounds) plays through the
 PC's speakers or headset. It shows up in KDE's volume applet as "Lantern — Xiaomi 11T Pro", where
 it can be turned down or muted.

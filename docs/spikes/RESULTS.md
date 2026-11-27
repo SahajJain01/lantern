@@ -290,6 +290,67 @@ probe uninstalled; `/data/local/tmp` as before (ART had created an empty `dalvik
 probe's classpath; removed); no `LanternProbe` display; no `uiautomator` or probe process; the live
 helper and its Cleanup unchanged.
 
+## S10 One app's sound and microphone over adb, per uid (2026-11-27)
+
+Driver `spikes/s10_audio.py` (phases in its docstring), shell probe `dev.lantern.probeshell.AudioMix`
+(a second shell-uid `app_process`, as the helper is), probe app `dev.lantern.probe.audio` (its own uid: a
+shell-only foreground service that plays a tone and looks for a tone in what it records; numbers only,
+nothing stored). Motorola `ZD222LMDFV` only (Android 16, PIN keyguard, Intune work profile), with
+lanternd's session and a Lantern window left running. The Xiaomi was not touched: everything below is
+unverified on Android 17. Raw run: `spikes/raw/s10_ZD222LMDFV_*` (git-ignored). Every step first read
+the phone's audio mode and refused unless it was `MODE_NORMAL`; the probe never set the mode.
+
+The mechanism is Android's dynamic audio policy (`android.media.audiopolicy`, hidden system API, by
+reflection): `AudioManager.registerAudioPolicy` with one `AudioMix` whose rule is `RULE_MATCH_UID` and
+whose route flag is `ROUTE_FLAG_LOOP_BACK`, PCM 16 bit, 48 kHz, stereo.
+- **Sound:** a players mix. `AudioPolicy.createAudioRecordSink(mix)` gives an `AudioRecord` that reads
+  everything the uid plays; nothing of it reaches a real output.
+- **Microphone:** a mix with `setTargetMixRole(MIX_ROLE_INJECTOR)`. `createAudioTrackSource(mix)` gives an
+  `AudioTrack`; what is written to it is what the uid's `AudioRecord`s read, instead of a microphone.
+The shell holds what registration checks (`MODIFY_AUDIO_ROUTING`, `CAPTURE_AUDIO_OUTPUT`, `RECORD_AUDIO`).
+The context was scrcpy's `FakeContext` after `Workarounds.apply()`, on a prepared main looper.
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Register from the shell uid | **Works.** `registerAudioPolicy` returned 0 in 13-40 ms (players) and 71-235 ms (injector) |
+| 2 | The app's sound, rule first | **Captured, bit for bit.** A 1 kHz tone of peak 1600 arrived as rms 1131 with a tone share of 1.0, for voice-call usage and for media usage alike. The app's `AudioTrack.getRoutedDevice()` read type 25 (`REMOTE_SUBMIX`) throughout: nothing went to the speaker or to Bluetooth. The level is fixed (the phone's volume does not scale it) |
+| 3 | The app's microphone, rule first | **Fed, bit for bit.** A 440 Hz tone of peak 8000 written by the probe was read by the app as rms 5656, share 1.0, for `VOICE_COMMUNICATION` and for `MIC`; routed device 25, `isClientSilenced` false |
+| 4 | Both at once | Works; the app's own 1 kHz playback did not appear in what it recorded (share of 440 Hz stayed 1.0), so the phone does not mix an app's sound into its microphone |
+| 5 | Streams already open | **Taken over and given back.** An app already recording switched to our samples within the same second the rule was registered, and back to the phone's then-current microphone when it was removed; an app already playing moved to `REMOTE_SUBMIX` within about a second and back afterwards. No error in the app either way |
+| 6 | The rule holder dies | `kill -9` of the probe: both rules gone 0.6 s later (`dumpsys audio` shows the one system policy with 0 mixes again); the app kept playing and recording on the phone's own devices, no error |
+| 7 | Real samples over adb | `adb shell -T` carries raw PCM both ways (stdout clean, stderr separate). A PC file went mic leg -> app -> the app's echo -> sound leg -> PC file unchanged (rms 5656, share 1.0 for 9 of 9 full seconds) |
+| 8 | How many rules | **10.** Five sound + microphone pairs registered (uids nobody uses); the 11th `registerAudioPolicy` returned -1. Everything was released |
+| 9 | A work-profile app's uid | Readable by the shell on this phone although its admin sets `no_debugging_features`: `IPackageManager.getPackageUid(pkg, 0, user)`, `getApplicationInfo(pkg, 0, user).uid` and `ILauncherApps.getApplicationInfo(...)` all gave the uid in user 10; `getPackageUid(pkg, MATCH_ANY_USER, 0)` gave the user-0 uid of the same app id. (`pm list packages --user 10` from the shell throws.) |
+| 10 | Knowing when the app records | `AudioManager.registerAudioRecordingCallback` on a `HandlerThread`: the callback came 0.3 s after the app started recording and 0.4 s after it stopped, and `AudioRecordingConfiguration.getClientUid()` (hidden) was readable |
+| 11 | The real case, with Sahaj | **Works.** A work-profile remote-desktop app in a Lantern window, a Teams test call inside it, Bluetooth between phone and PC disconnected: `pw-cat --playback` fed by the sound leg and `pw-cat --record` (the PC's default source) feeding the microphone leg. During both calls (51 s and 40 s) `dumpsys media.audio_policy` showed `AUDIO_DEVICE_IN_REMOTE_SUBMIX` as the only input device and `AUDIO_DEVICE_OUT_REMOTE_SUBMIX` as the only playing output. He heard the far side and his own recording. The app itself set its communication device to the phone's speaker and earpiece during the call; that had no effect on where its streams went |
+| 12 | Beside a held Bluetooth call route | With another shell process holding `setCommunicationDevice(BT SCO)` (the earlier workaround) the rules still won for the matched uid (routed device 25, not 7) |
+
+Side effects looked for: the settings table (`default_input_method`, `enabled_input_methods`,
+`accessibility_enabled`, `stay_on_while_plugged_in`, `mode_ringer`, two volume keys) was identical before
+and after; the audio mode was never changed by the probe; `dumpsys audio` listed one extra
+`CommunicationRouteClient` for some seconds after a test in two of four reads (not explained; gone at the
+next read). Starting the probe's microphone foreground service with `am start-foreground-service` from
+the shell worked without an activity.
+
+Not measured: latency of either direction; clock drift over a long call; Android 17 (the Xiaomi); an app
+that sets `ALLOW_CAPTURE_BY_NONE` (a players mix without the render flag is not subject to the opt-out in
+AOSP, read from source); what a second holder of the same uid's rule does; `AudioPolicy.updateMixingRules`;
+the phone's own ringtone and an ordinary phone call while a rule is held.
+
+Phone state afterwards: probe uninstalled, `/data/local/tmp` as before, no probe process, one system audio
+policy with 0 mixes, the live helper and its window unchanged.
+
+**The echo Sahaj heard in row 11** (the far side's prompt, quietly, in his own recording) was not the
+phone. Measured on the PC alone, with no phone in the path: a 19 kHz tone played at -20 dBFS to the
+earphone output appeared in the PC's capture at -54 dBFS (floor -119), and a 1 kHz tone at -46 dBFS
+appeared at -93 dBFS (floor -110). The PC's capture input is the combo jack's headset microphone
+(`Headset Mic`, +18 dB), `Loopback Mixing` is disabled, and the capture stream was linked to the default
+source, not to a monitor. Coupling that grows with frequency is electrical, in the jack or the cable, not
+sound leaking from an earbud. No echo canceller runs on this PC; PipeWire's
+`libpipewire-module-echo-cancel` and `libspa-aec-webrtc` are installed, and
+`pactl load-module module-echo-cancel` loaded and unloaded without changing the default sink or source.
+Whether it removes this bleed is **not measured** (one attempt with quiet noise was inconclusive).
+
 ## Not verified (needs Sahaj or a later test)
 
 - **Gamepad re-association** to a different display (Lantern's own UHID path); scrcpy pins it.

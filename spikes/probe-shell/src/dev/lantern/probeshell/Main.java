@@ -20,6 +20,10 @@ public class Main {
     static void run(String[] a) throws Exception {
         Map<String,String> o=options(a);
         if(a[0].equals("ui")){UiProbe.run();return;}
+        if(a[0].equals("audio")){AudioMix.run(Integer.parseInt(o.get("uid")));return;}
+        if(a[0].equals("uid")){UidProbe.run(o.get("pkg"),Integer.parseInt(o.get("user")));return;}
+        if(a[0].equals("audio-limit")){AudioMix.limit(Integer.parseInt(o.get("pairs")));return;}
+        if(a[0].equals("audio-bridge")){AudioMix.bridge(Integer.parseInt(o.get("uid")),o.get("leg"));return;}
         if(a[0].equals("vd") && a.length>1 && a[1].equals("resize-bench")){
             try(VdBench v=vd(o)){
                 v.launch("dev.lantern.probe");v.drain(5000,null);
