@@ -4476,7 +4476,7 @@ class Plan8bSheetTests(unittest.TestCase):
         sleep = PREFIX8B + "run -- adb -s ZD222LMDFV shell input keyevent KEYCODE_SLEEP"
         self.assertEqual(set(adb), {sleep})
         per_step = {b: plan8b_lines(t).count(sleep) for b, t in plan8b_steps(sheet).items()}
-        self.assertEqual(per_step, {"B0": 0, "B1": 0, "B2": 0, "B3": 0, "B4": 2, "B5": 1})
+        self.assertEqual(per_step, {"B0": 0, "B1": 0, "B2": 0, "B3": 0, "B4": 1, "B5": 1})
         for words in ("never runs `adb kill-server`, `adb start-server`",
                       "`adb reconnect` or a reboot", "never asks him to replug the Motorola",
                       "the Motorola gate", "`TCS FREE` is needed",
@@ -4586,9 +4586,20 @@ class Plan8bSheetTests(unittest.TestCase):
         b4 = " ".join(steps["B4"].split())
         for words in ("**and `pin_rejected=False`**", "Nothing is asked of him",
                       "makes B4's attempt one wrong attempt",
-                      "B4's race: an agent's call at the moment he unlocks",
-                      "**no PIN typed while he unlocked**", "journal pin --since-mark b4b"):
+                      ):
             self.assertIn(words, b4)
+        # Fix round 2 (F2-R1): no race step; m-PC1 is a known minor that no sheet step checks
+        full = (HERE.parent / "docs/HANDOFF.md").read_text()
+        self.assertNotRegex(full, r"\bb4b\b")  # (`3b4b74e` is an old commit)
+        for gone in ("B4's race", "B4 race", "fingerprint unlock lands"):
+            self.assertNotIn(gone, full)
+        self.assertNotRegex(full, r"\brace check")  # ("grace check" is item 31's)
+        flat = " ".join(full.split())
+        # decision 3's note and the known minor both, never the old `ok=false` wording
+        self.assertEqual(flat.count("`unlock result ok=true reason=already unlocked` then `saved "
+                                    "PIN: unlocked the phone`"), 2)
+        self.assertNotIn("ok=false reason=already unlocked", flat)
+        self.assertIn("no sheet step checks it", flat)
 
     def test_the_seed_and_the_large_clip_and_the_observations(self):
         """T5 (the seed is followed by his PC-clipboard check), F6 (the large-clip observation
@@ -4775,12 +4786,11 @@ class Plan8bSheetTests(unittest.TestCase):
             self.assertIn(f"{M}: 1 saved", last[f"saved-pins {M}"][1])
             got = [o for c, r, o in log if c.startswith("mcp unlock_phone")]
             self.assertEqual([g.splitlines()[1] for g in got],
-                             ["outcome=unlocked", "outcome=already_unlocked",
-                              "outcome=already_unlocked"])  # B4, its check, its race (b4b)
+                             ["outcome=unlocked", "outcome=already_unlocked"])  # B4, its check
             self.assertIn(f"{M} PHONE LOCKED after", last[f"phone-lock {M} --wait-locked 30"][1])
             self.assertIn(f"{M} PHONE UNLOCKED", last[f"phone-lock {M}"][1])
             sleeps = [c["argv"] for c in w.calls() if c["tool"] == "phone:input"]
-            self.assertEqual(sleeps, [["keyevent", "KEYCODE_SLEEP"]] * 2)  # B4 and its race
+            self.assertEqual(sleeps, [["keyevent", "KEYCODE_SLEEP"]])  # B4 only
             for s in (X, M):  # R2: found unlocked, ends unlocked
                 self.assertEqual(last[f"phone-lock {s} --compare"][1].strip(),
                                  f"{s} AS FOUND: PHONE UNLOCKED")

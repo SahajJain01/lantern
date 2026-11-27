@@ -470,7 +470,7 @@ the latter). Every command is `python3 tools/acc.py --dir ~/lantern-acceptance-8
 run from the worktree's top directory. B1's `record-pc`, `record` and `a11y --record` write this
 sheet's own step-1 records there; B5 restores to them. Its other files: `install8b.log`,
 `items51-53.log`, `item54.log`, `windows-b1.json`, `opened.txt`, `phone-lock-<serial>.json` (each
-phone's lock as B1 found it), `b2-seed` and `b2-big` (only if B2 seeds) and the marks `b3`, `b4`, `b4b`.
+phone's lock as B1 found it), `b2-seed` and `b2-big` (only if B2 seeds) and the marks `b3`, `b4`.
 
 **Known facts this sheet starts from (27 Nov):**
 - The Xiaomi's `accelerometer_rotation` read 1 on 27 Nov, while Plan 8a's R1 baseline recorded 0.
@@ -556,7 +556,7 @@ On the Motorola:
   and the end of B2's suite run (both restart lanternd), at B4's `connect`, at B5's
   `restore-flags`, start and `reconnect` (only if B1 found it live), and at every re-run of
   these. So: at most one automatic attempt per such start that finds the Motorola locked, plus
-  B4's own one (its deliberate lock) and B4's race (`b4b`, at most one). Each is free when the
+  B4's own one (its deliberate lock). Each is free when the
   saved PIN is still the phone's PIN, and each leaves the phone unlocked (B5 locks it back if B1
   found it locked). If he changed the phone's PIN since saving it, the first one is **one wrong
   attempt** (it counts toward the phone's lockout) and Lantern forgets the saved PIN, so no later
@@ -593,9 +593,7 @@ B0. **Tell Sahaj first** (one message, before B1):
    > that is one wrong attempt and Lantern forgets the saved PIN). This sheet never switches the
    > row on or off. With that row on, Lantern also types your saved PIN once by itself whenever
    > this sheet starts a Motorola session while the phone is locked (the install, each Lantern
-   > restart, a connect; each is listed in the sheet, and once more in B4's race check if you
-   > agree to it, which can make Lantern forget the saved PIN if its try and your fingerprint
-   > overlap); free when the saved PIN is right, and if you changed the phone's
+   > restart, a connect; each is listed in the sheet); free when the saved PIN is right, and if you changed the phone's
    > PIN since saving it, the first of them is one wrong attempt and Lantern forgets the saved
    > PIN. I never restart Lantern while such an attempt is running. I note whether each phone is
    > locked before anything and leave it so at the end (I lock the Motorola again myself if it
@@ -897,35 +895,6 @@ B4. **The saved PIN through an agent** (Motorola; only when B1's `flags` showed 
    - No step locks, disconnects or restarts anything while the attempt is in flight.
    - **Sahaj:** leaves the phone alone. **PIN:** none typed by him (Lantern types the saved one
      once).
-
-   **B4's race: an agent's call at the moment he unlocks** (only after B4 passed above, only if
-   he agrees and has a fingerprint on the Motorola; else skipped, recorded "unlock_phone while he
-   unlocks: not run"). `unlock_phone` at the moment he unlocks may start Plan 7's wallet lookup
-   and hand the saved PIN to the helper, which then finds the phone unlocked and types nothing
-   (no second attempt). Cost: no PIN of his; at most Lantern's one saved-PIN attempt if the call
-   wins the race (the PIN is right: B4 just used it). If Lantern's attempt and his fingerprint
-   overlap at the lock screen, Plan 7 may log `saved PIN: unlock not confirmed; forgetting it`:
-   the saved PIN is then forgotten (the row stays ticked; his next PIN typed in Lantern's dialog
-   saves it again). Say this when asking him. Tell him: "I'm locking the Motorola again;
-   when I say now, unlock it at once with your fingerprint." Then (nothing in flight, as above):
-
-   ```sh
-   python3 tools/acc.py --dir ~/lantern-acceptance-8b mark b4b
-   python3 tools/acc.py --dir ~/lantern-acceptance-8b run -- adb -s ZD222LMDFV shell input keyevent KEYCODE_SLEEP
-   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV --wait-locked 30
-   python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp unlock_phone '{"serial": "ZD222LMDFV"}'
-   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin --since-mark b4b
-   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV
-   ```
-
-   - Say "now" to him and start the `unlock_phone` line in the same moment (no wait between).
-     Any outcome is fine. Checked: **no PIN typed while he unlocked**: `journal pin` shows no
-     `saved PIN: forgotten`, and a `saved PIN: handed to the session` in it ends with `unlock
-     result ok=false reason=already unlocked` or `saved PIN: not typed, kept` (the helper found
-     the phone unlocked and typed nothing), or with `saved PIN: unlocked the phone` (the call
-     won the race: one saved-PIN attempt, before his fingerprint); then `NO ATTEMPT IN FLIGHT`.
-     Record which. `PHONE UNLOCKED`.
-   - **Sahaj:** unlocks by fingerprint when told. **PIN:** none of his.
 
 B5. **Restore** (also the end after any stop). Each phone as B1 found it. With lanternd running:
 
@@ -3473,8 +3442,9 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
   open landing); what an `open_notification` on an already open window of a locked phone does
   (the agent is answered `opened` with no lock check); whether a clip of a few hundred KB
   answers `clip_unavailable` (Android's 1 MB binder limit) rather than `too_large` or reading back
-  whole (B2's large-clip observation); and that an `unlock_phone` at the moment he unlocks types
-  no PIN (B4's race).
+  whole (B2's large-clip observation). Not checked on a device, by design: an `unlock_phone` at
+  the moment he unlocks (m-PC1, host-tested only; a forced race could type his PIN into the app
+  in front).
 - **Lantern's KWin script on his desktop** (fix round 2 for item 48): host-tested against a fake
   KWin on a private bus and under node with a fake `workspace`; a throwaway copy of the same
   mechanism kept a test window from taking focus in the live KWin, but that run was on a locked
@@ -4329,11 +4299,11 @@ review rulings folded in (design amendments 23–27 hold the reasons):
    `waiting` note and the tool's description say the same (final code wave `02a8f38`, ruling C5:
    "its unlock notice is shown unless the user dismissed it, and the tray's Unlock row
    remains"). With no prompt, `unlock_unavailable` comes before any lock read.
-   *Unlock at the moment he unlocks (final review m-PC1, not changed):* a call whose lock read
-   still saw the phone locked may start Plan 7's wallet lookup and hand the saved PIN to the
-   helper, which re-reads the lock, finds the phone unlocked and types nothing (no second
-   attempt; `unlock result` reason `already unlocked`). The run sheet's B4 race checks that no
-   PIN is typed.
+   *Unlock at the moment he unlocks (final review m-PC1, not changed, a known minor):* a call
+   whose lock read still saw the phone locked may start Plan 7's wallet lookup and hand the saved
+   PIN to the helper, which re-reads the lock, finds the phone unlocked and types nothing (no
+   second attempt). lanternd's journal then shows `unlock result ok=true reason=already unlocked`
+   then `saved PIN: unlocked the phone`. Host-tested only; no sheet step checks it.
 4. **`unlock_phone` is not paused by his input** (it injects nothing into a Lantern window).
 5. **Clipboard on a locked phone waits for the unlock outcome** and answers the error `locked`,
    `phone locked; unlock attempted: unlocked` or `… waiting (<detail>)` (the prompt's own
@@ -4566,7 +4536,9 @@ Lantern, so the phone display keeps that aspect and the PC window letterboxes in
   - Final review (F7, docs only): an empty clipboard and a non-text clip (a picture, a file link)
     give the agent the same answer, no text; the docs never say a read tells them apart. (m-PC1):
     an `unlock_phone` at the moment he unlocks may start Plan 7's wallet lookup and hand the saved
-    PIN on, which the helper then drops typing nothing (Plan 8b decision 3; B4's race checks it).
+    PIN on; the helper finds the phone unlocked and types nothing: `unlock result ok=true
+    reason=already unlocked` then `saved PIN: unlocked the phone` (Plan 8b decision 3; host-tested
+    only, no sheet step checks it).
     The final code wave built the rest of the final review's binding rulings: C4 (`biased;` in
     the prompt's loop, `4f64222`: a tray click queued behind its phone's `Locked` is honoured),
     phone F1 (`120ae4f`), F5 (`8d39f44`), C5 (`02a8f38`), and the suite's S-N1 (`6693f88`, item
