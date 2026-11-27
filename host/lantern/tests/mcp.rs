@@ -567,6 +567,25 @@ async fn end_to_end_clipboard() {
 /// byte a control character, six bytes once JSON-escaped) fits `lantern mcp`'s line and reaches
 /// the helper whole; one byte more is answered `too_large` by lanternd, under the request's own
 /// id (not a `message too large` with a null id).
+/// How long a 6 MiB line may take through `lantern mcp` and lanternd (debug build, and the
+/// workspace's tests running in parallel): parsing, encoding and framing it is not instant.
+const BIG: Duration = Duration::from_secs(30);
+
+/// The next helper frame that is not a `bye`, within [`BIG`].
+async fn big_helper_control(helper: &mut FakeHelper) -> Control {
+    loop {
+        let f = timeout(BIG, helper.from_daemon.recv())
+            .await
+            .expect("helper received nothing from the daemon")
+            .unwrap();
+        if f.stream == 0 && decode(&f) == Control::Bye {
+            continue;
+        }
+        assert_eq!(f.stream, 0, "8b's helper frames go on stream 0");
+        return decode(&f);
+    }
+}
+
 #[tokio::test]
 async fn write_clipboard_of_max_clip_reaches_lanternd() {
     let scratch = Scratch::new();
@@ -580,7 +599,7 @@ async fn write_clipboard_of_max_clip_reaches_lanternd() {
         "the text is not worst-case escaped"
     );
     let id = mcp.call("write_clipboard", args).await;
-    let Control::ClipWrite { id: rid, text: got } = helper_control(&mut helper).await else {
+    let Control::ClipWrite { id: rid, text: got } = big_helper_control(&mut helper).await else {
         panic!("the helper got something else than clip_write");
     };
     assert!(got.expose() == max, "the helper got another text");
@@ -592,7 +611,7 @@ async fn write_clipboard_of_max_clip_reaches_lanternd() {
         error: None,
     };
     helper.send(control(0, written));
-    let r = mcp.result(&id).await;
+    let r = mcp.answer_within(&id, BIG).await["result"].clone();
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(text(&r), json!({"serial": "dev", "written": true}));
     // One byte more: lanternd's too_large, under this request's id; nothing reaches the helper.
@@ -600,7 +619,7 @@ async fn write_clipboard_of_max_clip_reaches_lanternd() {
     let id = mcp
         .call("write_clipboard", json!({"serial": "dev", "text": over}))
         .await;
-    let v = mcp.answer(&id).await;
+    let v = mcp.answer_within(&id, BIG).await;
     assert_eq!(v["id"], id);
     let r = v.get("result").cloned().expect("a protocol error");
     assert_eq!(error_code(&r), "too_large");
