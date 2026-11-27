@@ -4473,8 +4473,10 @@ class Plan8bSheetTests(unittest.TestCase):
                         "kwallet", "busctl monitor", "--secs"):
                 self.assertNotIn(bad, l)
         adb = [l for l in lines if " adb " in l or l.startswith("adb")]
-        self.assertEqual(adb, [PREFIX8B + "run -- adb -s ZD222LMDFV shell input keyevent "
-                               "KEYCODE_SLEEP"])
+        sleep = PREFIX8B + "run -- adb -s ZD222LMDFV shell input keyevent KEYCODE_SLEEP"
+        self.assertEqual(set(adb), {sleep})
+        per_step = {b: plan8b_lines(t).count(sleep) for b, t in plan8b_steps(sheet).items()}
+        self.assertEqual(per_step, {"B0": 0, "B1": 0, "B2": 0, "B3": 0, "B4": 2, "B5": 1})
         for words in ("never runs `adb kill-server`, `adb start-server`",
                       "`adb reconnect` or a reboot", "never asks him to replug the Motorola",
                       "the Motorola gate", "`TCS FREE` is needed",
@@ -4497,7 +4499,7 @@ class Plan8bSheetTests(unittest.TestCase):
                       "the saved-PIN path through an agent was not run on a phone",
                       "--manual --only 54",
                       "The operator does every click", "No cable is pulled in this sheet",
-                      "never interleaved with it", "zen 20e9318", "zen ZD222LMDFV",
+                      "never interleaved with this sheet", "zen 20e9318", "zen ZD222LMDFV",
                       "Do Not Disturb", "`ATTEMPT IN FLIGHT`", "`choices` `AS FOUND` per phone",
                       "the Remember row's state", "Check while you're there",
                       "`KEYCODE_PASTE`", "`getPrimaryClip()`", "`dumpsys trust`",
@@ -4508,6 +4510,102 @@ class Plan8bSheetTests(unittest.TestCase):
                       "costs nothing when that PIN is right", "put back afterwards",
                       "Your PC clipboard is not changed", "Test notifications pop up"):
             self.assertIn(words, b0)
+
+    def test_a_fresh_journal_pin_right_before_every_session_start_and_stop(self):
+        """R1: the line before each install, suite run, connect, restore-flags, start and
+        reconnect is `journal pin`; the Quit follows the second `journal pin` of B5's first
+        block; and the cost is said up front."""
+        steps = plan8b_steps(plan8b_sheet())
+        starts = 0
+        for b in ("B1", "B2", "B3", "B4", "B5"):
+            lines = [l for l in plan8b_lines(steps[b]) if l.startswith(PREFIX8B)]
+            for i, l in enumerate(lines):
+                argv = plan8b_argv(l)
+                if (argv[:1] in (["connect"], ["restore-flags"], ["reconnect"])
+                        or "build.py install" in l or "device_test.py" in l
+                        or "systemctl --user start lanternd" in l):
+                    starts += 1
+                    with self.subTest(b=b, line=l):
+                        self.assertGreater(i, 0)
+                        self.assertEqual(plan8b_argv(lines[i - 1])[:2], ["journal", "pin"])
+        self.assertEqual(starts, 8)  # B1 1, B2 1, B3 2, B4 1, B5 restore-flags, start, reconnect
+        b5 = steps["B5"]
+        first = plan8a_blocks(b5)[0].split("\n")
+        first = [l.strip() for l in first if l.strip()]
+        self.assertEqual(plan8b_argv(first[-1]), ["journal", "pin"])
+        self.assertEqual(plan8b_argv(first[-2]), ["restore-flags"])
+        sheet = " ".join(plan8b_sheet().split()).replace(" > ", " ")
+        for words in ("A fresh `journal pin` right before every line that can start a Motorola "
+                      "session or stop lanternd", "makes Lantern **forget his saved PIN**",
+                      "**Lantern's automatic saved-PIN attempts**",
+                      "Plan 7 types the saved PIN once each time a Motorola session starts while "
+                      "the phone is locked", "the first one is **one wrong attempt**",
+                      "Lantern also types your saved PIN once by itself whenever this sheet "
+                      "starts a Motorola session while the phone is locked",
+                      "I never restart Lantern while such an attempt is running"):
+            self.assertIn(words, sheet)
+
+    def test_each_phones_lock_is_recorded_first_and_put_back_last(self):
+        """R2 and T8: B1 records both phones' lock before anything and reads `procs` on both
+        before the accessibility baseline; B5 compares both after the last session start and
+        locks a Motorola found locked back with the one lock line."""
+        steps = plan8b_steps(plan8b_sheet())
+        b1 = [plan8b_argv(l) for l in plan8b_lines(steps["B1"])]
+        self.assertEqual(b1[:4], [["attached", X], ["attached", M], ["phone-lock", X, "--record"],
+                                  ["phone-lock", M, "--record"]])
+        for s in (X, M):
+            self.assertLess(b1.index(["procs", s]), b1.index(["a11y", X, "--record"]))
+        b5 = [plan8b_argv(l) for l in plan8b_lines(steps["B5"])]
+        cmp_m = b5.index(["phone-lock", M, "--compare"])
+        self.assertLess(b5.index(["reconnect"]), b5.index(["phone-lock", X, "--compare"]))
+        self.assertLess(b5.index(["reconnect"]), cmp_m)
+        self.assertEqual(b5[cmp_m - 2][:2], ["journal", "pin"])
+        self.assertEqual(b5[cmp_m + 1:], [
+            ["run", "--", "adb", "-s", M, "shell", "input", "keyevent", "KEYCODE_SLEEP"],
+            ["phone-lock", M, "--wait-locked", "30"], ["phone-lock", M, "--compare"]])
+        text = " ".join(steps["B5"].split())
+        for words in ("`ZD222LMDFV DIFFERS: found PHONE LOCKED, now PHONE UNLOCKED`: lock it back",
+                      "a plain lock opens no stretch, so Lantern types nothing",
+                      "`DIFFERS: found PHONE UNLOCKED, now PHONE LOCKED`: tell him; he unlocks it "
+                      "himself", "this sheet never types his PIN"):
+            self.assertIn(words, text)
+
+    def test_b3_and_b4_ready_the_motorola_and_b4_needs_pin_rejected_false(self):
+        """R4 (B3 connects a Motorola B2's pinned run left waiting, then settles it ready, before
+        its lock read and item 54) and T7 (B4 requires pin_rejected=False and states the cost of
+        a changed PIN without asking him)."""
+        steps = plan8b_steps(plan8b_sheet())
+        for b in ("B3", "B4"):
+            argv = [plan8b_argv(l) for l in plan8b_lines(steps[b])]
+            order = [argv.index(x) for x in (["phones"], ["connect", M], ["settle", M, "ready"],
+                                              ["phone-lock", M])]
+            self.assertEqual(order, sorted(order), b)
+        b3 = [plan8b_argv(l) for l in plan8b_lines(steps["B3"])]
+        self.assertLess(b3.index(["mark", "b3"]), [i for i, a in enumerate(b3)
+                                                     if "tools/device_test.py" in a][0])
+        b4 = " ".join(steps["B4"].split())
+        for words in ("**and `pin_rejected=False`**", "Nothing is asked of him",
+                      "makes B4's attempt one wrong attempt",
+                      "B4's race: an agent's call at the moment he unlocks",
+                      "**no PIN typed while he unlocked**", "journal pin --since-mark b4b"):
+            self.assertIn(words, b4)
+
+    def test_the_seed_and_the_large_clip_and_the_observations(self):
+        """T5 (the seed is followed by his PC-clipboard check), F6 (the large-clip observation
+        only over the disposable text, which it puts back), item 52's focus observation and the
+        WAVE-A placeholder gone."""
+        sheet = " ".join(plan8b_sheet().split())
+        for words in ("ask him to check that his PC clipboard still holds what he last copied",
+                      "only when B2 seeded the Xiaomi", "`clip_unavailable` instead of "
+                      "`too_large`", "The last two lines put the disposable text back",
+                      "if the 3 s read still shows the notification's display, record that",
+                      "on an **already open** window of a locked Motorola"):
+            self.assertIn(words, sheet)
+        self.assertNotIn("<WAVE-A", plan8b_sheet())
+        b2 = [l for l in plan8b_lines(plan8b_steps(plan8b_sheet())["B2"])]
+        big = [i for i, l in enumerate(b2) if "b2-big" in l]
+        self.assertEqual(len(big), 2)
+        self.assertIn("--text-file b2-seed", b2[big[1] + 2])  # the seed put back after it
 
     def run_gate(self, home, lockfile=None, pgrep_rc=1):
         """The sheet's Motorola gate snippet with a scratch HOME and a stand-in pgrep, passed per
@@ -4541,7 +4639,7 @@ class Plan8bSheetTests(unittest.TestCase):
             self.assertEqual(self.run_gate(h, pgrep_rc=0), "TCS BUSY (a tcs run)")
 
     def test_the_seed_snippet_writes_exactly_the_disposable_text(self):
-        seed = [l for l in plan8b_lines(plan8b_sheet()) if "b2-seed'" in l or "> $HOME" in l]
+        seed = [l for l in plan8b_lines(plan8b_sheet()) if "b2-seed'" in l]
         self.assertEqual(len(seed), 1)
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as h:
             (Path(h) / "lantern-acceptance-8b").mkdir()
@@ -4574,31 +4672,37 @@ class Plan8bSheetTests(unittest.TestCase):
                 for s in (X, M):
                     if w.flags(s)["live"]:
                         acc_(["settle", s, "ready"])
-        b2 = list(lines("B2", skip=("b2-seed",)))
+        b2 = list(lines("B2", skip=("b2-seed", "b2-big")))
         for argv in b2:
             rc, out = acc_(argv)
             if argv[:1] == ["phones"] and not re.search(rf"{X}\s.*ready", out):
                 acc_(["connect", X])
-        if moto_step == "B3":
-            for argv in lines("B3"):
-                acc_(argv)
-        else:
-            for argv in lines("B4"):
-                if argv[:1] == ["phones"]:
-                    rc, out = acc_(argv)
-                    if not re.search(rf"{M}\s.*ready", out):
-                        acc_(["connect", M])
-                    continue
+        ready = False
+        for argv in lines(moto_step):
+            if argv[:1] == ["phones"]:
                 rc, out = acc_(argv)
-                if argv[:2] == ["mcp", "unlock_phone"]:  # LANTERN TYPES THE SAVED PIN
-                    w.update(lambda d: d["phones"][M].update(locked=False))
-                    w.update(lambda d: d["mcp"].update(unlock={"outcome": "already_unlocked"}))
-        b5 = list(lines("B5"))
-        quit_at = [a[0] for a in b5].index("restore-flags") + 1
-        for i, argv in enumerate(b5):
-            if i == quit_at:
+                ready = bool(re.search(rf"{M}\s.*ready", out))
+                continue
+            if ready and argv in (["connect", M], ["settle", M, "ready"]):
+                continue  # the sheet's connect lines are only for a Motorola not ready
+            rc, out = acc_(argv)
+            if argv == ["phone-lock", M] and "PHONE LOCKED" in out and moto_step == "B3":
+                w.update(lambda d: d["phones"][M].update(locked=False))  # HE UNLOCKS IT
+            if argv[:2] == ["mcp", "unlock_phone"]:  # LANTERN TYPES THE SAVED PIN
+                w.update(lambda d: d["phones"][M].update(locked=False))
+                w.update(lambda d: d["mcp"].update(unlock={"outcome": "already_unlocked"}))
+        compared, lockback = False, False
+        for argv in lines("B5"):
+            if argv[:1] == ["wait-down"]:
                 w.quit()  # THE OPERATOR CLICKS QUIT
-            acc_(argv)
+            back = "KEYCODE_SLEEP" in argv or argv[-2:] == ["--wait-locked", "30"] or (
+                argv == ["phone-lock", M, "--compare"] and compared)
+            if back and not lockback:
+                continue  # the lock-back lines: only when found locked and now unlocked
+            rc, out = acc_(argv)
+            if argv == ["phone-lock", M, "--compare"] and not compared:
+                compared = True
+                lockback = "found PHONE LOCKED, now PHONE UNLOCKED" in out
         return log
 
     def check_8b(self, w, log):
@@ -4638,12 +4742,24 @@ class Plan8bSheetTests(unittest.TestCase):
             w.fake("start", X)
             w.record(M)
             self.world_8b(w, remember=False)
-            last = self.check_8b(w, self.run_8b(w, "B3"))
+            w.update(lambda d: d["phones"][M].update(locked=True))  # found locked
+            log = self.run_8b(w, "B3")
+            last = self.check_8b(w, log)
             self.assertIn(f"{X}: AS FOUND: step 1 live", last["choices"][1])
             self.assertIn(f"{M}: AS FOUND: step 1 waiting", last["choices"][1])
             self.assertRegex(last["flags"][1], rf"(?m)^{M} .*remember_pin=False ")
-            restore = [c["argv"] for c in w.calls() if c["tool"] == "lantern"]
-            self.assertNotIn(["connect", M], restore)
+            # R4: B3 connected the Motorola (the pinned B2 run left it waiting) before item 54
+            cmds = [c for c, r, o in log]
+            self.assertEqual(cmds.count(f"connect {M}"), 1)
+            self.assertLess(cmds.index(f"connect {M}"), cmds.index(f"phone-lock {M}"))
+            self.assertLess(cmds.index(f"phone-lock {M}"), cmds.index("mark b3"))
+            # R2: found locked, unlocked for B3, locked back in B5 and compared AS FOUND
+            self.assertIn(f"RECORDED: {M} PHONE LOCKED", dict((c, o) for c, r, o in log)[
+                f"phone-lock {M} --record"])
+            self.assertEqual(last[f"phone-lock {M} --compare"][1].strip(),
+                             f"{M} AS FOUND: PHONE LOCKED")
+            sleeps = [c["argv"] for c in w.calls() if c["tool"] == "phone:input"]
+            self.assertEqual(sleeps, [["keyevent", "KEYCODE_SLEEP"]])
 
     def test_the_plan8b_sheet_xiaomi_waiting_motorola_live_row_on_ends_as_found(self):
         with World(two_phones()) as w:
@@ -4659,11 +4775,15 @@ class Plan8bSheetTests(unittest.TestCase):
             self.assertIn(f"{M}: 1 saved", last[f"saved-pins {M}"][1])
             got = [o for c, r, o in log if c.startswith("mcp unlock_phone")]
             self.assertEqual([g.splitlines()[1] for g in got],
-                             ["outcome=unlocked", "outcome=already_unlocked"])
+                             ["outcome=unlocked", "outcome=already_unlocked",
+                              "outcome=already_unlocked"])  # B4, its check, its race (b4b)
             self.assertIn(f"{M} PHONE LOCKED after", last[f"phone-lock {M} --wait-locked 30"][1])
             self.assertIn(f"{M} PHONE UNLOCKED", last[f"phone-lock {M}"][1])
             sleeps = [c["argv"] for c in w.calls() if c["tool"] == "phone:input"]
-            self.assertEqual(sleeps, [["keyevent", "KEYCODE_SLEEP"]])
+            self.assertEqual(sleeps, [["keyevent", "KEYCODE_SLEEP"]] * 2)  # B4 and its race
+            for s in (X, M):  # R2: found unlocked, ends unlocked
+                self.assertEqual(last[f"phone-lock {s} --compare"][1].strip(),
+                                 f"{s} AS FOUND: PHONE UNLOCKED")
 
 
 A11Y_DUMP_FOR_TESTS = None  # set below from the fake world's dump
