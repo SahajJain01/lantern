@@ -17,17 +17,20 @@ Start here in a new session. Read this file, then `README.md`, then the spec
   `list_notifications`, `open_notification`. **Built on branch `plan8b-mcp`** (worktree
   `.worktrees/plan8b`, base `main` `87903fb`), **device acceptance not run yet** (see "Plan 8b
   device acceptance (pending)"). Device steps were deferred to that one run. Tasks 1–4 passed
-  review (Task 2 after a rulings round, Task 3 after one fix round); Task 5 and these docs were in
-  review when this was written. The carry-over wave A (the clipboard's stamp-0 echo, the pause
-  re-check for a deferred notification open, three timing tests) is built on the side branch
-  `plan8b-wave` and is merged into `plan8b-mcp` before acceptance. What it adds:
+  review (Task 2 after a rulings round, Task 3 after one fix round); Task 5 passed after one fix
+  round; these docs (Task 6) were in their first fix round when this was written. The carry-over
+  wave A (the clipboard's stamp-0 echo, the pause re-check for a deferred notification open,
+  three timing tests) was built on the side branch `plan8b-wave` and merged into `plan8b-mcp` at
+  `14259d8`. The whole-branch final review's binding code rulings were built in the final code
+  wave (`4f64222`..`d1a35cb`; see "Known minor issues", Plan 8b). What it adds:
   - Proto (v1, new types only): stream-0 `lock_query`/`lock_state`, `clip_read`/`clip_write`/
     `clip_result`, the `locked.reason` value `"agent"`, five `agent_call` ops and four results;
     the redacting `ClipText`; eight new goldens, every old one unchanged.
   - Helper: `lock_query` (a fresh `dumpsys trust` read that opens the stretch with reason
     `agent` on a sure locked read), an agent's clipboard read and write on `lantern-clip`
     (`AgentClip`; sensitive clips returned marked; nothing held while locked; a write over 5 s
-    late is `stale`; the write's echo skipped once).
+    late is `stale`; the write's echo never sent to the PC: skipped once on a phone whose clips
+    carry a timestamp, until other text arrives on one whose clips carry none).
   - lanternd: `unlock_phone` through the unlock prompt (never an attempt of its own; outcomes
     and fixed details; 80 s bound), the clipboard tools (that phone only, also with sync off;
     the unlock outcome on a locked phone), the per-session notification list (256, three emptying
@@ -591,7 +594,8 @@ B0. **Tell Sahaj first** (one message, before B1):
    > row on or off. With that row on, Lantern also types your saved PIN once by itself whenever
    > this sheet starts a Motorola session while the phone is locked (the install, each Lantern
    > restart, a connect; each is listed in the sheet, and once more in B4's race check if you
-   > agree to it); free when the saved PIN is right, and if you changed the phone's
+   > agree to it, which can make Lantern forget the saved PIN if its try and your fingerprint
+   > overlap); free when the saved PIN is right, and if you changed the phone's
    > PIN since saving it, the first of them is one wrong attempt and Lantern forgets the saved
    > PIN. I never restart Lantern while such an attempt is running. I note whether each phone is
    > locked before anything and leave it so at the end (I lock the Motorola again myself if it
@@ -714,8 +718,9 @@ B2. **Items 51–53 on the Xiaomi** (automatic; restarts lanternd; the Motorola 
 
    - Expect `3/3 PASS`. Item 51 notes: the write and read-back, Klipper unchanged (twice), the
      paste into the test screen, the helper's one write line and no phone-copy line, the same
-     with `clipboard_sync = false`, and its cleanup putting back Klipper's text only if it changed
-     (a passing run writes no PC clipboard), settings.toml and the Xiaomi's earlier text. Item 52
+     with `clipboard_sync = false`, and its cleanup putting back Klipper's text only when Klipper
+     holds the item's own `lantern-agent-` text (a passing run writes no PC clipboard; a copy he
+     made during the item is never overwritten), settings.toml and the Xiaomi's earlier text. Item 52
      notes: the
      test notification listed, opened on a Lantern display (not 0), KWin's active window
      unchanged, the key gone from the list, the second opened `reused` on the same display, and
@@ -815,8 +820,9 @@ B3. **Item 54 on the Motorola** (manual, with him; only when B1's `flags` showed
    - Expect `1/1 PASS` with the notes: step 1 `already_unlocked`; step 2 locked after
      `KEYCODE_SLEEP`; step 3 `waiting (no saved PIN)`, one Notify, the helper's `lock: phone
      locked (agent)` before `lock: agent query: locked`, `list_phones: locked`; step 4 no second
-     notice and no unlock sent; step 5 `read_clipboard -> locked`; step 5a dismissed, `waiting`,
-     no notice back, the tray row there; step 6 the helper's `unlock: ok in …`; step 7
+     notice and no unlock sent; step 5 `read_clipboard -> locked` with `phone locked; unlock
+     attempted: waiting`; step 5a dismissed, `waiting`, no notice back, the tray row there (a
+     click on the notice seen after its quiet wait ends the step as a click, not a dismissal); step 6 the helper's `unlock: ok in …`; step 7
      `already_unlocked` and `read_clipboard` answers. `journal pin`: `PIN handed to the session`
      and `unlock result ok=true` for ZD222LMDFV (his typed PIN), no `saved PIN: handed to the
      session`, then `NO ATTEMPT IN FLIGHT`. `PHONE UNLOCKED`. `flags`: `remember_pin=False` as B1 found it.
@@ -897,7 +903,10 @@ B4. **The saved PIN through an agent** (Motorola; only when B1's `flags` showed 
    unlocks: not run"). `unlock_phone` at the moment he unlocks may start Plan 7's wallet lookup
    and hand the saved PIN to the helper, which then finds the phone unlocked and types nothing
    (no second attempt). Cost: no PIN of his; at most Lantern's one saved-PIN attempt if the call
-   wins the race (the PIN is right: B4 just used it). Tell him: "I'm locking the Motorola again;
+   wins the race (the PIN is right: B4 just used it). If Lantern's attempt and his fingerprint
+   overlap at the lock screen, Plan 7 may log `saved PIN: unlock not confirmed; forgetting it`:
+   the saved PIN is then forgotten (the row stays ticked; his next PIN typed in Lantern's dialog
+   saves it again). Say this when asking him. Tell him: "I'm locking the Motorola again;
    when I say now, unlock it at once with your fingerprint." Then (nothing in flight, as above):
 
    ```sh
@@ -986,8 +995,8 @@ B5. **Restore** (also the end after any stop). Each phone as B1 found it. With l
      him; he unlocks it himself when he likes (this sheet never types his PIN). A Xiaomi
      `DIFFERS` (swipe lock, not expected): record it and tell him. `NOT COMPARED` (UNKNOWN):
      read it again; still unknown: tell him to check the phone's lock himself.
-   - His PC clipboard: nothing in this sheet writes it; item 51 saved and restored Klipper's text
-     and checked it unchanged (its notes). The Xiaomi's clipboard holds his earlier text (item
+   - His PC clipboard: nothing in this sheet writes it; item 51 checked Klipper unchanged and puts
+     back only its own text if it ever landed there (its notes). The Xiaomi's clipboard holds his earlier text (item
      51 put it back) or, after B2's seed, the disposable text: tell him which.
    - Tell him which phone is connected, the Remember row's state, and anything left different
      with the one action that gets it back. Then `rm -f ~/lantern-acceptance-8b/b2-seed
@@ -3461,7 +3470,11 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
   doesn't lock the PC); the saved-PIN path through an agent on a real phone (B4, only when his
   Remember row is on); and whether the phone's focused display is his window's after an agent's
   `open_notification` on an open window (item 52; the focus-back may precede the companion's
-  open landing).
+  open landing); what an `open_notification` on an already open window of a locked phone does
+  (the agent is answered `opened` with no lock check); whether a clip of a few hundred KB
+  answers `clip_unavailable` (Android's 1 MB binder limit) rather than `too_large` or reading back
+  whole (B2's large-clip observation); and that an `unlock_phone` at the moment he unlocks types
+  no PIN (B4's race).
 - **Lantern's KWin script on his desktop** (fix round 2 for item 48): host-tested against a fake
   KWin on a private bus and under node with a fake `workspace`; a throwaway copy of the same
   mechanism kept a test window from taking focus in the live KWin, but that run was on a locked
@@ -4278,7 +4291,8 @@ winning over the agent's. The plan's numbering, as built:
     requests per connection, 4 waiting tree reads in the helper (a read that waited 10 s is
     `busy`); long press 2000 ms by default (Android's long-press timeout can be 1.5 s), swipe
     300 ms, both 10–5000 ms, a move every 16 ms; `lantern mcp` waits the call's limit plus 5 s,
-    and takes stdin lines up to 1 MiB. A call whose frame could not be written whole (failed,
+    and takes stdin lines up to 1 MiB (superseded by Plan 8b: `MAX_MCP_LINE` = 6 × `MAX_CLIP` + 64
+    KiB, Plan 8b decision 10). A call whose frame could not be written whole (failed,
     or cut by its limit or a cancel) ends that `lantern mcp` connection: every waiting call gets
     `not_connected` at once and the next call reconnects (W3/S3). A 17th agent connection is
     refused with lanternd's `error` and closed (`lantern mcp`: `not_connected`).
@@ -4309,15 +4323,30 @@ review rulings folded in (design amendments 23–27 hold the reasons):
    it. A late result with no attempt answers `unlock not confirmed`; a gone prompt answers
    `unlock_unavailable` at once. `UNLOCK_LIMIT = 80 s` (P3): `OP_LIMIT` 10 s + `HANDOFF_WAIT` 2 s
    + `ATTEMPT_LIMIT` 60 s ≈ 72 s plus a possible wallet-mutex wait; on the rare `timeout` the late
-   answer is dropped and a retry reports `saved PIN already tried` or `unlocked`.
+   answer is dropped, and a retry (a fresh lock read) answers `already_unlocked`, `unlocked`, or
+   `waiting` with the stretch's detail (usually `saved PIN already tried`; the attempt's own
+   reason if it was still running, `no saved PIN` if the wallet handed nothing on). The agent's
+   `waiting` note and the tool's description say the same (final code wave `02a8f38`, ruling C5:
+   "its unlock notice is shown unless the user dismissed it, and the tray's Unlock row
+   remains"). With no prompt, `unlock_unavailable` comes before any lock read.
+   *Unlock at the moment he unlocks (final review m-PC1, not changed):* a call whose lock read
+   still saw the phone locked may start Plan 7's wallet lookup and hand the saved PIN to the
+   helper, which re-reads the lock, finds the phone unlocked and types nothing (no second
+   attempt; `unlock result` reason `already unlocked`). The run sheet's B4 race checks that no
+   PIN is typed.
 4. **`unlock_phone` is not paused by his input** (it injects nothing into a Lantern window).
 5. **Clipboard on a locked phone waits for the unlock outcome** and answers the error `locked`,
    `phone locked; unlock attempted: unlocked` or `… waiting (<detail>)` (the prompt's own
    detail). Nothing is written and nothing is held for later.
 6. **A sensitive phone clip is returned, marked `sensitive: true`** (`AgentClip.RETURN_SENSITIVE`);
    clipboard sync still never sends one to the PC.
-7. **The agent's write is suppressed once, not remembered** (`ClipSync`'s one-shot skip of the
-   change that echoes it). <WAVE-A: stamp-0 rule.> An agent's write drops a PC copy held for after
+7. **The agent's write never reaches the PC** (`ClipSync`'s own skip of the change that echoes
+   it, not the PC echo memory). On a phone whose clips carry a timestamp the skip is spent once
+   (his later copy of the same text is sent); on one whose clips carry none (timestamp 0) it holds
+   until other text arrives (wave A, `67a0f01`, ruling C1), at a cost: his own copy of the very
+   same text on that phone is not sent to the PC until he copies something else. A null or empty
+   read between two fires leaves the skip as it is (final code wave `120ae4f`). An agent's
+   write drops a PC copy held for after
    the unlock (T2-R1: cost, that PC copy is lost). A write more than 5 s past its receipt is
    refused `stale`, retryable (`retry_ms` 500; P1), checked again right before the set (T2-R2).
 8. **Notification list:** per live session, at most 256, oldest dropped first, an update replaced
@@ -4325,12 +4354,19 @@ review rulings folded in (design amendments 23–27 hold the reasons):
    `notifications` setting reads off. Never on disk or in a log.
 9. **`open_notification` sends nothing to the notification's window** (no `focus`, no token); it
    answers `open_app`'s `Opened` (P4). On an already open window it then gives his PC-focused
-   Lantern window of that phone the phone's focus back (P2). An open the lock blocked reopens the
-   app after the unlock but not the notification: the agent calls again. <WAVE-A: the pause
-   re-check at the deferred open.>
+   Lantern window of that phone the phone's focus back (P2). On an already open window it answers
+   `opened` at once with no lock check (Plan 6's click behaviour: on a locked phone the intent may
+   not have gone through). When the window has to be spawned, an open the lock blocked answers
+   `locked` and reopens the app after the unlock but not the notification: the agent calls again.
+   A spawned open is checked against his input once more at the window's first `opened` (wave A,
+   `5fb5525`, ruling C3): his input within the 3 s pause then (or something held) answers
+   `user_active` with `retry_ms` and nothing is sent; a notification gone by then answers
+   `no_notification` first.
 10. **Limits:** `LOCK_LIMIT` 8 s, `CLIP_LIMIT` 8 s, `UNLOCK_LIMIT` 80 s; a notification open uses
     `OPEN_LIMIT` 20 s; `lantern mcp` adds its 5 s (93 s for unlock and the clipboard calls);
-    `acc.py mcp` waits 100 s for those three by default.
+    `acc.py mcp` waits 100 s for those three by default. `lantern mcp` takes stdin lines up to
+    `MAX_MCP_LINE` = 6 × `MAX_CLIP` + 64 KiB (Task 5 fix round: so a 1 MiB `write_clipboard`
+    fits even with every byte JSON-escaped).
 11. **Device items 51–54** (8a owns 50) and the run sheet "Plan 8b device acceptance".
 
 ## Next
@@ -4520,7 +4556,22 @@ Lantern, so the phone display keeps that aspect and the PC window letterboxes in
     listed while off; removals still applied). While an agent action runs on that phone, an
     `open_notification` on an open window sends no focus-back (the action's own restore covers
     it). Plan 8a's `open_app` checks his pause only at the call, not again at its window's
-    `opened` (out of Plan 8b's scope; only the notification open got the re-check).
+    `opened` (out of Plan 8b's scope; only the notification open got the re-check, built in wave
+    A, `5fb5525`).
+  - Wave A (W-m1): `ClipSync` does not record the agent clip's own timestamp, so if the echo of
+    an agent's write never fires on a stamped phone, his own copy of the same text right after
+    (a new stamp) is skipped once instead of sent (not a leak: nothing reaches the PC that
+    shouldn't). (W-m2): a `user_active` answered at the deferred open's `opened` does not name
+    the window that opened (it stays open; the agent's retry finds it reused).
+  - Final review (F7, docs only): an empty clipboard and a non-text clip (a picture, a file link)
+    give the agent the same answer, no text; the docs never say a read tells them apart. (m-PC1):
+    an `unlock_phone` at the moment he unlocks may start Plan 7's wallet lookup and hand the saved
+    PIN on, which the helper then drops typing nothing (Plan 8b decision 3; B4's race checks it).
+    The final code wave built the rest of the final review's binding rulings: C4 (`biased;` in
+    the prompt's loop, `4f64222`: a tray click queued behind its phone's `Locked` is honoured),
+    phone F1 (`120ae4f`), F5 (`8d39f44`), C5 (`02a8f38`), and the suite's S-N1 (`6693f88`, item
+    54 step 5a looks for a late click), S-N2 (`53e2ff4`, item 51 restores Klipper only when its
+    text holds the item's `lantern-agent-` tag) and S-N3 (`d1a35cb`).
 - **Plan 8a (after the final review: every `minor (deferred)` line of the ledger that the three
   final reviews called OK-TO-DEFER; the final fix wave fixed Task 2 M3 and Task 3 M3):**
   - Task 1: the size-omitted check is tested on `tap` only (the serde attribute is the same on

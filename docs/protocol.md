@@ -222,11 +222,16 @@ never meets these types.
     never sends such a clip to the PC.
   - The write sets the phone's clipboard only (`newPlainText`): lanternd sends nothing to the PC
     clipboard, to other phones or to the fan-out memory. Its own change event is not sent to the
-    PC: `ClipSync` skips the one phone change that echoes the agent's text (a one-shot, not the
-    PC echo memory, so his own later copy of the same text on the phone is still sent; any other
-    change clears it). <WAVE-A: the rule for a change whose `ClipDescription` timestamp is 0, which
-    the stamp dedupe cannot drop, so a second fire of the agent's text is skipped too and never
-    sent to the PC.> An agent's write drops a PC copy the helper holds for after the unlock (the
+    PC: `ClipSync` skips the phone change that echoes the agent's text (not the PC echo memory).
+    On a phone whose clips carry a `ClipDescription` timestamp, the first such change spends the
+    skip (a repeat fire of it is dropped by the stamp check), so his own later copy of the same
+    text, a new timestamp, is sent. On a phone whose clips carry none (timestamp 0), a fire can't
+    be told from its repeat, so the skip holds until a change with other text arrives: the
+    agent's text never reaches the PC, and the cost is that his own copy of the very same text
+    on that phone is not sent to the PC either until he copies something else. A change with
+    other text clears the skip in both cases; a null or empty read (the phone locked between two
+    fires, or an empty clip) is not other text: it neither records its timestamp nor spends or
+    clears the skip. An agent's write drops a PC copy the helper holds for after the unlock (the
     agent's text is newer).
   - A write more than 5 s (`WRITE_STALE_MS`, monotonic) past its receipt, checked when it starts
     and again right before the set, sets nothing and is answered `code: "stale"` (lanternd answers
@@ -1295,7 +1300,8 @@ forwards his frame: the agent's pointer gets a `Cancel` (id 1) and a pressed key
 to the helper ahead of his frame, and the action answers `user_active`. Any other stop after a
 down (the agent gone, the deadline) also releases what is pressed; a release the helper's queue
 can't take at once is kept owed and sent before every later frame lanternd sends that phone's
-helper (his input, focus, close, open, tree read, unlock, the PC clipboard's `clip`), and by
+helper (his input, focus, close, open, tree read, unlock, the PC clipboard's `clip`, and Plan
+8b's stream-0 requests: `lock_query`, `clip_read`/`clip_write` and `notif_open`), and by
 the run loop within 100 ms. An action that had already sent its last frame answers `done`.
 A hover from his mouse during an agent's long press or swipe can still cancel the agent's
 gesture on the phone (never his own; unchecked on a device, a known minor issue).
@@ -1394,13 +1400,17 @@ connection it has (after a lanternd restart they go to the new one; no window-id
   "Unlock your <phone>" only when no Lantern notice for that phone is on screen (it never replaces
   Plan 7's failure notices), so a Lantern unlock notice for that phone is on screen unless he
   dismissed it, and the tray's Unlock row stays. The ask never starts a wallet lookup, never hands
-  a PIN on and never sends `unlock`. No prompt (lanternd started without a session bus) or a
-  prompt that has gone (its channels closed, an event refused): `unlock_unavailable` at once, also
-  for every ask still waiting. Not paused by his input (it injects nothing into a Lantern window).
+  a PIN on and never sends `unlock` (the `locked{agent}` its `lock_query` may cause does, as any
+  stretch start: Plan 7's automatic attempt). No prompt (lanternd started without a session bus)
+  or a prompt that has gone (its channels closed, an event refused): `unlock_unavailable` at
+  once, before any lock read (so also for an unlocked phone), and for every ask still waiting. Not paused by his input (it injects nothing into a Lantern window).
   The session's end answers `session_ended`; the 80 s pass answers `timeout` and a late answer is
   dropped. `UNLOCK_LIMIT` covers wallet `OP_LIMIT` 10 s + `HANDOFF_WAIT` 2 s + `ATTEMPT_LIMIT` 60 s
   ≈ 72 s plus a possible wait for the wallet's mutex; in the rare case that is not enough the agent
-  gets `timeout`, and a retry answers `waiting` (`saved PIN already tried`) or `unlocked`.
+  gets `timeout`; a retry starts with a fresh `lock_query`, so it answers `already_unlocked` (the
+  phone unlocked since), `unlocked`, or `waiting` with the stretch's detail (usually `saved PIN
+  already tried`; another reason when the attempt still ran and then ended so, e.g. `wrong PIN`,
+  or `no saved PIN` when the wallet lookup handed nothing on).
 - **`read_clipboard {serial}` → `clip {serial, text?, sensitive}`; `write_clipboard {serial, text}`
   → `clip_written {serial}`.** lanternd sends `clip_read{id}` / `clip_write{id, text}` and waits
   `CLIP_LIMIT` 8 s for `clip_result` (the helper's lock read is capped at 3 s and can queue behind
@@ -1417,21 +1427,27 @@ connection it has (after a lanternd restart they go to the new one; no window-id
   this path touches the PC clipboard, another phone or `clipboard_sync`.
 - **`list_notifications {serial}` → `notifs {serial, notifs}`**, oldest first (the list in
   "Notifications"); `label` is the app's launcher label from the session's catalogue, absent
-  when unknown. `notifs_off` while the setting is off; `notifs_unavailable` while the phone's
-  `notif_state` is not ready (with the access note or the phone's `msg`). Not paused.
+  when unknown. `notifs_off` while the setting is off; `notifs_unavailable` once the phone's
+  `notif_state` is `unavailable` (with the access note or the phone's `msg`); before any
+  `notif_state` the list (empty) is returned. Not paused.
 - **`open_notification {serial, key}` → `opened {win, reused}`** (exactly `open_app`'s result).
   `bad_request` for a key that is not 32 lowercase hex; `notifs_off`; `user_active` while he uses
   the phone (an action); `no_notification` when no listed entry has that key. The app's window
-  open and opened: `notif_open{key, win}` to the helper, answer `reused: true`, nothing to that
-  window's client; then, when another of his Lantern windows of that phone has the PC focus,
+  open and opened: `notif_open{key, win}` to the helper, answer `reused: true` at once, nothing to
+  that window's client; no lock check runs on this path and the helper reports no result, so on
+  a locked phone the agent gets `opened` whether or not the lock let the notification's intent
+  through (Plan 6's click behaviour); then, when another of his Lantern windows of that phone has the PC focus,
   lanternd gives that window the phone's focus back as at an agent action's end (`focus` for it to
   the helper). No window: an agent's spawn as `open_app`'s (no token, Lantern's KWin script, one
   spawn per app), and at the window's first `opened` lanternd sends `notif_open` if the key is
   still listed (`reused: false`), else nothing and `no_notification` "the notification was removed
-  before its app opened; window <win> is open". <WAVE-A: his input on that phone between the call
-  and that `opened` refuses the deferred open `user_active` with `retry_ms`, and nothing is sent.>
-  An open that the phone's lock blocks answers `locked`; after the unlock lanternd reopens the app
-  as an agent's, but not the notification: the agent calls `open_notification` again. The
+  before its app opened; window <win> is open" (checked first). A key still listed is checked
+  against his input once more at that `opened`: if he is using the phone then (input within
+  `USER_PAUSE` 3 s, or something held), the call is answered `user_active` with `retry_ms` and
+  nothing is sent to the phone (the window stays open; the answer does not name it). When the
+  window has to be spawned and the phone's lock blocks that open, the call answers `locked`;
+  after the unlock lanternd reopens the app as an agent's, but not the notification: the agent
+  calls `open_notification` again. The
   spawned window's failures answer as `open_app`'s.
 - Request ids: `lock_query.id`, `clip_read.id` and `clip_write.id` are lanternd's request id; the
   reply echoes it and must come from the phone of the waiting entry, else it is dropped (debug,
@@ -1447,7 +1463,7 @@ connection it has (after a lanternd restart they go to the new one; no window-id
 
 `build.py install` restarts lanternd, which ends every helper and window, so a new lanternd meets
 only its own helper and windows. Still: an old helper ends its session on the unknown `ui_tree`
-or `ui_type`;
+or `ui_type` (and on Plan 8b's `lock_query`, `clip_read` or `clip_write`);
 an old window logs and ignores `shot` (lanternd answers `timeout`); an old lanternd answers
 `agent` with "first frame must be open on stream 0", which `lantern mcp` reports as
 `not_connected` "lanternd is older than this lantern; restart it (or install the same build)".
