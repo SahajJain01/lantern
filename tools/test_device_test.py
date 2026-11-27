@@ -6908,6 +6908,21 @@ class FakeAudioWorld:
         self.seams = {dt.SINK_SEAM: dt.TEST_SINK, dt.SOURCE_SEAM: dt.TEST_SOURCE}
         self.player_target = dt.TEST_SINK
         self.extra_mixes = 0
+        # G2 (M1): one knob per judgement of items 55-60.
+        self.extra_children = []  # pw-cat lines lanternd runs besides the windows' own
+        self.extra_playback = False  # 55: a second player while the tone plays
+        self.stray_record = False  # 56: a capture of the window before its app records
+        self.echo = "off"  # 56: status echo while recording
+        self.rec_share = "0.998"  # 56: the app's share of the feed
+        self.play_dev_rule = 25  # the app's routed device under a rule
+        self.dev_off = 2  # the app's routed device without one (57: 25 = wrongly on the submix)
+        self.keys_during = {}  # 55: settings read while the tone plays
+        self.off_rule_until_tone = False  # 57: a rule for an off window until a tone starts
+        self.agent_extra = False  # 58: an agent's window gets rules anyway
+        self.rules_survive_kill = False  # 59
+        self.children_survive_kill = False  # 59
+        self.cap_ignored = False  # 60: the helper ignores the cap
+        self.limited_rule = False  # 60: the limited window gets rules anyway
         self.late_mixes = 0  # M5: rules that appear once an off window's app starts playing
         self.sound_link = "lantern-test-sink:playback_FL"
         self.mic_target = dt.TEST_SOURCE
@@ -6916,8 +6931,12 @@ class FakeAudioWorld:
     def mixes(self):
         if self.mixes_unreadable:
             return None
-        return (self.BASE_MIXES + 2 * sum(1 for w in self.windows.values() if w["rule"])
-                + self.extra_mixes)
+        ws = list(self.windows.values())
+        return (self.BASE_MIXES + 2 * sum(1 for w in ws if w["rule"]) + self.extra_mixes
+                + 2 * sum(1 for w in ws if self.off_rule_until_tone and self.tone is None
+                          and not w["agent"] and w["sound"]["state"] == "off")
+                + 2 * sum(1 for w in ws if self.agent_extra and w["agent"])
+                + 2 * sum(1 for w in ws if self.limited_rule and w.get("limited")))
 
     def setting(self, key):
         text = self.settings.read_text() if self.settings.exists() else ""
@@ -6931,9 +6950,10 @@ class FakeAudioWorld:
             w["sound"] = w["mic"] = {"state": "off", "msg": dt.AGENT_AUDIO_MSG}
         elif not self.setting("app_sound") or not self.setting("pc_microphone"):
             w["sound"] = w["mic"] = {"state": "off", "msg": dt.SOUND_OFF_MSG}
-        elif self.cap is not None and sum(1 for x in self.windows.values()
-                                          if x["rule"]) >= self.cap:
+        elif not self.cap_ignored and self.cap is not None and sum(
+                1 for x in self.windows.values() if x["rule"]) >= self.cap:
             w["sound"] = w["mic"] = {"state": "unavailable", "msg": dt.LIMIT_MSG}
+            w["limited"] = True
         else:
             w["sound"] = w["mic"] = {"state": "on"}
             w["rule"] = True
@@ -6969,6 +6989,12 @@ class FakeAudioWorld:
             self.windows.clear()
             if self.keys_after_kill:
                 self.keys.update(self.keys_after_kill)
+            if self.rules_survive_kill:
+                self.extra_mixes += 2
+            if self.children_survive_kill:
+                self.extra_children.append(
+                    '301 /usr/bin/pw-cat --playback --target lantern-test-sink -P '
+                    '{ node.name="lantern-sound-1" } -')
             return ""
         return ""
 
@@ -6980,13 +7006,13 @@ class FakeAudioWorld:
         if t is not None and t["p"] <= t["secs"]:
             sec = t["p"]
             w = self.window_rule(t["pkg"])
-            dev = 25 if w else 2
+            dev = self.play_dev_rule if w else self.dev_off
             if sec < t["secs"]:
                 if t.get("play_hz", 0) > 0:
                     self.lines.append(f"event=play tag={t['tag']} sec={sec} dev={dev}")
                 if t.get("rec_src", -1) >= 0:
                     fed = w is not None and self.captures(w_only=True)
-                    share = "0.998" if fed else "0.000"
+                    share = self.rec_share if fed else "0.000"
                     self.lines.append(f"event=rec tag={t['tag']} sec={sec} rms=5600 "
                                       f"share={share} dev={dev}")
             else:
@@ -6999,7 +7025,7 @@ class FakeAudioWorld:
         return {"state": "ready", "serial": dt.SERIAL, "helper": "h", "windows": [
             {"id": win, "pkg": w["pkg"], "user": 0, "phone": dt.SERIAL,
              "audio": dict({"sound": dict(w["sound"]), "mic": dict(w["mic"])},
-                           **({"recording": True, "echo": "off"}
+                           **({"recording": True, "echo": self.echo}
                               if self.recording(win) else {}))}
             for win, w in self.windows.items()]}
 
@@ -7037,6 +7063,13 @@ class FakeAudioWorld:
                 target = f"--target {self.mic_target} " if self.mic_target else ""
                 out.append(f"{200 + win} /usr/bin/pw-cat --record --raw {target}"
                            f"-P {{ node.name=\"lantern-mic-{win}\" }} -")
+            if self.stray_record and self.tone is None:
+                out.append(f"{250 + win} /usr/bin/pw-cat --record --raw --target "
+                           f"lantern-test-source -P {{ node.name=\"lantern-mic-{win}\" }} -")
+        if self.extra_playback and self.windows and self.tone and self.tone.get("amp", 0) > 0:
+            out.append('399 /usr/bin/pw-cat --playback --raw --target lantern-test-sink -P '
+                       '{ node.name="lantern-sound-99" } -')
+        out += self.extra_children
         return out
 
     def links(self):
@@ -7131,7 +7164,9 @@ class FakeAudioWorld:
             lanternd_seams=lambda: dict(world.seams) if world.seams is not None else None,
             helper_main_pids=lambda serial=None: list(world.helper_pids),
             audio_mixes=lambda serial=None: world.mixes(),
-            audio_keys=lambda serial=None: dict(world.keys),
+            audio_keys=lambda serial=None: dict(
+                world.keys, **(world.keys_during if world.tone and world.tone.get("amp", 0) > 0
+                               else {})),
             logcat_since=self.logcat, phone_now=lambda serial=None: 0,
             settle=lambda *a, **k: {}, wait_ready=lambda *a, **k: (world.status(), 0.0),
             settings_file=lambda: world.settings, suite_state_file=lambda: world.state_path,
@@ -8236,6 +8271,104 @@ class AudioCleanupOrderTests(unittest.TestCase):
             dt.preflight()
         self.assertEqual(settings.read_text(), "app_sound = false\n")
         self.assertEqual(out.getvalue(), "")
+
+
+class AudioGuardTests(unittest.TestCase):
+    """Fix round 1, G2 (I2, M1): every refusal, guard, cleanup step and item judgement of items
+    55-60 has a self-test that fails when it is removed."""
+
+    # -- I2
+
+    def test_item_59_kills_nothing_when_the_helper_pid_changed(self):
+        world = FakeAudioWorld()
+        reads = iter([[4242], [4343]])
+        error = world.run(59, helper_main_pids=lambda serial=None: next(reads))
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn("pid changed", str(error))
+        self.assertFalse([c for c in world.calls if c[:3] == ("adb", "shell", "kill")])
+        self.assertEqual(world.windows, {})
+
+    def test_guard_refuses_another_child_or_window_before_opening(self):
+        for what in ("child", "window"):
+            for n in ITEMS_AUDIO:
+                with self.subTest(what=what, n=n):
+                    world = FakeAudioWorld()
+                    if what == "child":
+                        world.extra_children.append(
+                            '9 /usr/bin/pw-cat --playback -P { node.name="lantern-sound-9" } -')
+                    else:
+                        world.open(dt.TEST_APP)
+                        world.calls.clear()
+                    error = world.run(n)
+                    self.assertIsInstance(error, dt.Fail)
+                    self.assertNotIsInstance(error, dt.CannotJudge)
+                    self.assertIn(f"item {n}", str(error))
+                    self.assertIn("pw-cat child" if what == "child" else "already has a Lantern "
+                                  "window", str(error))
+                    self.assertFalse([c for c in world.calls if c[0] in (
+                        "lantern open", "mcp start") or "start-foreground-service" in c])
+
+    def test_item_59_closes_its_window_when_it_fails_after_the_open(self):
+        world = FakeAudioWorld()
+        world.fail_at = "start-foreground-service"
+        error = world.run(59)
+        self.assertIsInstance(error, dt.Fail)
+        self.assertIn(("lantern open", dt.SERIAL, dt.TEST_APP), world.calls)
+        self.assertEqual(world.windows, {})
+
+    def test_an_install_or_cap_that_took_effect_before_failing_is_undone(self):
+        for step, left in (("install -r", "app"), ("echo 1 >", "cap")):
+            with self.subTest(step):
+                world = FakeRigWorld()
+                world.fail_after = step
+                with world.patches(), self.assertRaises(dt.Fail):
+                    with dt.AudioRig(60, cap=1):
+                        self.fail("the rig went on")
+                self.assertEqual(world.installed, set())
+                self.assertIn(("adb", "uninstall", dt.TEST_APP), world.calls)
+                if left == "cap":
+                    self.assertFalse(world.cap_file)
+                    self.assertIn(("adb", "shell", "rm", "-f", dt.AUDIO_CAP_FILE), world.calls)
+
+    # -- M1: each judgement, one knob
+
+    JUDGEMENTS = [
+        (55, "keys during the tone", lambda w: w.keys_during.update(
+            {"system volume_music_speaker": "15"}), "audio settings changed"),
+        (55, "dev not 25", lambda w: setattr(w, "play_dev_rule", 2), "routed to"),
+        (55, "a second player", lambda w: setattr(w, "extra_playback", True),
+         "want exactly one"),
+        (56, "a capture before recording", lambda w: setattr(w, "stray_record", True),
+         "before the app records"),
+        (56, "echo on", lambda w: setattr(w, "echo", "on"), "echo off"),
+        (56, "the feed not heard", lambda w: setattr(w, "rec_share", "0.500"),
+         "want at least 3"),
+        (57, "amp 0 on the submix", lambda w: setattr(w, "dev_off", 25), "want none"),
+        (57, "a rule with both off", lambda w: setattr(w, "off_rule_until_tone", True),
+         "with both settings off, want"),
+        (58, "an agent's window gets rules", lambda w: setattr(w, "agent_extra", True),
+         "for an agent's window"),
+        (59, "rules survive the kill", lambda w: setattr(w, "rules_survive_kill", True),
+         "the rules gone with the helper"),
+        (59, "a child survives the kill", lambda w: setattr(w, "children_survive_kill", True),
+         "no pw-cat child after the helper's kill"),
+        (60, "the cap ignored", lambda w: setattr(w, "cap_ignored", True), "unavailable"),
+        (60, "the limited window gets rules", lambda w: setattr(w, "limited_rule", True),
+         "the first window's two rules only"),
+    ]
+
+    def test_each_item_judgement_can_fail(self):
+        for n, what, knob, want in self.JUDGEMENTS:
+            with self.subTest(n=n, what=what):
+                world = FakeAudioWorld()
+                knob(world)
+                error = world.run(n)
+                self.assertIsInstance(error, dt.Fail, what)
+                self.assertNotIsInstance(error, dt.CannotJudge, what)
+                self.assertIn(want, str(error))
+                self.assertEqual(world.windows, {})
+                self.assertIn(("rig exit", n), world.calls)
+                self.assertEqual(world.settings.read_text(), "screen_off = true\n")
 
 
 if __name__ == "__main__":
