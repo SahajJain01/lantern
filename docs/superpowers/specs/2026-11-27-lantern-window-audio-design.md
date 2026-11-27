@@ -405,10 +405,11 @@ beyond this design, with its reason. Where one differs from a section above, the
     is `SKIP <n> <name> (REFUSED: <why>)`, never a PASS. This is the device check of the anti-goals
     "never his real microphone" and "never record what the PC plays" for the suite itself.
 11. **The helper's audio runs on one single-thread executor, and a microphone rule that ends tells
-    lanternd first** (Task 1 review, ruling R1 a, b, f): the helper's audio work runs in order on that one
-    thread (registrations, releases and the follow-ups of their callbacks); when a microphone rule ends (a read or write failure, the watch
-    stopping, the last window of the uid closing) while its app records, the window gets
-    `recording{on:false}` before the `audio_state` that says so, so lanternd never keeps a PC
+    lanternd first** (Task 1 review, ruling R1 a, b, f): the helper's audio work runs in order on
+    that one thread (registrations, releases and the follow-ups of their callbacks); when a
+    microphone rule ends while its app records, through a read or write failure (`ruleEnded`) or
+    the recording watch stopping (`stopWatchIfNoMic`), the window gets `recording{on:false}`
+    before the `audio_state` that says so (a closed window gets nothing), so lanternd never keeps a PC
     capture open for a rule that is gone; at session end the helper closes `WindowAudio` before
     `DeviceAudio`.
 12. **`AudioSession` starts the helper's audio and never fails the session** (Task 4 fix round,

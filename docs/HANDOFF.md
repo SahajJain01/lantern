@@ -79,7 +79,7 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     word).
   - Tests after Task 7's fix round 1: `cargo test --workspace --offline` 1132 passed, 0 failed,
     2 ignored (clippy and fmt clean); helper and companion host-JVM 511;
-    `tools/test_device_test.py` 340 (Task 6 after both fix rounds); `tools/test_acc.py` 189 (166
+    `tools/test_device_test.py` 340 (Task 6 after both fix rounds); `tools/test_acc.py` 190 after fix round 2 (166
     before Task 7); `tools/test_kwin_script.py` 27; `tools/test_key_probe.py` 24; goldens unchanged
     since Task 4's four new ones (gate `t7f1`, 28 Nov).
   - The SDD ledger and reports are in the worktree's gitignored
@@ -618,9 +618,12 @@ W0. **Tell Sahaj first** (one message, a clarify card, before W1):
    > test device on the PC, never your speakers. Then one Teams test call with you (about 5
    > minutes: you switch your call audio off the Bluetooth route for it), and one measurement with
    > your earphones plugged in but out of your ears (it plays two short test tones into them). No
-   > PIN unless the Motorola is locked when a step needs it (you unlock it yourself). Everything
+   > PIN unless the Motorola is locked when a step needs it (you unlock it yourself). While the
+   > test items run, please don't change Lantern's settings: each item puts settings.toml back to
+   > what it found at its start, so a tray change made during an item is undone. Everything
    > ends as found, your Bluetooth call route included unless you say otherwise; your three new
-   > audio settings are yours to keep or switch off at the end.
+   > audio settings are yours to keep or switch off at the end. The Xiaomi is not touched tonight
+   > (no command connects or disconnects it).
    - **Sahaj:** says go. **PIN:** none.
 
 W1. **Records** (read only on the phone; writes only the backup directory):
@@ -735,9 +738,12 @@ W5. **The real call** (Motorola, with Sahaj; about 5 minutes).
    python3 tools/acc.py --dir ~/lantern-acceptance-audio audio-watch --serial ZD222LMDFV --package-file call-app.txt --user 10 --secs 1200
    ```
 
-   - **The open worked** when the watch's first rows show the window (`sound=on` or
-     `sound=pending`). `sound=none mic=none`: the window is not listed; the open failed: stop the
-     watch by its PID, read the `lantern open` output, and do not go on to the call.
+   - **The open worked**, judged only after the open's own `FREE twice …` line has appeared in
+     its output (before it the open has not run, and the watch's rows read `sound=none
+     mic=none`: no window yet, expected): within 30 s after that line, a watch row shows
+     `sound=` or `mic=` other than `none` (the call app's window is listed in `lantern status`).
+     Still `sound=none mic=none` 30 s after that line: the open failed: stop the watch by its
+     PID, read the `lantern open` output, and do not go on to the call.
    Tell him (one message): "In the work window on your PC, Teams: Settings > Devices > Make a
    test call. Listen through your PC earphones, speak into the PC microphone, wait for the
    playback. Then tell me three answers: did you hear the prompt on the PC (yes/no), did you hear
@@ -789,9 +795,10 @@ W7. **Restore** (also the end after any stop; W56's go-ahead before the Quit):
    python3 tools/acc.py --dir ~/lantern-acceptance-audio wait-free --serial ZD222LMDFV --busy busy.json -- python3 tools/acc.py --dir ~/lantern-acceptance-audio phones
    ```
 
-   - `toml` `SAME`; `DIFFERENT` means settings.toml changed during the run (an item restores
-     only the bytes it wrote; a change of his own is kept): show him, and `toml --put-back` only
-     on his word. His choice for the three new audio keys (absent keys mean on): kept as they are,
+   - `toml` `SAME`; `DIFFERENT` means settings.toml changed between or after the items (W5, W6):
+     during a run each item's cleanup puts settings.toml back to the bytes it found at the item's
+     start (a tray change he makes mid-item is reverted); only the next run's preflight puts a
+     leftover back conditionally. Show him, and `toml --put-back` only on his word. His choice for the three new audio keys (absent keys mean on): kept as they are,
      or switched off in the tray. `defaults same`; `none left`; `env` as W1 found it;
      `restore-flags` as the Plan 5 + 6 sheet's 9b.
    - Right after the last line's `FREE twice`: Lantern's **Quit** from the tray (the operator
@@ -4806,8 +4813,8 @@ B. **Plan 8b device acceptance** with Sahaj, after his go-ahead (see "Plan 8b de
    local `main`.
 C. **Plan 8a's R7** (the locked PC), from the Plan 8a sheet, on its own; then **Plan 8c** only if
    R7 shows it is needed.
-D. **Window audio** (28 Nov): the Task 6 fix round, the final whole-branch review, then its device
-   acceptance on the Motorola ("Window audio device acceptance (pending)", W0–W9), whose W6
+D. **Window audio** (28 Nov): Tasks 1–7 built and reviewed (Task 6 after two fix rounds, Task 7
+   after two); next the final whole-branch review, then its device acceptance on the Motorola ("Window audio device acceptance (pending)", W0–W9), whose W6
    decides the echo canceller's default; then merge after Plan 8b.
 
 The list below is as of 25 Nov (Plan 8a then still unmerged); A–E there are superseded by the

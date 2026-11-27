@@ -5275,14 +5275,14 @@ class WindowAudioTests(unittest.TestCase):
             with audio_world() as w:
                 w.dir.mkdir(parents=True, exist_ok=True)
                 (w.dir / "busy.json").write_text(json.dumps(doc))
-                rc, out, ran = self.wait_free(w, "--busy", "busy.json")
+                rc, out, ran = self.wait_free(w, "--busy", "busy.json", "--secs", "0.5")
                 self.assertEqual((rc, ran), (2, []), doc)
                 self.assertTrue(out.startswith("REFUSED: BAD BUSY FILE: it must be"), out)
                 self.assertEqual(self.mode_reads(w), 0, doc)
         with audio_world() as w:
             outside = w.root / "busy.json"
             outside.write_text(json.dumps({"lock_file": "/x.lock", "pattern": "x"}))
-            rc, out, ran = self.wait_free(w, "--busy", str(outside))
+            rc, out, ran = self.wait_free(w, "--busy", str(outside), "--secs", "0.5")
             self.assertEqual((rc, ran), (2, []))
             self.assertIn("BAD BUSY FILE: --busy must name a file in the backup directory", out)
         with audio_world(pgrep_seq=[False, True]) as w:  # changed to bad mid-wait: busy
@@ -5529,6 +5529,26 @@ class WindowAudioSheetTests(unittest.TestCase):
         self.assertIn(PREFIX_WA + "audio-leftovers --serial ZD222LMDFV", w7)
         self.assertIn(PREFIX_WA + "toml", w7)
 
+    def test_w5_judges_the_open_only_after_its_free_twice_line(self):
+        """A-N1: the open runs behind wait-free while the watch already prints `sound=none
+        mic=none`; the sheet judges the open only after the open's own FREE twice line, with a
+        30 s deadline, and the open's line comes before the watch's."""
+        w5 = wa_steps(wa_sheet())["W5"]
+        lines = wa_lines(w5)
+        open_at = next(i for i, l in enumerate(lines) if "lantern open" in l)
+        watch_at = next(i for i, l in enumerate(lines) if wa_argv(l)[0] == "audio-watch")
+        self.assertLess(open_at, watch_at)
+        t = " ".join(w5.split())
+        self.assertLess(t.index("audio-watch --serial"), t.index("**The open worked**"))
+        bullet = t[t.index("**The open worked**"):]
+        bullet = bullet[:bullet.index("Tell him")]
+        self.assertIn("judged only after the open's own `FREE twice …` line has appeared", bullet)
+        self.assertIn("within 30 s after that line", bullet)
+        self.assertIn("other than `none`", bullet)
+        self.assertLess(bullet.index("FREE twice"),
+                        bullet.index("Still `sound=none mic=none` 30 s"))
+        self.assertNotIn("first rows", bullet)
+
     def test_the_sheet_states_its_costs_rules_and_unverified_facts(self):
         sheet = " ".join(wa_sheet().split())
         for words in ("not run in this acceptance (Xiaomi off-limits)",
@@ -5554,6 +5574,10 @@ class WindowAudioSheetTests(unittest.TestCase):
                       "if he keeps using call apps in Lantern windows over Bluetooth, he unticks",
                       "default: as found", "The final report to him comes after W8",
                       "it closes at W7's Quit", "**The open worked**",
+                      "a tray change made during an item is undone",
+                      "The Xiaomi is not touched tonight",
+                      "each item's cleanup puts settings.toml back to the bytes it found at the "
+                      "item's start (a tray change he makes mid-item is reverted)",
                       "The install's and the suite's restarts run inside their own child "
                       "processes",
                       "`rec` (his OBS recorder", "never typed into an argument",
