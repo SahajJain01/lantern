@@ -77,6 +77,12 @@ public class Main {
         java.lang.reflect.Field main=Looper.class.getDeclaredField("sMainLooper");
         main.setAccessible(true);main.set(null,Looper.myLooper());
         Hidden.call(Class.forName("com.genymobile.scrcpy.Workarounds"),"apply",new Class<?>[]{});
+        if(args[0].equals("audio-nolooper")){
+            // The helper's case: the main looper exists and never loops; the work runs right here.
+            int code=0;
+            try{AudioMix.noLooper(args.length>1&&args[1].equals("mode=set"));}catch(Throwable e){e.printStackTrace(System.out);code=1;}
+            System.exit(code);
+        }
         final int[] status={0};
         new Thread(()->{
             try{run(args);}catch(Throwable e){e.printStackTrace(System.out);status[0]=1;}

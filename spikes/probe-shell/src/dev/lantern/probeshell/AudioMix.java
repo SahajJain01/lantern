@@ -22,6 +22,8 @@ final class AudioMix {
         Object policy, mix; AudioRecord rec; AudioTrack track; Thread thread; volatile boolean stop;
     }
     static Leg play, mic;
+    /** When set, the policy's callbacks go to this looper instead of the main one (the helper's main looper never runs). */
+    static android.os.Looper policyLooper;
 
     static Object mix(boolean injector) throws Exception {
         Class<?> rbC=Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
@@ -45,6 +47,7 @@ final class AudioMix {
         Class<?> pbC=Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
         Object pb=pbC.getConstructor(Context.class).newInstance(ctx);
         pbC.getMethod("addMix",mixC).invoke(pb,l.mix);
+        if(policyLooper!=null)pbC.getMethod("setLooper",android.os.Looper.class).invoke(pb,policyLooper);
         l.policy=pbC.getMethod("build").invoke(pb);
         Class<?> polC=Class.forName("android.media.audiopolicy.AudioPolicy");
         int r=(Integer)AudioManager.class.getMethod("registerAudioPolicy",polC).invoke(am,l.policy);
@@ -176,6 +179,27 @@ final class AudioMix {
         }finally{
             for(Leg l:legs){try{unregister(l);}catch(Throwable e){System.out.println("ERR unreg="+e);}}
             System.out.println("LIMIT pairs_ok="+ok+" released="+legs.size());
+        }
+    }
+    /**
+     * As the helper runs: the main looper is prepared but never loops, and this is not the main thread's loop.
+     * One pair for a uid nobody uses; the sink must still deliver blocks and the source must still take them.
+     */
+    static void noLooper(boolean setLooper) throws Exception {
+        ctx=(Context)Hidden.call(Class.forName("com.genymobile.scrcpy.FakeContext"),"get",new Class<?>[]{});
+        am=(AudioManager)ctx.getSystemService(Context.AUDIO_SERVICE);
+        if(am.getMode()!=AudioManager.MODE_NORMAL)throw new IllegalStateException("phone is in a call, mode="+am.getMode());
+        if(setLooper){android.os.HandlerThread ht=new android.os.HandlerThread("s10-policy");ht.start();policyLooper=ht.getLooper();}
+        uid=19000;
+        Leg a=null,b=null;
+        try{
+            a=register(false);b=register(true);
+            Thread.sleep(3500);
+            System.out.println("NOLOOPER set_looper="+setLooper+" registered=2");
+        }finally{
+            try{unregister(a);}catch(Throwable e){System.out.println("ERR unreg="+e);}
+            try{unregister(b);}catch(Throwable e){System.out.println("ERR unreg="+e);}
+            System.out.println("NOLOOPER released");
         }
     }
     static void status(){

@@ -308,7 +308,8 @@ whose route flag is `ROUTE_FLAG_LOOP_BACK`, PCM 16 bit, 48 kHz, stereo.
 - **Microphone:** a mix with `setTargetMixRole(MIX_ROLE_INJECTOR)`. `createAudioTrackSource(mix)` gives an
   `AudioTrack`; what is written to it is what the uid's `AudioRecord`s read, instead of a microphone.
 The shell holds what registration checks (`MODIFY_AUDIO_ROUTING`, `CAPTURE_AUDIO_OUTPUT`, `RECORD_AUDIO`).
-The context was scrcpy's `FakeContext` after `Workarounds.apply()`, on a prepared main looper.
+The context was scrcpy's `FakeContext` after `Workarounds.apply()`; rows 1 to 12 ran with the probe's
+main looper looping, row 13 without.
 
 | # | Question | Answer |
 |---|---|---|
@@ -321,9 +322,11 @@ The context was scrcpy's `FakeContext` after `Workarounds.apply()`, on a prepare
 | 7 | Real samples over adb | `adb shell -T` carries raw PCM both ways (stdout clean, stderr separate). A PC file went mic leg -> app -> the app's echo -> sound leg -> PC file unchanged (rms 5656, share 1.0 for 9 of 9 full seconds) |
 | 8 | How many rules | **10.** Five sound + microphone pairs registered (uids nobody uses); the 11th `registerAudioPolicy` returned -1. Everything was released |
 | 9 | A work-profile app's uid | Readable by the shell on this phone although its admin sets `no_debugging_features`: `IPackageManager.getPackageUid(pkg, 0, user)`, `getApplicationInfo(pkg, 0, user).uid` and `ILauncherApps.getApplicationInfo(...)` all gave the uid in user 10; `getPackageUid(pkg, MATCH_ANY_USER, 0)` gave the user-0 uid of the same app id. (`pm list packages --user 10` from the shell throws.) |
-| 10 | Knowing when the app records | `AudioManager.registerAudioRecordingCallback` on a `HandlerThread`: the callback came 0.3 s after the app started recording and 0.4 s after it stopped, and `AudioRecordingConfiguration.getClientUid()` (hidden) was readable |
+| 10 | Knowing when the app records | `AudioManager.registerAudioRecordingCallback` on a `HandlerThread`, with the microphone rule for that app in place: the callback came 0.3 s after the app started recording and 0.4 s after it stopped, and `AudioRecordingConfiguration.getClientUid()` (hidden) was readable. Measured with the probe app (personal profile); for the work-profile app of row 11 `dumpsys audio`'s recording list showed its uid, the callback itself was not run |
 | 11 | The real case, with Sahaj | **Works.** A work-profile remote-desktop app in a Lantern window, a Teams test call inside it, Bluetooth between phone and PC disconnected: `pw-cat --playback` fed by the sound leg and `pw-cat --record` (the PC's default source) feeding the microphone leg. During both calls (51 s and 40 s) `dumpsys media.audio_policy` showed `AUDIO_DEVICE_IN_REMOTE_SUBMIX` as the only input device and `AUDIO_DEVICE_OUT_REMOTE_SUBMIX` as the only playing output. He heard the far side and his own recording. The app itself set its communication device to the phone's speaker and earpiece during the call; that had no effect on where its streams went |
 | 12 | Beside a held Bluetooth call route | With another shell process holding `setCommunicationDevice(BT SCO)` (the earlier workaround) the rules still won for the matched uid (routed device 25, not 7) |
+| 13 | As the helper runs: no running main looper | **Works.** `audio-nolooper`: the main looper prepared and never looping, both rules registered from the calling thread (result 0, 31-174 ms), the sink delivered 48000 frames each second and the source took its blocks; the same with `AudioPolicy.Builder.setLooper(<a HandlerThread's looper>)`, which exists on Android 16 |
+| 14 | Two holders for one uid | Two probe processes each registered a sound and a microphone rule for the same (unused) uid 1.2 s apart: all four registrations returned 0 and all were released. Which holder gets the sound while both live was not measured |
 
 Side effects looked for: the settings table (`default_input_method`, `enabled_input_methods`,
 `accessibility_enabled`, `stay_on_while_plugged_in`, `mode_ringer`, two volume keys) was identical before
@@ -334,7 +337,7 @@ the shell worked without an activity.
 
 Not measured: latency of either direction; clock drift over a long call; Android 17 (the Xiaomi); an app
 that sets `ALLOW_CAPTURE_BY_NONE` (a players mix without the render flag is not subject to the opt-out in
-AOSP, read from source); what a second holder of the same uid's rule does; `AudioPolicy.updateMixingRules`;
+AOSP, read from source); which of two holders of the same uid's rule gets the sound; `AudioPolicy.updateMixingRules`;
 the phone's own ringtone and an ordinary phone call while a rule is held.
 
 Phone state afterwards: probe uninstalled, `/data/local/tmp` as before, no probe process, one system audio
@@ -350,6 +353,11 @@ sound leaking from an earbud. No echo canceller runs on this PC; PipeWire's
 `libpipewire-module-echo-cancel` and `libspa-aec-webrtc` are installed, and
 `pactl load-module module-echo-cancel` loaded and unloaded without changing the default sink or source.
 Whether it removes this bleed is **not measured** (one attempt with quiet noise was inconclusive).
+Started the way Lantern would (a `pipewire -c <conf>` client of its own running the module with
+`monitor.mode = true`, the WebRTC canceller, a source of `priority.session = 0`, passive capture and
+reference streams), its source appeared within 3 s, its capture was linked from the default input and its
+reference from the default output's monitor, the default sink and source did not change, a running OBS and
+a running call program kept their links, and nothing was left after it was ended. No sound was played.
 
 ## Not verified (needs Sahaj or a later test)
 

@@ -11,6 +11,7 @@ app_process registers two audio rules for that uid only: what it plays comes to 
                                                   part 2, with Sahaj: the PC's microphone and speakers for one real
                                                   app, by its package and Android user (never written into this file)
   python3 spikes/s10_audio.py <serial> reccb      does the shell uid see the app start and stop recording?
+  python3 spikes/s10_audio.py <serial> nolooper   rules registered as the helper runs (its main looper never loops)
   python3 spikes/s10_audio.py <serial> limit      how many rule pairs the phone takes (uids nobody uses)
   python3 spikes/s10_audio.py <serial> uid <pkg> <user>
                                                   which reads give a package's uid in another Android user
@@ -471,11 +472,18 @@ def one_shot(*args):
     out, _ = p.communicate(timeout=120)
     for f in SPIKE_FILES:
         sh(f'rm -f /data/local/tmp/{f}')
-    return [l for l in out.splitlines() if l.startswith(('LIMIT', 'UID', 'ERR'))]
+    return [l for l in out.splitlines() if l.startswith(('LIMIT', 'UID', 'ERR', 'REG', 'NOLOOPER'))]
 
 
 def limit():
     record('limit', one_shot('audio-limit', 'pairs=12'))
+
+
+def nolooper():
+    """As the helper runs: the main looper never loops; rules for a uid nobody uses, callbacks on their own looper.
+
+    Run it twice 1 s apart (two shells) for the two-holders row."""
+    record('nolooper', one_shot('audio-nolooper', 'mode=set'))
 
 
 def uid_reads(pkg, user):
@@ -498,4 +506,4 @@ if __name__ == '__main__':
     elif sys.argv[2] == 'bridge':
         bridge(sys.argv[3], int(sys.argv[4]), int(sys.argv[5]) if len(sys.argv) > 5 else 600)
     else:
-        {'baseline': baseline, 'main': main, 'bridge-dry': bridge_dry, 'reccb': reccb, 'limit': limit, 'cleanup': cleanup, 'check': check}[sys.argv[2]]()
+        {'baseline': baseline, 'main': main, 'bridge-dry': bridge_dry, 'reccb': reccb, 'limit': limit, 'nolooper': nolooper, 'cleanup': cleanup, 'check': check}[sys.argv[2]]()

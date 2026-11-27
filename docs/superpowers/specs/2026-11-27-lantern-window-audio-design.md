@@ -58,20 +58,29 @@ Full table in `docs/spikes/RESULTS.md` "S10". In short:
   **one app's uid**: a rule that hands Lantern everything that uid plays (and plays none of it on
   the phone), and a rule that makes Lantern the source of everything that uid records. No root, no
   phone setting, no permission grant, no Bluetooth.
-- Sound and microphone samples pass unchanged, for call-type and media-type streams, also for
-  streams that were already open when the rule arrived (taken over within about a second).
+- Sound and microphone samples pass unchanged, for call-type and media-type streams. Streams that
+  were already open when the rule arrived are taken over within about a second and given back when
+  it goes (that the samples of a taken-over stream are also unchanged was not separately measured).
 - When the process holding the rules dies, Android removes them within a second and the app goes on
   with the phone's own speaker and microphone, without an error.
 - The phone takes **10 rules** (5 apps with sound and microphone); the 11th is refused.
 - The helper can read a work-profile app's uid and is told within half a second when an app starts
-  and stops recording.
+  and stops recording, also while the microphone rule is in place (that is how it was measured).
+- It works as the helper runs: registered from a thread while the process's main looper never
+  runs, with the rule's callbacks on a looper thread of their own (spike row 13).
+- A second process may hold rules for the same uid at the same time; neither is refused (row 14).
+  So a helper that starts while an old one is still dying is not blocked.
 - The real case worked: Windows App in the work profile, a Teams test call, Bluetooth disconnected,
   the PC's earphones and microphone. The phone reported Lantern's route as the only input and the
   only playing output during the calls.
 
-Unverified, and where it is found out: Android 17 (the Xiaomi), latency, clock drift over an
-hour-long call, and how the phone's own ringtone and an ordinary phone call behave while rules are
-held. All go to the acceptance run; the feature must fail safe on each (see Anti-goals).
+Unverified, and where it is found out: Android 17 (the Xiaomi); latency; clock drift over an
+hour-long call; how the phone's own ringtone and an ordinary phone call behave while rules are
+held; the recording notice for an app *in the work profile* (the phone's own recording list showed
+that app's recording during the real call, and the notice is fed from that list, but the notice
+itself was measured with a personal-profile app). All go to the acceptance run; the feature must
+fail safe on each (see Anti-goals). One side effect seen and not explained: for a few seconds after
+a test the phone's audio service listed one extra call-route client, gone at the next read.
 
 ## Goals
 
@@ -84,8 +93,9 @@ held. All go to the acceptance run; the feature must fail safe on each (see Anti
    in normal use, delay small enough for conversation.
 5. Closing the window, unplugging the phone, stopping Lantern or a crash of any Lantern part puts
    the app back on the phone's own speaker and microphone by itself.
-6. Two settings, both on by default: play window apps' sound on the PC; use the PC's microphone in
-   window apps. Turning the second off leaves apps on the phone's microphone.
+6. Three settings, all on by default: play window apps' sound on the PC; use the PC's microphone
+   in window apps; remove echo from the microphone. With the second off, apps opened afterwards
+   keep the phone's microphone.
 7. Today's Bluetooth workaround can be switched off cleanly once this is accepted (see
    "Replacing the Bluetooth workaround").
 
@@ -110,8 +120,11 @@ held. All go to the acceptance run; the feature must fail safe on each (see Anti
   Planner's calls), never with the microphone setting off. Check: host tests on the capture
   process's lifetime for each case; a device item that reads KDE's recording streams while the test
   app is and is not recording.
-- **Recording what the PC plays.** The capture is never linked to a monitor of an output. Check: a
-  host test on the capture command's target rule, and the device item reads the link list.
+- **Recording what the PC plays.** The capture that feeds an app never reads a monitor of an
+  output: it reads the default input or the echo canceller's cleaned source, nothing else. (The
+  echo canceller itself listens to the default output's monitor as its reference, to subtract it;
+  that stream feeds no app.) Check: a host test on the capture command's target rule, and the
+  device item reads the link list of the capture.
 - **The phone left changed.** No setting is written, so nothing is journaled; the rules live in the
   helper process and die with it. Check: the settings table before, during and after in the device
   item; a kill of the helper mid-sound, after which `dumpsys audio` shows no rule of ours.
@@ -120,7 +133,8 @@ held. All go to the acceptance run; the feature must fail safe on each (see Anti
   host tests with a player that never reads.
 - **A sixth window failing to open.** When the phone refuses another rule, the window opens and
   works; its sound stays on the phone and the status says so. Check: a helper test with a backend
-  that refuses, and the device item with six windows.
+  that refuses, and a device item that lowers the limit with a test-only cap on the phone (the cap
+  refuses through the same path as Android's own refusal), so no six real apps are needed.
 - **A session failing because audio could not start.** As every optional feature: the session runs
   without it and reports why.
 - **Anything of a call in a log.** No sample, no level per app that could be read as speech
@@ -166,7 +180,14 @@ Within B, how rules map to windows:
 - When the window closes, when its app's last task goes, and at session end, the window's rules are
   unregistered. If the helper dies, Android removes them (spike row 6).
 - A second window of an app whose uid already has rules (the same app in two Android users has two
-  uids, so this means a shared-uid app) shares them: rules are counted per uid, not per window.
+  uids, so this means a shared-uid app) shares them: rules are counted per uid, not per window. The
+  sound then goes to the lowest-numbered of those windows.
+- **System apps get no rules.** Apps that run as a system uid (Settings, for one) share that uid
+  with the system's own sounds and with each other; a rule for it would take all of them. Such a
+  window keeps the phone's speaker and microphone and its status says "a system app's sound stays
+  on the phone".
+- While no PC audio arrives for the microphone rule, the helper feeds it silence, so the app's
+  recording runs on instead of stalling.
 - Listener callbacks get their own looper thread (the helper's main looper never runs).
 
 ### PC side
@@ -193,15 +214,22 @@ jack, 34 to 47 dB down, and a call program's automatic gain makes that audible. 
 fed the Bluetooth workaround, so it was there too.
 
 Rules:
-1. **The capture reads a real input, never a monitor.** Its target is the default source or the
-   echo canceller's source; a node that is a monitor of an output is refused.
+1. **The capture reads a real input, never a monitor.** It follows the PC's default input (so a
+   headset he plugs in mid-call is used), or reads the echo canceller's cleaned source; when the
+   default input is itself a monitor of an output, the capture is refused and the status says so.
 2. **Echo cancellation is on by default** (a third setting, on). While any window's microphone is
-   open, lanternd runs PipeWire's echo canceller as a child process, with *everything the PC plays
-   on the default output* as the reference (the bleed carries every PC sound, not only the call),
-   and captures from its cleaned source. When the canceller cannot start, the capture uses the
-   plain default source and the status says "echo cancellation unavailable".
-3. **Its effect is measured, not assumed.** The module is installed here and loads cleanly, but
-   whether it removes this bleed is not yet measured. The plan carries a small measuring tool
+   open, lanternd runs PipeWire's echo canceller as a child process of its own, in the mode where
+   the reference is the default output's monitor: *everything the PC plays* (the bleed carries
+   every PC sound, not only the call). The capture reads its cleaned source. **It changes nothing
+   else on the PC:** it makes no output device, its source has the lowest priority and never
+   becomes the default input, no PC program is moved, and it is gone when the last microphone
+   closes; `rec` and every other program keep the devices they had. When the canceller cannot
+   start, the capture uses the plain default input and the status says "echo cancellation
+   unavailable".
+3. **Its effect is measured, not assumed.** On this PC the canceller process was started with the
+   plan's configuration on 2026-11-27: its source appeared, it was linked to the default input and
+   to the default output's monitor, the default devices stayed as they were, and it ended cleanly.
+   Whether it removes this bleed is not yet measured. The plan carries a small measuring tool
    (plays a test sound, reads the capture, prints the leak with and without the canceller) and the
    acceptance run uses it. If the canceller does not reduce the leak by at least 15 dB on this PC,
    that goes to Sahaj with the two other ways out: the laptop's built-in microphone as the default
@@ -209,14 +237,20 @@ Rules:
 
 ### Protocol (stays v1; additions only)
 
+Both ends are always the same build (the helper ships inside `lantern` and is pushed at each
+session), so the new frame kind needs no capability flag; "any other kind is a protocol error"
+becomes "any kind but these four".
+
 - A new frame kind for audio on window streams, both directions: a time stamp, a format tag (one
   value now: signed 16 bit, little-endian, 48 kHz, stereo), then samples. Stream 0 is reserved for
-  the later whole-phone sound.
+  the later whole-phone sound: until then the helper treats audio on it as a protocol error and
+  lanternd drops it. An audio frame from a window process ends that window's connection only.
 - A per-window message from the helper with the state of each half (on, off, unavailable, with a
   reason such as "the phone's limit of sound rules is reached"), and one for "this window's app
   started / stopped recording".
-- Optional `hello` fields for the two phone-side settings, omitted when on.
-- An optional field on `open` by which lanternd says "no audio for this window".
+- Two optional fields on `open`, omitted when true, by which lanternd says "no sound rule" and
+  "no microphone rule" for this window (the setting is off, or an agent opened it). Nothing is
+  added to `hello`: the choice is made per window, when it opens.
 - `lantern status` shows each window's audio state.
 
 Names, numbers and golden vectors are the plan's.
@@ -226,12 +260,18 @@ Names, numbers and golden vectors are the plan's.
 Three check rows, all on by default, following `references/user-settings.md`:
 "Play window apps' sound on this PC", "Use this PC's microphone in window apps", "Remove echo from
 the microphone". The first two apply to windows opened after the change (an open window keeps what
-it has; say so in the label). The third applies at the next time a microphone opens.
+it has; say so in the label). One exception, in the safe direction: turning the microphone setting
+off closes every open PC capture at once and none starts again; an app whose window is already open
+then records silence until its window is reopened. The third applies the next time a microphone
+opens.
 
 ## Limits he will meet
 
 - **Five windows per phone have PC audio.** A sixth opens and works, but its sound plays on the
-  phone and it uses the phone's microphone; the tray says which.
+  phone and it uses the phone's microphone; `lantern status` says which.
+- **Settings and other system apps keep the phone's speaker and microphone.**
+- **A window an agent opened stays on the phone's speaker and microphone** until he closes and
+  reopens it himself.
 - **The app's own audio choices do nothing.** A call app's "speaker / earpiece / Bluetooth" picker
   still shows, but its sound and microphone are Lantern's while its window is open.
 - **The phone's volume keys do not change a window app's loudness**; KDE's slider for that window
@@ -278,13 +318,26 @@ it.
 8. **The settings apply to windows opened afterwards**, not to open ones, to keep the first build
    small.
 9. **Lantern does not detect or warn about the Bluetooth workaround.**
+10. **Sound shares the link with the picture; no fast lane in the first build.** Audio blocks are
+    small and are written between video frames; a burst of picture (a key frame) can hold a block
+    back for some milliseconds, which the PC player's 40 ms buffer and a 100 ms queue absorb. The
+    target is a delay he does not notice in conversation (about 150 ms each way). It is judged in
+    the acceptance call, not measured by a tool; if a call lags or crackles when the picture is
+    busy, a priority lane for audio on both ends is the follow-up.
+11. **A daemon started without its audio part** (tests) tells the helper "no sound rule, no
+    microphone rule", so an app is never left silent with nobody playing it.
+12. **Test seams.** lanternd takes a test-only player target and capture source from its
+    environment (as `LANTERN_DEBUG_INPUT` is a test seam), and the helper reads a test-only cap on
+    the number of apps with rules from a file under `/data/local/tmp`. With the capture seam set
+    the echo canceller never starts, so no automatic test can reach his real microphone.
 
 ## Left to the builder
 
-Names of messages, fields, settings keys, tray row ids, device item numbers (57 and up are free;
-Plans 8b and 8c hold 51 to 56) and golden files; the jitter buffer's exact numbers; how the player
-is named for KDE; the echo canceller's configuration; the test doubles for `pw-cat` and for the
-phone's audio service.
+Settled in the plan (its "Decisions made in this plan"): names of messages, fields, settings keys,
+tray row ids, device item numbers and golden files; the buffers' exact numbers; how the player is
+named for KDE; the echo canceller's configuration. Left to the builder: the test doubles for
+`pw-cat` and for the phone's audio service, and everything the plan's signatures and tests leave
+open.
 
 ## Open after this design
 
