@@ -285,6 +285,68 @@ public final class LockWatchTest {
         eq(null, w.poller(), "no stretch after close");
     }
 
+    /** query reads once; only a sure read of locked opens a stretch, with the caller's reason. */
+    static void query_opens_a_stretch_only_on_a_sure_locked_read() throws Exception {
+        AtomicInteger reads = new AtomicInteger();
+        LockState lock = new LockState(() -> {
+            reads.incrementAndGet();
+            return dump(1);
+        }, s -> { });
+        Rec rec = new Rec();
+        LockWatch w = new LockWatch(lock, m -> rec.sent.add(Rec.form(m)), rec.logs::add, 60_000);
+        eq(Boolean.TRUE, w.query("agent"), "returns the read");
+        eq(1, reads.get(), "one read");
+        eq(List.of("locked{reason=agent}"), rec.sent, "one locked{agent}");
+        Thread p = w.poller();
+        eq(true, p != null && p.isAlive(), "a poller is running");
+        w.close();
+        for (String d : new String[] {dump(0), ""}) {
+            Rec r2 = new Rec();
+            LockWatch w2 = r2.watch(new LockState(() -> d, s -> { }));
+            eq(d.isEmpty() ? null : Boolean.FALSE, w2.query("agent"), "returned as read for " + d.trim());
+            eq(List.of(), r2.sent, "nothing sent for " + d.trim());
+            eq(null, w2.poller(), "no stretch for " + d.trim());
+            w2.close();
+        }
+    }
+
+    /** A query reading locked inside a stretch opened by another reason sends no second locked. */
+    static void query_inside_a_stretch_sends_nothing_more() throws Exception {
+        Rec rec = new Rec();
+        LockWatch w = new LockWatch(new LockState(() -> dump(1), s -> { }), m -> rec.sent.add(Rec.form(m)),
+            rec.logs::add, 60_000);
+        w.onLocked("clipboard");
+        eq(Boolean.TRUE, w.query("agent"), "still reads locked");
+        eq(List.of("locked{reason=clipboard}"), rec.sent, "no second locked");
+        w.close();
+    }
+
+    static void query_after_close_sends_nothing() throws Exception {
+        Rec rec = new Rec();
+        LockWatch w = rec.watch(new LockState(() -> dump(1), s -> { }));
+        w.close();
+        eq(Boolean.TRUE, w.query("agent"), "the read is returned");
+        eq(List.of(), rec.sent, "nothing after close");
+        eq(null, w.poller(), "no stretch after close");
+    }
+
+    /** The stretch a query opened ends on the poll's read of unlocked, with unlocked once. */
+    static void agent_stretch_ends_on_the_poll() throws Exception {
+        AtomicInteger reads = new AtomicInteger();
+        LockState lock = new LockState(() -> dump(reads.incrementAndGet() == 1 ? 1 : 0), s -> { });
+        Rec rec = new Rec();
+        LockWatch w = rec.watch(lock);
+        AtomicInteger runs = new AtomicInteger();
+        w.onUnlocked = runs::incrementAndGet;
+        eq(Boolean.TRUE, w.query("agent"), "locked");
+        Thread p = w.poller();
+        p.join(2000);
+        eq(false, p.isAlive(), "poller ended");
+        eq(List.of("locked{reason=agent}", "unlocked{}"), rec.sent, "unlocked once");
+        eq(1, runs.get(), "onUnlocked once");
+        w.close();
+    }
+
     static void readIsTriState() {
         eq(Boolean.TRUE, new LockState(() -> dump(1), s -> { }).read(), "locked");
         eq(Boolean.FALSE, new LockState(() -> dump(0), s -> { }).read(), "unlocked");
@@ -316,6 +378,10 @@ public final class LockWatchTest {
             {"checkNowLockedStartsAStretch", (Case) LockWatchTest::checkNowLockedStartsAStretch},
             {"checkNowUnlockedOrUnknownSendsNothing", (Case) LockWatchTest::checkNowUnlockedOrUnknownSendsNothing},
             {"checkNowAfterCloseSendsNothing", (Case) LockWatchTest::checkNowAfterCloseSendsNothing},
+            {"query_opens_a_stretch_only_on_a_sure_locked_read", (Case) LockWatchTest::query_opens_a_stretch_only_on_a_sure_locked_read},
+            {"query_inside_a_stretch_sends_nothing_more", (Case) LockWatchTest::query_inside_a_stretch_sends_nothing_more},
+            {"query_after_close_sends_nothing", (Case) LockWatchTest::query_after_close_sends_nothing},
+            {"agent_stretch_ends_on_the_poll", (Case) LockWatchTest::agent_stretch_ends_on_the_poll},
         };
         int failed = 0;
         for (Object[] c : cases) {

@@ -159,6 +159,53 @@ public final class ClipSyncTest {
         eq(new ArrayList<String>(), r.heldWrites, "nothing held, nothing written");
     }
 
+    /** The agent's write fires the phone listener (twice on some phones): neither is sent. */
+    static void agent_echo_is_skipped_once() {
+        Rig r = new Rig();
+        r.sync.agentWrites("x");
+        r.sync.phoneChanged("x", false, 7);
+        eq(new ArrayList<String>(), r.toHost, "the agent's write is not sent");
+        r.sync.phoneChanged("x", false, 7);
+        eq(new ArrayList<String>(), r.toHost, "nor the listener's second fire");
+    }
+
+    /** Only once: the user copying the same text again (a new clip) is sent. */
+    static void recopy_after_agent_write_is_sent() {
+        Rig r = new Rig();
+        r.sync.agentWrites("x");
+        r.sync.phoneChanged("x", false, 7);
+        r.sync.phoneChanged("x", false, 8);
+        eq(Arrays.asList("x"), r.toHost, "the re-copy is sent once");
+    }
+
+    static void other_change_clears_the_agent_echo() {
+        Rig r = new Rig();
+        r.sync.agentWrites("x");
+        r.sync.phoneChanged("y", false, 3);
+        eq(Arrays.asList("y"), r.toHost, "another change is sent");
+        r.sync.phoneChanged("x", false, 4);
+        eq(Arrays.asList("y", "x"), r.toHost, "the echo is gone: x is sent");
+    }
+
+    static void failed_agent_write_clears_the_echo() {
+        Rig r = new Rig();
+        r.sync.agentWrites("x");
+        r.sync.agentWriteFailed();
+        r.sync.phoneChanged("x", false, 5);
+        eq(Arrays.asList("x"), r.toHost, "the user's own copy of x is sent");
+    }
+
+    /** The agent's write replaces the PC's text on the phone: the PC's echo is forgotten. */
+    static void agent_write_forgets_the_pc_echo() {
+        Rig r = new Rig();
+        r.sync.fromHost("p");
+        r.sync.agentWrites("x");
+        r.sync.phoneChanged("x", false, 6);
+        eq(new ArrayList<String>(), r.toHost, "the agent's echo is skipped");
+        r.sync.phoneChanged("p", false, 7);
+        eq(Arrays.asList("p"), r.toHost, "p copied on the phone is sent");
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -182,6 +229,11 @@ public final class ClipSyncTest {
             {"lockedHoldsLatestAndWritesOnUnlock", (Case) ClipSyncTest::lockedHoldsLatestAndWritesOnUnlock},
             {"lockedNullPhoneReadReportsLocked", (Case) ClipSyncTest::lockedNullPhoneReadReportsLocked},
             {"phoneCopyAfterHoldDropsTheHeldCopy", (Case) ClipSyncTest::phoneCopyAfterHoldDropsTheHeldCopy},
+            {"agent_echo_is_skipped_once", (Case) ClipSyncTest::agent_echo_is_skipped_once},
+            {"recopy_after_agent_write_is_sent", (Case) ClipSyncTest::recopy_after_agent_write_is_sent},
+            {"other_change_clears_the_agent_echo", (Case) ClipSyncTest::other_change_clears_the_agent_echo},
+            {"failed_agent_write_clears_the_echo", (Case) ClipSyncTest::failed_agent_write_clears_the_echo},
+            {"agent_write_forgets_the_pc_echo", (Case) ClipSyncTest::agent_write_forgets_the_pc_echo},
         };
         int failed = 0;
         for (Object[] c : cases) {

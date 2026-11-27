@@ -30,6 +30,11 @@ final class ClipSync {
     private long lastStamp;
     /** The latest PC copy that arrived while the phone was locked, until unlock. Guarded by this. */
     private String held;
+    /**
+     * The text an agent's {@code clip_write} is setting, until the next phone change (one-shot):
+     * the listener's fire for it is not sent to the PC. Guarded by this.
+     */
+    private String agentEcho;
 
     /**
      * @param toHost sends {@code clip{text}} to lanternd
@@ -72,6 +77,13 @@ final class ClipSync {
                 return;
             }
             lastStamp = stamp;
+            if (agentEcho != null) {
+                String echo = agentEcho;
+                agentEcho = null; // one-shot: only the change right after the agent's write
+                if (echo.equals(text)) {
+                    return; // the agent's own write: nothing sent, nothing else changed
+                }
+            }
             if (text != null) {
                 held = null; // the phone is readable and its copy is newer than any held PC copy
             }
@@ -127,6 +139,25 @@ final class ClipSync {
             lastFromHost = text;
         }
         writeHeld.accept(text);
+    }
+
+    /**
+     * An agent is about to set {@code text} as the phone's clip: the next phone change, if it is
+     * that text, is its echo and is not sent. The PC's echo is forgotten (the agent's text
+     * replaces the PC's on the phone). Call before the clip is set.
+     */
+    void agentWrites(String text) {
+        synchronized (this) {
+            agentEcho = text;
+            lastFromHost = null;
+        }
+    }
+
+    /** The agent's write failed: no echo to expect. */
+    void agentWriteFailed() {
+        synchronized (this) {
+            agentEcho = null;
+        }
     }
 
     /** The session is over: forgets the held PC copy, so a late {@link #unlocked} writes nothing. */

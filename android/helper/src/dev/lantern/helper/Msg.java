@@ -23,7 +23,8 @@ public final class Msg {
         "app", "apps_end", "app_removed", "companion", "clip", "ime",
         "locked", "unlocked", "unlock", "unlock_result",
         "notif", "notif_removed", "notif_open", "notif_state",
-        "ui_tree", "ui_tree_result", "ui_type", "ui_type_result")));
+        "ui_tree", "ui_tree_result", "ui_type", "ui_type_result",
+        "lock_query", "lock_state", "clip_read", "clip_write", "clip_result")));
 
     /**
      * Link-only types: they travel between the helper and the companion, never to lanternd
