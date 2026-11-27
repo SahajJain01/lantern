@@ -127,7 +127,7 @@ if args == ["get-default-source"]:
     show("default-source")
 elif args == ["list", "short", "sources"]:
     print("51\\talsa_input.pci-fake-device.analog-stereo\\tPipeWire\\ts16le 2ch 48000Hz\\tRUNNING")
-    if os.path.exists(os.path.join(d, "pipewire-up")):
+    if os.path.exists(os.path.join(d, "pipewire-up")) or os.path.exists(os.path.join(d, "ec-listed")):
         print("57\\tlantern.echo-cancel.source\\tPipeWire\\tfloat32le 2ch 48000Hz\\tRUNNING")
 elif args == ["list", "sink-inputs"]:
     show("sink-inputs")
@@ -178,7 +178,7 @@ class World:
     tool's waits patched short; stdout captured; stdin closed."""
 
     def __init__(self, recs=(), default=DEVICE + "\n", no_ec=False, sink_inputs="",
-                 source_outputs=""):
+                 source_outputs="", ec_listed=False):
         self.dir = Path(tempfile.mkdtemp(prefix="leak-fakes-"))
         for name, text in (("pw-cat", FAKE_PW_CAT), ("pipewire", FAKE_PIPEWIRE),
                            ("pactl", FAKE_PACTL)):
@@ -191,6 +191,8 @@ class World:
             (self.dir / "default-source").write_text(default)
         if no_ec:
             (self.dir / "no-ec").write_text("")
+        if ec_listed:  # a canceller source someone else runs
+            (self.dir / "ec-listed").write_text("")
         (self.dir / "sink-inputs").write_text(sink_inputs)
         (self.dir / "source-outputs").write_text(source_outputs)
         self.waits = []
@@ -267,7 +269,7 @@ def leak_recs(with_1k, with_3k):
 
 
 LINE = re.compile(r"^tone=(\d+) leak_without=(-?\d+\.\d) leak_with=(-?\d+\.\d|-) "
-                  r"reduction=(-?\d+\.\d|-) floor=(-?\d+\.\d)$")
+                  r"reduction=(-?\d+\.\d|-) floor=(-?\d+\.\d)( floor_limited=1)?$")
 
 
 def tone_lines(lines):
@@ -330,6 +332,8 @@ class MeasureTest(unittest.TestCase):
                                         for a in recs_argv[3:]), argv)
                     plays = [a for a in argv if a.startswith("--playback")]
                     self.assertTrue(plays and all("--target" not in a for a in plays), argv)
+                    # Well above the floor with the canceller: not floor-limited.
+                    self.assertTrue(all(tones[hz][4] is None for hz in tones), lines)
                 if verdict == "CANNOT_START":
                     self.assertTrue(any(l.startswith("step: ") for l in lines), lines)
                     self.assertEqual(tones[1000][1], "-")
@@ -355,6 +359,27 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(v(0, 0, without=-113.0, without_3k=-115.0), "FAIL")  # one tone leaks
         self.assertEqual(v(0, 0, without=-115.0, without_3k=-113.0), "FAIL")
         self.assertNotEqual(v(20, 20, without=-115.0, without_3k=-40.0), "NO_LEAK")
+
+    def test_floor_limited(self):
+        # With the canceller the tone is gone to the floor: the line says so, the verdict stays.
+        recs = leak_recs(-60.0, -58.0)[:3] + (silence(), silence())
+        with World(recs=recs) as w:
+            self.assertEqual(w.run(), 0, w.out.getvalue())
+            tones = tone_lines(w.lines())
+            self.assertEqual([tones[hz][4] for hz in (1000, 3000)],
+                             [" floor_limited=1"] * 2, w.lines())
+        recs = leak_recs(-60.0, -58.0)[:4] + (silence(),)
+        with World(recs=recs) as w:
+            w.run()
+            tones = tone_lines(w.lines())
+            self.assertEqual([tones[hz][4] for hz in (1000, 3000)], [None, " floor_limited=1"])
+
+    def test_refuses_a_running_canceller(self):
+        with World(recs=leak_recs(-60.0, -58.0), ec_listed=True) as w:
+            self.assertEqual(w.run(), 4, w.out.getvalue())
+            self.assertEqual(w.lines()[-2:], ["step: an echo canceller is already running",
+                                              "REFUSED"])
+            self.assertIsNone(w.read("pipewire.argv"), "started a second canceller")
 
     def test_a_program_that_cannot_start(self):
         for name, recs in (("pipewire", leak_recs(-60.0, -58.0)), ("pw-cat", ())):

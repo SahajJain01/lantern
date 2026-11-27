@@ -57,6 +57,7 @@ EXIT = {"PASS": 0, "FAIL": 1, "CANNOT_START": 3, "REFUSED": 4, "NO_LEAK": 5}
 EARPHONES = ("Take the earphones out of your ears (leave them plugged in). "
              "The test tone starts in {settle} s.")
 LANTERN_NODE = re.compile(r'node\.name = "lantern-')
+FLOOR_LIMITED_DB = 1.0  # leak_with this close to the floor: the floor, not the canceller, caps it
 # The programs (by name on PATH; the self-tests point one at a missing path).
 PROG = {"pw-cat": "pw-cat", "pipewire": "pipewire", "pactl": "pactl"}
 
@@ -291,8 +292,11 @@ def _tone_line(hz, without, with_, floor):
     def db(x):
         return "-" if x is None else f"{x:.1f}"
     reduction = None if with_ is None else without - with_
-    return (f"tone={hz} leak_without={db(without)} leak_with={db(with_)} "
+    line = (f"tone={hz} leak_without={db(without)} leak_with={db(with_)} "
             f"reduction={db(reduction)} floor={db(floor)}")
+    if with_ is not None and abs(with_ - floor) <= FLOOR_LIMITED_DB:
+        line += " floor_limited=1"  # the reduction may be capped by the floor, not the canceller
+    return line
 
 
 def verdict(without, with_, floor):
@@ -337,6 +341,9 @@ def _measure(kids, scratch):
         if rec is None:
             return _verdict("CANNOT_START", "recording while the tone played gave no data")
         without[hz] = tone_dbfs(rec, hz)
+    if has_ec_source():
+        # Its source is not ours: lanternd's canceller, or one left over.
+        return _verdict("REFUSED", "an echo canceller is already running")
     ec = canceller(kids, scratch)
     if ec is None:
         for hz in TONES:
