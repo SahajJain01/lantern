@@ -399,7 +399,7 @@ beyond this design, with its reason. Where one differs from a section above, the
    acceptance run sheet counts that cost and runs the items only while the Motorola is free.
 10. **Device items prove the route before any sound, and never pass what they can't judge**
     (Task 6 fix round, G1, and pre-flight S4). Before the first tone or capture, items 55–60 read
-    both test seams in lanternd's own environment, play at amplitude 0 until the window's player
+    both test seams in lanternd's own environment, play at amplitude 1 of 32767 (inaudible) until the window's player
     is shown linked only to the suite's test sink, and accept a capture only linked from the test
     source; a link anywhere else fails the item at once, a route not shown refuses it. A refusal
     is `SKIP <n> <name> (REFUSED: <why>)`, never a PASS. This is the device check of the anti-goals

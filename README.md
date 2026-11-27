@@ -869,7 +869,7 @@ file, so no six real apps are needed). They never play to your speakers or recor
 microphone: the suite loads a test sink and a test source into PipeWire and restarts lanternd
 pointed at them (the two test seams `LANTERN_DEBUG_AUDIO_SINK`/`_SOURCE`). Before the first tone
 or capture each item reads both seams in lanternd's own environment and shows the route: the
-app first plays at amplitude 0 until the window's player is linked only to the test sink (a
+app first plays at amplitude 1 of 32767 (inaudible; the helper never sends an all-zero block) until the window's player is linked only to the test sink (a
 capture likewise only from the test source); a link anywhere else fails the item at once, a
 route not shown within 5 s refuses it. A refusal is `SKIP <n> <name> (REFUSED: <why>)`, never a
 pass. Each of 55–60 restarts lanternd at its start and at its end, which closes every Lantern

@@ -7068,7 +7068,7 @@ class FakeAudioWorld:
             if self.stray_record and self.tone is None:
                 out.append(f"{250 + win} /usr/bin/pw-cat --record --raw --target "
                            f"lantern-test-source -P {{ node.name=\"lantern-mic-{win}\" }} -")
-        if self.extra_playback and self.windows and self.tone and self.tone.get("amp", 0) > 0:
+        if self.extra_playback and self.windows and self.tone and self.tone.get("amp", 0) > dt.ROUTE_AMP:
             out.append('399 /usr/bin/pw-cat --playback --raw --target lantern-test-sink -P '
                        '{ node.name="lantern-sound-99" } -')
         out += self.extra_children
@@ -7090,7 +7090,7 @@ class FakeAudioWorld:
     def sink_last_second(self):
         t = self.tone
         hz = self.sink_hz
-        if hz is None and t and t.get("play_hz", 0) > 0 and t.get("amp", 0) > 0 \
+        if hz is None and t and t.get("play_hz", 0) > 0 and t.get("amp", 0) > dt.ROUTE_AMP \
                 and self.window_rule(t["pkg"]):
             hz = t["play_hz"]
         return _tone_bytes(hz) if hz else bytes(192000)
@@ -7167,7 +7167,7 @@ class FakeAudioWorld:
             helper_main_pids=lambda serial=None: list(world.helper_pids),
             audio_mixes=lambda serial=None: world.mixes(),
             audio_keys=lambda serial=None: dict(
-                world.keys, **(world.keys_during if world.tone and world.tone.get("amp", 0) > 0
+                world.keys, **(world.keys_during if world.tone and world.tone.get("amp", 0) > dt.ROUTE_AMP
                                else {})),
             logcat_since=self.logcat, phone_now=lambda serial=None: 0,
             settle=lambda *a, **k: {}, wait_ready=lambda *a, **k: (world.status(), 0.0),
@@ -7883,7 +7883,11 @@ class AudioItemsTests(unittest.TestCase):
         starts = [c for c in world.calls if c[:3] == ("adb", "shell", "am")
                   and c[3] == "start-foreground-service"]
         self.assertEqual(len(starts), 2)  # G1: the silent route run, then the tone
-        self.assertIn("--ei amp 0", " ".join(starts[0]))
+        # Found on the Moto: the helper never sends an all-zero block (AudioBlock.silent), so an
+        # amp 0 run starts no PC player and the route can never be shown. The route run plays
+        # at amplitude ROUTE_AMP: not zero, and at most 2 of 32767 (about -84 dBFS, inaudible).
+        self.assertIn(f"--ei amp {dt.ROUTE_AMP} ", " ".join(starts[0]) + " ")
+        self.assertTrue(1 <= dt.ROUTE_AMP <= 2, dt.ROUTE_AMP)
         argv = " ".join(starts[1])
         for want in ("-n dev.lantern.test.audio/dev.lantern.test.audio.ToneService",
                      "--ei play_hz 1000", "--ei amp 1600", "--ei secs 6", "--ei usage 2"):
@@ -8011,7 +8015,7 @@ class AudioRouteTests(unittest.TestCase):
     @staticmethod
     def audible_starts(world):
         return [c for c in world.calls if "start-foreground-service" in c
-                and c[c.index("amp") + 1] != "0"]
+                and int(c[c.index("amp") + 1]) > dt.ROUTE_AMP]
 
     def test_items_refuse_without_the_seams_in_lanternd(self):
         for seams in (None, {}, {dt.SINK_SEAM: dt.TEST_SINK},
@@ -8058,18 +8062,18 @@ class AudioRouteTests(unittest.TestCase):
             with self.assertRaises(dt.Refused):
                 dt.require_seams(55)
 
-    def test_sound_route_is_shown_at_amplitude_0_before_the_tone(self):
+    def test_sound_route_is_shown_at_route_amp_before_the_tone(self):
         for n in (55, 59):
             world = FakeAudioWorld()
             self.assertIsNone(world.run(n))
             starts = [c for c in world.calls if "start-foreground-service" in c]
             first = starts[0]
-            self.assertEqual(first[first.index("amp") + 1], "0", n)
+            self.assertEqual(first[first.index("amp") + 1], str(dt.ROUTE_AMP), n)
             self.assertEqual(first[first.index("play_hz") + 1], "1000", n)
             # The route (children, then pw-link) is read between the silent and the real start.
             i, j = world.calls.index(starts[0]), world.calls.index(starts[1])
             self.assertIn(("pgrep",), world.calls[i:j])
-            self.assertNotEqual(starts[1][starts[1].index("amp") + 1], "0")
+            self.assertGreater(int(starts[1][starts[1].index("amp") + 1]), dt.ROUTE_AMP)
 
     def test_a_player_without_the_test_target_fails_before_any_audible_tone(self):
         for n in (55, 59):

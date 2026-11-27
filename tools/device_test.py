@@ -2670,7 +2670,8 @@ OPEN_WAIT = 20  # s: `lantern open` logs `opened`
 TONE_GRACE = 10  # s beyond a tone's length for its `done` line
 READY_WAIT = 45  # s: lanternd serves SERIAL again (after the rig's restart, after item 59's kill)
 ROUTE_WAIT = 5  # s: a window's PC player or capture appears linked to the test sink or source
-ROUTE_SECS = 30  # s: the silent (amp 0) run that shows the sound's route; the real tone replaces it
+ROUTE_SECS = 30  # s: the near-silent run that shows the sound's route; the real tone replaces it
+ROUTE_AMP = 1  # peak of 32767 (about -90 dBFS): the helper sends no all-zero block, so not 0
 
 
 def tone_share(raw, hz, rate=AUDIO_RATE):
@@ -2961,11 +2962,12 @@ def mic_routed(win):
 
 
 def prove_sound_route(item, win, tag):
-    """G1, before any audible tone: the test app plays at amplitude 0 (silent wherever it goes)
+    """G1, before any audible tone: the test app plays at amplitude ROUTE_AMP (1 of 32767, about
+    -90 dBFS: inaudible wherever it goes; 0 would never reach the PC, the helper drops all-zero blocks)
     until window `win`'s PC player shows its route (`sound_routed`) within ROUTE_WAIT; a route
     to anything else fails the item at once, a route that can't be shown in time refuses it.
     The silent run keeps going: the real tone's start ends it (ToneRuns) and the player stays."""
-    start_tone(TEST_APP, tag, play_hz=1000, amp=0, secs=ROUTE_SECS, usage=2)
+    start_tone(TEST_APP, tag, play_hz=1000, amp=ROUTE_AMP, secs=ROUTE_SECS, usage=2)
     try:
         wait_until(f"window {win}'s PC sound linked only to {TEST_SINK}", ROUTE_WAIT,
                    lambda: sound_routed(win), interval=0.2)
@@ -2974,7 +2976,7 @@ def prove_sound_route(item, win, tag):
     except Fail as e:
         raise Refused(f"item {item}: the route of window {win}'s sound to {TEST_SINK} could "
                       f"not be shown ({e}); nothing audible was played")
-    note(f"lantern-sound-{win} is linked only to {TEST_SINK} (shown at amplitude 0)")
+    note(f"lantern-sound-{win} is linked only to {TEST_SINK} (shown at amplitude {ROUTE_AMP})")
 
 
 def helper_main_pids(serial=None):

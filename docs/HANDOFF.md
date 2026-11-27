@@ -561,7 +561,7 @@ dump, and exits non-zero on an unreadable fact):
   at a test sink and source for the item and back): every Lantern window closes (his work window
   on the Motorola too) and the Motorola's Lantern session restarts, twice per item. Before the
   first tone or capture each item reads both test seams in lanternd's own environment and shows
-  the window's player linked only to the suite's test sink (the app plays at amplitude 0 until
+  the window's player linked only to the suite's test sink (the app plays at amplitude 1 of 32767, inaudible, until
   then) and each capture only from the test source; a link anywhere else fails the item at once,
   a route not shown refuses it (nothing played, nothing recorded). Their tones play only into
   that test sink; nothing plays on his speakers or records his microphone. A lanternd the suite
