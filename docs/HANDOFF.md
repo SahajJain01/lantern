@@ -77,11 +77,11 @@ Start here in a new session. Read this file, then `README.md`, then the spec
     (W6) decides: PASS keeps it on, FAIL or CANNOT_START sets it off in a one-line follow-up,
     NO_LEAK or no measurement leaves it open (the branch merges only after a measurement or his
     word).
-  - Tests after Task 7's fix round 1: `cargo test --workspace --offline` 1132 passed, 0 failed,
+  - Tests after the final fix wave: `cargo test --workspace --offline` 1132 passed, 0 failed,
     2 ignored (clippy and fmt clean); helper and companion host-JVM 511;
-    `tools/test_device_test.py` 340 (Task 6 after both fix rounds); `tools/test_acc.py` 190 after fix round 2 (166
-    before Task 7); `tools/test_kwin_script.py` 27; `tools/test_key_probe.py` 24; goldens unchanged
-    since Task 4's four new ones (gate `t7f1`, 28 Nov).
+    `tools/test_device_test.py` 341; `tools/test_acc.py` 191 (166 before Task 7);
+    `tools/test_kwin_script.py` 27; `tools/test_key_probe.py` 24; goldens unchanged since Task 4's
+    four new ones (gate `final` at bd1a488, 28 Nov).
   - The SDD ledger and reports are in the worktree's gitignored
     `.superpowers/sdd/2026-11-27-lantern-window-audio/` (copy it to the main checkout before
     removing the worktree).
