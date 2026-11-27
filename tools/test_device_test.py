@@ -6157,6 +6157,27 @@ class Plan8bItemsTests(unittest.TestCase):
                                                                drop_first_step))
         self.assertNotIn(("klipper set", Fake8bWorld.PC), world.calls)
 
+    def test_item51_passing_run_does_not_write_klipper(self):
+        """Fix 1 F3: Klipper unchanged all along: the cleanup reads it and writes nothing (a set
+        would make a new PC selection, which lanternd sends to every live phone)."""
+        world, error, out = self.run_item(51)
+        self.assertIsNone(error)
+        self.assertEqual([c for c in world.calls if c[0] == "klipper set"], [])
+        self.assertEqual(world.pc, Fake8bWorld.PC)
+        self.assertNotIn("restored the PC clipboard", out)
+
+    def test_item51_changed_pc_text_is_restored(self):
+        """Fix 1 F3: Klipper's text changed under the item: the cleanup puts back the text
+        saved before the item, once."""
+        world = Fake8bWorld()
+        world.klipper_changes_after = 2
+        world, error, out = self.run_item(51, world)
+        self.assertIn("Klipper", str(error))
+        self.assertEqual([c for c in world.calls if c[0] == "klipper set"],
+                         [("klipper set", Fake8bWorld.PC)])
+        self.assertEqual(world.pc, Fake8bWorld.PC)
+        self.assertIn("restored the PC clipboard", out)
+
     def test_item_51_never_prints_clipboard_text(self):
         import ast
         src, node = _method_source("agent_clipboard")
