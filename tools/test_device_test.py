@@ -6048,7 +6048,7 @@ class Fake8bWorld(FakeAgentWorld):
                  NotifyMonitor=self.monitor, ask=self.ask, do_not_disturb=lambda: False,
                  tray_name=lambda: "tray", tray_rows=self.tray_rows, MANUAL_RUN=True,
                  MANUAL_WAIT=2, DISMISS_WAIT=2, QUIET=0.05, UNLOCK_LOG_GRACE=0.05,
-                 CLIP_PC_QUIET=0.05, SETTINGS_APPLY=0.01, POSTED={})
+                 CLIP_PC_QUIET=0.05, SETTINGS_APPLY=0.01, FOCUS_SETTLE=0.05, POSTED={})
         p.update(extra)
         return super().patches(**p)
 
@@ -6272,6 +6272,29 @@ class Plan8bItemsTests(unittest.TestCase):
         screen_off = world.calls.index(("test screen", False))
         self.assertTrue(all(i < screen_off for i in cancels))
         self.assertEqual(world.notifs, {})
+
+    def test_item_52_reads_the_focused_display_again_after_the_open_settles(self):
+        """Fix 1 F5: after each open the phone's focused display is read at once and again
+        FOCUS_SETTLE s later; both are printed (an observation, not a pass condition)."""
+        world = Fake8bWorld()
+        reads = []
+        focus = iter(["7", "55", "7", "55"] + ["9"] * 10)
+
+        def top(serial=None):
+            reads.append(time.monotonic())
+            return next(focus)
+        world, error, out = self.run_item(52, world, top_focused_display=top, FOCUS_SETTLE=0.2)
+        self.assertIsNone(error)
+        self.assertEqual(len(reads), 4)
+        self.assertGreaterEqual(reads[1] - reads[0], 0.2)
+        self.assertGreaterEqual(reads[3] - reads[2], 0.2)
+        lines = [l for l in out.splitlines() if "focused display" in l]
+        self.assertEqual(len(lines), 2, lines)
+        for l in lines:
+            self.assertIn("7 at once, 55 0.2 s later", l)
+        # Not a pass condition: the same display after the open still passes.
+        world, error, _ = self.run_item(52, Fake8bWorld(), top_focused_display=lambda s=None: "55")
+        self.assertIsNone(error)
 
     def test_item_52_judges_display_focus_and_list(self):
         world = Fake8bWorld()

@@ -3360,6 +3360,9 @@ CLIP_PC_QUIET = 2.0  # item 51: s after an agent write that Klipper must still h
 SETTINGS_APPLY = 3.0  # item 51: s for a settings.toml edit to apply (as item 17)
 DISMISS_WAIT = 600  # item 54: s it waits for his dismissal of the unlock notice (capped)
 UNLOCK_LOG_GRACE = 3.0  # item 54: s for `unlock: ok in` to follow a read of unlocked
+# Item 52 reads the phone's focused display again this long after an open settles (Task 4 P2: a
+# late PendingIntent.send could move the phone's focus after the focus-back).
+FOCUS_SETTLE = 3.0
 TEST_IDS_52 = (520, 521)  # item 52's test notification ids
 CLIP_TAG = "lantern-agent-"  # item 51's written texts start with this (never his text)
 PASTE_KEY = 279  # KEYCODE_PASTE
@@ -6845,8 +6848,12 @@ class Suite:
             def fired(marker):
                 ds, secs = wait_until(f"notif={marker} in logcat", 15,
                                       lambda: notif_markers(since, marker), interval=0.5)
+                at_once = top_focused_display()
+                time.sleep(FOCUS_SETTLE)  # an observation for the run sheet, not judged
+                later = top_focused_display()
                 note(f"notif={marker} display={ds[0]} {secs:.1f} s after open_notification; the "
-                     f"phone's focused display: {top_focused_display()}")
+                     f"phone's focused display: {at_once} at once, {later} {FOCUS_SETTLE:g} s "
+                     "later")
                 return ds[0]
             m1, key1 = listed(first_id)
             before = active_class()
