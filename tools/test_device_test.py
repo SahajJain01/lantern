@@ -6477,6 +6477,20 @@ class Plan8bItemsTests(unittest.TestCase):
         self.assertEqual(len([c for c in world.calls if c[:2] == ("mcp", "unlock_phone")]), 4)
         self.assertFalse([c for c in world.calls if c[0] == "ask" and "type the PIN" in c[1]])
 
+    def test_item_54_states_the_pin_entries_per_path_up_front(self):
+        """Fix 1 F7: the up-front steps count his PIN entries on each path: one on a pass, one
+        more per mistype, one more to unlock the Motorola when the item ends before step 6 (and
+        when he clicks Enter PIN… in step 5a), and each re-run costs one more."""
+        steps = " ".join(dt.STEPS["agent_unlock_pin_phone"])
+        for want in ("PIN entries: a passing run takes exactly one",
+                     "each mistyped PIN one more",
+                     "ends before step 6",
+                     "one more entry to unlock the Motorola",
+                     "Enter PIN… in step 5a",
+                     "Each re-run of item 54 costs one more"):
+            self.assertIn(want, steps)
+        self.assertIn("PIN entries", dt.STEPS["agent_unlock_pin_phone"][0])
+
     def test_item_54_says_the_phone_is_left_locked(self):
         world = Fake8bWorld()
         world.refuse["read_clipboard"] = {"error": "busy", "message": "m"}

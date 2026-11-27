@@ -6960,7 +6960,9 @@ class Suite:
         tray's Unlock row; the helper's `unlock: ok in` (Lantern's attempt; an unlock by hand
         ends the item at once), then deviceLocked=0. 7: already_unlocked, and read_clipboard
         answers. The item never types a PIN and sends no unlock of its own; it changes nothing on
-        the phone but its lock (if it fails before step 6 it says the phone is left locked)."""
+        the phone but its lock (if it fails before step 6 it says the phone is left locked). His
+        PIN entries (STEPS says so up front): one on a pass, one more per mistype, one more to
+        unlock the Motorola when the item ends before step 6, one more per re-run."""
         check(not NESTED, "item 54 needs the real session bus and desktop (Lantern's unlock "
                           "notice shows there): run it without --nested")
         check(MANUAL_RUN, "item 54 needs Sahaj to type the PIN once: run it with --manual")
@@ -7291,6 +7293,11 @@ STEPS = {
         "Nothing to answer: the suite reads the journal, the phone and KDE Wallet's item count.",
     ],
     "agent_unlock_pin_phone": [
+        "PIN entries: a passing run takes exactly one (yours, in Lantern's dialog, step 6), and "
+        "each mistyped PIN one more (each counts toward the phone's lockout). If the item ends "
+        "before step 6 (a failure, or a click on Enter PIN… in step 5a) the Motorola stays "
+        "locked: that is one more entry to unlock the Motorola (through Lantern's dialog). "
+        "Each re-run of item 54 costs one more.",
         "Keep the Motorola (ZD222LMDFV) at hand and unlocked; \"Remember <phone>'s PIN\" off. An "
         "agent (the suite, through lantern mcp) locks it and asks Lantern to unlock it; don't "
         "copy on the PC during item 54, and don't unlock the phone by hand: only through "
