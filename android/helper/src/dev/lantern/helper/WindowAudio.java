@@ -28,7 +28,8 @@ import java.util.function.Consumer;
  * JVM. Every public method returns at once: registration and release run on {@code exec}, each rule's
  * pump on its own thread from {@code threads}. {@link #close()} waits at most {@link #CLOSE_MS}.
  * Logs carry counts and states only, never a sample, a level or an exception's message.
- * {@link Out} must not block (it hands blocks and messages to the link's queues).
+ * {@link Out} may wait on the link (see its contract); {@link #close(int)} waits for a send to
+ * that window already in flight.
  */
 public final class WindowAudio {
     static final String MSG_LIMIT = "the phone's limit of audio rules is reached";
@@ -51,7 +52,12 @@ public final class WindowAudio {
     static final String OFF = "off";
     static final String UNAVAILABLE = "unavailable";
 
-    /** Where blocks and messages go: the window's stream on the link. Must not block. */
+    /**
+     * Where blocks and messages go: the window's stream on the link. It may wait on the link like
+     * video; never called while holding a WindowAudio lock other than edgeLock (and the window's
+     * own monitor, which makes {@link #close(int)} wait for a send in flight). It must not take a
+     * lock that a {@link #close(int)} caller holds.
+     */
     public interface Out {
         void sound(int win, long ptsUs, byte[] samples, int len);
 
@@ -334,6 +340,12 @@ public final class WindowAudio {
     private final AtomicLong droppedMic = new AtomicLong();
     private final AtomicLong noRule = new AtomicLong();
 
+    /**
+     * @param exec must run tasks off the caller's thread, one at a time (a single-thread executor):
+     *     registration, release and a rule's end are then never reordered; {@link #close(int)} and
+     *     {@link #open} hand their work to it and return
+     * @param threads makes each rule's pump thread and {@link #close()}'s releaser
+     */
     public WindowAudio(Backend backend, Out out, ExecutorService exec, ThreadFactory threads, Consumer<String> log) {
         this.backend = backend;
         this.out = out;
@@ -515,18 +527,27 @@ public final class WindowAudio {
                 m = new String[] {UNAVAILABLE, why};
             }
         }
-        if (!finish(w, s[0], s[1], m[0], m[1]) || !ON.equals(m[0])) {
+        if (!finish(w, s[0], s[1], m[0], m[1])) {
             return;
         }
-        Set<Integer> now;
-        try {
-            now = backend.recordingNow();
-        } catch (Throwable e) {
-            log.accept("audio: recording read failed (" + name(e) + ")");
-            return;
+        synchronized (lock) {
+            if (!ON.equals(w.mic) || !w.micHeld) {
+                return;
+            }
         }
-        if (now != null && now.contains(uid)) {
-            edges(Collections.singletonList(w), now);
+        // Under edgeLock (R1 c): a callback arriving during the read waits and applies after it,
+        // so the read's snapshot never overwrites a newer edge.
+        synchronized (edgeLock) {
+            Set<Integer> now;
+            try {
+                now = backend.recordingNow();
+            } catch (Throwable e) {
+                log.accept("audio: recording read failed (" + name(e) + ")");
+                return;
+            }
+            if (now != null && now.contains(uid)) {
+                edges(Collections.singletonList(w), now);
+            }
         }
     }
 
@@ -637,9 +658,13 @@ public final class WindowAudio {
         }
     }
 
-    /** A rule's pump saw its rule end: release it and tell every window that held it. */
+    /**
+     * A rule's pump saw its rule end: release it and tell every window that held it. A window whose
+     * app was recording through the mic rule first gets {@code recording{on:false}} (R1 b).
+     */
     private void ruleEnded(Leg l, boolean mic, String why) {
         List<Win> told = new ArrayList<>();
+        List<Win> stopped = new ArrayList<>();
         boolean uidGone = false;
         synchronized (lock) {
             Rules r = rules.get(l.uid);
@@ -664,6 +689,10 @@ public final class WindowAudio {
                     w.micHeld = false;
                     w.mic = UNAVAILABLE;
                     w.micMsg = msg;
+                    if (w.recording) {
+                        w.recording = false;
+                        stopped.add(w);
+                    }
                 } else {
                     w.soundHeld = false;
                     w.sound = UNAVAILABLE;
@@ -673,6 +702,7 @@ public final class WindowAudio {
             }
         }
         retireLegs(Collections.singletonList(l));
+        sendRecordingOff(stopped);
         for (Win w : told) {
             sendState(w);
         }
@@ -682,37 +712,64 @@ public final class WindowAudio {
         stopWatchIfNoMic();
     }
 
-    /** Sets the window's states and sends its one audio_state. False when the window already left. */
+    /**
+     * Sets the window's states and sends its one audio_state. False when the window already left.
+     * A half taken {@code on} whose rule has already ended meanwhile (its pump failed at once and
+     * {@link #ruleEnded} ran on another exec thread) keeps the state that end reported (R1 a).
+     */
     private boolean finish(Win w, String sound, String soundMsg, String mic, String micMsg) {
         synchronized (lock) {
             if (!openLocked(w)) {
                 return false;
             }
-            w.sound = sound;
-            w.soundMsg = UNAVAILABLE.equals(sound) ? soundMsg : null;
-            w.mic = mic;
-            w.micMsg = UNAVAILABLE.equals(mic) ? micMsg : null;
+            if (!ON.equals(sound) || w.soundHeld) {
+                w.sound = sound;
+                w.soundMsg = UNAVAILABLE.equals(sound) ? soundMsg : null;
+            }
+            if (!ON.equals(mic) || w.micHeld) {
+                w.mic = mic;
+                w.micMsg = UNAVAILABLE.equals(mic) ? micMsg : null;
+            }
         }
         sendState(w);
         return true;
     }
 
+    /** The window's current states, read and sent under its monitor: two senders never swap. */
     private void sendState(Win w) {
         Msg m = Msg.of("audio_state");
         String line;
-        synchronized (lock) {
-            m.put("sound", w.sound).put("mic", w.mic);
-            if (w.soundMsg != null) {
-                m.put("sound_msg", w.soundMsg);
+        boolean sent;
+        synchronized (w) {
+            synchronized (lock) {
+                m.put("sound", w.sound).put("mic", w.mic);
+                if (w.soundMsg != null) {
+                    m.put("sound_msg", w.soundMsg);
+                }
+                if (w.micMsg != null) {
+                    m.put("mic_msg", w.micMsg);
+                }
+                line = "audio: win=" + w.win + " uid_user=" + (w.uid < 0 ? "-" : String.valueOf(w.uid / 100000))
+                    + " sound=" + w.sound + " mic=" + w.mic;
             }
-            if (w.micMsg != null) {
-                m.put("mic_msg", w.micMsg);
-            }
-            line = "audio: win=" + w.win + " uid_user=" + (w.uid < 0 ? "-" : String.valueOf(w.uid / 100000))
-                + " sound=" + w.sound + " mic=" + w.mic;
+            sent = send(w, m);
         }
-        if (send(w, m)) {
+        if (sent) {
             log.accept(line);
+        }
+    }
+
+    /** {@code recording{on:false}} to each of {@code wins}, in order with the watch's edges. */
+    private void sendRecordingOff(List<Win> wins) {
+        if (wins.isEmpty()) {
+            return;
+        }
+        synchronized (edgeLock) {
+            for (Win w : wins) {
+                if (send(w, Msg.of("recording").put("on", false))) {
+                    log.accept("audio: win=" + w.win + " recording=false");
+                }
+            }
         }
     }
 
@@ -801,6 +858,7 @@ public final class WindowAudio {
 
     private void stopWatchIfNoMic() {
         AutoCloseable a = null;
+        List<Win> stopped = new ArrayList<>();
         synchronized (lock) {
             if (watch == null) {
                 return;
@@ -813,10 +871,14 @@ public final class WindowAudio {
             a = watch;
             watch = null;
             for (Win w : windows.values()) {
-                w.recording = false;
+                if (w.recording) {
+                    w.recording = false;
+                    stopped.add(w);
+                }
             }
         }
         closeWatch(a);
+        sendRecordingOff(stopped);
     }
 
     private void closeWatch(AutoCloseable a) {

@@ -404,7 +404,8 @@ pub mod limits {
 fn client_frame_for_helper(frame: Frame) -> Option<Frame> {
     match frame.kind {
         Kind::Input => InputEvent::decode(&frame.payload).is_ok().then_some(frame),
-        Kind::Video => None,
+        // A window never sends video or audio: its sound and microphone are lanternd's.
+        Kind::Video | Kind::Audio => None,
         Kind::Control => match Control::decode(&frame.payload).ok()? {
             Control::Focus { .. } => Some(control(
                 frame.stream,
@@ -2017,6 +2018,9 @@ impl Hub {
             dpi,
             activation_token,
             phone,
+            // A window's own wants are ignored: lanternd decides the open's audio.
+            sound: _,
+            mic: _,
         }) = open
         else {
             tracing::warn!(cid, "first client frame was not open on stream 0");
@@ -2100,8 +2104,11 @@ impl Hub {
                         pkg: pkg.clone(),
                         user,
                         phone: Some(serial.clone()),
+                        audio: None,
                     },
                 );
+                // Decision 10: without an audio part the app keeps the phone's own speaker and
+                // microphone (Task 5 decides them from lanternd's audio part and settings).
                 let open = Control::Open {
                     pkg,
                     user,
@@ -2110,6 +2117,8 @@ impl Hub {
                     dpi,
                     activation_token: None,
                     phone: None,
+                    sound: false,
+                    mic: false,
                 };
                 match self.link(&serial).map(|link| link.helper.clone()) {
                     Some(helper) => {
@@ -2220,6 +2229,15 @@ impl Hub {
                 serial,
                 stream = frame.stream,
                 "frame from a phone with no live link; dropped"
+            );
+            return Ok(());
+        }
+        // Decision 2: stream 0 is reserved for the later whole-phone sound. Never decoded.
+        if frame.stream == 0 && frame.kind == Kind::Audio {
+            tracing::debug!(
+                serial,
+                len = frame.payload.len(),
+                "helper audio frame on stream 0; dropped"
             );
             return Ok(());
         }
@@ -2424,9 +2442,32 @@ impl Hub {
             );
             return Ok(());
         }
+        // Window audio from the helper (Task 5 consumes it): never to the window, never logged
+        // beyond its size.
+        if frame.kind == Kind::Audio {
+            tracing::debug!(
+                serial,
+                stream = win,
+                len = frame.payload.len(),
+                "helper audio frame; dropped"
+            );
+            return Ok(());
+        }
         let decoded = (frame.kind == Kind::Control)
             .then(|| Control::decode(&frame.payload).ok())
             .flatten();
+        if matches!(
+            decoded,
+            Some(Control::AudioState { .. } | Control::Recording { .. })
+        ) {
+            tracing::debug!(
+                serial,
+                stream = win,
+                t = control_type(&frame.payload),
+                "helper window audio message; dropped"
+            );
+            return Ok(());
+        }
         // Stream-0 only: never to a window (the type and size are logged, never the frame).
         if matches!(
             decoded,

@@ -15,10 +15,14 @@ server (Java) over a single byte stream.
     `u32 buttons`, `f32 pressure`
   - scroll: `f32 x`, `f32 y`, `f32 h`, `f32 v`
   - key: `u8 action` (0 down, 1 up), `u32 keycode` (Android), `u32 meta`, `u32 repeat`
+- Audio payload (window audio, see "Window audio"): `u64 pts_us` (the sender's monotonic clock at
+  the block's first sample, for counters only; no side schedules by it), `u8 format` (`1` = s16le,
+  48 kHz, stereo, the only format), then the samples: whole stereo frames, 4 to 9600 bytes
+  (`MAX_AUDIO_SAMPLES`; 10 ms = 1920 bytes, `AUDIO_BLOCK`, in practice).
 
 ## Details
 
-- Frame kinds: `1` Control, `2` Video, `3` Input. Any other kind is a protocol error.
+- Frame kinds: `1` Control, `2` Video, `3` Input, `4` Audio. Any other kind is a protocol error.
 - Max payload is `8 << 20` bytes (8 MiB), so `len` must be in `5 ..= MAX_PAYLOAD + 5`; anything else
   is rejected as invalid data before the payload is read.
 - EOF exactly at a frame boundary is a clean end of stream. EOF inside a frame (including inside the
@@ -36,7 +40,7 @@ JSON objects tagged by `"t"` (snake_case). Example:
 | `t` | fields |
 |---|---|
 | `hello` | `version: u32`, `token: string`, optional `keyboard: bool`, optional `screen_off: bool`, optional `notifications: bool` (each absent = true; lanternd → helper only) |
-| `open` | `pkg: string`, `user: u32` (Android user/profile id, `0..=i32::MAX`), `w: u32`, `h: u32`, `dpi: u32`, optional `activation_token: string`, optional `phone: string` (window → daemon only) |
+| `open` | `pkg: string`, `user: u32` (Android user/profile id, `0..=i32::MAX`), `w: u32`, `h: u32`, `dpi: u32`, optional `activation_token: string`, optional `phone: string` (window → daemon only), optional `sound: bool`, optional `mic: bool` (each absent = true; daemon → helper, see "Window audio") |
 | `opened` | `display: i32`, `task: i32`, `codec: string`, `w: u32`, `h: u32`, optional `moved: bool` (absent = false), optional `label: string` (the app's launcher label), optional `work: bool` (absent = false; the app runs in a work profile) |
 | `resize` | `w: u32`, `h: u32`, `dpi: u32` |
 | `resized` | `w: u32`, `h: u32` |
@@ -65,6 +69,8 @@ JSON objects tagged by `"t"` (snake_case). Example:
 | `clip_read` | `id: u64`. Daemon → helper, stream 0 (Plan 8b, an agent's read of the phone's clipboard) |
 | `clip_write` | `id: u64`, `text: string` (1 byte to `MAX_CLIP`). Daemon → helper, stream 0 (an agent's write). Text never logged |
 | `clip_result` | `id: u64`; on success optional `text: string` (a read; absent = the clipboard holds no text) and optional `sensitive: true` (absent = false); on failure `code: string` and `error: string`, no `text`. Helper → daemon, stream 0, the one answer to `clip_read`/`clip_write`. Text never logged |
+| `audio_state` | `sound`, `mic`: each one of `"on"`, `"off"`, `"unavailable"` (`"pending"` is host-only; lanternd ignores it from a helper); optional `sound_msg: string`, optional `mic_msg: string` (why that half is `unavailable`; absent otherwise). Helper → daemon, window stream `N` (see "Window audio") |
+| `recording` | `on: bool`. Helper → daemon, window stream `N`: the window's app started or stopped recording while its `mic` is `on` |
 
 ## Session rules (phone helper)
 
@@ -112,7 +118,9 @@ JSON objects tagged by `"t"` (snake_case). Example:
 - A per-window failure (open, resize or the video stream) is `error{msg}` followed by
   `closed{reason:"error"}` on that window's stream; the session continues.
 - Frames for an unknown or already-closed window are ignored. A protocol error (bad JSON, unknown
-  `t`, bad input payload, video from the host) ends the session with `error{msg}` on stream 0.
+  `t`, bad input payload, video from the host, audio on stream 0 or an audio payload that does not
+  decode, `audio_state` or `recording` from the host) ends the session with `error{msg}` on
+  stream 0.
 - `bye` (or EOF) ends the session: the helper closes every window without sending `closed`.
 
 `code` and `version` on `error` are omitted when absent, so a plain error is still
@@ -140,7 +148,52 @@ are `control_notif`, `control_notif_removed`, `control_notif_open`, `control_not
 value `"agent"`, plus host-only `agent_call` ops and `agent_reply` results (see "Agents (MCP)"),
 all within v1. Every existing golden vector keeps its bytes; the eight new ones are listed under
 "Golden vectors". `build.py install` restarts lanternd, which ends every helper, so an old helper
-never meets these types.
+never meets these types. Window audio adds frame kind `4` (Audio), the window-stream types
+`audio_state` and `recording` (helper → daemon), the optional `open.sound` and `open.mic` (each
+omitted when true) and the host-only optional `status_report.windows[].audio`, all within v1 (see
+"Window audio"). Every existing golden vector keeps its bytes; the four new ones are listed under
+"Golden vectors".
+
+## Window audio
+
+An app open in a Lantern window plays through the PC and records the PC's microphone, per window
+(design `docs/superpowers/specs/2026-11-27-lantern-window-audio-design.md`).
+
+- **Audio frames** (kind `4`, payload under "Wire format") travel only on a window stream `N`:
+  helper → daemon the app's sound, daemon → helper the PC's microphone for the app. Stream `0` is
+  reserved for a later whole-phone sound: an audio frame on stream 0 is a protocol error at the
+  helper (`error{msg:"audio on stream 0"}`), and lanternd drops one from a helper with a debug
+  line. A payload that does not decode (short header, format other than 1, no samples, a ragged
+  stereo frame, more than 9600 sample bytes) is the helper's protocol error
+  `"bad audio frame (<n> bytes)"`, which names the size only. An audio frame for an unknown or
+  closing window is dropped silently. Neither side logs a sample.
+- **`open.sound` / `open.mic`** (daemon → helper; absent = true, omitted when true so an `open`
+  keeps its v1 bytes): whether the helper puts the app's sound on the PC (a "sound" rule for the
+  app's uid) and feeds it the PC's microphone while it records (a "mic" rule). A non-boolean
+  value is the protocol error `"open.sound: want boolean"` / `"open.mic: want boolean"` (never the
+  value). An unwanted half is `off` and the app keeps the phone's own speaker or microphone.
+  lanternd ignores both fields from a window client and decides them itself; a lanternd without
+  its audio part sends `sound:false, mic:false` in every forwarded `open`.
+- **`audio_state`** (helper → daemon, window stream `N`): sent once after `opened` (the window's
+  rules decided) and again on every change (a rule that ends says `unavailable` with
+  `"audio stopped (<class>)"`). `*_msg` says why a half is `unavailable`, for instance
+  `"the phone's limit of audio rules is reached"`, `"the app's uid could not be read"`,
+  `"a system app's sound stays on the phone"`, `"audio rule failed (<class>)"` or
+  `"the phone does not say when the app records"`. A refused or failing rule never fails the
+  open.
+- **`recording{on}`** (helper → daemon, window stream `N`): the window's app started (`true`) or
+  stopped (`false`) recording, sent only on a change and only while the window's `mic` is `on`.
+  When a mic rule ends while its app records, the window gets `recording{on:false}` before the
+  `audio_state` that says so.
+- The helper sends nothing for a window (no `audio_state`, `recording` or audio frame) after it
+  closed, and releases the window's rules with it on every path (`close`, app exit, stream
+  failure, session end). Rules are counted per app uid: windows that share a uid share its rules,
+  and the sound goes to the lowest window id of the uid.
+- `audio_state` and `recording` from the host are protocol errors at the helper (like any type
+  the host may not send).
+- lanternd (window IPC): an audio frame from a window client is a protocol error for that client
+  only (dropped as a disconnect; it never reaches the helper). The helper's audio frames,
+  `audio_state` and `recording` are never forwarded to the window client.
 
 ## Text, clipboard, catalogue rules
 
@@ -776,9 +829,12 @@ on start, a live one means another daemon is running. The daemon listens even wi
   is closed and released and the new `open` is handled as a new window instead.
 - After `opened`, the client sends `resize`, `focus`, `close` and input on stream `N`, forwarded
   unchanged, except that `focus` reaches the helper without `activation_token`. A frame on any
-  other stream, video, another control type, or an input payload that does not decode is a
-  protocol error: only that client is dropped (as a disconnect), and the bad frame never reaches
-  the helper, where it would end the whole session.
+  other stream, video, audio, another control type, or an input payload that does not decode is
+  a protocol error: only that client is dropped (as a disconnect), and the bad frame never reaches
+  the helper, where it would end the whole session. The `open`'s own `sound`/`mic` are ignored:
+  lanternd decides them (see "Window audio"; without its audio part both are `false`).
+- The helper's audio frames, `audio_state` and `recording` on `N` stay in lanternd: they never
+  reach the client. An audio frame from the helper on stream 0 is dropped (debug line).
 - `closed` from the helper is forwarded, then the client is closed and `N` released.
 - Client disconnect (or drop) without `closed`: the daemon sends `close` on `N` (close = quit)
   and releases `N`.
@@ -800,9 +856,13 @@ Host-only; the helper never sees these, and the daemon never forwards them.
   flight, else `"paused"`: the phone switched off in Lantern most recently in this run is still
   plugged in and off, else `"idle"`), `serial` (the phone being served, started or paused, else
   `null`), `helper` (the default phone's helper jar SHA-256 when `ready`, else `null`) and
-  `windows`: `[{id: u32, pkg: string, user: u32, phone?: string}]`, every open window of every
-  phone sorted by id; `phone` is the window's phone serial (omitted when absent, so an older
-  report is unchanged).
+  `windows`: `[{id: u32, pkg: string, user: u32, phone?: string, audio?: {...}}]`, every open
+  window of every phone sorted by id; `phone` is the window's phone serial (omitted when absent,
+  so an older report is unchanged). Optional `audio` (window audio; omitted when lanternd made no
+  audio decision for the window): `{sound: {state, msg?}, mic: {state, msg?}, recording?: true,
+  echo?: "on"|"off"|"unavailable"}`, each `state` one of `"pending"` (the helper has not said
+  yet), `"on"`, `"off"`, `"unavailable"`, with `msg` saying why; `recording` is omitted when false,
+  `echo` (whether the capture runs through the echo canceller) when unknown.
   Optional `companion` (`"ready"` or `"unavailable"`): the default phone's companion link
   state, omitted when unknown (so a report without it is unchanged).
   Optional `phones`: every known (it has a device record) or plugged-in phone, omitted when
@@ -1491,5 +1551,10 @@ non-ASCII text) and `control_ui_type_result` (`not_applied`), and Plan 8b's eigh
 `control_locked_agent` (reason `agent`), `control_lock_query` (id 51), `control_lock_state` (id
 51, `locked`), `control_clip_read` (id 52), `control_clip_write` (id 53, a synthetic non-ASCII
 text), `control_clip_result` (id 52, the same text, `sensitive: true`), `control_clip_result_err`
-(id 53, `code: "locked"`) and `control_agent_reply_unlock` (`waiting`, `no saved PIN`). None holds a PIN
-(`unlock` has no golden), a real screen text or a PNG.
+(id 53, `code: "locked"`) and `control_agent_reply_unlock` (`waiting`, `no saved PIN`), and window
+audio's four: `audio_block` (kind 4, stream 3, `pts_us` 1000000, format 1, samples
+`[1,0,2,0,255,255,0,128]`), `control_audio_state` (stream 3, sound `on`, mic `unavailable` with
+`mic_msg` "the phone's limit of audio rules is reached"), `control_recording` (stream 3, `on:
+true`) and `control_open_audio_off` (stream 3, the `control_open` app with `sound: false, mic:
+false`). None holds a PIN (`unlock` has no golden), a real screen text, a PNG or a recorded
+sample.

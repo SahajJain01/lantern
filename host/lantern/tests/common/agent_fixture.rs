@@ -73,6 +73,8 @@ pub fn open_frame(pkg: &str, user: u32, token: Option<&str>, phone: Option<&str>
             dpi: 160,
             activation_token: token.map(str::to_owned),
             phone: phone.map(str::to_owned),
+            sound: true,
+            mic: true,
         },
     )
 }

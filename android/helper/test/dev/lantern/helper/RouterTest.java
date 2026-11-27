@@ -1660,6 +1660,344 @@ public final class RouterTest {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Window audio (Task 4): open.sound/open.mic, the three hooks, frame kind 4, sendWindow/sendAudio.
+
+    /** Extras whose audio hooks write into the rig's event list (so their order shows). */
+    static final class AudioHooks implements Router.Extras {
+        volatile Rig rig;
+        volatile boolean throwOnOpen;
+        final List<AudioBlock> blocks = Collections.synchronizedList(new ArrayList<>());
+
+        @Override
+        public void ime(int display, String op, String text) {
+        }
+
+        @Override
+        public void clip(String text) {
+        }
+
+        @Override
+        public void windowOpened(int win, String pkg, int user, boolean sound, boolean mic) {
+            FakeHandle h = rig.handles.get(win);
+            boolean listeners = h != null && h.streamListener != null && h.resizeListener != null;
+            rig.event("windowOpened " + win + " " + pkg + " u" + user + " sound=" + sound + " mic=" + mic
+                + " listeners=" + listeners);
+            if (throwOnOpen) {
+                throw new IllegalStateException("zq7-agent-secret-5813");
+            }
+        }
+
+        @Override
+        public void windowClosed(int win) {
+            rig.event("windowClosed " + win);
+        }
+
+        @Override
+        public void audio(int win, AudioBlock block) {
+            rig.event("audio " + win); // first: tests wait on blocks, then read the events
+            blocks.add(block);
+        }
+    }
+
+    static Rig audioRig(AudioHooks hooks, Router[] router) throws IOException {
+        Rig r = new Rig(rt -> {
+            rt.setExtras(hooks);
+            if (router != null) {
+                router[0] = rt;
+            }
+        });
+        hooks.rig = r;
+        return r;
+    }
+
+    static final String OPEN_JSON = "{\"t\":\"open\",\"pkg\":\"com.android.settings\",\"user\":0,\"w\":1280,\"h\":800,\"dpi\":160";
+
+    static void sendAudio(Rig r, int stream, byte[] payload) throws IOException {
+        Proto.write(r.out, Proto.KIND_AUDIO, stream, payload);
+    }
+
+    static byte[] secretSamples(int n) {
+        byte[] s = "zq7-agent-secret-5813".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] b = new byte[n];
+        for (int i = 0; i < n; i++) {
+            b[i] = s[i % s.length];
+        }
+        return b;
+    }
+
+    static long count(List<String> events, String e) {
+        synchronized (events) {
+            return events.stream().filter(e::equals).count();
+        }
+    }
+
+    static void open_passes_audio_wants_to_the_hook() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            r.open(3);
+            r.send(4, OPEN_JSON + ",\"sound\":false}");
+            eq("opened", r.control(4).t, "opened 4");
+            r.send(5, OPEN_JSON + ",\"sound\":true,\"mic\":false}");
+            eq("opened", r.control(5).t, "opened 5");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            List<String> ev = new ArrayList<>(r.events);
+            check(ev.contains("windowOpened 3 com.android.settings u0 sound=true mic=true listeners=true"), "absent: " + ev);
+            check(ev.contains("windowOpened 4 com.android.settings u0 sound=false mic=true listeners=true"), "sound=false: " + ev);
+            check(ev.contains("windowOpened 5 com.android.settings u0 sound=true mic=false listeners=true"), "mic=false: " + ev);
+        }
+    }
+
+    static void open_audio_field_not_boolean_is_a_protocol_error() throws Exception {
+        String[][] cases = {
+            {",\"sound\":1", "open.sound: want boolean"},
+            {",\"sound\":\"zq7-agent-secret-5813\"", "open.sound: want boolean"},
+            {",\"mic\":\"zq7-agent-secret-5813\"", "open.mic: want boolean"},
+            {",\"sound\":true,\"mic\":5813", "open.mic: want boolean"},
+        };
+        for (String[] c : cases) {
+            AudioHooks hooks = new AudioHooks();
+            try (Rig r = audioRig(hooks, null)) {
+                r.hello();
+                r.send(3, OPEN_JSON + c[0] + "}");
+                Msg e = r.control(0);
+                eq("error", e.t, "error for " + c[1]);
+                eq(c[1], e.str("msg"), "msg");
+                r.awaitExit(2000);
+                check(r.handles.isEmpty(), "nothing opened");
+                synchronized (r.events) {
+                    for (String x : r.events) {
+                        check(!x.startsWith("windowOpened"), "hook called: " + r.events);
+                    }
+                }
+                synchronized (r.logs) {
+                    for (String l : r.logs) {
+                        check(!l.contains("5813"), "log carries the value: " + l);
+                    }
+                }
+            }
+        }
+    }
+
+    static void open_with_a_throwing_audio_hook_still_opens() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        hooks.throwOnOpen = true;
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            r.open(3);
+            // The window is live: a resize is answered.
+            r.send(3, "{\"t\":\"resize\",\"w\":1000,\"h\":700,\"dpi\":160}");
+            Msg m = r.control(3);
+            eq("resized", m.t, "resized");
+            r.open(4); // and the session goes on
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            synchronized (r.logs) {
+                check(r.logs.contains("router: windowOpened hook for win=3 failed: java.lang.IllegalStateException"),
+                    "logged by class: " + r.logs);
+                for (String l : r.logs) {
+                    check(!l.contains("5813"), "the hook's message reached the log: " + l);
+                }
+            }
+        }
+    }
+
+    static void close_window_releases_its_rules() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            r.open(3);
+            r.send(3, "{\"t\":\"close\"}");
+            eq("closed", r.control(3).t, "closed");
+            r.send(3, "{\"t\":\"close\"}"); // ignored: already closed
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            List<String> ev = new ArrayList<>(r.events);
+            eq(1L, count(ev, "windowClosed 3"), "windowClosed once: " + ev);
+            check(ev.indexOf("close 3") < ev.indexOf("windowClosed 3"), "after the display's close: " + ev);
+        }
+    }
+
+    static void app_exit_calls_window_closed() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            FakeHandle h = r.open(1);
+            h.vanished = true;
+            Msg m = r.control(1);
+            eq("app_exited", m.str("reason"), "reason");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            List<String> ev = new ArrayList<>(r.events);
+            eq(1L, count(ev, "windowClosed 1"), "windowClosed once: " + ev);
+            check(ev.indexOf("close 1") < ev.indexOf("windowClosed 1"), "after the display's close: " + ev);
+        }
+    }
+
+    static void teardown_releases_every_rule() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            r.open(1);
+            r.open(2);
+            r.client.shutdownOutput();
+            r.awaitExit(5000);
+            List<String> ev = new ArrayList<>(r.events);
+            eq(1L, count(ev, "windowClosed 1"), "window 1: " + ev);
+            eq(1L, count(ev, "windowClosed 2"), "window 2: " + ev);
+            int s = ev.indexOf("session close");
+            check(ev.indexOf("windowClosed 1") < s && ev.indexOf("windowClosed 2") < s, "before the session's close: " + ev);
+        }
+    }
+
+    static void audio_frame_reaches_the_hook() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            r.open(3);
+            byte[] samples = {1, 0, 2, 0, (byte) 255, (byte) 255, 0, (byte) 128};
+            sendAudio(r, 3, AudioBlock.encode(1000000L, samples, 0, samples.length));
+            Rig.await("the block reaches the hook", 2000, () -> hooks.blocks.size() == 1);
+            AudioBlock b = hooks.blocks.get(0);
+            eq(1000000L, b.ptsUs, "pts");
+            eq(AudioBlock.FORMAT, b.format, "format");
+            check(java.util.Arrays.equals(samples, b.samples), "samples");
+            check(r.events.contains("audio 3"), "for window 3: " + r.events);
+            r.open(4); // the session goes on
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+        }
+    }
+
+    static void audio_on_stream_0_is_a_protocol_error() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            r.open(1);
+            sendAudio(r, 0, AudioBlock.encode(1L, new byte[] {1, 2, 3, 4}, 0, 4));
+            Msg e = r.control(0);
+            eq("error", e.t, "error");
+            eq("audio on stream 0", e.str("msg"), "msg");
+            r.awaitExit(2000);
+            check(hooks.blocks.isEmpty(), "nothing reached the hook");
+        }
+    }
+
+    static void bad_audio_frame_is_a_protocol_error_without_samples() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            r.open(1);
+            sendAudio(r, 1, secretSamples(6));
+            Msg e = r.control(0);
+            eq("error", e.t, "error");
+            eq("bad audio frame (6 bytes)", e.str("msg"), "msg");
+            r.awaitExit(2000);
+            check(hooks.blocks.isEmpty(), "nothing reached the hook");
+            synchronized (r.logs) {
+                for (String l : r.logs) {
+                    check(!l.contains("zq7") && !l.contains("5813"), "a sample reached the log: " + l);
+                }
+            }
+        }
+        // A whole header with a bad format or a ragged length: the same, by size only.
+        byte[] ragged = AudioBlock.encode(1L, new byte[] {1, 2, 3, 4}, 0, 4);
+        ragged = java.util.Arrays.copyOf(ragged, ragged.length + 2);
+        AudioHooks hooks2 = new AudioHooks();
+        try (Rig r = audioRig(hooks2, null)) {
+            r.hello();
+            r.open(1);
+            sendAudio(r, 1, ragged);
+            eq("bad audio frame (15 bytes)", r.control(0).str("msg"), "msg");
+            r.awaitExit(2000);
+        }
+    }
+
+    static void audio_for_an_unknown_window_is_dropped() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        try (Rig r = audioRig(hooks, null)) {
+            r.hello();
+            byte[] p = AudioBlock.encode(1L, new byte[] {1, 2, 3, 4}, 0, 4);
+            sendAudio(r, 9, p); // never opened
+            r.open(2);
+            r.send(2, "{\"t\":\"close\"}");
+            eq("closed", r.control(2).t, "closed");
+            sendAudio(r, 2, p); // closed
+            r.open(4); // the session goes on
+            sendAudio(r, 4, p);
+            Rig.await("window 4's block", 2000, () -> hooks.blocks.size() == 1);
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            List<String> ev = new ArrayList<>(r.events);
+            check(!ev.contains("audio 9") && !ev.contains("audio 2"), "dropped silently: " + ev);
+            eq(1, hooks.blocks.size(), "only window 4's block");
+        }
+    }
+
+    static void audio_state_from_the_host_is_a_protocol_error() throws Exception {
+        String[] msgs = {"{\"t\":\"audio_state\",\"sound\":\"on\",\"mic\":\"on\"}", "{\"t\":\"recording\",\"on\":true}"};
+        for (String json : msgs) {
+            for (int stream : new int[] {0, 1}) {
+                try (Rig r = audioRig(new AudioHooks(), null)) {
+                    r.hello();
+                    r.open(1);
+                    r.send(stream, json);
+                    Msg e = r.control(0);
+                    eq("error", e.t, json + " on stream " + stream);
+                    check(e.str("msg").contains("not valid"), "msg: " + e.str("msg"));
+                    r.awaitExit(2000);
+                }
+            }
+        }
+    }
+
+    static void send_window_and_send_audio_refuse_a_closed_window() throws Exception {
+        AudioHooks hooks = new AudioHooks();
+        Router[] router = {null};
+        try (Rig r = audioRig(hooks, router)) {
+            r.hello();
+            check(!router[0].sendWindow(3, Msg.of("recording").put("on", true)), "before open");
+            byte[] samples = {1, 0, 2, 0, 3, 0, 4, 0, 9, 9};
+            check(!router[0].sendAudio(3, 1L, samples, 8), "audio before open");
+            r.open(3);
+            check(router[0].sendWindow(3, Msg.of("audio_state").put("sound", "on").put("mic", "off")), "live window");
+            Msg m = r.control(3);
+            eq("audio_state", m.t, "audio_state on 3");
+            check(router[0].sendAudio(3, 77L, samples, 8), "live audio");
+            Proto.Frame f = r.frame();
+            eq(Proto.KIND_AUDIO, f.kind, "kind");
+            eq(3, f.stream, "stream");
+            AudioBlock b = AudioBlock.decode(f.payload);
+            eq(77L, b.ptsUs, "pts");
+            check(java.util.Arrays.equals(java.util.Arrays.copyOf(samples, 8), b.samples), "the first 8 bytes");
+            check(!router[0].sendAudio(3, 1L, samples, 6), "a ragged block is refused");
+            check(!router[0].sendWindow(9, Msg.of("recording").put("on", true)), "unknown window");
+            r.send(3, "{\"t\":\"close\"}");
+            eq("closed", r.control(3).t, "closed");
+            check(!router[0].sendWindow(3, Msg.of("recording").put("on", true)), "closed window");
+            check(!router[0].sendAudio(3, 1L, samples, 8), "audio to a closed window");
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            check(r.frame() == null, "nothing after closed");
+        }
+    }
+
+    /** R1(f) and D2: Main's finally closes the window audio, then the device audio, right after the tree. */
+    static void main_closes_window_audio_before_device_audio() throws Exception {
+        String src = WindowAudioTest.source("Main.java");
+        int tree = src.indexOf("uiTree.close();");
+        int wa = src.indexOf("closeWindowAudio(windowAudio.get());");
+        int da = src.indexOf("closeDeviceAudio(deviceAudio.get());");
+        int next = src.indexOf("uiExec.shutdown();");
+        check(tree >= 0 && wa >= 0 && da >= 0 && next >= 0, "Main.java lacks the closes: " + tree + " " + wa + " " + da);
+        check(tree < wa && wa < da && da < next, "order uiTree < windowAudio < deviceAudio < uiExec: "
+            + tree + " " + wa + " " + da + " " + next);
+        check(src.contains("Executors.newSingleThreadExecutor("), "a single-thread audio exec");
+        check(src.contains("\"lantern-audio\""), "named lantern-audio");
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -1743,6 +2081,19 @@ public final class RouterTest {
             {"ui_tree_on_a_window_stream_is_a_protocol_error", (Case) RouterTest::ui_tree_on_a_window_stream_is_a_protocol_error},
             {"ui_tree_bad_id_is_a_protocol_error_without_the_value", (Case) RouterTest::ui_tree_bad_id_is_a_protocol_error_without_the_value},
             {"ui_tree_result_from_the_host_is_a_protocol_error", (Case) RouterTest::ui_tree_result_from_the_host_is_a_protocol_error},
+            {"open_passes_audio_wants_to_the_hook", (Case) RouterTest::open_passes_audio_wants_to_the_hook},
+            {"open_audio_field_not_boolean_is_a_protocol_error", (Case) RouterTest::open_audio_field_not_boolean_is_a_protocol_error},
+            {"open_with_a_throwing_audio_hook_still_opens", (Case) RouterTest::open_with_a_throwing_audio_hook_still_opens},
+            {"close_window_releases_its_rules", (Case) RouterTest::close_window_releases_its_rules},
+            {"app_exit_calls_window_closed", (Case) RouterTest::app_exit_calls_window_closed},
+            {"teardown_releases_every_rule", (Case) RouterTest::teardown_releases_every_rule},
+            {"audio_frame_reaches_the_hook", (Case) RouterTest::audio_frame_reaches_the_hook},
+            {"audio_on_stream_0_is_a_protocol_error", (Case) RouterTest::audio_on_stream_0_is_a_protocol_error},
+            {"bad_audio_frame_is_a_protocol_error_without_samples", (Case) RouterTest::bad_audio_frame_is_a_protocol_error_without_samples},
+            {"audio_for_an_unknown_window_is_dropped", (Case) RouterTest::audio_for_an_unknown_window_is_dropped},
+            {"audio_state_from_the_host_is_a_protocol_error", (Case) RouterTest::audio_state_from_the_host_is_a_protocol_error},
+            {"send_window_and_send_audio_refuse_a_closed_window", (Case) RouterTest::send_window_and_send_audio_refuse_a_closed_window},
+            {"main_closes_window_audio_before_device_audio", (Case) RouterTest::main_closes_window_audio_before_device_audio},
         };
         int failed = 0;
         for (Object[] c : cases) {

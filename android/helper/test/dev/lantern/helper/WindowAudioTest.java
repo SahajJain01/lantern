@@ -104,6 +104,8 @@ public final class WindowAudioTest {
         /** While closed, a non-zero block's write waits (a write in flight). */
         volatile CountDownLatch gate;
         boolean releaseThrows;
+        /** Once set, every write throws it (the app's AudioTrack source died). */
+        volatile IOException writeThrows;
 
         FakeMic(int uid) {
             this.uid = uid;
@@ -111,6 +113,10 @@ public final class WindowAudioTest {
 
         @Override
         public void write(byte[] buf, int off, int len) throws IOException {
+            IOException t = writeThrows;
+            if (t != null) {
+                throw t;
+            }
             byte[] b = Arrays.copyOfRange(buf, off, off + len);
             writes.add(b);
             CountDownLatch g = gate;
@@ -213,10 +219,18 @@ public final class WindowAudioTest {
             };
         }
 
+        /** Runs inside {@link #recordingNow()} before it answers (a callback racing the read). */
+        volatile Runnable duringRecordingNow;
+
         @Override
         public Set<Integer> recordingNow() {
             calls.add("recordingNow");
-            return new HashSet<>(recordingNow);
+            Set<Integer> now = new HashSet<>(recordingNow);
+            Runnable r = duringRecordingNow;
+            if (r != null) {
+                r.run();
+            }
+            return now;
         }
 
         long count(String prefix) {
@@ -254,8 +268,12 @@ public final class WindowAudioTest {
         /** {win, ptsUs, samples} in order. */
         final List<Object[]> sounds = Collections.synchronizedList(new ArrayList<>());
 
+        /** Called first in every {@link #sound} (on the pump's thread). */
+        volatile Consumer<Integer> onSound = w -> { };
+
         @Override
         public void sound(int win, long ptsUs, byte[] samples, int len) {
+            onSound.accept(win);
             sounds.add(new Object[] {win, ptsUs, Arrays.copyOf(samples, len)});
         }
 
@@ -362,8 +380,12 @@ public final class WindowAudioTest {
         }
 
         Rig(FakeBackend backend, WindowAudio.Backend used) {
+            this(backend, used, new DirectExecutor());
+        }
+
+        Rig(FakeBackend backend, WindowAudio.Backend used, java.util.concurrent.ExecutorService exec) {
             this.backend = backend;
-            wa = new WindowAudio(used, out, new DirectExecutor(), threads, log::add);
+            wa = new WindowAudio(used, out, exec, threads, log::add);
         }
 
         String logText() {
@@ -844,6 +866,176 @@ public final class WindowAudioTest {
         }
     }
 
+    /**
+     * R1(a): with a multi-threaded exec, a sound rule whose pump ends while the mic half is still
+     * registering is reported ended once; the open's own audio_state must not say "on" for it.
+     */
+    static void finish_skips_a_half_that_already_ended() throws Exception {
+        FakeBackend b = new FakeBackend();
+        CountDownLatch micGo = new CountDownLatch(1);
+        b.onSound = s -> s.feed.add(new IOException(SECRET)); // the first read fails
+        b.onMic = m -> {
+            try {
+                micGo.await(WAIT_MS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2, t -> {
+            Thread th = new Thread(t, "test-exec");
+            th.setDaemon(true);
+            return th;
+        });
+        Rig r = new Rig(b, b, pool);
+        try {
+            r.wa.open(3, PKG, 0, true, true);
+            // The sound's end is reported on the second exec thread while the mic still registers.
+            waitFor(() -> r.out.to(3).size() == 1, "the sound rule's end");
+            isState(r.out.to(3).get(0), "unavailable", "off", "audio stopped (IOException)", null);
+            micGo.countDown();
+            waitFor(() -> r.out.to(3).size() == 2, "the open's audio_state");
+            isState(r.out.to(3).get(1), "unavailable", "on", "audio stopped (IOException)", null);
+            eq(1, b.soundOf(UID).releases.get(), "sound released once");
+            r.wa.close();
+            r.threads.joinAll();
+            eq(1, b.soundOf(UID).releases.get(), "sound still released once");
+            check(!r.logText().contains("zq7"), "log: " + r.logText());
+        } finally {
+            micGo.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    /** R1(b): a mic rule that ends while its app records says recording off before the state. */
+    static void mic_rule_end_sends_recording_off() throws Exception {
+        Rig r = new Rig();
+        r.wa.open(3, PKG, 0, false, true);
+        r.wa.open(4, PKG, 0, false, true);
+        FakeMic m = r.backend.micOf(UID);
+        r.backend.watcher.accept(Collections.singleton(UID));
+        isRecording(r.out.to(3).get(1), true);
+        isRecording(r.out.to(4).get(1), true);
+        m.writeThrows = new IOException(SECRET);
+        waitFor(() -> r.out.to(3).size() == 4 && r.out.to(4).size() == 4, "the mic rule's end");
+        for (int win : new int[] {3, 4}) {
+            List<Msg> got = r.out.to(win);
+            isRecording(got.get(2), false);
+            isState(got.get(3), "off", "unavailable", null, "audio stopped (IOException)");
+        }
+        eq(1, m.releases.get(), "mic released once");
+        eq(1, r.backend.watchCloses.get(), "watch stopped with the last mic rule");
+        // A later callback is no edge: no window's mic is on.
+        r.backend.watcher.accept(Collections.emptySet());
+        eq(4, r.out.to(3).size(), "nothing more to 3");
+        r.wa.close();
+        r.threads.joinAll();
+        check(r.logText().contains("audio: win=3 recording=false"), "log: " + r.logText());
+        check(!r.logText().contains("zq7"), "log: " + r.logText());
+    }
+
+    /** R1(b): a window whose mic never came on gets no recording off when the rule ends. */
+    static void mic_rule_end_without_recording_sends_no_recording() throws Exception {
+        Rig r = new Rig();
+        r.wa.open(3, PKG, 0, false, true);
+        FakeMic m = r.backend.micOf(UID);
+        m.writeThrows = new IOException("x");
+        waitFor(() -> r.out.to(3).size() == 2, "the mic rule's end");
+        isState(r.out.to(3).get(1), "off", "unavailable", null, "audio stopped (IOException)");
+        r.wa.close();
+        r.threads.joinAll();
+        for (Msg x : r.out.to(3)) {
+            check(!"recording".equals(x.t), "a recording message: " + r.out.to(3));
+        }
+    }
+
+    /**
+     * R1(c): a recording callback that arrives while the open reads recordingNow() is applied after
+     * that read, so a stale "recording" from the read never wins.
+     */
+    static void recording_now_is_read_under_the_edge_lock() throws Exception {
+        Rig r = new Rig();
+        r.backend.recordingNow.add(UID);
+        Thread[] cb = {null};
+        r.backend.duringRecordingNow = () -> {
+            r.backend.duringRecordingNow = null;
+            Thread t = new Thread(() -> r.backend.watcher.accept(Collections.emptySet()), "test-callback");
+            t.setDaemon(true);
+            cb[0] = t;
+            t.start();
+            try {
+                t.join(300); // without the edge lock it finishes here (no edge yet)
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        r.wa.open(3, PKG, 0, false, true);
+        cb[0].join(WAIT_MS);
+        check(!cb[0].isAlive(), "the callback finished");
+        List<Msg> got = r.out.to(3);
+        Msg last = null;
+        for (Msg x : got) {
+            if ("recording".equals(x.t)) {
+                last = x;
+            }
+        }
+        check(last == null || Boolean.FALSE.equals(last.fields().get("on")), "a stale recording on: " + got);
+        r.wa.close();
+    }
+
+    /**
+     * R1(d): window 3 closes while window 4 keeps the uid's rule and a block is in flight to 3: once
+     * close(3) returns, no block and no message goes to 3 (the window's closed guard, not the rule's
+     * release, keeps it out). The test holds window 3's monitor (reached by reflection) so the sound
+     * pump is parked between choosing 3 and sending; close(3) runs re-entrantly under it.
+     */
+    static void close_window_sends_nothing_after_while_another_keeps_the_rule() throws Exception {
+        Rig r = new Rig();
+        r.wa.open(3, PKG, 0, true, true);
+        r.wa.open(4, PKG, 0, true, true);
+        FakeSound s = r.backend.soundOf(UID);
+        Thread pump = r.threads.made.get(0); // the sound rule's pump: the first thread made
+        java.util.concurrent.atomic.AtomicBoolean closed3 = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger late = new java.util.concurrent.atomic.AtomicInteger();
+        r.out.onSound = w -> {
+            if (w == 3 && closed3.get()) {
+                late.incrementAndGet();
+            }
+        };
+        java.lang.reflect.Field f = WindowAudio.class.getDeclaredField("windows");
+        f.setAccessible(true);
+        Object win3 = ((Map<?, ?>) f.get(r.wa)).get(3);
+        int sent;
+        synchronized (win3) {
+            s.feed.add(block(1));
+            waitFor(() -> pump.getState() == Thread.State.BLOCKED, "the pump waits to send block 1 to window 3");
+            sent = r.out.to(3).size();
+            r.wa.close(3); // re-entrant: this thread holds window 3's monitor
+            closed3.set(true);
+        }
+        r.backend.watcher.accept(Collections.singleton(UID));
+        r.wa.micIn(3, micBlock(block(99)));
+        s.feed.add(block(2));
+        waitFor(() -> r.out.soundWins().contains(4) && r.out.to(4).size() >= 2, "window 4 goes on");
+        eq(0, late.get(), "blocks to 3 after close(3)");
+        eq(0, Collections.frequency(r.out.soundWins(), 3), "blocks to 3");
+        eq(sent, r.out.to(3).size(), "messages to 3 after close(3)");
+        eq(0, s.releases.get(), "the rule stays for window 4");
+        r.wa.close();
+        r.threads.joinAll();
+    }
+
+    /** R1(e) and D5: the constructor and Out say what exec and Out may and may not do. */
+    static void exec_and_out_contracts_are_documented() throws Exception {
+        String src = new String(Files.readAllBytes(Paths.get("android/helper/src/dev/lantern/helper", "WindowAudio.java")),
+            StandardCharsets.UTF_8).replaceAll("\\s*\\n\\s*\\*\\s*", " ");
+        for (String want : new String[] {
+            "may wait on the link like video; never called while holding a WindowAudio lock other than edgeLock",
+            "must run tasks off the caller's thread, one at a time",
+        }) {
+            check(src.contains(want), "WindowAudio.java javadoc lacks: " + want);
+        }
+    }
+
     static String stripComments(String src) {
         String s = src.replaceAll("(?s)/\\*.*?\\*/", "");
         return s.replaceAll("//[^\n]*", "");
@@ -922,6 +1114,12 @@ public final class WindowAudioTest {
             {"audio_logs_counts_only", (Case) WindowAudioTest::audio_logs_counts_only},
             {"device_audio_never_touches_settings", (Case) WindowAudioTest::device_audio_never_touches_settings},
             {"device_audio_uses_its_own_looper", (Case) WindowAudioTest::device_audio_uses_its_own_looper},
+            {"finish_skips_a_half_that_already_ended", (Case) WindowAudioTest::finish_skips_a_half_that_already_ended},
+            {"mic_rule_end_sends_recording_off", (Case) WindowAudioTest::mic_rule_end_sends_recording_off},
+            {"mic_rule_end_without_recording_sends_no_recording", (Case) WindowAudioTest::mic_rule_end_without_recording_sends_no_recording},
+            {"recording_now_is_read_under_the_edge_lock", (Case) WindowAudioTest::recording_now_is_read_under_the_edge_lock},
+            {"close_window_sends_nothing_after_while_another_keeps_the_rule", (Case) WindowAudioTest::close_window_sends_nothing_after_while_another_keeps_the_rule},
+            {"exec_and_out_contracts_are_documented", (Case) WindowAudioTest::exec_and_out_contracts_are_documented},
         };
         int failed = 0;
         for (Object[] c : cases) {

@@ -3095,6 +3095,8 @@ mod tests {
             dpi: 160,
             activation_token: None,
             phone: Some("A".into()),
+            sound: true,
+            mic: true,
         };
         write_frame_async(&mut window, &control(0, open))
             .await

@@ -285,7 +285,7 @@ pub fn counts_as_his_input(frame: &Frame) -> bool {
             Err(_) => false,
         },
         Kind::Control => matches!(Control::decode(&frame.payload), Ok(Control::Ime { .. })),
-        Kind::Video => false,
+        Kind::Video | Kind::Audio => false,
     }
 }
 

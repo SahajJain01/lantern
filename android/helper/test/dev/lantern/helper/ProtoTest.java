@@ -521,6 +521,82 @@ public final class ProtoTest {
         eq(1 << 20, Proto.MAX_ICON, "MAX_ICON");
     }
 
+    /** Window audio (frame kind 4): the Rust block decodes, and the helper's encoding is its bytes. */
+    static void goldenAudioBlockMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("audio_block");
+        eq(Proto.KIND_AUDIO, f.kind, "kind");
+        eq(3, f.stream, "stream");
+        AudioBlock b = AudioBlock.decode(f.payload);
+        eq(1000000L, b.ptsUs, "pts_us");
+        eq(AudioBlock.FORMAT, b.format, "format");
+        byte[] samples = {1, 0, 2, 0, (byte) 255, (byte) 255, 0, (byte) 128};
+        check(Arrays.equals(samples, b.samples), "samples");
+        check(Arrays.equals(AudioBlock.encode(1000000L, samples, 0, samples.length), f.payload), "helper encoding");
+        check(Arrays.equals(Files.readAllBytes(golden("audio_block")), frameBytes(Proto.KIND_AUDIO, 3, f.payload)),
+            "frame bytes");
+    }
+
+    static void goldenAudioStateMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_audio_state");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(3, f.stream, "stream");
+        eq("{\"t\":\"audio_state\",\"sound\":\"on\",\"mic\":\"unavailable\",\"mic_msg\":\"the phone's limit of audio rules is reached\"}",
+            new String(f.payload, StandardCharsets.UTF_8), "json");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("audio_state", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "audio_state is a known type");
+        eq(WindowAudio.MSG_LIMIT, m.str("mic_msg"), "the helper's own limit text");
+        Msg built = Msg.of("audio_state").put("sound", "on").put("mic", "unavailable").put("mic_msg", WindowAudio.MSG_LIMIT);
+        check(Arrays.equals(Files.readAllBytes(golden("control_audio_state")),
+            frameBytes(Proto.KIND_CONTROL, 3, new TestCodec().encode(built))), "frame bytes");
+    }
+
+    static void goldenRecordingMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_recording");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(3, f.stream, "stream");
+        eq("{\"t\":\"recording\",\"on\":true}", new String(f.payload, StandardCharsets.UTF_8), "json");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("recording", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "recording is a known type");
+        eq(Boolean.TRUE, m.fields().get("on"), "on");
+        check(Arrays.equals(Files.readAllBytes(golden("control_recording")),
+            frameBytes(Proto.KIND_CONTROL, 3, new TestCodec().encode(Msg.of("recording").put("on", Boolean.TRUE)))),
+            "frame bytes");
+    }
+
+    static void goldenOpenAudioOffMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_open_audio_off");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(3, f.stream, "stream");
+        eq("{\"t\":\"open\",\"pkg\":\"com.android.settings\",\"user\":0,\"w\":1280,\"h\":800,\"dpi\":160,"
+            + "\"sound\":false,\"mic\":false}", new String(f.payload, StandardCharsets.UTF_8), "json");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("open", m.t, "t");
+        eq("com.android.settings", m.str("pkg"), "pkg");
+        eq(Boolean.FALSE, m.fields().get("sound"), "sound");
+        eq(Boolean.FALSE, m.fields().get("mic"), "mic");
+    }
+
+    static void kind_4_is_accepted() throws IOException {
+        eq(4, Proto.KIND_AUDIO, "KIND_AUDIO");
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        byte[] p = AudioBlock.encode(5L, new byte[] {1, 2, 3, 4}, 0, 4);
+        Proto.write(new DataOutputStream(buf), Proto.KIND_AUDIO, 7, p);
+        Proto.Frame f = Proto.read(new DataInputStream(new ByteArrayInputStream(buf.toByteArray())));
+        eq(Proto.KIND_AUDIO, f.kind, "kind");
+        eq(7, f.stream, "stream");
+        check(Arrays.equals(p, f.payload), "payload");
+        expectInvalid(new byte[] {0, 0, 0, 5, 5, 0, 0, 0, 0}, "kind 5 still refused");
+        boolean threw = false;
+        try {
+            Proto.write(new DataOutputStream(new ByteArrayOutputStream()), 5, 1, new byte[0]);
+        } catch (IOException e) {
+            threw = true;
+        }
+        check(threw, "kind 5 write refused");
+    }
+
     static void goldenInputPointerMatchesRust() throws IOException {
         Proto.Frame f = readOnly("input_pointer");
         eq(Proto.KIND_INPUT, f.kind, "kind");
@@ -711,6 +787,11 @@ public final class ProtoTest {
             {"validNotifKeyMatchesRust", (Case) ProtoTest::validNotifKeyMatchesRust},
             {"linkTypesAddLinkOnly", (Case) ProtoTest::linkTypesAddLinkOnly},
             {"newTypesAndLimits", (Case) ProtoTest::newTypesAndLimits},
+            {"goldenAudioBlockMatchesRust", (Case) ProtoTest::goldenAudioBlockMatchesRust},
+            {"goldenAudioStateMatchesRust", (Case) ProtoTest::goldenAudioStateMatchesRust},
+            {"goldenRecordingMatchesRust", (Case) ProtoTest::goldenRecordingMatchesRust},
+            {"goldenOpenAudioOffMatchesRust", (Case) ProtoTest::goldenOpenAudioOffMatchesRust},
+            {"kind_4_is_accepted", (Case) ProtoTest::kind_4_is_accepted},
             {"goldenInputPointerMatchesRust", (Case) ProtoTest::goldenInputPointerMatchesRust},
             {"goldenInputKeyMatchesRust", (Case) ProtoTest::goldenInputKeyMatchesRust},
             {"goldenVideoKeyMatchesRust", (Case) ProtoTest::goldenVideoKeyMatchesRust},

@@ -166,6 +166,31 @@ public final class Router {
          */
         default void clipWrite(long id, String text) {
         }
+
+        /**
+         * Window {@code win} just opened ({@code opened} and its listeners are in place):
+         * {@code sound}/{@code mic} are the open's wants (absent = true). Called on the control
+         * thread, so it must not block. A throwing hook is logged by class and never fails the
+         * open. The default does nothing.
+         */
+        default void windowOpened(int win, String pkg, int user, boolean sound, boolean mic) {
+        }
+
+        /**
+         * Window {@code win} closed (any path: {@code close}, app exit, stream failure, teardown),
+         * after its display; called once, before its {@code closed} goes out. The default does
+         * nothing.
+         */
+        default void windowClosed(int win) {
+        }
+
+        /**
+         * One {@code audio} frame from lanternd for the open window {@code win} (the PC's
+         * microphone for the app). Called on the control thread, so it must not block. The
+         * default drops it.
+         */
+        default void audio(int win, AudioBlock block) {
+        }
     }
 
     /** The launcher label of {@code pkg} in {@code user} for {@code opened.label}, or null if unknown. */
@@ -263,6 +288,44 @@ public final class Router {
             }
         }
         return send(0, m);
+    }
+
+    /**
+     * Sends {@code m} on window {@code win}'s stream (any thread). False, sending nothing, unless
+     * {@code win} is open and not closing, or on a write failure. May wait on the link like
+     * video.
+     */
+    public boolean sendWindow(int win, Msg m) {
+        Win wn = windows.get(win);
+        if (win == 0 || wn == null || wn.closing.get()) {
+            return false;
+        }
+        return send(win, m);
+    }
+
+    /**
+     * Sends {@code len} bytes of {@code samples} as one {@code audio} frame on window {@code win}'s
+     * stream (any thread). False, sending nothing, unless {@code win} is open and not closing, the
+     * block is whole stereo frames within {@link AudioBlock#MAX_SAMPLES}, and the write works.
+     * Never logs a sample; may wait on the link like video.
+     */
+    public boolean sendAudio(int win, long ptsUs, byte[] samples, int len) {
+        Win wn = windows.get(win);
+        if (win == 0 || wn == null || wn.closing.get()) {
+            return false;
+        }
+        byte[] payload;
+        try {
+            payload = AudioBlock.encode(ptsUs, samples, 0, len);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+            return false;
+        }
+        try {
+            Proto.write(out, Proto.KIND_AUDIO, win, payload);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /** One open (or opening) window: also its video sink. */
@@ -415,6 +478,8 @@ public final class Router {
                 }
             } else if (f.kind == Proto.KIND_INPUT) {
                 input(f.stream, f.payload);
+            } else if (f.kind == Proto.KIND_AUDIO) {
+                audio(f.stream, f.payload);
             } else {
                 throw new ProtocolError("unexpected frame kind " + f.kind + " from host");
             }
@@ -494,6 +559,8 @@ public final class Router {
         int w = range(m, "w", 1, 16384);
         int h = range(m, "h", 1, 16384);
         int dpi = range(m, "dpi", 1, 4096);
+        boolean sound = want(m, "sound");
+        boolean mic = want(m, "mic");
         if (windows.containsKey(win)) {
             send(win, Msg.of("error").put("msg", "window " + win + " is already open"));
             return;
@@ -553,6 +620,48 @@ public final class Router {
             int rw = d.width();
             int rh = d.height();
             submit(() -> send(win, Msg.of("resized").put("w", rw).put("h", rh)));
+        }
+        // After opened and the listeners: the window's audio (nothing it sends precedes opened).
+        try {
+            extras.windowOpened(win, pkg, user, sound, mic);
+        } catch (RuntimeException e) {
+            log.accept("router: windowOpened hook for win=" + win + " failed: " + e.getClass().getName());
+        }
+    }
+
+    /** {@code open.sound}/{@code open.mic}: absent is true; anything but a boolean is a protocol error. */
+    private static boolean want(Msg m, String key) throws ProtocolError {
+        Object v = m.fields().get(key);
+        if (v != null && !(v instanceof Boolean)) {
+            throw new ProtocolError("open." + key + ": want boolean"); // never the value
+        }
+        return v == null || (Boolean) v;
+    }
+
+    /**
+     * An {@code audio} frame from lanternd (the PC's microphone for window {@code win}'s app). On
+     * stream 0 (reserved, Decision 2) or undecodable it is a protocol error naming the size only;
+     * for an unknown or closing window it is dropped silently; else it goes to
+     * {@link Extras#audio}. Never logs a sample.
+     */
+    private void audio(int win, byte[] payload) throws ProtocolError {
+        if (win == 0) {
+            throw new ProtocolError("audio on stream 0");
+        }
+        AudioBlock block;
+        try {
+            block = AudioBlock.decode(payload);
+        } catch (IOException e) {
+            throw new ProtocolError("bad audio frame (" + payload.length + " bytes)");
+        }
+        Win wn = windows.get(win);
+        if (wn == null || wn.closing.get()) {
+            return; // e.g. racing a close; not worth a log line per block
+        }
+        try {
+            extras.audio(win, block);
+        } catch (RuntimeException e) {
+            log.accept("router: audio hook for win=" + win + " failed: " + e.getClass().getName());
         }
     }
 
@@ -923,6 +1032,12 @@ public final class Router {
             wn.handle.close();
         } catch (RuntimeException e) {
             log.accept("router: close win=" + wn.id + " failed: " + e);
+        }
+        // Every path, teardown included: the window's audio rules go with it.
+        try {
+            extras.windowClosed(wn.id);
+        } catch (RuntimeException e) {
+            log.accept("router: windowClosed hook for win=" + wn.id + " failed: " + e.getClass().getName());
         }
         if (stopping) {
             return;

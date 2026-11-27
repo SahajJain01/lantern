@@ -38,6 +38,8 @@ fn open(pkg: &str, phone: Option<&str>) -> Frame {
             dpi: 160,
             activation_token: None,
             phone: phone.map(str::to_owned),
+            sound: true,
+            mic: true,
         },
     )
 }
@@ -457,6 +459,7 @@ async fn status_top_level_is_the_latest_ready_phone() {
             pkg: "com.x".into(),
             user: 0,
             phone: Some("A".into()),
+            audio: None,
         }]
     );
     hub.session_down("B");
@@ -730,5 +733,45 @@ fn a_gone_prompt_is_logged_once() {
         let (a_tx, _a) = mpsc::channel(4);
         hub.session_up("A", a_tx, "shaA");
         assert_eq!(log.count("WARN", "unlock prompt"), 1, "{}", log.text());
+    });
+}
+
+/// Decision 2 (pre-flight D6): a helper audio frame on stream 0 is dropped by its kind, before any
+/// decode: one debug line with its size, nothing to a window, and the session goes on.
+#[test]
+fn helper_audio_on_stream_0_is_dropped_by_its_kind() {
+    crate::test_log::logs(|log| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut hub, mut a, _b) = two();
+            let mut on_a = client(&mut hub, open("com.x", Some("A"))).await;
+            let win = opened_on(&mut a);
+            let block = lantern_proto::AudioBlock {
+                pts_us: 1,
+                format: lantern_proto::AUDIO_FORMAT,
+                samples: vec![1, 0, 2, 0],
+            };
+            let frame = Frame {
+                kind: Kind::Audio,
+                stream: 0,
+                payload: block.encode(),
+            };
+            hub.on_helper("A", frame).await.unwrap();
+            assert_client_quiet(&mut on_a).await;
+            let text = log.text();
+            assert_eq!(
+                log.count("DEBUG", "helper audio frame on stream 0; dropped"),
+                1,
+                "{text}"
+            );
+            assert!(text.contains("len=13"), "{text}");
+            assert_eq!(log.count("DEBUG", "undecodable"), 0, "{text}");
+            let resized = control(win, Control::Resized { w: 1, h: 1 });
+            hub.on_helper("A", resized.clone()).await.unwrap();
+            assert_eq!(recv(&mut on_a).await, Some(resized), "the session went on");
+        });
     });
 }
