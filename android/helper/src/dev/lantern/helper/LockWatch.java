@@ -73,6 +73,21 @@ final class LockWatch implements AutoCloseable {
         }
     }
 
+    /**
+     * An agent's fresh lock read ({@code lock_query}): reads the lock once and, on a sure read of
+     * locked, opens a stretch with {@code reason} through {@link #onLocked} (which does nothing
+     * inside a stretch or after {@link #close}), so {@code locked} goes out before this returns.
+     * Returns the read: true locked, false unlocked, null unknown. Blocks on {@code dumpsys}: never
+     * call it on the control thread.
+     */
+    Boolean query(String reason) {
+        Boolean r = lock.read();
+        if (Boolean.TRUE.equals(r)) {
+            onLocked(reason);
+        }
+        return r;
+    }
+
     /** Tests: the current (or last) stretch's poll thread, or null. */
     synchronized Thread poller() {
         return poller;

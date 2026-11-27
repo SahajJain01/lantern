@@ -141,6 +141,31 @@ public final class Router {
          */
         default void uiType(long id, int win, int display, String text) {
         }
+
+        /**
+         * {@code lock_query{id}} (an agent's fresh lock read): read the lock and answer
+         * {@code lock_state} with this {@code id} on stream 0. Called on the control thread, so it
+         * must not block. The default replies nothing.
+         */
+        default void lockQuery(long id) {
+        }
+
+        /**
+         * {@code clip_read{id}} (an agent's fresh clipboard read): answer {@code clip_result} with
+         * this {@code id} on stream 0. Called on the control thread, so it must not block. The
+         * default replies nothing.
+         */
+        default void clipRead(long id) {
+        }
+
+        /**
+         * {@code clip_write{id, text}} (an agent's clipboard write; {@code text} non-empty, at most
+         * {@link Proto#MAX_CLIP} UTF-8 bytes): answer {@code clip_result} with this {@code id} on
+         * stream 0. Called on the control thread, so it must not block. Never log the text. The
+         * default replies nothing.
+         */
+        default void clipWrite(long id, String text) {
+        }
     }
 
     /** The launcher label of {@code pkg} in {@code user} for {@code opened.label}, or null if unknown. */
@@ -423,6 +448,15 @@ public final class Router {
                     return true;
                 case "ui_type":
                     uiType(m);
+                    return true;
+                case "lock_query":
+                    lockQuery(m);
+                    return true;
+                case "clip_read":
+                    clipRead(m);
+                    return true;
+                case "clip_write":
+                    clipWrite(m);
                     return true;
                 default:
                     throw new ProtocolError(m.t + " is not valid on stream 0");
@@ -752,6 +786,71 @@ public final class Router {
             extras.uiType(id, win, display, text);
         } catch (RuntimeException e) {
             log.accept("router: ui_type handler failed: " + e.getClass().getName());
+        }
+    }
+
+    /** The {@code id} of an agent request: an integer {@code >= 0}, else {@code bad}, which never names the value. */
+    private static long agentId(Msg m, String bad) throws ProtocolError {
+        Object idv = m.fields().get("id");
+        if (!(idv instanceof Long) || (Long) idv < 0) {
+            throw new ProtocolError(bad);
+        }
+        return (Long) idv;
+    }
+
+    /**
+     * {@code lock_query{id}} on stream 0 (an agent's fresh lock read) goes to
+     * {@link Extras#lockQuery}. A bad {@code id} is the protocol error {@code "bad lock_query"}.
+     * A throwing handler is logged by class only.
+     */
+    private void lockQuery(Msg m) throws ProtocolError {
+        long id = agentId(m, "bad lock_query");
+        log.accept("router: lock_query id=" + id);
+        try {
+            extras.lockQuery(id);
+        } catch (RuntimeException e) {
+            log.accept("router: lock_query handler failed: " + e.getClass().getName());
+        }
+    }
+
+    /**
+     * {@code clip_read{id}} on stream 0 (an agent's fresh clipboard read) goes to
+     * {@link Extras#clipRead}. A bad {@code id} is the protocol error {@code "bad clip_read"}. A
+     * throwing handler is logged by class only.
+     */
+    private void clipRead(Msg m) throws ProtocolError {
+        long id = agentId(m, "bad clip_read");
+        log.accept("router: clip_read id=" + id);
+        try {
+            extras.clipRead(id);
+        } catch (RuntimeException e) {
+            log.accept("router: clip_read handler failed: " + e.getClass().getName());
+        }
+    }
+
+    /**
+     * {@code clip_write{id, text}} on stream 0 (an agent's clipboard write) goes to
+     * {@link Extras#clipWrite}. A bad {@code id}, or a {@code text} that is not a non-empty string,
+     * is the protocol error {@code "bad clip_write"}; a text over {@link Proto#MAX_CLIP} UTF-8 bytes
+     * is a protocol error naming its size. Neither names the value. A throwing handler is logged
+     * by class only. Never logs the text.
+     */
+    private void clipWrite(Msg m) throws ProtocolError {
+        long id = agentId(m, "bad clip_write");
+        Object tv = m.fields().get("text");
+        if (!(tv instanceof String) || ((String) tv).isEmpty()) {
+            throw new ProtocolError("bad clip_write");
+        }
+        String text = (String) tv;
+        int bytes = utf8Length(text);
+        if (bytes > Proto.MAX_CLIP) {
+            throw new ProtocolError("clip_write.text of " + bytes + " bytes exceeds MAX_CLIP");
+        }
+        log.accept("router: clip_write id=" + id + " (" + bytes + " bytes)");
+        try {
+            extras.clipWrite(id, text);
+        } catch (RuntimeException e) {
+            log.accept("router: clip_write handler failed: " + e.getClass().getName());
         }
     }
 

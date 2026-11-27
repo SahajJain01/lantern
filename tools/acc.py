@@ -47,6 +47,25 @@ companion's test screen through its shell-only TEST_ACTIVITY broadcast and reads
 only while the phone is ready); `test-text <serial> <want>` says whether the test screen's last
 `LanternTest` text line is exactly WANT, printing no other text.
 
+Plan 8b (docs/HANDOFF.md, "Plan 8b device acceptance"; its own backup directory
+~/lantern-acceptance-8b): `mcp` also runs the five new tools and prints a result word and fixed
+counts only. `unlock_phone` → `outcome=<already_unlocked|unlocked|waiting>` and `detail=<one of
+lanternd's fixed details, none, or ?>`; `read_clipboard` → `chars=<n> sensitive=<yes|no>` or
+`empty` (never the text); `write_clipboard --text-file <file>` → `written` (the text comes from a
+file in the backup directory and goes only into lantern mcp's stdin; a `text` argument is
+refused); `list_notifications` → `notifications=<n>` (never a title, a text, a key or a
+package); `open_notification --notif-title <exact title>` lists the notifications in the same
+session, picks the one with exactly that title (none or several: NO NOTIFICATION, nothing
+opened) and prints `window=<id> reused=<yes|no>`; a window it opened is noted in opened.txt as
+`open_app`'s are. Only `list_notifications` is read-only. `unlock_phone`, `read_clipboard` and
+`write_clipboard` get a session limit of 100 s by default (lantern mcp waits up to 93 s for
+them while Plan 7's attempt runs). An error result prints its code (and `retry_ms`) only.
+`phone-lock <serial> [--wait-locked S]` reads the phone's own lock from `dumpsys trust` (only the
+line of the current user; a work profile's line is never read): PHONE LOCKED, PHONE UNLOCKED or
+PHONE LOCK UNKNOWN; `--wait-locked` polls until it reads locked (NOT LOCKED after S s; an
+UNKNOWN read never counts as locked); `--record` keeps the found word once (the sheet's B1) and
+`--compare` says AS FOUND or DIFFERS against it (B5); an UNKNOWN read is never recorded.
+
 The backup directory comes from --dir or LANTERN_ACC_DIR; without one the tool refuses. It must
 be outside the repository: the records name his keyboards and his notification listeners.
 
@@ -816,6 +835,72 @@ def cmd_zen(a):
     print(f"{a.serial} DND ON (zen_mode {v})" if v.isdigit() else
           f"{a.serial} DND UNKNOWN (zen_mode {v})")
     return 1 if v.isdigit() else 2
+
+
+def phone_lock(serial):
+    """`dumpsys trust`'s (current) user: (True if `deviceLocked=1`, False if 0, None if no single
+    such line, why). A work profile's own line is never read. Raises Unknown when adb fails."""
+    out = shell_read(serial, "dumpsys trust", "dumpsys trust")
+    hits = [m.group(1) for line in out.splitlines() if "(current)" in line
+            for m in [re.search(r"\bdeviceLocked=([01])\b", line)] if m]
+    if len(hits) != 1:
+        return None, f"{len(hits)} current-user deviceLocked lines"
+    return hits[0] == "1", ""
+
+
+def phone_lock_word(serial):
+    try:
+        locked, why = phone_lock(serial)
+    except Unknown as e:
+        return None, f"PHONE LOCK UNKNOWN ({e})"
+    if locked is None:
+        return None, f"PHONE LOCK UNKNOWN ({why})"
+    return locked, "PHONE LOCKED" if locked else "PHONE UNLOCKED"
+
+
+def cmd_phone_lock(a):
+    """Plan 8b: the phone's own lock now (read only); --wait-locked polls until it reads locked;
+    --record keeps the word once (the sheet's B1, before anything), --compare says AS FOUND or
+    DIFFERS against it (B5). An UNKNOWN read is never recorded and never compared."""
+    if sum(bool(x) for x in (a.record, a.compare, a.wait_locked is not None)) > 1:
+        raise Refused("one of --record, --compare, --wait-locked")
+    f = path(f"phone-lock-{a.serial}.json")
+    if a.record or a.compare:
+        if a.record and f.exists():
+            raise Refused(f"{f.name} is already recorded ({read_json(f).get('time', '?')}); "
+                          "the found lock is never overwritten")
+        if a.compare and not f.exists():
+            print(f"UNKNOWN: {a.serial}: nothing recorded (B1's `phone-lock {a.serial} "
+                  "--record`)")
+            return 2
+        locked, word = phone_lock_word(a.serial)
+        if locked is None:
+            print(f"NOT RECORDED: {a.serial}: {word}; run it again" if a.record else
+                  f"{a.serial} NOT COMPARED: {word}")
+            return 2
+        if a.record:
+            DIR.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"word": word, "time": datetime.now().strftime(
+                "%Y-%m-%d %H:%M:%S")}) + "\n")
+            print(f"RECORDED: {a.serial} {word}")
+            return 0
+        was = read_json(f).get("word")
+        if was == word:
+            print(f"{a.serial} AS FOUND: {word}")
+            return 0
+        print(f"{a.serial} DIFFERS: found {was}, now {word}")
+        return 1
+    if a.wait_locked is None:
+        locked, word = phone_lock_word(a.serial)
+        print(f"{a.serial} {word}")
+        return 2 if locked is None else 0
+    done, word, secs = wait_until(a.wait_locked, lambda: (lambda r: (r[0] is True, r[1]))(
+        phone_lock_word(a.serial)))
+    if done:
+        print(f"{a.serial} PHONE LOCKED after {secs:.0f} s")
+        return 0
+    print(f"{a.serial} NOT LOCKED after {a.wait_locked:.0f} s (last read: {word})")
+    return 1
 
 
 def same3(serial):
@@ -2147,9 +2232,14 @@ def cmd_test_text(a):
 MCP_ARGV = ("lantern", "mcp")
 MCP_PROTOCOL = "2025-06-18"
 MCP_TOOLS = ("list_phones", "list_apps", "open_app", "close_window", "list_windows", "read_tree",
-             "screenshot", "tap", "long_press", "swipe", "scroll", "press_key", "type_text")
-# Read-only tools (the rest act in a window or open/close one).
-MCP_READ_ONLY = ("list_phones", "list_apps", "list_windows", "read_tree", "screenshot")
+             "screenshot", "tap", "long_press", "swipe", "scroll", "press_key", "type_text",
+             # Plan 8b
+             "unlock_phone", "read_clipboard", "write_clipboard", "list_notifications",
+             "open_notification")
+# Read-only tools (the rest act in a window, open/close one, change the phone's clipboard, or
+# can start Plan 7's automatic unlock attempt: unlock_phone and read_clipboard on a locked phone).
+MCP_READ_ONLY = ("list_phones", "list_apps", "list_windows", "read_tree", "screenshot",
+                 "list_notifications")
 # Tools that name a window: the session lists the windows first (lantern mcp takes only ids
 # listed on its own connection) and the window's phone must be ready.
 MCP_WINDOW = ("close_window", "read_tree", "screenshot", "tap", "long_press", "swipe", "scroll",
@@ -2161,6 +2251,14 @@ PUBLIC_PKGS = ("com.android.settings", COMPANION)
 PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+")
 CODE_WORD = re.compile(r"[a-z][a-z_]{0,40}")
 MCP_SECS = 60.0  # the whole session's own limit (open_app's is 20 s + 5 s in lantern mcp)
+# Plan 8b: lantern mcp waits up to LOCK_LIMIT/CLIP_LIMIT 8 s + UNLOCK_LIMIT 80 s + 5 s = 93 s for
+# these three; the session's own default is longer, or a slow Plan 7 attempt reads as TIMEOUT.
+MCP_UNLOCK_WAIT = ("unlock_phone", "read_clipboard", "write_clipboard")
+MCP_UNLOCK_SECS = 100.0
+# unlock_phone's `detail`: lanternd's fixed list (agent::unlock_detail); anything else prints `?`.
+UNLOCK_DETAILS = ("no saved PIN", "saved PIN already tried", "wrong PIN", "unlock not confirmed",
+                  "lock screen not reached", "lock state unknown", "busy", "unlock failed")
+UNLOCK_OUTCOMES = ("unlocked", "already_unlocked", "waiting")
 
 
 class McpWord(Exception):
@@ -2340,6 +2438,32 @@ def mcp_report(name, body, image, known):
         out.append(f"window {num(body.get('win'))} reused={flag(body.get('reused'))}")
     elif name == "close_window":
         out.append(f"window {num(body.get('win'))} closed")
+    elif name == "unlock_phone":
+        if body.get("outcome") not in UNLOCK_OUTCOMES:
+            raise McpWord("UNKNOWN", "unlock_phone: an outcome acc.py does not know")
+        d = body.get("detail")
+        out.append(f"outcome={body['outcome']}")
+        out.append("detail=" + ("none" if d is None else d if d in UNLOCK_DETAILS else "?"))
+    elif name == "read_clipboard":
+        if "text" not in body or not (body["text"] is None or isinstance(body["text"], str)):
+            raise McpWord("UNKNOWN", "read_clipboard: an answer without a text or null")
+        s = body.get("sensitive")
+        mark = {True: "yes", False: "no"}.get(s, "?") if isinstance(s, bool) else "?"
+        out.append("empty" if body["text"] is None
+                   else f"chars={len(body['text'])} sensitive={mark}")
+    elif name == "write_clipboard":
+        if body.get("written") is not True:
+            raise McpWord("UNKNOWN", "write_clipboard: the answer does not say written")
+        out.append("written")
+    elif name == "list_notifications":
+        ns = body.get("notifications")
+        if not isinstance(ns, list):
+            raise McpWord("UNKNOWN", "list_notifications: no notification list")
+        out.append(f"notifications={len(ns)}")
+    elif name == "open_notification":
+        r = body.get("reused")
+        out.append(f"window={num(body.get('win'))} reused="
+                   + ({True: "yes", False: "no"}[r] if isinstance(r, bool) else "?"))
     elif name == "read_tree":
         els = body.get("elements") if isinstance(body.get("elements"), list) else []
         texts = sum(1 for e in els if isinstance(e, dict) and (e.get("text") or e.get("desc")))
@@ -2386,6 +2510,28 @@ def mcp_args(a):
         if not PACKAGE.fullmatch(pkg):
             raise McpWord("REFUSED", "the package file does not hold one package name")
         args["package"] = pkg
+    if a.text_file is not None or a.tool == "write_clipboard":
+        if a.tool != "write_clipboard" or "text" in args:
+            raise McpWord("REFUSED", "write_clipboard takes its text only from --text-file (a "
+                                     "file in the backup directory), never from the arguments")
+        if a.text_file is None:
+            raise McpWord("REFUSED", "write_clipboard needs --text-file <file in the backup "
+                                     "directory>")
+        f = Path(a.text_file).expanduser()
+        f = (f if f.is_absolute() else DIR / f).resolve()
+        if DIR not in f.parents:
+            raise McpWord("REFUSED", "--text-file must name a file in the backup directory")
+        try:
+            text = f.read_text(encoding="utf-8")
+        except (OSError, ValueError) as e:
+            raise McpWord("REFUSED", f"the text file can't be read ({type(e).__name__})")
+        args["text"] = text[:-1] if text.endswith("\n") else text
+    if a.notif_title is not None or a.tool == "open_notification":
+        if a.tool != "open_notification" or "key" in args:
+            raise McpWord("REFUSED", "open_notification takes its notification only by "
+                                     "--notif-title <exact title> (a key names an app)")
+        if not a.notif_title:
+            raise McpWord("REFUSED", "open_notification needs a non-empty --notif-title")
     if a.element_text is not None:
         if a.tool not in MCP_ELEMENT:
             raise McpWord("REFUSED", f"--element-text is for {', '.join(MCP_ELEMENT)}")
@@ -2394,6 +2540,30 @@ def mcp_args(a):
         if not a.element_text:
             raise McpWord("REFUSED", "--element-text is empty")
     return args
+
+
+def mcp_secs(a):
+    """The session's own limit: --secs when given, else longer for the three tools that wait for
+    Plan 7's unlock outcome."""
+    if a.secs is not None:
+        return a.secs
+    return MCP_UNLOCK_SECS if a.tool in MCP_UNLOCK_WAIT else MCP_SECS
+
+
+def notif_key(s, serial, title):
+    """The key of the one notification `list_notifications` lists with exactly this title, read
+    in session `s`; neither the key (it names an app) nor any title is printed."""
+    ok, body, _ = s.call("list_notifications", {"serial": serial})
+    if not ok:
+        code = body.get("error") if CODE_WORD.fullmatch(str(body.get("error"))) else "?"
+        raise McpWord("NO NOTIFICATION", f"list_notifications: {code}; nothing opened", rc=1)
+    hits = [n for n in body.get("notifications") or [] if isinstance(n, dict)
+            and n.get("title") == title and isinstance(n.get("key"), str)]
+    if len(hits) != 1:
+        raise McpWord("NO NOTIFICATION", ("no listed notification has that title" if not hits
+                                          else f"{len(hits)} listed notifications have that "
+                                          "title") + "; nothing opened", rc=1)
+    return hits[0]["key"]
 
 
 def cmd_mcp(a):
@@ -2410,7 +2580,7 @@ def cmd_mcp(a):
                 raise McpWord("REFUSED", "serial must be a phone's serial")
             ready_or_absent(serial)
         known = known_serials()
-        s = McpSession(a.secs)
+        s = McpSession(mcp_secs(a))
         try:
             s.initialize()
             if a.tool in MCP_WINDOW:
@@ -2446,6 +2616,8 @@ def cmd_mcp(a):
                                   "element with that text; nothing sent", rc=1)
                 print(f"element {eid} (by text, from a tree read in this session)")
                 args["element"] = eid
+            if a.notif_title is not None:
+                args["key"] = notif_key(s, args["serial"], a.notif_title)
             ok, body, image = s.call(a.tool, args)
         finally:
             s.close()
@@ -2465,7 +2637,8 @@ def cmd_mcp(a):
     print(f"{a.tool}: ok")
     for line in lines:
         print(line)
-    if a.tool == "open_app" and body.get("reused") is False and isinstance(body.get("win"), int):
+    if a.tool in ("open_app", "open_notification") and body.get("reused") is False \
+            and isinstance(body.get("win"), int):
         try:  # R10 and the stop box tell this sheet's windows from his by this file
             pid = lanternd_mainpid()
             with open(path(OPENED), "a") as f:
@@ -2515,6 +2688,12 @@ def parser():
     add("settle", cmd_settle, "wait until lanternd lists the phone in a state (read only)",
         "serial", "state", secs(120))
     add("zen", cmd_zen, "the phone's own Do Not Disturb (read only)", "serial")
+    add("phone-lock", cmd_phone_lock, "Plan 8b: the phone's own lock, dumpsys trust's "
+        "current-user deviceLocked (read only)", "serial",
+        ((("--wait-locked",), {"type": float, "help": "poll until it reads locked, at most this "
+                                                      "many seconds"})),
+        (("--record",), {"action": "store_true", "help": "keep the found word (once)"}),
+        (("--compare",), {"action": "store_true", "help": "against the found word"}))
     add("same3", cmd_same3, "his three settings now against step 1 (read only)", "serial")
     add("heal-check", cmd_heal_check, "3a: the session journal's keyboard originals (read only)",
         "serial")
@@ -2560,15 +2739,22 @@ def parser():
         ((("--compare",), {"action": "store_true", "help": "against the recorded values"})))
     add("procs", cmd_procs, "Plan 8a: the helper's thread count and the phone's uiautomator "
         "pids (read only)", "serial")
-    p = add("mcp", cmd_mcp, "Plan 8a: one agent tool call through `lantern mcp`, result word and "
-            "counts only; read-only for list_phones, list_apps, list_windows, read_tree and "
-            "screenshot", "tool", ((
+    p = add("mcp", cmd_mcp, "Plans 8a and 8b: one agent tool call through `lantern mcp`, result "
+            "word and counts only; read-only for list_phones, list_apps, list_windows, "
+            "read_tree, screenshot and list_notifications", "tool", ((
                 "json",), {"nargs": "?", "help": "the tool's arguments, one JSON object"}),
             ((("--element-text",), {"help": "tap/long_press/scroll the element with exactly this "
                                             "text (from a tree read in the same session)"})),
             ((("--package-file",), {"help": "open_app: the package from this file in the backup "
                                             "directory (never printed)"})),
-            secs(MCP_SECS))
+            ((("--text-file",), {"help": "write_clipboard: the text from this file in the "
+                                         "backup directory (never printed; one trailing "
+                                         "newline dropped)"})),
+            ((("--notif-title",), {"help": "open_notification: the one listed notification "
+                                           "with exactly this title (listed in the same "
+                                           "session; its key is never printed)"})),
+            (("--secs",), {"type": float, "default": None, "help": f"default {MCP_SECS:.0f}, "
+                           f"{MCP_UNLOCK_SECS:.0f} for {', '.join(MCP_UNLOCK_WAIT)}"}))
     add("holder", cmd_holder, "Plan 8a: R1b's holder pid (holder.log) against pidof uiautomator "
         "(read only)", "serial")
     add("kill-holder", cmd_kill_holder, "Plan 8a: kill R1b's holder by the pid its own shell "
@@ -2592,7 +2778,7 @@ def parser():
 READ_ONLY = {"show", "phones", "flags", "env", "attached", "released", "wait-released", "down",
              "wait-down", "settle", "zen", "same3", "heal-check", "listeners", "post", "pid",
              "unit", "pins", "journal", "choices", "wait-boot", "saved-pins", "a11y", "procs",
-             "test-text", "holder", "locked", "windows-new", "suite-state"}
+             "test-text", "holder", "locked", "windows-new", "suite-state", "phone-lock"}
 
 
 def main(argv=None):

@@ -482,6 +482,42 @@ as list rows scrolled out of view, are marked `offscreen` and must be scrolled i
 Apps that draw their own content (games, maps, some web views) have little or no tree: the agent
 then works from the screenshot.
 
+**The phone's lock, its clipboard and its notifications** (Plan 8b):
+- `unlock_phone`: the agent asks for a phone to be unlocked and learns only whether it got
+  unlocked: `already_unlocked`, `unlocked`, or `waiting` with a short fixed reason (such as `no
+  saved PIN` or `saved PIN already tried`). Lantern does exactly what it does when a PC copy or
+  an app hits the lock: with "Remember <phone>'s PIN" ticked, it types your saved PIN by itself,
+  once per lock; otherwise (or after that one try) Lantern's unlock notice for that phone is on
+  your screen unless you dismissed it (an agent's call never brings a dismissed notice back, and
+  after a failed try the notice is the one saying why), and the tray's "Unlock <phone>…" row is
+  always there: you type the PIN in Lantern's dialog or unlock the phone yourself. The call
+  waits up to 80 s for that outcome (in a rare case, KDE Wallet slow to answer on top of the
+  attempt, it answers `timeout` instead; calling again then answers `already_unlocked`,
+  `unlocked`, or `waiting` with the lock's reason, usually `saved PIN already tried`). A `busy`
+  reason means Lantern could not try the saved PIN at this lock
+  (an earlier attempt was still running); calling again does not make it try. The agent never
+  gets, types or sees the PIN.
+- `read_clipboard` and `write_clipboard`: the agent reads the phone's clipboard (its text; an
+  empty clipboard and a non-text clip such as a picture give the same answer, no text) and can
+  replace it. Only the phone's: the PC clipboard is never read or changed by these, and your other phones
+  never see the agent's text, also with clipboard sync off. On a locked phone neither reads nor
+  writes: the call waits for the unlock outcome as `unlock_phone` does and answers `locked`
+  (with that outcome); the agent calls again after the unlock.
+- `list_notifications` and `open_notification`: the agent sees the titles and texts of the
+  phone's notifications that arrived since the phone connected and are still on the phone,
+  including those of the app you have focused (which Lantern doesn't pop up for you), and can
+  open one in its app's Lantern window, which removes it from the phone as your own click does.
+  The open takes no keyboard focus and sends nothing to an open window of that app; if the
+  notification's app was already open, your Lantern window of that phone gets the phone's focus
+  back right after. When the app's window has to be opened and the phone's lock blocks it, the
+  agent gets `locked`, and Lantern reopens the app after the unlock, but not the notification:
+  the agent calls `open_notification` again. When the app's window is already open, the agent
+  gets `opened` at once, whether or not the phone's lock let the notification through (no lock
+  check on that path).
+- `write_clipboard` and `open_notification` are refused while you use that phone (the agent is
+  told to retry), like the other actions; `unlock_phone`, `read_clipboard` and
+  `list_notifications` are not. They are not counted as the phone's one action at a time.
+
 **What it can't do, whatever the agent's settings:**
 - Act anywhere but the window it names: input goes only to that window's display on that
   window's phone, never to the phone's own screen (display 0), never to another phone.
@@ -508,7 +544,11 @@ then works from the screenshot.
   that act on the whole phone rather than the window (refused; see `docs/protocol.md`). Back,
   Enter, Tab, arrows and the like work.
 - Read your PIN: no tool reads the phone's own screen, the lock screen, Lantern's PIN dialog or
-  KDE Wallet. A password field's text is never read.
+  KDE Wallet. A password field's text is never read. `unlock_phone` returns only the outcome. The
+  agent never gets the PIN, and the tool makes no unlock attempt of its own; with "Remember
+  <phone>'s PIN" ticked, the lock it finds gets Plan 7's one automatic attempt (Lantern, not the
+  agent, reads KDE Wallet and types the saved PIN once per lock: see "Who can get your phone
+  unlocked" below).
 - Set Lantern up or remove it: setup, Remove and `lantern undo-setup` are not tools.
 
 **What it costs you:**
@@ -539,11 +579,35 @@ then works from the screenshot.
   on your desktop when you unlock. The worst case is that `open_app` answers `timeout` after
   20 s. The acceptance run (R7) checks it.
 - **Locked phone:** a PIN-locked phone answers `open_app` with `locked` and Lantern's usual
-  "Unlock your …" notice (or its saved PIN, Plan 7) appears; the agent can't unlock it. After the
-  unlock Lantern reopens the app, still as the agent's window (behind yours, not saving its size).
+  "Unlock your …" notice (or its saved PIN, Plan 7) appears. After the unlock Lantern reopens the
+  app, still as the agent's window (behind yours, not saving its size).
+- **Who can get your phone unlocked:** with "Remember <phone>'s PIN" ticked, any agent you
+  register (and anything else that can run `lantern mcp` as you) can make Lantern type the saved
+  PIN once per lock, by `unlock_phone`, a clipboard call, or an `open_app` (or a notification
+  open that has to open its app) on the locked phone, as a PC copy already can. **A locked PC
+  does not stop this**: the saved PIN is tried while the PC is locked too (Plan 7's rule); only
+  an unticked row, or KDE Wallet being closed or locked, stops it. Without the saved PIN, nothing
+  unlocks without you.
+- **Your phone's clipboard goes to the agent, passwords included:** a clip the phone marks
+  sensitive (a password you copied there) is returned to the agent, marked `sensitive`, and the
+  agent's harness decides what to do with it (Lantern still never sends such a clip to the PC).
+  An agent's write never reaches your PC clipboard. On a phone whose clips carry no timestamp,
+  that costs you this: if you then copy the very same text on the phone yourself, it is not sent
+  to the PC until you copy something else.
+  A `read_clipboard` on a locked phone waits (up to about 90 s) for the unlock outcome before it
+  answers. An agent's `write_clipboard` replaces what you copied on the phone, and if you copied
+  on the PC while the phone was locked, the agent's later write wins over that copy.
+- **Notification texts go to the agent** (and from there to wherever the agent sends them),
+  also those of the app you are using; an `open_notification` removes the notification from the
+  phone. Lantern keeps the list in memory only, per connected phone (at most 256, oldest
+  dropped), and empties it when the phone's session ends, when its notifications stop reaching
+  the PC, or when you switch "Show phone notifications" off (then the agent gets `notifs_off`).
+- None of these texts (clipboard text, notification titles and texts) is logged or stored by
+  Lantern: lanternd and the phone keep sizes, counts, ids, package names and serials.
 - **Limits** an agent meets: a tree read waits up to 10 s, a screenshot 5 s (a maximised window
   with a busy picture on a 4K screen can take longer: the agent then gets `timeout`, never a
-  hang), an open 20 s; at
+  hang), an open 20 s (also an `open_notification`), `unlock_phone` and the clipboard calls up
+  to about 90 s on a locked phone (8 s otherwise); at
   most 2000 elements per tree (longer trees say `truncated`), a screenshot at most 5 MiB (bigger
   ones are halved, up to twice); one action at a time per phone (a second one is `busy`); at most
   16 agents connected at once, each with at most 8 requests waiting.
@@ -804,12 +868,14 @@ Plan 7 (saved phone PIN) is implemented on top of Plan 6, with its on-device acc
 do: **Remember {phone}'s PIN** keeps a phone's PIN in KDE Wallet, and Lantern unlocks that
 phone by itself once per locked spell, forgetting a PIN the phone rejects.
 
-Plan 8a (AI agents, part A) is implemented on top of Plan 7, with its on-device acceptance still
-to do: `lantern mcp`, a local MCP server through which an agent lists phones, apps and windows,
-opens and closes apps, reads a window's element tree, takes its screenshot and taps, swipes,
-scrolls, presses keys and types in that window. Plan 8b adds the PIN unlock as a tool, the
-clipboard and phone notifications for agents; Plan 8c (agents while the PC is locked) only if
-the acceptance shows it is needed.
+Plan 8a (AI agents, part A) was accepted on the phones and merged (27 Nov), except its locked-PC
+check (an agent's window while the PC is locked), which is still to run: `lantern mcp`, a local
+MCP server through which an agent lists phones, apps and windows, opens and closes apps, reads
+a window's element tree, takes its screenshot and taps, swipes, scrolls, presses keys and types
+in that window. Plan 8b (built, on-device acceptance still to do) adds an unlock tool that asks
+Lantern's usual unlock path and reports the outcome, and the phone's clipboard and
+notifications for agents; Plan 8c (agents while the PC is locked) only if that locked-PC check
+shows it is needed.
 
 **Plan 4: integration (later)**
 - Drag and drop files from the PC to the phone, through Android share with a Downloads fallback.
@@ -837,8 +903,10 @@ Not yet verified:
   from Plasma's notification history, a work-profile app's notification;
 - the saved PIN on a real phone and wallet (Plan 7's acceptance), including the first unlock
   after a phone reboot;
-- AI agents on real phones (Plan 8a's acceptance): trees and taps in Settings, a work-profile
-  app's tree, your typing after an agent action, an agent's window while the PC is locked;
+- an agent's window while the PC is locked (Plan 8a's remaining check);
+- Plan 8b's agent tools on real phones: the clipboard read and write and their paste, the
+  notification list and open (and an open on an already open window of a locked phone), the
+  unlock tool with and without the saved PIN, a large clip near Android's own size limit;
 - app-initiated rotation on a real device;
 - long runs with 5–6 windows;
 - interactive play in games.

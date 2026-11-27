@@ -102,6 +102,34 @@ impl Watcher {
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 
+/// A fake `org.freedesktop.Notifications`: records each `Notify` summary. The unlock prompt's
+/// "Unlock your <phone>" notice is how a test sees the prompt has opened that phone's stretch.
+struct Notes {
+    summaries: Arc<Mutex<Vec<String>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl Notes {
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        _app_name: String,
+        _replaces_id: u32,
+        _app_icon: String,
+        summary: String,
+        _body: String,
+        _actions: Vec<String>,
+        _hints: HashMap<String, OwnedValue>,
+        _expire_timeout: i32,
+    ) -> u32 {
+        let mut summaries = self.summaries.lock().unwrap();
+        summaries.push(summary);
+        summaries.len() as u32
+    }
+
+    fn close_notification(&self, _id: u32) {}
+}
+
 fn tray_name() -> String {
     format!("org.kde.StatusNotifierItem-{}-1", std::process::id())
 }
@@ -587,6 +615,7 @@ async fn unlock_row_click_prompts() {
         PathBuf::from("/bin/false"),
         prompt,
         None,
+        None,
     ));
     events
         .send(LockEvent::Locked {
@@ -634,6 +663,20 @@ async fn unlock_row_click_names_its_phone() {
         program: "/bin/echo".into(),
         args: vec!["1234".into()],
     };
+    let notes = tray._bus.connect().await;
+    let summaries = Arc::new(Mutex::new(Vec::new()));
+    let served = Notes {
+        summaries: summaries.clone(),
+    };
+    notes
+        .object_server()
+        .at("/org/freedesktop/Notifications", served)
+        .await
+        .unwrap();
+    notes
+        .request_name("org.freedesktop.Notifications")
+        .await
+        .unwrap();
     let conn = tray._bus.connect().await;
     let task = tokio::spawn(unlock::run(
         conn,
@@ -643,6 +686,7 @@ async fn unlock_row_click_names_its_phone() {
         pins_tx,
         PathBuf::from("/bin/false"),
         prompt,
+        None,
         None,
     ));
     events
@@ -663,6 +707,18 @@ async fn unlock_row_click_names_its_phone() {
             (203, "Remember Other's PIN"),
         ])
     );
+    // The prompt's loop picks among ready events at random: a click it sees before the
+    // `Locked` finds no open stretch and opens nothing. Its notice for b shows it took the
+    // `Locked` first.
+    wait_for("the prompt's notice for b", Duration::from_secs(10), || {
+        summaries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "Unlock your Other")
+            .then_some(())
+    })
+    .await;
     tray.click(202).await;
     let unlock::PinFor {
         serial, pin, saved, ..

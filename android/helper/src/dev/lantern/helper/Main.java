@@ -212,6 +212,11 @@ public final class Main {
             }, phoneClip::write, phoneClip::writeHeld, lockState, lockWatch::onLocked);
             lockWatch.onUnlocked = () -> phoneClip.post(clipSync::unlocked);
             lockWatch.onClosed = clipSync::dropHeld;
+            // Agents' clipboard read and write (Plan 8b), on lantern-clip in order with the
+            // listener: a fresh lock read first, nothing written or held while locked, and the
+            // write's own listener fire is not sent to the PC (ClipSync's one-shot agent echo).
+            AgentClip agentClip = new AgentClip(phoneClip, lockState, lockWatch::onLocked, clipSync,
+                router::sendSession, Droid::log, android.os.SystemClock::elapsedRealtime);
             // Notifications (Plan 6): a click on the PC (notif_open) starts the companion's
             // trampoline on the window's display, off the control thread, only while the hello
             // wants notifications, the verified companion link is up and that display still
@@ -312,6 +317,31 @@ public final class Main {
                 public void uiType(long id, int win, int display, String text) {
                     // An agent's type_text (amendment 21): the same connection and queue.
                     uiTree.type(id, win, display, text);
+                }
+
+                @Override
+                public void lockQuery(long id) {
+                    // dumpsys off the control thread. A sure locked read sends locked{agent}
+                    // inside query, before this lock_state.
+                    phoneClip.post(() -> {
+                        Boolean r = lockWatch.query("agent");
+                        String state = r == null ? "unknown" : r ? "locked" : "unlocked";
+                        Droid.log("lock: agent query: " + state);
+                        router.sendSession(Msg.of("lock_state").put("id", id).put("state", state));
+                    });
+                }
+
+                @Override
+                public void clipRead(long id) {
+                    phoneClip.post(() -> agentClip.read(id));
+                }
+
+                @Override
+                public void clipWrite(long id, String text) {
+                    // Receipt time on the control thread: a write that waits over
+                    // AgentClip.WRITE_STALE_MS on lantern-clip sets nothing (ruling P1).
+                    long at = android.os.SystemClock.elapsedRealtime();
+                    phoneClip.post(() -> agentClip.write(id, text, at));
                 }
             });
             router.setLabels((pkg, user) -> {

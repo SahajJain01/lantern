@@ -2747,7 +2747,14 @@ async fn type_is_refused_while_he_is_active_or_locked_and_needs_no_keyboard() {
 
 #[tokio::test]
 async fn host_only_agent_frames_never_reach_a_helper() {
-    let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+    use clip_and_notifs::*;
+    use lantern_proto::{LockRead, UnlockOutcome};
+    let mut prompt = None;
+    let (daemon, mut helper, opens) = rig_with(AgentLimits::default(), |p| {
+        prompt = Some(unlock_phone::with_prompt(p))
+    })
+    .await;
+    let _prompt = prompt;
     let mut agent = FakeAgent::connect(&daemon.sock).await;
     let mut seen = Vec::new();
     let id = agent.call(open_app(SETTINGS, None)).await;
@@ -2775,6 +2782,33 @@ async fn host_only_agent_frames_never_reach_a_helper() {
     let rid = shot_id(&mut client, win).await;
     send(&mut client, &shot_result(win, rid, PNG_1X1)).await;
     assert!(agent.reply(shot).await.is_ok());
+    // Plan 8b: the unlock's lock read, both clipboard calls and a notification's open.
+    let id = agent.call(unlock_phone::unlock("dev")).await;
+    let f = helper.next().await;
+    seen.push(f.clone());
+    let Control::LockQuery { id: rid } = decode(&f) else {
+        panic!("no lock_query");
+    };
+    helper.send(unlock_phone::lock_state(rid, LockRead::Unlocked));
+    assert_eq!(
+        agent.reply(id).await,
+        unlock_phone::unlock_result(UnlockOutcome::AlreadyUnlocked, None)
+    );
+    for call in [read_clip("dev"), write_clip("dev", "Lantern test")] {
+        let id = agent.call(call).await;
+        let f = helper.next().await;
+        seen.push(f.clone());
+        let rid = match decode(&f) {
+            Control::ClipRead { id } | Control::ClipWrite { id, .. } => id,
+            _ => panic!("no clip_read or clip_write"),
+        };
+        helper.send(clip_result(rid, None, false, None));
+        assert!(agent.reply(id).await.is_ok());
+    }
+    helper.send(notif(K1, SETTINGS, "Lantern test", "open", 1));
+    notifs_matching(&mut agent, |l| l.len() == 1).await;
+    assert!(agent.ask(open_notif(K1)).await.is_ok());
+    seen.push(helper.next().await);
     for call in [
         tap(win, 1, 1),
         AgentCall::Key { win, keycode: 4 },
@@ -2821,7 +2855,18 @@ async fn host_only_agent_frames_never_reach_a_helper() {
                 let json: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
                 let t = json["t"].as_str().unwrap().to_owned();
                 assert!(
-                    ["open", "focus", "close", "ui_tree", "ui_type"].contains(&t.as_str()),
+                    [
+                        "open",
+                        "focus",
+                        "close",
+                        "ui_tree",
+                        "ui_type",
+                        "lock_query",
+                        "clip_read",
+                        "clip_write",
+                        "notif_open"
+                    ]
+                    .contains(&t.as_str()),
                     "the helper got {t}"
                 );
                 typed |= t == "ui_type";
@@ -2830,6 +2875,13 @@ async fn host_only_agent_frames_never_reach_a_helper() {
         }
     }
     assert!(typed, "type_text sent no ui_type");
+    for t in ["lock_query", "clip_read", "clip_write", "notif_open"] {
+        assert!(
+            seen.iter().any(|f| f.kind == Kind::Control
+                && serde_json::from_slice::<serde_json::Value>(&f.payload).unwrap()["t"] == t),
+            "no {t} seen"
+        );
+    }
     daemon.shutdown().await;
 }
 
@@ -3383,4 +3435,1637 @@ async fn his_second_button_still_held_after_the_first_up() {
     tokio::time::sleep(pause + Duration::from_millis(50)).await;
     assert_eq!(agent.ask(tap(w2, 1, 1)).await, done(w2, 720, 1440));
     daemon.shutdown().await;
+}
+
+// --- Plan 8b, Task 3: unlock_phone -----------------------------------------------------------
+
+mod unlock_phone {
+    use super::*;
+    use lantern::unlock::{AgentUnlock, LockEvent};
+    use lantern_proto::{unlock_detail, LockRead, UnlockOutcome};
+
+    /// The test plays the unlock prompt: it reads the hub's lock events and answers its asks.
+    pub struct Prompt {
+        pub events: mpsc::UnboundedReceiver<LockEvent>,
+        pub answers: mpsc::UnboundedSender<AgentUnlock>,
+    }
+
+    impl Prompt {
+        /// The next lock event that is not a session's `Connected`.
+        pub async fn next(&mut self) -> LockEvent {
+            loop {
+                let event = timeout(STEP, self.events.recv())
+                    .await
+                    .expect("no lock event")
+                    .expect("lock events closed");
+                if !matches!(event, LockEvent::Connected { .. }) {
+                    return event;
+                }
+            }
+        }
+
+        /// No lock event but `Connected` within `d`.
+        pub async fn assert_quiet(&mut self, d: Duration) {
+            let deadline = Instant::now() + d;
+            while let Ok(Some(event)) = timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                self.events.recv(),
+            )
+            .await
+            {
+                assert!(
+                    matches!(event, LockEvent::Connected { .. }),
+                    "the prompt got {event:?}"
+                );
+            }
+        }
+
+        pub fn answer(&self, ask: u64, outcome: UnlockOutcome, detail: Option<&'static str>) {
+            self.answers
+                .send(AgentUnlock {
+                    ask,
+                    outcome,
+                    detail,
+                })
+                .unwrap();
+        }
+    }
+
+    /// Parts with the lock events going to a test-held prompt and its answers coming back.
+    pub fn with_prompt(parts: &mut Parts) -> Prompt {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (answers, answers_rx) = mpsc::unbounded_channel();
+        parts.lock_events = Some(events_tx);
+        parts.agent_unlocks = Some(answers_rx);
+        Prompt { events, answers }
+    }
+
+    pub async fn prompt_rig(limits: AgentLimits) -> (Daemon, FakeHelper, Prompt) {
+        let mut prompt = None;
+        let (daemon, helper, _) = rig_with(limits, |p| prompt = Some(with_prompt(p))).await;
+        (daemon, helper, prompt.unwrap())
+    }
+
+    pub fn unlock(serial: &str) -> AgentCall {
+        AgentCall::Unlock {
+            serial: serial.into(),
+        }
+    }
+
+    /// The `lock_query` the helper got next: its id (on stream 0).
+    pub async fn lock_query_id(helper: &mut FakeHelper) -> u64 {
+        let f = helper.next_not_bye().await;
+        assert_eq!(f.stream, 0, "lock_query goes on stream 0");
+        match decode(&f) {
+            Control::LockQuery { id } => id,
+            _ => panic!("helper got something else than lock_query"),
+        }
+    }
+
+    pub fn lock_state(id: u64, state: LockRead) -> Frame {
+        control(0, Control::LockState { id, state })
+    }
+
+    pub fn unlock_result(outcome: UnlockOutcome, detail: Option<&str>) -> Reply {
+        Ok(AgentResult::Unlock {
+            serial: "dev".into(),
+            outcome,
+            detail: detail.map(str::to_owned),
+        })
+    }
+
+    /// The agent gets no reply within `d`.
+    pub async fn assert_no_reply(agent: &mut FakeAgent, d: Duration) {
+        if let Ok(frame) = timeout(d, read_frame_async(&mut agent.stream)).await {
+            panic!(
+                "the agent got a reply: {:?}",
+                frame.map(|f| f.map(|f| f.stream))
+            );
+        }
+    }
+
+    /// The rest of what the helper got carries no `unlock` frame (the tool never makes an
+    /// attempt of its own).
+    pub async fn assert_no_unlock_frame(helper: &mut FakeHelper) {
+        for f in helper.drain().await {
+            if f.kind == Kind::Control {
+                assert!(
+                    !matches!(Control::decode(&f.payload), Ok(Control::Unlock { .. })),
+                    "an unlock frame was sent"
+                );
+            }
+        }
+    }
+
+    /// `Unlock` on phone `dev`, the helper reads it locked (opening the stretch first, as the
+    /// helper does): the prompt gets `Locked{Agent}` then `AgentAsk{rid}`. Returns (id, rid).
+    pub async fn asked(
+        agent: &mut FakeAgent,
+        helper: &mut FakeHelper,
+        prompt: &mut Prompt,
+        opens_stretch: bool,
+    ) -> (u64, u64) {
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(helper).await;
+        if opens_stretch {
+            helper.send(control(
+                0,
+                Control::Locked {
+                    reason: LockReason::Agent,
+                },
+            ));
+        }
+        helper.send(lock_state(rid, LockRead::Locked));
+        if opens_stretch {
+            assert_eq!(
+                prompt.next().await,
+                LockEvent::Locked {
+                    serial: "dev".into(),
+                    reason: LockReason::Agent
+                }
+            );
+        }
+        assert_eq!(
+            prompt.next().await,
+            LockEvent::AgentAsk {
+                serial: "dev".into(),
+                ask: rid
+            }
+        );
+        (id, rid)
+    }
+
+    #[test]
+    fn limits_8b() {
+        let l = AgentLimits::default();
+        assert_eq!(l.lock, Duration::from_secs(8));
+        assert_eq!(l.unlock, Duration::from_secs(80));
+        assert_eq!(l.clip, Duration::from_secs(8));
+        assert_eq!(
+            (ipc::LOCK_LIMIT, ipc::UNLOCK_LIMIT, ipc::CLIP_LIMIT),
+            (l.lock, l.unlock, l.clip)
+        );
+    }
+
+    #[tokio::test]
+    async fn unlock_of_an_unlocked_phone() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        helper.send(lock_state(rid, LockRead::Unlocked));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::AlreadyUnlocked, None)
+        );
+        prompt.assert_quiet(Duration::from_millis(300)).await;
+        // A serial the view does not list.
+        let (code, _) = err_code(agent.ask(unlock("nope")).await);
+        assert_eq!(code, code::NO_PHONE);
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_of_a_locked_phone_asks_the_prompt() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        assert_no_reply(&mut agent, Duration::from_millis(200)).await;
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Unlocked, None)
+        );
+        // Again, the stretch still open: no second `Locked`, the prompt answers waiting.
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, false).await;
+        prompt.answer(
+            rid,
+            UnlockOutcome::Waiting,
+            Some(unlock_detail::NO_SAVED_PIN),
+        );
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Waiting, Some("no saved PIN"))
+        );
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lock_unknown_is_reported() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        helper.send(lock_state(rid, LockRead::Unknown));
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::LOCK_UNKNOWN.into(),
+                "the phone's lock state could not be read; try again".into()
+            )
+        );
+        prompt.assert_quiet(Duration::from_millis(300)).await;
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lock_reply_for_another_id_or_phone_is_dropped() {
+        let mut parts = Parts::default();
+        let mut prompt = with_prompt(&mut parts);
+        let (daemon, mut dev, mut b) = two_phones(parts).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut dev).await;
+        // Phone b answers with dev's id; dev answers another id.
+        b.send(lock_state(rid, LockRead::Unlocked));
+        dev.send(lock_state(rid + 1, LockRead::Unlocked));
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        // A locked read from b with dev's id opens nothing either.
+        b.send(lock_state(rid, LockRead::Locked));
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        prompt.assert_quiet(Duration::from_millis(100)).await;
+        dev.send(lock_state(rid, LockRead::Unlocked));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::AlreadyUnlocked, None)
+        );
+        assert_no_unlock_frame(&mut dev).await;
+        assert_no_unlock_frame(&mut b).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lock_read_times_out_and_the_late_reply_is_dropped() {
+        let limits = limits_with(|l| l.lock = Duration::from_millis(300));
+        let (daemon, mut helper, mut prompt) = prompt_rig(limits).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::TIMEOUT.into(),
+                "the phone did not answer the lock read".into()
+            )
+        );
+        helper.send(lock_state(rid, LockRead::Locked));
+        // The agent's next call gets its own reply; the late read asked the prompt nothing.
+        assert!(matches!(
+            agent.ask(AgentCall::ListPhones).await,
+            Ok(AgentResult::Phones { .. })
+        ));
+        prompt.assert_quiet(Duration::from_millis(300)).await;
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_answer_for_another_ask_is_dropped() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        prompt.answer(rid + 1, UnlockOutcome::Unlocked, None);
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        prompt.answer(rid, UnlockOutcome::Waiting, Some("wrong PIN"));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Waiting, Some("wrong PIN"))
+        );
+        // A duplicate answers nothing more: the next reply is the next call's own.
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert!(matches!(
+            agent.ask(AgentCall::ListPhones).await,
+            Ok(AgentResult::Phones { .. })
+        ));
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_times_out() {
+        let limits = limits_with(|l| l.unlock = Duration::from_millis(300));
+        let (daemon, mut helper, mut prompt) = prompt_rig(limits).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::TIMEOUT.into(),
+                "the unlock did not finish within 300 ms".into()
+            )
+        );
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert!(matches!(
+            agent.ask(AgentCall::ListPhones).await,
+            Ok(AgentResult::Phones { .. })
+        ));
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_end_answers_waiting_unlocks() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        // One waits on the lock read, one on the prompt.
+        let first = agent.call(unlock("dev")).await;
+        let _ = lock_query_id(&mut helper).await;
+        let (second, _) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        let started = Instant::now();
+        helper.die();
+        let mut got = vec![agent.next_reply().await, agent.next_reply().await];
+        assert!(started.elapsed() < STEP, "not answered at once");
+        got.sort_by_key(|(id, _)| *id);
+        assert_eq!(got[0].0, first);
+        assert_eq!(got[1].0, second);
+        for (_, reply) in got {
+            assert_eq!(err_code(reply).0, code::SESSION_ENDED);
+        }
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_prompt_is_unlock_unavailable() {
+        let want = (
+            code::UNLOCK_UNAVAILABLE.to_owned(),
+            "Lantern's unlock prompt is not running".to_owned(),
+        );
+        // No prompt at all.
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        assert_eq!(err_code(agent.ask(unlock("dev")).await), want);
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+
+        // A prompt that is gone: the session's `Connected` was refused.
+        let (events, events_rx) = mpsc::unbounded_channel();
+        drop(events_rx);
+        let (daemon, mut helper, _) =
+            rig_with(AgentLimits::default(), |p| p.lock_events = Some(events)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        assert_eq!(err_code(agent.ask(unlock("dev")).await), want);
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+
+        // The prompt goes while the lock is read: the ask it can't take is answered at once.
+        let (daemon, mut helper, prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        drop(prompt);
+        let started = Instant::now();
+        helper.send(lock_state(rid, LockRead::Locked));
+        assert_eq!(err_code(agent.reply(id).await), want);
+        assert!(started.elapsed() < STEP);
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    /// G2 (fix round 1): the prompt ends (its task gone: both of its channels close) while
+    /// asks wait on it: they are answered `unlock_unavailable` at once, never at the limit, and
+    /// later calls are answered so without a `lock_query`.
+    #[tokio::test]
+    async fn prompt_gone_mid_ask_answers_unlock_unavailable_at_once() {
+        let want = (
+            code::UNLOCK_UNAVAILABLE.to_owned(),
+            "Lantern's unlock prompt is not running".to_owned(),
+        );
+        // The default 80 s unlock limit: an answer within STEP is not the deadline's.
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (first, _) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        let (second, _) = asked(&mut agent, &mut helper, &mut prompt, false).await;
+        let started = Instant::now();
+        drop(prompt);
+        let mut got = vec![agent.next_reply().await, agent.next_reply().await];
+        assert!(started.elapsed() < STEP, "waited for the limit");
+        got.sort_by_key(|(id, _)| *id);
+        assert_eq!((got[0].0, got[1].0), (first, second));
+        for (_, reply) in got {
+            assert_eq!(err_code(reply), want);
+        }
+        assert_eq!(err_code(agent.ask(unlock("dev")).await), want);
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+    }
+
+    /// G5 (fix round 1): a `lock_state` whose id is another kind of waiting request (a tree
+    /// read on the same phone) answers nothing; that request still takes its own answer.
+    #[tokio::test]
+    async fn lock_state_for_another_kind_of_request_is_dropped() {
+        let (daemon, mut helper, _prompt) = prompt_rig(AgentLimits::default()).await;
+        let (_c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(AgentCall::ReadTree { win: w }).await;
+        let rid = ui_tree_id(&mut helper, w).await;
+        helper.send(lock_state(rid, LockRead::Unlocked));
+        helper.send(lock_state(rid, LockRead::Locked));
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        helper.send(golden_tree(rid, w));
+        assert!(matches!(
+            agent.reply(id).await,
+            Ok(AgentResult::Tree { .. })
+        ));
+        daemon.shutdown().await;
+    }
+
+    /// G5 (fix round 1): an `AgentUnlock` for a request still waiting on its lock read (not yet
+    /// asked of the prompt) answers nothing; the read's own `lock_state` still answers it.
+    #[tokio::test]
+    async fn unlock_answer_for_a_lock_read_is_dropped() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        prompt.answer(
+            rid,
+            UnlockOutcome::Waiting,
+            Some(unlock_detail::NO_SAVED_PIN),
+        );
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        helper.send(lock_state(rid, LockRead::Unlocked));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::AlreadyUnlocked, None)
+        );
+        prompt.assert_quiet(Duration::from_millis(100)).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_is_not_paused() {
+        let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+        let (daemon, mut helper, mut prompt) = prompt_rig(limits).await;
+        let (mut c1, w1) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        his_frame(&mut c1, &mut helper, his(w1, PointerAction::Down)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        // An action is paused ...
+        assert_eq!(
+            err_code(agent.ask(tap(w1, 1, 1)).await).0,
+            code::USER_ACTIVE
+        );
+        // ... the unlock is not.
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Unlocked, None)
+        );
+        daemon.shutdown().await;
+    }
+
+    /// Task 2's review: a `lock_state{locked}` with no new `locked` frame (the helper's stretch
+    /// was already open) asks the prompt about the open stretch and is answered by it.
+    #[tokio::test]
+    async fn locked_read_with_the_stretch_already_open() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        helper.send(control(
+            0,
+            Control::Locked {
+                reason: LockReason::Open,
+            },
+        ));
+        assert_eq!(
+            prompt.next().await,
+            LockEvent::Locked {
+                serial: "dev".into(),
+                reason: LockReason::Open
+            }
+        );
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, false).await;
+        prompt.answer(
+            rid,
+            UnlockOutcome::Waiting,
+            Some(unlock_detail::NO_SAVED_PIN),
+        );
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::Waiting, Some("no saved PIN"))
+        );
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    /// Task 2's review: a stale `locked` read racing the helper's poll arrives just after its
+    /// `unlocked`. The hub keeps the helper's order on the prompt's queue (`Unlocked` before the
+    /// ask; a reopened stretch's `Locked{agent}` before it and its ending `Unlocked` after), so
+    /// the prompt answers from the stretch as it stands and nothing waits for the limit.
+    #[tokio::test]
+    async fn stale_locked_read_just_after_the_unlock() {
+        let limits = limits_with(|l| l.unlock = Duration::from_secs(60));
+        let (daemon, mut helper, mut prompt) = prompt_rig(limits).await;
+        let dev = || "dev".to_owned();
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        for reopens in [false, true] {
+            helper.send(control(
+                0,
+                Control::Locked {
+                    reason: LockReason::Open,
+                },
+            ));
+            assert!(matches!(prompt.next().await, LockEvent::Locked { .. }));
+            let id = agent.call(unlock("dev")).await;
+            let rid = lock_query_id(&mut helper).await;
+            helper.send(control(0, Control::Unlocked));
+            if reopens {
+                helper.send(control(
+                    0,
+                    Control::Locked {
+                        reason: LockReason::Agent,
+                    },
+                ));
+            }
+            helper.send(lock_state(rid, LockRead::Locked));
+            if reopens {
+                // The helper's next poll ends the reopened stretch.
+                helper.send(control(0, Control::Unlocked));
+            }
+            assert_eq!(prompt.next().await, LockEvent::Unlocked { serial: dev() });
+            if reopens {
+                assert_eq!(
+                    prompt.next().await,
+                    LockEvent::Locked {
+                        serial: dev(),
+                        reason: LockReason::Agent
+                    }
+                );
+            }
+            assert_eq!(
+                prompt.next().await,
+                LockEvent::AgentAsk {
+                    serial: dev(),
+                    ask: rid
+                }
+            );
+            if reopens {
+                assert_eq!(prompt.next().await, LockEvent::Unlocked { serial: dev() });
+            }
+            // The prompt's answer (tests/unlock.rs `stale_locked_read_after_the_unlock`).
+            prompt.answer(rid, UnlockOutcome::Unlocked, None);
+            assert_eq!(
+                agent.reply(id).await,
+                unlock_result(UnlockOutcome::Unlocked, None)
+            );
+            let Ok(AgentResult::Phones { phones }) = agent.ask(AgentCall::ListPhones).await else {
+                panic!("list_phones failed");
+            };
+            assert!(!phones[0].locked, "the phone still reads locked");
+        }
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_never_sends_an_unlock_frame() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        for n in 0..5 {
+            let (id, rid) = asked(&mut agent, &mut helper, &mut prompt, n == 0).await;
+            prompt.answer(
+                rid,
+                UnlockOutcome::Waiting,
+                Some(unlock_detail::NO_SAVED_PIN),
+            );
+            assert_eq!(
+                agent.reply(id).await,
+                unlock_result(UnlockOutcome::Waiting, Some("no saved PIN"))
+            );
+        }
+        assert_no_unlock_frame(&mut helper).await;
+        daemon.shutdown().await;
+    }
+}
+
+// --- Plan 8b, Task 4: clipboard and notification tools ----------------------------------------
+
+mod clip_and_notifs {
+    use super::unlock_phone::prompt_rig;
+    use super::*;
+    use lantern::clipboard::{ClipHandle, PcClipboard, PcOffer};
+    use lantern::notifs::{NotifClick, NotifEvent};
+    use lantern::settings::{Key, Settings, SettingsHandle};
+    use lantern::unlock::LockEvent;
+    use lantern_proto::{
+        unlock_detail, AgentNotif, ClipText, NotifText, UnlockOutcome, MAX_CLIP, MAX_NOTIF_TITLE,
+    };
+
+    pub const K1: &str = "0123456789abcdef0123456789abcd01";
+    pub const K2: &str = "0123456789abcdef0123456789abcd02";
+    pub const K3: &str = "0123456789abcdef0123456789abcd03";
+    const UNAVAILABLE: &str = "the phone's clipboard is unavailable";
+    const TOO_BIG: &str = "the phone's clipboard holds more than 1 MiB of text";
+
+    pub fn read_clip(serial: &str) -> AgentCall {
+        AgentCall::ReadClip {
+            serial: serial.into(),
+        }
+    }
+
+    pub fn write_clip(serial: &str, text: &str) -> AgentCall {
+        AgentCall::WriteClip {
+            serial: serial.into(),
+            text: ClipText::new(text.into()),
+        }
+    }
+
+    pub fn list_notifs() -> AgentCall {
+        AgentCall::ListNotifs {
+            serial: "dev".into(),
+        }
+    }
+
+    pub fn open_notif(key: &str) -> AgentCall {
+        AgentCall::OpenNotif {
+            serial: "dev".into(),
+            key: key.into(),
+        }
+    }
+
+    /// The `clip_read` the helper got next (on stream 0): its id.
+    pub async fn clip_read_id(helper: &mut FakeHelper) -> u64 {
+        let f = helper.next_not_bye().await;
+        assert_eq!(f.stream, 0, "clip_read goes on stream 0");
+        match decode(&f) {
+            Control::ClipRead { id } => id,
+            _ => panic!("helper got something else than clip_read"),
+        }
+    }
+
+    /// The `clip_write` the helper got next (on stream 0): its id and text.
+    pub async fn clip_write_of(helper: &mut FakeHelper) -> (u64, String) {
+        let f = helper.next_not_bye().await;
+        assert_eq!(f.stream, 0, "clip_write goes on stream 0");
+        match decode(&f) {
+            Control::ClipWrite { id, text } => (id, text.expose().to_owned()),
+            _ => panic!("helper got something else than clip_write"),
+        }
+    }
+
+    pub fn clip_result(
+        id: u64,
+        text: Option<&str>,
+        sensitive: bool,
+        failed: Option<(&str, &str)>,
+    ) -> Frame {
+        control(
+            0,
+            Control::ClipResult {
+                id,
+                text: text.map(|t| ClipText::new(t.into())),
+                sensitive,
+                code: failed.map(|(code, _)| code.to_owned()),
+                error: failed.map(|(_, error)| error.to_owned()),
+            },
+        )
+    }
+
+    pub fn notif(key: &str, pkg: &str, title: &str, text: &str, when: u64) -> Frame {
+        control(
+            0,
+            Control::Notif {
+                key: key.into(),
+                pkg: pkg.into(),
+                user: 0,
+                title: NotifText::new(title.into()),
+                text: NotifText::new(text.into()),
+                when,
+                silent: false,
+            },
+        )
+    }
+
+    pub fn notif_removed(key: &str) -> Frame {
+        control(0, Control::NotifRemoved { key: key.into() })
+    }
+
+    pub fn notif_state(state: CompanionState, msg: Option<&str>) -> Frame {
+        control(
+            0,
+            Control::NotifState {
+                state,
+                msg: msg.map(str::to_owned),
+            },
+        )
+    }
+
+    /// Polls `list_notifications` on `dev` until `ok` accepts its list.
+    pub async fn notifs_matching(
+        agent: &mut FakeAgent,
+        ok: impl Fn(&[AgentNotif]) -> bool,
+    ) -> Vec<AgentNotif> {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Ok(AgentResult::Notifs { serial, notifs }) = agent.ask(list_notifs()).await {
+                assert_eq!(serial, "dev");
+                if ok(&notifs) {
+                    return notifs;
+                }
+            }
+            assert!(Instant::now() < deadline, "the list never matched");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub fn keys(list: &[AgentNotif]) -> Vec<&str> {
+        list.iter().map(|n| n.key.as_str()).collect()
+    }
+
+    /// The next frame the helper got must be `notif_open{key, win}` on stream 0.
+    pub async fn assert_notif_open(helper: &mut FakeHelper, key: &str, win: u32) {
+        let f = helper.next_not_bye().await;
+        assert_eq!(f.stream, 0, "notif_open goes on stream 0");
+        assert_eq!(
+            decode(&f),
+            Control::NotifOpen {
+                key: key.into(),
+                win
+            }
+        );
+    }
+
+    fn opened_reply(win: u32, reused: bool) -> Reply {
+        Ok(AgentResult::Opened { win, reused })
+    }
+
+    fn clip(text: Option<&str>, sensitive: bool) -> Reply {
+        Ok(AgentResult::Clip {
+            serial: "dev".into(),
+            text: text.map(|t| ClipText::new(t.into())),
+            sensitive,
+        })
+    }
+
+    fn written() -> Reply {
+        Ok(AgentResult::ClipWritten {
+            serial: "dev".into(),
+        })
+    }
+
+    fn pc_offer(text: &str) -> PcOffer {
+        PcOffer {
+            mimes: vec!["text/plain;charset=utf-8".into()],
+            text: Some(text.into()),
+            secret: false,
+        }
+    }
+
+    /// Settings with no file behind them and autoconnect on (so `dev` connects).
+    fn fixed_settings(f: impl FnOnce(&mut Settings)) -> SettingsHandle {
+        let mut settings = Settings {
+            autoconnect: true,
+            ..Settings::default()
+        };
+        f(&mut settings);
+        SettingsHandle::fixed(settings)
+    }
+
+    // --- Clipboard ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn read_clip_relays_by_id() {
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        helper.send(clip_result(rid, Some("Lantern test clip"), true, None));
+        assert_eq!(agent.reply(id).await, clip(Some("Lantern test clip"), true));
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        helper.send(clip_result(rid, None, false, None));
+        assert_eq!(agent.reply(id).await, clip(None, false));
+        // A phone the view does not list.
+        assert_eq!(
+            err_code(agent.ask(read_clip("nope")).await).0,
+            code::NO_PHONE
+        );
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn write_clip_relays_text_by_id() {
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(write_clip("dev", "Lantern test write")).await;
+        let (rid, text) = clip_write_of(&mut helper).await;
+        assert!(text == "Lantern test write", "the helper got another text");
+        helper.send(clip_result(rid, None, false, None));
+        assert_eq!(agent.reply(id).await, written());
+        daemon.shutdown().await;
+    }
+
+    /// Anti-goal: an agent's write changes that phone's clipboard only. The PC clipboard gets
+    /// nothing, the other phone nothing, and a PC copy of the same text afterwards still
+    /// reaches both phones (the clipboard sync's echo memory never saw the agent's text).
+    #[tokio::test]
+    async fn agent_write_touches_only_its_phone() {
+        let (handle, pc_sets) = ClipHandle::test_pair();
+        let (offers, offers_rx) = mpsc::channel(8);
+        let parts = Parts {
+            clipboard: Some(PcClipboard {
+                handle,
+                offers: offers_rx,
+            }),
+            ..Default::default()
+        };
+        let (daemon, mut dev, mut b) = two_phones(parts).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(write_clip("dev", "Lantern test only")).await;
+        let (rid, _) = clip_write_of(&mut dev).await;
+        dev.send(clip_result(rid, None, false, None));
+        assert_eq!(agent.reply(id).await, written());
+        b.assert_quiet(Duration::from_millis(300)).await;
+        assert!(pc_sets.try_recv().is_err(), "the PC clipboard was set");
+        offers.send(pc_offer("Lantern test only")).await.unwrap();
+        for helper in [&mut dev, &mut b] {
+            assert_eq!(
+                decode(&helper.next_not_bye().await),
+                Control::Clip {
+                    text: "Lantern test only".into()
+                }
+            );
+        }
+        assert!(pc_sets.try_recv().is_err(), "the PC clipboard was set");
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn agent_clip_works_with_sync_off() {
+        let settings = fixed_settings(|s| s.clipboard_sync = false);
+        let (daemon, mut helper, _) =
+            rig_with(AgentLimits::default(), |p| p.settings = Some(settings)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        helper.send(clip_result(rid, Some("Lantern test"), false, None));
+        assert_eq!(agent.reply(id).await, clip(Some("Lantern test"), false));
+        let id = agent.call(write_clip("dev", "Lantern test")).await;
+        let (rid, _) = clip_write_of(&mut helper).await;
+        helper.send(clip_result(rid, None, false, None));
+        assert_eq!(agent.reply(id).await, written());
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clip_reply_for_another_id_or_phone_is_dropped() {
+        let (daemon, mut dev, b) = two_phones(Parts::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut dev).await;
+        b.send(clip_result(rid, Some("Lantern test b"), false, None));
+        dev.send(clip_result(
+            rid + 1,
+            Some("Lantern test other"),
+            false,
+            None,
+        ));
+        unlock_phone::assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        dev.send(clip_result(rid, Some("Lantern test dev"), false, None));
+        assert_eq!(agent.reply(id).await, clip(Some("Lantern test dev"), false));
+        // A clip_result with a tree read's id answers nothing; the read still takes its own.
+        let (_c, w) = open_window_on(&daemon.sock, &mut dev, SETTINGS, "dev").await;
+        let id = agent.call(AgentCall::ReadTree { win: w }).await;
+        let rid = ui_tree_id(&mut dev, w).await;
+        dev.send(clip_result(rid, Some("Lantern test"), false, None));
+        unlock_phone::assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        dev.send(golden_tree(rid, w));
+        assert!(matches!(
+            agent.reply(id).await,
+            Ok(AgentResult::Tree { .. })
+        ));
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clip_times_out_and_the_late_reply_is_dropped() {
+        let limits = limits_with(|l| l.clip = Duration::from_millis(300));
+        let (daemon, mut helper, _) = rig(limits).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        for write in [false, true] {
+            let id = if write {
+                agent.call(write_clip("dev", "Lantern test")).await
+            } else {
+                agent.call(read_clip("dev")).await
+            };
+            let rid = if write {
+                clip_write_of(&mut helper).await.0
+            } else {
+                clip_read_id(&mut helper).await
+            };
+            assert_eq!(
+                err_code(agent.reply(id).await),
+                (
+                    code::TIMEOUT.into(),
+                    "the phone did not answer the clipboard request".into()
+                )
+            );
+            helper.send(clip_result(rid, Some("Lantern test"), false, None));
+            assert!(matches!(
+                agent.ask(AgentCall::ListPhones).await,
+                Ok(AgentResult::Phones { .. })
+            ));
+        }
+        daemon.shutdown().await;
+    }
+
+    /// Known codes map to fixed messages; any other code (one holding the marker too) is
+    /// `clip_unavailable`; the helper's `error` never reaches the reply.
+    #[tokio::test]
+    async fn clip_errors_use_fixed_messages() {
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let marker = format!("Lantern test {SECRET}");
+        let cases = [
+            (code::TOO_LARGE, code::TOO_LARGE, TOO_BIG),
+            (code::CLIP_UNAVAILABLE, code::CLIP_UNAVAILABLE, UNAVAILABLE),
+            ("no_such_code", code::CLIP_UNAVAILABLE, UNAVAILABLE),
+            (marker.as_str(), code::CLIP_UNAVAILABLE, UNAVAILABLE),
+        ];
+        for (sent, want_code, want_msg) in cases {
+            for write in [false, true] {
+                let id = if write {
+                    agent.call(write_clip("dev", "Lantern test")).await
+                } else {
+                    agent.call(read_clip("dev")).await
+                };
+                let rid = if write {
+                    clip_write_of(&mut helper).await.0
+                } else {
+                    clip_read_id(&mut helper).await
+                };
+                helper.send(clip_result(rid, None, false, Some((sent, &marker))));
+                let reply = agent.reply(id).await;
+                let Err(e) = reply else {
+                    panic!("not an error");
+                };
+                assert_eq!((e.code.as_str(), e.msg.as_str()), (want_code, want_msg));
+                assert_eq!(e.retry_ms, None);
+            }
+        }
+        daemon.shutdown().await;
+    }
+
+    /// P1: a write the helper found stale (it set nothing) is retryable, as 8a's stale type.
+    #[tokio::test]
+    async fn stale_clip_write_is_retryable() {
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(write_clip("dev", "Lantern test")).await;
+        let (rid, _) = clip_write_of(&mut helper).await;
+        let marker = format!("Lantern test {SECRET}");
+        helper.send(clip_result(rid, None, false, Some((code::STALE, &marker))));
+        let Err(e) = agent.reply(id).await else {
+            panic!("not an error");
+        };
+        assert_eq!(e.code, code::STALE);
+        assert_eq!(
+            e.msg,
+            "the write reached the phone too late and set nothing; try again"
+        );
+        assert_eq!(e.retry_ms, Some(500));
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn locked_clip_reports_the_unlock_outcome() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let locked = Some((code::LOCKED, "locked"));
+        // A read: the helper opens its stretch, then answers locked.
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        helper.send(control(
+            0,
+            Control::Locked {
+                reason: LockReason::Clipboard,
+            },
+        ));
+        helper.send(clip_result(rid, None, false, locked));
+        assert_eq!(
+            prompt.next().await,
+            LockEvent::Locked {
+                serial: "dev".into(),
+                reason: LockReason::Clipboard
+            }
+        );
+        assert_eq!(
+            prompt.next().await,
+            LockEvent::AgentAsk {
+                serial: "dev".into(),
+                ask: rid
+            }
+        );
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::LOCKED.into(),
+                "phone locked; unlock attempted: unlocked".into()
+            )
+        );
+        // A write, the stretch still open.
+        let id = agent.call(write_clip("dev", "Lantern test")).await;
+        let (rid, _) = clip_write_of(&mut helper).await;
+        helper.send(clip_result(rid, None, false, locked));
+        assert_eq!(
+            prompt.next().await,
+            LockEvent::AgentAsk {
+                serial: "dev".into(),
+                ask: rid
+            }
+        );
+        prompt.answer(
+            rid,
+            UnlockOutcome::Waiting,
+            Some(unlock_detail::NO_SAVED_PIN),
+        );
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::LOCKED.into(),
+                "phone locked; unlock attempted: waiting (no saved PIN)".into()
+            )
+        );
+        daemon.shutdown().await;
+        // Without a prompt: at once.
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        let started = Instant::now();
+        helper.send(clip_result(rid, None, false, locked));
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::LOCKED.into(),
+                "phone locked; Lantern's unlock prompt is not running".into()
+            )
+        );
+        assert!(started.elapsed() < STEP);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn write_refuses_empty_and_oversize() {
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        assert_eq!(
+            err_code(agent.ask(write_clip("dev", "")).await),
+            (code::BAD_REQUEST.into(), "text is empty".into())
+        );
+        let big = "x".repeat(MAX_CLIP + 1);
+        assert_eq!(
+            err_code(agent.ask(write_clip("dev", &big)).await),
+            (code::TOO_LARGE.into(), "text is over 1 MiB".into())
+        );
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        // Exactly 1 MiB goes.
+        let id = agent.call(write_clip("dev", &big[1..])).await;
+        let (rid, text) = clip_write_of(&mut helper).await;
+        assert_eq!(text.len(), MAX_CLIP);
+        helper.send(clip_result(rid, None, false, None));
+        assert_eq!(agent.reply(id).await, written());
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oversize_text_from_the_helper_is_refused() {
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        let big = "x".repeat(MAX_CLIP + 1);
+        helper.send(clip_result(rid, Some(&big), false, None));
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (code::CLIP_UNAVAILABLE.into(), UNAVAILABLE.into())
+        );
+        daemon.shutdown().await;
+    }
+
+    // --- Notifications -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn list_holds_what_was_forwarded() {
+        let (daemon, helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(app(SETTINGS, 0, "Lantern test Settings"));
+        helper.send(apps_end(1));
+        apps_until(&mut agent, 1).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test 1", "one", 1000));
+        helper.send(notif(K2, TWO, "Lantern test 2", "two", 2000));
+        helper.send(notif(K1, SETTINGS, "Lantern test 1b", "one b", 3000));
+        let list = notifs_matching(&mut agent, |l| {
+            l.len() == 2 && l[0].text.expose() == "one b"
+        })
+        .await;
+        assert_eq!(keys(&list), [K1, K2]);
+        let first = &list[0];
+        assert_eq!(
+            (first.pkg.as_str(), first.user, first.when),
+            (SETTINGS, 0, 3000)
+        );
+        assert_eq!(first.title.expose(), "Lantern test 1b");
+        assert_eq!(first.label.as_deref(), Some("Lantern test Settings"));
+        let second = &list[1];
+        assert_eq!((second.pkg.as_str(), second.when), (TWO, 2000));
+        assert_eq!(second.label, None);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_includes_the_focused_apps_notification() {
+        let (events_tx, mut events) = mpsc::channel(16);
+        let (daemon, mut helper, _) =
+            rig_with(AgentLimits::default(), |p| p.notif_events = Some(events_tx)).await;
+        let (mut c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let focus = Control::Focus {
+            activation_token: None,
+        };
+        his_frame(&mut c, &mut helper, control(w, focus)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "focused", 1));
+        let list = notifs_matching(&mut agent, |l| l.len() == 1).await;
+        assert_eq!(keys(&list), [K1]);
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, NotifEvent::Show(_)),
+                "the focused app's notification was shown"
+            );
+        }
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn removed_and_ended_notifications_leave_the_list() {
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif_state(CompanionState::Ready, None));
+        helper.send(notif(K1, SETTINGS, "Lantern test 1", "one", 1));
+        helper.send(notif(K2, TWO, "Lantern test 2", "two", 2));
+        notifs_matching(&mut agent, |l| l.len() == 2).await;
+        helper.send(notif_removed(K1));
+        let list = notifs_matching(&mut agent, |l| l.len() == 1).await;
+        assert_eq!(keys(&list), [K2]);
+        // Ready -> unavailable empties it, and the tool says why.
+        helper.send(notif_state(
+            CompanionState::Unavailable,
+            Some("Lantern test access off"),
+        ));
+        let deadline = Instant::now() + STEP;
+        loop {
+            match agent.ask(list_notifs()).await {
+                Err(e) => {
+                    assert_eq!(
+                        (e.code.as_str(), e.msg.as_str()),
+                        (code::NOTIFS_UNAVAILABLE, "Lantern test access off")
+                    );
+                    break;
+                }
+                Ok(_) => assert!(Instant::now() < deadline, "still listed"),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        helper.send(notif_state(CompanionState::Ready, None));
+        notifs_matching(&mut agent, |l| l.is_empty()).await;
+        // A session end empties it: the next session's list starts empty.
+        helper.send(notif(K3, SETTINGS, "Lantern test 3", "three", 3));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        helper.die();
+        helper.next_session().await;
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Ok(AgentResult::Notifs { notifs, .. }) = agent.ask(list_notifs()).await {
+                // The old session's list is gone, or this is still the old session.
+                if notifs.is_empty() {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "the old list survived");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_notifications_are_not_listed() {
+        let (daemon, helper, _) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif("not-a-key", SETTINGS, "Lantern test", "bad key", 1));
+        let long = "t".repeat(MAX_NOTIF_TITLE + 1);
+        helper.send(notif(K1, SETTINGS, &long, "long title", 2));
+        helper.send(notif(K2, SETTINGS, "Lantern test", "good", 3));
+        let list = notifs_matching(&mut agent, |l| !l.is_empty()).await;
+        assert_eq!(keys(&list), [K2]);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notifications_off_empties_and_refuses() {
+        let settings = fixed_settings(|_| {});
+        let handle = settings.clone();
+        let (daemon, mut helper, _) =
+            rig_with(AgentLimits::default(), |p| p.settings = Some(settings)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "one", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        handle.set(Key::Notifications, false).unwrap();
+        let off = (
+            code::NOTIFS_OFF.to_owned(),
+            "notifications are off in Lantern settings".to_owned(),
+        );
+        assert_eq!(err_code(agent.ask(list_notifs()).await), off);
+        assert_eq!(err_code(agent.ask(open_notif(K1)).await), off);
+        // Sent while off: not listed.
+        helper.send(notif(K2, SETTINGS, "Lantern test", "two", 2));
+        assert_eq!(err_code(agent.ask(list_notifs()).await), off);
+        handle.set(Key::Notifications, true).unwrap();
+        assert!(notifs_matching(&mut agent, |_| true).await.is_empty());
+        helper.send(notif(K3, SETTINGS, "Lantern test", "three", 3));
+        let list = notifs_matching(&mut agent, |l| !l.is_empty()).await;
+        assert_eq!(keys(&list), [K3]);
+        helper.assert_quiet(Duration::from_millis(100)).await;
+        daemon.shutdown().await;
+    }
+
+    /// Settings open as W, a notification of it listed, `open_notification` -> `notif_open`
+    /// to the helper and `opened{W, reused}`. Returns W's client.
+    async fn open_in_an_open_window() -> (Daemon, FakeHelper, UnixStream, u32) {
+        let (daemon, mut helper, _) = rig(AgentLimits::default()).await;
+        let (c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "open me", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        assert_eq!(agent.ask(open_notif(K1)).await, opened_reply(w, true));
+        assert_notif_open(&mut helper, K1, w).await;
+        (daemon, helper, c, w)
+    }
+
+    #[tokio::test]
+    async fn open_notification_in_an_open_window() {
+        let (daemon, mut helper, _c, _w) = open_in_an_open_window().await;
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+    }
+
+    /// Anti-goal: no frame (no `focus`, no token) goes to the notification's window.
+    #[tokio::test]
+    async fn open_notification_sends_nothing_to_the_window() {
+        let (daemon, _helper, mut c, _w) = open_in_an_open_window().await;
+        assert_quiet_client(&mut c).await;
+        daemon.shutdown().await;
+    }
+
+    /// P2: his window B holds the PC focus; the notification is window A's: after A's
+    /// `notif_open`, B gets the phone's focus back (8a's focus-back to the helper on B's
+    /// stream); neither window's client gets a frame.
+    #[tokio::test]
+    async fn open_notification_hands_focus_back_to_his_window() {
+        let (daemon, mut helper, (mut ca, wa), (mut cb, wb)) =
+            two_windows(AgentLimits::default()).await;
+        let focus = Control::Focus {
+            activation_token: None,
+        };
+        his_frame(&mut cb, &mut helper, control(wb, focus)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "for A", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        assert_eq!(agent.ask(open_notif(K1)).await, opened_reply(wa, true));
+        assert_notif_open(&mut helper, K1, wa).await;
+        let back = helper.next().await;
+        assert!(
+            is_focus(&back) && back.stream == wb,
+            "his window's focus back"
+        );
+        helper.assert_quiet(Duration::from_millis(100)).await;
+        assert_quiet_client(&mut ca).await;
+        assert_quiet_client(&mut cb).await;
+        // His typing in B goes straight on: the phone's focus is B's already.
+        his_frame(&mut cb, &mut helper, his_key(wb, KeyAction::Down)).await;
+        helper.assert_quiet(Duration::from_millis(100)).await;
+        daemon.shutdown().await;
+        // Without his PC-focused window: nothing after the notif_open.
+        let (daemon, mut helper, (_ca, wa), _b) = two_windows(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "for A", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        assert_eq!(agent.ask(open_notif(K1)).await, opened_reply(wa, true));
+        assert_notif_open(&mut helper, K1, wa).await;
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn open_notification_spawns_without_a_token() {
+        let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "spawn", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        let first = agent.call(open_notif(K1)).await;
+        let got = opens_until(&opens, 1).await;
+        assert_eq!(got[0], ("dev".into(), SETTINGS.into(), 0, None, true));
+        // Before the window connects: a second open of the notification and an open_app.
+        let second = agent.call(open_notif(K1)).await;
+        let app = agent.call(open_app(SETTINGS, None)).await;
+        let (_c, win) = start_window(&daemon.sock, &mut helper, SETTINGS, 0).await;
+        helper.send(opened(win, 720, 1440));
+        let mut replies = vec![
+            agent.next_reply().await,
+            agent.next_reply().await,
+            agent.next_reply().await,
+        ];
+        replies.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            replies,
+            vec![
+                (first, opened_reply(win, false)),
+                (second, opened_reply(win, false)),
+                (app, opened_reply(win, false)),
+            ]
+        );
+        assert_notif_open(&mut helper, K1, win).await;
+        assert_notif_open(&mut helper, K1, win).await;
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        assert_eq!(opens.lock().unwrap().len(), 1, "a second spawn");
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn open_of_a_removed_notification_opens_nothing() {
+        let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "gone", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        helper.send(notif_removed(K1));
+        notifs_matching(&mut agent, |l| l.is_empty()).await;
+        assert_eq!(
+            err_code(agent.ask(open_notif(K1)).await),
+            (
+                code::NO_NOTIFICATION.into(),
+                "no current notification with that key; list them again".into()
+            )
+        );
+        // Removed after the spawn, before the window's `opened`.
+        helper.send(notif(K2, TWO, "Lantern test", "gone later", 2));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        let id = agent.call(open_notif(K2)).await;
+        let got = opens_until(&opens, 1).await;
+        assert_eq!(got.len(), 1, "the removed notification spawned a window");
+        assert_eq!(got[0].1, TWO);
+        helper.send(notif_removed(K2));
+        let (_c, win) = start_window(&daemon.sock, &mut helper, TWO, 0).await;
+        helper.send(opened(win, 720, 1440));
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::NO_NOTIFICATION.into(),
+                format!("the notification was removed before its app opened; window {win} is open")
+            )
+        );
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn open_notification_bad_key_and_unknown_key() {
+        let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        assert_eq!(
+            err_code(agent.ask(open_notif("not-a-key")).await),
+            (
+                code::BAD_REQUEST.into(),
+                "key is not a notification key".into()
+            )
+        );
+        assert_eq!(
+            err_code(agent.ask(open_notif(K1)).await).0,
+            code::NO_NOTIFICATION
+        );
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        assert!(opens.lock().unwrap().is_empty());
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn open_notification_failures_answer_like_an_open() {
+        // The helper's error.
+        let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "fails", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        let id = agent.call(open_notif(K1)).await;
+        opens_until(&opens, 1).await;
+        let (_c, win) = start_window(&daemon.sock, &mut helper, SETTINGS, 0).await;
+        helper.send(control(win, Control::error("Lantern test failure")));
+        assert_eq!(err_code(agent.reply(id).await).0, code::OPEN_FAILED);
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+        // The lock in the way.
+        let (daemon, mut helper, _prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "locked", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        let id = agent.call(open_notif(K1)).await;
+        let (_c, win) = start_window(&daemon.sock, &mut helper, SETTINGS, 0).await;
+        helper.send(control(
+            0,
+            Control::Locked {
+                reason: LockReason::Open,
+            },
+        ));
+        helper.send(control(win, Control::error("Lantern test locked")));
+        assert_eq!(err_code(agent.reply(id).await).0, code::LOCKED);
+        daemon.shutdown().await;
+        // No window within the open limit; one that opens later gets no notif_open.
+        let limits = limits_with(|l| l.open = Duration::from_millis(300));
+        let (daemon, mut helper, opens) = rig(limits).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "late", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        let id = agent.call(open_notif(K1)).await;
+        opens_until(&opens, 1).await;
+        assert_eq!(
+            err_code(agent.reply(id).await),
+            (
+                code::TIMEOUT.into(),
+                "the window did not open within 300 ms".into()
+            )
+        );
+        let (_c, win) = start_window(&daemon.sock, &mut helper, SETTINGS, 0).await;
+        helper.send(opened(win, 720, 1440));
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn his_input_pauses_write_and_open_notification() {
+        let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+        let (daemon, mut helper, opens) = rig(limits).await;
+        let (mut c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "paused", 1));
+        helper.send(notif(K2, TWO, "Lantern test", "paused", 2));
+        notifs_matching(&mut agent, |l| l.len() == 2).await;
+        his_frame(&mut c, &mut helper, his(w, PointerAction::Down)).await;
+        for call in [
+            write_clip("dev", "Lantern test"),
+            open_notif(K1),
+            open_notif(K2),
+        ] {
+            let Err(e) = agent.ask(call).await else {
+                panic!("not paused");
+            };
+            assert_eq!(e.code, code::USER_ACTIVE);
+            assert!(e.retry_ms.is_some_and(|ms| ms > 0));
+        }
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        assert!(opens.lock().unwrap().is_empty());
+        daemon.shutdown().await;
+    }
+
+    /// His input between the spawn and the window's first `opened`: the deferred `notif_open`
+    /// is checked again at the `opened`; nothing goes to the helper and the agent gets
+    /// `user_active` with a `retry_ms`.
+    #[tokio::test]
+    async fn notif_open_deferred_to_opened_respects_his_input() {
+        let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+        let (daemon, mut helper, opens) = rig(limits).await;
+        let (mut c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K2, TWO, "Lantern test", "deferred", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        let id = agent.call(open_notif(K2)).await;
+        let got = opens_until(&opens, 1).await;
+        assert_eq!(got[0].1, TWO);
+        his_frame(&mut c, &mut helper, his(w, PointerAction::Down)).await;
+        let (_c2, win) = start_window(&daemon.sock, &mut helper, TWO, 0).await;
+        helper.send(opened(win, 720, 1440));
+        let Err(e) = agent.reply(id).await else {
+            panic!("the deferred open was not paused");
+        };
+        assert_eq!(e.code, code::USER_ACTIVE);
+        assert!(e.retry_ms.is_some_and(|ms| ms > 0));
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reads_and_unlock_work_while_paused() {
+        use lantern_proto::LockRead;
+        let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+        let (daemon, mut helper, _prompt) = prompt_rig(limits).await;
+        let (mut c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "read", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        his_frame(&mut c, &mut helper, his(w, PointerAction::Down)).await;
+        assert_eq!(err_code(agent.ask(tap(w, 1, 1)).await).0, code::USER_ACTIVE);
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        helper.send(clip_result(rid, Some("Lantern test"), false, None));
+        assert_eq!(agent.reply(id).await, clip(Some("Lantern test"), false));
+        assert_eq!(keys(&notifs_matching(&mut agent, |_| true).await), [K1]);
+        let id = agent.call(unlock_phone::unlock("dev")).await;
+        let rid = unlock_phone::lock_query_id(&mut helper).await;
+        helper.send(unlock_phone::lock_state(rid, LockRead::Unlocked));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_phone::unlock_result(UnlockOutcome::AlreadyUnlocked, None)
+        );
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn plan6_click_path_is_unchanged() {
+        let (clicks_tx, clicks) = mpsc::channel(8);
+        let (daemon, mut helper, _) =
+            rig_with(AgentLimits::default(), |p| p.notif_clicks = Some(clicks)).await;
+        let (mut c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K1, SETTINGS, "Lantern test", "click", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        clicks_tx
+            .send(NotifClick {
+                serial: "dev".into(),
+                session: 1,
+                key: K1.into(),
+                pkg: SETTINGS.into(),
+                user: 0,
+                token: Some(TOKEN.into()),
+            })
+            .await
+            .unwrap();
+        let f = recv(&mut c).await.expect("window got EOF");
+        assert_eq!(f.stream, w);
+        assert_eq!(
+            decode(&f),
+            Control::Focus {
+                activation_token: Some(TOKEN.into())
+            }
+        );
+        assert_notif_open(&mut helper, K1, w).await;
+        // The click leaves the list alone.
+        assert_eq!(keys(&notifs_matching(&mut agent, |_| true).await), [K1]);
+        daemon.shutdown().await;
+    }
+
+    /// Privacy: clipboard text (written and read), a notification's title and text, a helper
+    /// error holding the marker and an open of the notification leave no text in any log line.
+    #[tokio::test]
+    async fn agent_clip_and_notif_paths_log_no_text() {
+        let capture = capture::start();
+        let (daemon, mut helper, opens) = rig(AgentLimits::default()).await;
+        let (_c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let marked = format!("Lantern test {SECRET}");
+        let id = agent.call(write_clip("dev", SECRET)).await;
+        let (rid, _) = clip_write_of(&mut helper).await;
+        helper.send(clip_result(rid, None, false, None));
+        assert_eq!(agent.reply(id).await, written());
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        helper.send(clip_result(rid, Some(SECRET), true, None));
+        assert_eq!(agent.reply(id).await, clip(Some(SECRET), true));
+        let id = agent.call(read_clip("dev")).await;
+        let rid = clip_read_id(&mut helper).await;
+        helper.send(clip_result(rid, None, false, Some((&marked, &marked))));
+        assert_eq!(err_code(agent.reply(id).await).0, code::CLIP_UNAVAILABLE);
+        // A stray result holding the text.
+        helper.send(clip_result(
+            rid + 1000,
+            Some(SECRET),
+            false,
+            Some((&marked, &marked)),
+        ));
+        helper.send(notif(K1, SETTINGS, &marked, &marked, 1));
+        helper.send(notif(K2, TWO, &marked, &marked, 2));
+        let list = notifs_matching(&mut agent, |l| l.len() == 2).await;
+        assert_eq!(list[0].title.expose(), marked);
+        assert_eq!(agent.ask(open_notif(K1)).await, opened_reply(w, true));
+        assert_notif_open(&mut helper, K1, w).await;
+        let id = agent.call(open_notif(K2)).await;
+        opens_until(&opens, 1).await;
+        let (_c2, w2) = start_window(&daemon.sock, &mut helper, TWO, 0).await;
+        helper.send(opened(w2, 720, 1440));
+        assert_eq!(agent.reply(id).await, opened_reply(w2, false));
+        assert_notif_open(&mut helper, K2, w2).await;
+        daemon.shutdown().await;
+        let log = capture.log.without_timestamps();
+        assert!(log.contains("agent notif_open"), "no notif_open line");
+        assert!(log.contains("notifications listed"), "no list line");
+        assert!(
+            log.contains("clip result for no waiting request; dropped"),
+            "the stray result's drop line did not run"
+        );
+        let leaks = log.lines().filter(|line| line.contains("5813")).count();
+        // Not printing the lines: they would carry the text this test says is absent.
+        assert_eq!(
+            leaks, 0,
+            "clipboard or notification text reached a log line"
+        );
+    }
 }

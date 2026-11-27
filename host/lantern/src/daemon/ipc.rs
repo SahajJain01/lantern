@@ -99,6 +99,15 @@ pub const MAX_INFLIGHT: usize = 8;
 pub const OWED_RETRY: Duration = Duration::from_millis(100);
 /// An agent action may take its gesture's length plus this (an action without one: this).
 pub const ACT_MARGIN: Duration = Duration::from_secs(2);
+/// How long an agent's `unlock_phone` waits for the helper's `lock_state` (Plan 8b Decision
+/// 10: the helper's `dumpsys trust` read is capped at 3 s and can queue behind one other read).
+pub const LOCK_LIMIT: Duration = Duration::from_secs(8);
+/// How long an agent's `unlock_phone` (or a locked clipboard call) waits for the unlock
+/// prompt's answer: wallet `OP_LIMIT` 10 s + `HANDOFF_WAIT` 2 s + `ATTEMPT_LIMIT` 60 s and a
+/// margin (Plan 8b Decision 3).
+pub const UNLOCK_LIMIT: Duration = Duration::from_secs(80);
+/// How long an agent's clipboard call waits for the helper's `clip_result` (Decision 10).
+pub const CLIP_LIMIT: Duration = Duration::from_secs(8);
 
 /// The agent limits (Decision 17); tests pass smaller ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +116,12 @@ pub struct AgentLimits {
     pub shot: Duration,
     pub open: Duration,
     pub close: Duration,
+    /// [`LOCK_LIMIT`].
+    pub lock: Duration,
+    /// [`UNLOCK_LIMIT`].
+    pub unlock: Duration,
+    /// [`CLIP_LIMIT`].
+    pub clip: Duration,
     pub user_pause: Duration,
     pub max_agents: usize,
     pub max_inflight: usize,
@@ -122,6 +137,9 @@ impl Default for AgentLimits {
             shot: SHOT_LIMIT,
             open: OPEN_LIMIT,
             close: CLOSE_LIMIT,
+            lock: LOCK_LIMIT,
+            unlock: UNLOCK_LIMIT,
+            clip: CLIP_LIMIT,
             user_pause: USER_PAUSE,
             max_agents: MAX_AGENTS,
             max_inflight: MAX_INFLIGHT,
@@ -791,6 +809,12 @@ impl Hub {
         self.lock_events = Some(events);
     }
 
+    /// Whether the unlock prompt can take lock events: it was started and no event has been
+    /// refused since (Plan 8b: an agent's ask is never sent to a prompt that is gone).
+    fn prompt_running(&self) -> bool {
+        self.lock_events.is_some() && !self.prompt_gone.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether phone `serial`'s PIN lock is in the way (for [`super::control::View::locked`]);
     /// false for a phone with no live link.
     pub fn locked(&self, serial: &str) -> bool {
@@ -1251,10 +1275,11 @@ impl Hub {
         out.set(self.clip.from_phone(serial, text));
     }
 
-    /// A `notif` from phone `serial`'s helper: checked, held back while its app's window on
-    /// that phone has the focus, else handed to the notifications task with the phone's name,
-    /// the app's name and its menu entry on that phone. Only key, package, user and sizes are
-    /// logged; an invalid one is dropped and the session goes on.
+    /// A `notif` from phone `serial`'s helper: checked, listed for agents (Plan 8b, while the
+    /// `notifications` setting is on, also the focused app's), held back while its app's window
+    /// on that phone has the focus, else handed to the notifications task with the phone's
+    /// name, the app's name and its menu entry on that phone. Only key, package, user and sizes
+    /// are logged; an invalid one is dropped and the session goes on.
     #[allow(clippy::too_many_arguments)]
     fn on_notif(
         &mut self,
@@ -1264,6 +1289,7 @@ impl Hub {
         user: u32,
         title: NotifText,
         text: NotifText,
+        when: u64,
         silent: bool,
     ) {
         let (title_len, text_len) = (title.len(), text.len());
@@ -1293,6 +1319,9 @@ impl Hub {
                 "phone notification dropped"
             );
             return;
+        }
+        if self.link(serial).is_some() && self.notifs_on() {
+            self.agents_list_notif(serial, &key, &pkg, user, title.clone(), text.clone(), when);
         }
         if self.focused_on(serial, &pkg, user) {
             tracing::debug!(
@@ -2246,6 +2275,15 @@ impl Hub {
                     let failed = (error.is_some() || code.is_some()).then_some((error, code));
                     self.agents_type_result(serial, id, win, failed).await?;
                 }
+                Ok(Control::LockState { id, state }) => self.agents_lock_state(serial, id, state),
+                // Plan 8b: `error` is the helper's free text, never read; `code` is mapped.
+                Ok(Control::ClipResult {
+                    id,
+                    text,
+                    sensitive,
+                    code,
+                    error: _,
+                }) => self.agents_clip_result(serial, id, text, sensitive, code),
                 // Host-only types never come from a helper (never formatted: type and size).
                 Ok(
                     Control::Agent
@@ -2254,7 +2292,10 @@ impl Hub {
                     | Control::Shot { .. }
                     | Control::ShotResult { .. }
                     | Control::UiTree { .. }
-                    | Control::UiType { .. },
+                    | Control::UiType { .. }
+                    | Control::LockQuery { .. }
+                    | Control::ClipRead { .. }
+                    | Control::ClipWrite { .. },
                 ) => tracing::debug!(
                     serial,
                     t = control_type(&frame.payload),
@@ -2267,12 +2308,13 @@ impl Hub {
                     user,
                     title,
                     text,
-                    when: _,
+                    when,
                     silent,
-                }) => self.on_notif(serial, key, pkg, user, title, text, silent),
+                }) => self.on_notif(serial, key, pkg, user, title, text, when, silent),
                 Ok(Control::NotifRemoved { key }) => {
                     if valid_notif_key(&key) {
                         tracing::debug!(serial, key, "phone notification removed");
+                        self.agents_unlist_notif(serial, &key);
                         self.notif_event(NotifEvent::Removed {
                             serial: serial.to_owned(),
                             key,
@@ -2313,6 +2355,8 @@ impl Hub {
                             "phone notifications stopped: closing them"
                         );
                         self.session_ended(serial, session);
+                        // Nothing listed can be opened any more (Decision 8).
+                        self.agents_notifs_stopped(serial);
                     }
                 }
                 // Only the start of a stretch goes on: a burst of `locked` must not fill the
@@ -2400,6 +2444,11 @@ impl Hub {
                     | Control::AgentReply { .. }
                     | Control::Shot { .. }
                     | Control::ShotResult { .. }
+                    | Control::LockQuery { .. }
+                    | Control::LockState { .. }
+                    | Control::ClipRead { .. }
+                    | Control::ClipWrite { .. }
+                    | Control::ClipResult { .. }
             )
         ) {
             tracing::debug!(
@@ -2468,9 +2517,13 @@ impl Hub {
             }
             _ => {}
         }
-        if first_open {
-            self.agents_opened(win);
-        }
+        // Notifications' opens of this window: their `notif_open`s go after the window got
+        // its `opened` (as Plan 6's clicks' do).
+        let notif_opens = if first_open {
+            self.agents_opened(win)
+        } else {
+            Vec::new()
+        };
         if let Some(msg) = failed_open {
             self.agents_open_failed(win, msg);
         }
@@ -2486,6 +2539,7 @@ impl Hub {
         self.send_to_client(cid, frame).await?;
         if first_open {
             self.opened_clicks(serial, win).await?;
+            self.agents_notif_opens(serial, win, notif_opens).await?;
         }
         // Android moved the phone's focus to the agent's display at the launch: his focused
         // window of this phone gets it back (fix 4, group B).

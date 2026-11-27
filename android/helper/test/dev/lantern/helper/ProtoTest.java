@@ -280,6 +280,132 @@ public final class ProtoTest {
             frameBytes(Proto.KIND_CONTROL, 0, encodeEscaped(built))), "frame bytes");
     }
 
+    /** locked{reason:"agent"} (an agent's lock_query read the phone locked) as the helper builds it is the Rust bytes. */
+    static void goldenLockedAgentMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_locked_agent");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        eq("{\"t\":\"locked\",\"reason\":\"agent\"}", new String(f.payload, StandardCharsets.UTF_8), "json");
+        check(Arrays.equals(Files.readAllBytes(golden("control_locked_agent")),
+            frameBytes(Proto.KIND_CONTROL, 0, new TestCodec().encode(Msg.of("locked").put("reason", "agent")))),
+            "frame bytes");
+    }
+
+    /** lanternd's lock_query decodes on the helper. */
+    static void goldenLockQueryMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_lock_query");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        Msg m = new TestCodec().decode(f.payload);
+        eq("lock_query", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "lock_query is a known type");
+        eq(51L, m.num("id"), "id");
+        eq(1, m.fields().size(), "id only");
+        Msg r = new TestCodec().decode(readOnly("control_clip_read").payload);
+        eq("clip_read", r.t, "clip_read t");
+        check(Msg.TYPES.contains(r.t), "clip_read is a known type");
+        eq(52L, r.num("id"), "clip_read id");
+    }
+
+    /** The helper's lock_state as Main builds it is the Rust bytes. */
+    static void goldenLockStateMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_lock_state");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        check(Msg.TYPES.contains("lock_state"), "lock_state is a known type");
+        Msg built = Msg.of("lock_state").put("id", 51L).put("state", "locked");
+        check(Arrays.equals(Files.readAllBytes(golden("control_lock_state")),
+            frameBytes(Proto.KIND_CONTROL, 0, new TestCodec().encode(built))), "frame bytes");
+    }
+
+    /** The helper's clip_result (a read with sensitive text; a locked refusal) is byte-identical to Rust's. */
+    static void goldenClipResultMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_clip_result");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        check(Msg.TYPES.contains("clip_result"), "clip_result is a known type");
+        check(new String(f.payload, StandardCharsets.UTF_8).contains("\u2713"), "raw UTF-8, no \\u escape");
+        Msg built = Msg.of("clip_result").put("id", 52L).put("text", "Lantern test \u2713 \"q\"").put("sensitive", Boolean.TRUE);
+        check(Arrays.equals(Files.readAllBytes(golden("control_clip_result")),
+            frameBytes(Proto.KIND_CONTROL, 0, encodeEscaped(built))), "frame bytes");
+        Msg err = Msg.of("clip_result").put("id", 53L).put("code", "locked").put("error", "phone locked");
+        check(Arrays.equals(Files.readAllBytes(golden("control_clip_result_err")),
+            frameBytes(Proto.KIND_CONTROL, 0, new TestCodec().encode(err))), "error frame bytes");
+    }
+
+    /** lanternd's clip_write decodes on the helper, escaped quotes and raw UTF-8 intact. */
+    static void goldenClipWriteMatchesRust() throws Exception {
+        Proto.Frame f = readOnly("control_clip_write");
+        eq(Proto.KIND_CONTROL, f.kind, "kind");
+        eq(0, f.stream, "stream");
+        Msg m = decodeEscaped(f.payload);
+        eq("clip_write", m.t, "t");
+        check(Msg.TYPES.contains(m.t), "clip_write is a known type");
+        eq(53L, m.num("id"), "id");
+        check("Lantern test \u2713 \"q\"".equals(m.str("text")), "text");
+        eq(2, m.fields().size(), "id and text only");
+    }
+
+    /**
+     * A flat JSON object reader that understands the {@code \"} and {@code \\} escapes in the
+     * golden, as the platform org.json does; TestCodec reads strings raw and stops at an escaped
+     * quote.
+     */
+    private static Msg decodeEscaped(byte[] payload) throws IOException {
+        String s = new String(payload, StandardCharsets.UTF_8);
+        java.util.LinkedHashMap<String, Object> fields = new java.util.LinkedHashMap<>();
+        int i = s.indexOf('{') + 1;
+        while (true) {
+            while (s.charAt(i) == ',' || s.charAt(i) == ' ') {
+                i++;
+            }
+            if (s.charAt(i) == '}') {
+                break;
+            }
+            StringBuilder key = new StringBuilder();
+            i = readString(s, i, key);
+            i = s.indexOf(':', i) + 1;
+            if (s.charAt(i) == '"') {
+                StringBuilder v = new StringBuilder();
+                i = readString(s, i, v);
+                fields.put(key.toString(), v.toString());
+            } else {
+                int end = i;
+                while (s.charAt(end) != ',' && s.charAt(end) != '}') {
+                    end++;
+                }
+                String raw = s.substring(i, end).trim();
+                fields.put(key.toString(), raw.equals("true") || raw.equals("false") ? (Object) Boolean.valueOf(raw)
+                    : (Object) Long.parseLong(raw));
+                i = end;
+            }
+        }
+        Msg m = Msg.of((String) fields.remove("t"));
+        for (java.util.Map.Entry<String, Object> e : fields.entrySet()) {
+            m.put(e.getKey(), e.getValue());
+        }
+        return m;
+    }
+
+    /** Reads the JSON string starting at the quote at {@code i} into {@code out}; returns the index after it. */
+    private static int readString(String s, int i, StringBuilder out) throws IOException {
+        if (s.charAt(i) != '"') {
+            throw new IOException("want a string at " + i);
+        }
+        for (i++; s.charAt(i) != '"'; i++) {
+            char c = s.charAt(i);
+            if (c == '\\') {
+                char n = s.charAt(++i);
+                if (n != '"' && n != '\\') {
+                    throw new IOException("unexpected escape at " + i);
+                }
+                c = n;
+            }
+            out.append(c);
+        }
+        return i + 1;
+    }
+
     static void goldenNotifRemovedMatchesRust() throws Exception {
         Proto.Frame f = readOnly("control_notif_removed");
         eq(Proto.KIND_CONTROL, f.kind, "kind");
@@ -566,6 +692,11 @@ public final class ProtoTest {
             {"goldenHelloScreenOn", (Case) ProtoTest::goldenHelloScreenOn},
             {"goldenLockedMatchesRust", (Case) ProtoTest::goldenLockedMatchesRust},
             {"goldenLockedSessionMatchesRust", (Case) ProtoTest::goldenLockedSessionMatchesRust},
+            {"goldenLockedAgentMatchesRust", (Case) ProtoTest::goldenLockedAgentMatchesRust},
+            {"goldenLockQueryMatchesRust", (Case) ProtoTest::goldenLockQueryMatchesRust},
+            {"goldenLockStateMatchesRust", (Case) ProtoTest::goldenLockStateMatchesRust},
+            {"goldenClipResultMatchesRust", (Case) ProtoTest::goldenClipResultMatchesRust},
+            {"goldenClipWriteMatchesRust", (Case) ProtoTest::goldenClipWriteMatchesRust},
             {"goldenUnlockResultMatchesRust", (Case) ProtoTest::goldenUnlockResultMatchesRust},
             {"goldenNotifMatchesRust", (Case) ProtoTest::goldenNotifMatchesRust},
             {"goldenNotifRemovedMatchesRust", (Case) ProtoTest::goldenNotifRemovedMatchesRust},

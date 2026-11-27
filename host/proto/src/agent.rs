@@ -1,16 +1,17 @@
 //! Agent messages (`lantern mcp` <-> lanternd), element trees and screenshots.
 //!
 //! Text read from a phone's screen (element text, descriptions), text an agent types, a node
-//! list's JSON and a screenshot's bytes travel only inside [`UiText`], [`UiTreeJson`] and
-//! [`ShotPng`], whose `Debug` prints the byte count only, and [`UiNode`], whose `Debug` prints
-//! ids, bounds, flags and byte counts only. So a `{:?}` of any message that holds them (tracing's
+//! list's JSON, a screenshot's bytes and an agent's clipboard text travel only inside [`UiText`],
+//! [`UiTreeJson`], [`ShotPng`] and [`ClipText`], whose `Debug` prints the byte count only, and
+//! [`UiNode`], whose `Debug` prints ids, bounds, flags and byte counts only; notification texts
+//! stay [`NotifText`]. So a `{:?}` of any message that holds them (tracing's
 //! `?field`, assert messages) never shows them.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PhoneState, MAX_UI_NODES, MAX_UI_TEXT, MAX_UI_TREE};
+use crate::{NotifText, PhoneState, MAX_UI_NODES, MAX_UI_TEXT, MAX_UI_TREE};
 
 /// Defines a transparent string wrapper whose `Debug` prints `Name(<n> bytes)`.
 macro_rules! redacting_string {
@@ -66,6 +67,34 @@ redacting_string!(
     /// `Debug` prints `ShotPng(<n> bytes)`.
     ShotPng
 );
+
+redacting_string!(
+    /// Clipboard text an agent reads or writes (`clip_write.text`, `clip_result.text`, the
+    /// agent's `write_clip`/`clip`; at most [`crate::MAX_CLIP`] bytes): the bare string on the
+    /// wire; `Debug` prints `ClipText(<n> bytes)`. Read it only through [`ClipText::expose`].
+    ClipText
+);
+
+/// The helper's fresh read of the phone's lock (`lock_state.state`). `unknown`: the read failed
+/// or was not sure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockRead {
+    Locked,
+    Unlocked,
+    Unknown,
+}
+
+/// What `unlock_phone` found ([`AgentResult::Unlock`]): the phone was unlocked by the wait, was
+/// already unlocked, or is still locked and waiting for him (with a detail from
+/// [`unlock_detail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnlockOutcome {
+    Unlocked,
+    AlreadyUnlocked,
+    Waiting,
+}
 
 /// Why a [`UiTreeJson`] was refused. `Display` never quotes the input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +257,27 @@ pub enum AgentCall {
         win: u32,
         text: UiText,
     },
+    /// Read the phone's lock and, when it is locked, wait for Plan 7's unlock outcome. Never
+    /// makes an attempt of its own.
+    Unlock {
+        serial: String,
+    },
+    ReadClip {
+        serial: String,
+    },
+    /// The text is never logged; [`ClipText`]'s `Debug` prints its size only.
+    WriteClip {
+        serial: String,
+        text: ClipText,
+    },
+    ListNotifs {
+        serial: String,
+    },
+    /// Open the listed notification `key` (a [`AgentNotif::key`]).
+    OpenNotif {
+        serial: String,
+        key: String,
+    },
 }
 
 /// lanternd's answer to an [`AgentCall`] (`agent_reply.ok`). Every action's result carries the
@@ -273,6 +323,30 @@ pub enum AgentResult {
         w: u32,
         h: u32,
     },
+    /// `unlock`'s answer. `detail` (one of [`unlock_detail`]'s values) is absent when `None`.
+    Unlock {
+        serial: String,
+        outcome: UnlockOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// `read_clip`'s answer: the phone's clipboard text (absent when the clipboard holds none);
+    /// `sensitive` when the phone marked the clip sensitive. Never logged.
+    Clip {
+        serial: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<ClipText>,
+        sensitive: bool,
+    },
+    /// `write_clip`'s answer: the phone's clipboard now holds the text.
+    ClipWritten {
+        serial: String,
+    },
+    /// `list_notifs`'s answer: the phone's current notifications, oldest first.
+    Notifs {
+        serial: String,
+        notifs: Vec<AgentNotif>,
+    },
 }
 
 /// One phone in [`AgentResult::Phones`]; `windows` are its open windows' ids.
@@ -292,6 +366,21 @@ pub struct AgentApp {
     pub user: u32,
     pub label: String,
     pub work: bool,
+}
+
+/// One notification in [`AgentResult::Notifs`]: `key` is the companion's opaque id, `label` the
+/// app's launcher label (absent when unknown), `when` in ms since the epoch. `title` and `text`
+/// are never logged; [`NotifText`]'s `Debug` prints their size only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentNotif {
+    pub key: String,
+    pub pkg: String,
+    pub user: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub title: NotifText,
+    pub text: NotifText,
+    pub when: u64,
 }
 
 /// One window in [`AgentResult::Windows`]; `opened` is whether its `opened` has arrived.
@@ -367,6 +456,45 @@ pub mod code {
     /// (helper -> lanternd `ui_type_result.code`); retryable, the reply to the agent carries
     /// `retry_ms` (fix 6 rounds 1 and 2).
     pub const STALE: &str = "stale";
+    /// `unlock_phone`: the helper's fresh lock read was not sure (`lock_state.state: unknown`).
+    pub const LOCK_UNKNOWN: &str = "lock_unknown";
+    /// `unlock_phone`: the phone's unlock prompt is gone (Plan 7's unlock task is not running).
+    pub const UNLOCK_UNAVAILABLE: &str = "unlock_unavailable";
+    /// `read_clipboard`/`write_clipboard`: the phone's clipboard could not be read or set.
+    pub const CLIP_UNAVAILABLE: &str = "clip_unavailable";
+    /// Notification tools: the `notifications` setting is off.
+    pub const NOTIFS_OFF: &str = "notifs_off";
+    /// Notification tools: the phone's notifications do not reach the PC (`notif_state` is not
+    /// ready).
+    pub const NOTIFS_UNAVAILABLE: &str = "notifs_unavailable";
+    /// `open_notification`: no listed notification has that key.
+    pub const NO_NOTIFICATION: &str = "no_notification";
+}
+
+/// [`AgentResult::Unlock::detail`] values: a fixed list, so no helper reason, PIN, dialog text
+/// or wallet value ever reaches an agent.
+pub mod unlock_detail {
+    /// The stretch had no automatic attempt.
+    pub const NO_SAVED_PIN: &str = "no saved PIN";
+    /// The stretch's one automatic attempt was used before this call.
+    pub const SAVED_PIN_TRIED: &str = "saved PIN already tried";
+
+    const UNLOCK_FAILED: &str = "unlock failed";
+
+    /// The detail for an attempt that ended with the helper's `unlock_result.reason`: the reason
+    /// itself when it is one of the known ones, else `unlock failed` (also for `None`).
+    pub fn of(reason: Option<&str>) -> &'static str {
+        const KNOWN: [&str; 5] = [
+            "wrong PIN",
+            "unlock not confirmed",
+            "lock screen not reached",
+            "lock state unknown",
+            "busy",
+        ];
+        reason
+            .and_then(|r| KNOWN.into_iter().find(|k| *k == r))
+            .unwrap_or(UNLOCK_FAILED)
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +506,35 @@ mod tests {
         format!(
             r#"{{"i":{i},"p":-1,"c":"android.widget.TextView","t":"{t}","b":[0,0,10,10],"f":"n"}}"#
         )
+    }
+
+    #[test]
+    fn unlock_detail_maps_unknown_reasons() {
+        for r in [
+            "wrong PIN",
+            "unlock not confirmed",
+            "lock screen not reached",
+            "lock state unknown",
+            "busy",
+            "unlock failed",
+        ] {
+            assert_eq!(unlock_detail::of(Some(r)), r);
+        }
+        for r in [
+            None,
+            Some("1234"),
+            Some("no saved PIN"),
+            Some("zq7-agent-secret-5813"),
+        ] {
+            assert_eq!(
+                unlock_detail::of(r),
+                "unlock failed",
+                "{:?}",
+                r.map(str::len)
+            );
+        }
+        assert_eq!(unlock_detail::NO_SAVED_PIN, "no saved PIN");
+        assert_eq!(unlock_detail::SAVED_PIN_TRIED, "saved PIN already tried");
     }
 
     #[test]

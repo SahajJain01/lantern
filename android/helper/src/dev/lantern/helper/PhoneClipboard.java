@@ -21,7 +21,7 @@ import java.util.function.Consumer;
  *
  * <p>Started from the router's session-up hook, stopped at teardown. Never logs clipboard text.
  */
-final class PhoneClipboard implements AutoCloseable {
+final class PhoneClipboard implements AutoCloseable, AgentClip.Board {
     static final String EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE";
 
     private final Consumer<String> log;
@@ -96,6 +96,42 @@ final class PhoneClipboard implements AutoCloseable {
         }
     }
 
+    /**
+     * {@link AgentClip}'s fresh read of the primary clip: the first item's text and
+     * {@link #EXTRA_IS_SENSITIVE}, as {@link #changed} takes them; null for no clip. Runs on
+     * lantern-clip (the caller is already there); throws {@link IllegalStateException} when the
+     * clipboard service is absent.
+     */
+    @Override
+    public AgentClip.Snapshot read() {
+        android.content.ClipboardManager m = manager;
+        if (m == null) {
+            throw new IllegalStateException("no clipboard service");
+        }
+        ClipData clip = m.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            return null;
+        }
+        CharSequence cs = clip.getItemAt(0).getText();
+        ClipDescription d = clip.getDescription();
+        PersistableBundle extras = d == null ? null : d.getExtras();
+        boolean sensitive = extras != null && extras.getBoolean(EXTRA_IS_SENSITIVE, false);
+        return new AgentClip.Snapshot(cs == null ? null : cs.toString(), sensitive);
+    }
+
+    /**
+     * {@link AgentClip}'s write: sets a plain-text primary clip now, on the calling thread
+     * (lantern-clip); throws {@link IllegalStateException} when the clipboard service is absent.
+     */
+    @Override
+    public void set(String text) {
+        android.content.ClipboardManager m = manager;
+        if (m == null) {
+            throw new IllegalStateException("no clipboard service");
+        }
+        m.setPrimaryClip(ClipData.newPlainText("lantern", text));
+    }
+
     /** Puts {@code text} on the phone's clipboard, from lantern-clip. */
     void write(String text) {
         write(text, "PC clipboard");
@@ -140,7 +176,8 @@ final class PhoneClipboard implements AutoCloseable {
             try {
                 r.run();
             } catch (RuntimeException e) {
-                log.accept("clip: task failed: " + e);
+                // The class only: agent clip tasks run here, and a message could quote text.
+                log.accept("clip: task failed: " + e.getClass().getName());
             }
         });
     }

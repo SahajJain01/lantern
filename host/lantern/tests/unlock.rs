@@ -16,8 +16,8 @@ use common::{
 use lantern::daemon::companion;
 use lantern::daemon::control::{PhoneView, View};
 use lantern::secrets::Wallet;
-use lantern::unlock::{self, LockEvent, Pin, PinFor, Prompt, Saved};
-use lantern_proto::{CompanionState, LockReason, PhoneState};
+use lantern::unlock::{self, AgentUnlock, LockEvent, Pin, PinFor, Prompt, Saved};
+use lantern_proto::{unlock_detail, CompanionState, LockReason, PhoneState, UnlockOutcome};
 use tokio::sync::{mpsc, watch};
 use zbus::Connection;
 
@@ -60,6 +60,8 @@ struct Rig {
     state: PathBuf,
     /// The hand-off number of the last PIN handed on (design A18).
     handoff: u64,
+    /// The prompt's answers to `LockEvent::AgentAsk` (Plan 8b).
+    answers: mpsc::UnboundedReceiver<AgentUnlock>,
 }
 
 impl Drop for Rig {
@@ -173,7 +175,7 @@ impl Rig {
             });
         }
         let (view, _) = watch::channel(view);
-        let (events, pins, request, task) =
+        let (events, pins, request, task, answers) =
             Self::spawn_run(&bus, &view, exe.clone(), prompt.clone(), saved.clone()).await;
         Self {
             bus,
@@ -192,6 +194,7 @@ impl Rig {
             _secrets_server: secrets_server,
             state,
             handoff: 0,
+            answers,
         }
     }
 
@@ -207,8 +210,10 @@ impl Rig {
         mpsc::Receiver<PinFor>,
         unlock::Request,
         tokio::task::JoinHandle<anyhow::Result<()>>,
+        mpsc::UnboundedReceiver<AgentUnlock>,
     ) {
         let (events, events_rx) = mpsc::unbounded_channel();
+        let (agent, answers) = mpsc::unbounded_channel();
         let (pins_tx, pins) = mpsc::channel(1);
         let conn = bus.connect().await;
         let (request, requests) = unlock::Request::channel();
@@ -221,8 +226,9 @@ impl Rig {
             exe,
             prompt,
             saved,
+            Some(agent),
         ));
-        (events, pins, request, task)
+        (events, pins, request, task, answers)
     }
 
     /// lanternd stops (its events sender dropped) and `run` returns.
@@ -245,7 +251,7 @@ impl Rig {
 
     /// A new `run` over the same bus, fake, records and view (lanternd started again).
     async fn restart(&mut self) {
-        let (events, pins, request, task) = Self::spawn_run(
+        let (events, pins, request, task, answers) = Self::spawn_run(
             &self.bus,
             &self.view,
             self.exe.clone(),
@@ -257,6 +263,7 @@ impl Rig {
         self.pins = pins;
         self.request = request;
         self.task = task;
+        self.answers = answers;
     }
 
     async fn send(&self, event: LockEvent) {
@@ -3135,8 +3142,15 @@ async fn a_second_saved_pin_past_the_wait_takes_the_busy_path() {
     .await;
     rig.send(locked("s1")).await;
     rig.send(locked("s2")).await;
-    // Both lookups end and the second waits past HANDOFF_WAIT with the slot still full.
-    tokio::time::sleep(unlock::HANDOFF_WAIT + Duration::from_millis(1500)).await;
+    // Both lookups end and the second waits past HANDOFF_WAIT with the slot still full: its
+    // notice (the busy path; a saved PIN shows none) is the sign, waited for rather than a
+    // fixed time.
+    wait_for(
+        "the busy phone's notice",
+        unlock::HANDOFF_WAIT + Duration::from_secs(10),
+        || (!rig.notifies().is_empty()).then_some(()),
+    )
+    .await;
     let first = rig.next_pin_for().await;
     assert!(first.saved);
     rig.assert_no_pin_within(Duration::from_millis(500)).await;
@@ -3243,4 +3257,526 @@ async fn a_forget_that_meets_a_closed_wallet_stays_owed() {
         !r.pin_rejected && !r.remember_pin
     })
     .await;
+}
+
+// --- Plan 8b, Task 3: `unlock_phone` asks the prompt, which answers how its attempt ended ------
+
+impl Rig {
+    /// The hub's `AgentAsk` for phone `serial`, request `n`.
+    async fn ask(&self, serial: &str, n: u64) {
+        self.send(LockEvent::AgentAsk {
+            serial: serial.into(),
+            ask: n,
+        })
+        .await;
+    }
+
+    /// The prompt's next answer to an ask (within 5 s).
+    async fn next_answer(&mut self) -> AgentUnlock {
+        tokio::time::timeout(Duration::from_secs(5), self.answers.recv())
+            .await
+            .expect("no answer to the ask within 5 s")
+            .expect("the answers channel closed")
+    }
+
+    /// No answer to any ask within `within`.
+    async fn assert_no_answer_within(&mut self, within: Duration) {
+        if let Ok(answer) = tokio::time::timeout(within, self.answers.recv()).await {
+            panic!("unexpected answer: {answer:?}");
+        }
+    }
+}
+
+fn answer(ask: u64, outcome: UnlockOutcome, detail: Option<&'static str>) -> AgentUnlock {
+    AgentUnlock {
+        ask,
+        outcome,
+        detail,
+    }
+}
+
+fn waiting(ask: u64, detail: &'static str) -> AgentUnlock {
+    answer(ask, UnlockOutcome::Waiting, Some(detail))
+}
+
+fn unlocked_answer(ask: u64) -> AgentUnlock {
+    answer(ask, UnlockOutcome::Unlocked, None)
+}
+
+/// The helper's `locked{reason:"agent"}` for `s1` (the fresh read opened the stretch).
+fn agent_locked() -> LockEvent {
+    LockEvent::Locked {
+        serial: "s1".into(),
+        reason: LockReason::Agent,
+    }
+}
+
+/// A saved-PIN rig (`s1` = 2468) whose attempt is in flight: the PIN was handed on.
+async fn saved_attempt_rig(opts: SavedOpts) -> Rig {
+    let mut rig = Rig::start_saved(remember_view(), echo_prompt("1357"), opts).await;
+    rig.send(agent_locked()).await;
+    assert_eq!(rig.next_saved_pin().await, pin("2468"));
+    rig
+}
+
+/// A rig whose typed PIN (1357) for `s1` is in flight: he clicked the notice and the dialog's
+/// PIN was handed on.
+async fn typed_attempt_rig(opts: SavedOpts) -> Rig {
+    let mut rig = Rig::start_saved(remember_view(), echo_prompt("1357"), opts).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig
+}
+
+/// Each `Notify` as (id, replaces).
+fn notify_ids(rig: &Rig) -> Vec<(u32, u32)> {
+    rig.notifies()
+        .into_iter()
+        .map(|c| match c {
+            Call::Notify { id, replaces, .. } => (id, replaces),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn ask_without_a_stretch_is_unlocked() {
+    let mut rig = Rig::start(true, echo_prompt("1234")).await;
+    rig.ask("s1", 1).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(1));
+    // After a stretch that ended, too.
+    rig.send(locked("s1")).await;
+    rig.notify_id(1).await;
+    rig.send(unlocked("s1")).await;
+    rig.ask("s1", 2).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(2));
+    rig.assert_no_pin().await;
+}
+
+#[tokio::test]
+async fn ask_with_no_saved_pin_shows_the_notice_and_waits_for_him() {
+    let mut rig = Rig::start(true, echo_prompt("1234")).await;
+    rig.send(agent_locked()).await;
+    assert_locked_notice(&rig, 1).await;
+    let first = rig.notify_id(1).await;
+    rig.ask("s1", 4).await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(4, unlock_detail::NO_SAVED_PIN)
+    );
+    // Its notice is on screen: left as it is (G4, fix round 1).
+    assert_eq!(notify_ids(&rig), [(first, 0)]);
+    rig.assert_no_pin().await;
+    // No notice of it on screen (no notification server): the ask tries to show it and is
+    // answered all the same.
+    let mut rig = Rig::start(false, echo_prompt("1234")).await;
+    rig.send(agent_locked()).await;
+    rig.ask("s1", 5).await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(5, unlock_detail::NO_SAVED_PIN)
+    );
+    rig.assert_no_pin().await;
+}
+
+#[tokio::test]
+async fn ask_during_the_saved_attempt_gets_its_result() {
+    let cases = [
+        (result(true, None), unlocked_answer(5)),
+        (result(false, Some("wrong PIN")), waiting(5, "wrong PIN")),
+        (
+            result(false, Some("zq7-agent-secret-5813")),
+            waiting(5, "unlock failed"),
+        ),
+    ];
+    for (event, want) in cases {
+        let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+        rig.ask("s1", 5).await;
+        rig.assert_no_answer_within(Duration::from_millis(300))
+            .await;
+        rig.send(event).await;
+        assert_eq!(rig.next_answer().await, want);
+    }
+}
+
+#[tokio::test]
+async fn saved_pin_already_tried() {
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.ask("s1", 5).await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    assert_eq!(rig.next_answer().await, waiting(5, "wrong PIN"));
+    // The stretch's one automatic attempt is used: a second ask is answered at once.
+    rig.ask("s1", 6).await;
+    let got = tokio::time::timeout(Duration::from_secs(1), rig.answers.recv())
+        .await
+        .expect("not answered at once")
+        .unwrap();
+    assert_eq!(got, waiting(6, unlock_detail::SAVED_PIN_TRIED));
+    rig.assert_no_pin_within(Duration::from_millis(500)).await;
+}
+
+#[tokio::test]
+async fn agent_ask_never_starts_a_lookup() {
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1234"),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                items: item_2468(),
+                collection_locked: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(agent_locked()).await;
+    // The lookup ended "not used" (the wallet is locked): the notice.
+    assert_locked_notice(&rig, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = rig.secret_calls();
+    assert!(!calls.is_empty(), "the stretch's own lookup ran");
+    for n in 1..=3 {
+        rig.ask("s1", n).await;
+        assert_eq!(
+            rig.next_answer().await,
+            waiting(n, unlock_detail::NO_SAVED_PIN)
+        );
+    }
+    rig.assert_no_pin().await;
+    assert_eq!(rig.secret_calls(), calls, "an ask reached the wallet");
+    no_unlock_no_prompt(&rig);
+}
+
+#[tokio::test]
+async fn waiting_ask_is_answered_when_he_unlocks() {
+    // He typed the PIN in the dialog; the helper's poll then reads the phone unlocked.
+    let mut rig = typed_attempt_rig(SavedOpts::default()).await;
+    rig.ask("s1", 3).await;
+    rig.assert_no_answer_within(Duration::from_millis(300))
+        .await;
+    rig.send(unlocked("s1")).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(3));
+    // A saved attempt in flight, and he unlocks the phone by hand.
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.ask("s1", 8).await;
+    rig.assert_no_answer_within(Duration::from_millis(300))
+        .await;
+    rig.send(unlocked("s1")).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(8));
+}
+
+#[tokio::test]
+async fn asks_are_answered_on_every_attempt_end() {
+    // Not sent: the saved PIN, then a typed one.
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.ask("s1", 1).await;
+    rig.send(not_sent("s1", 0, rig.handoff)).await;
+    assert_eq!(rig.next_answer().await, waiting(1, "unlock failed"));
+    let mut rig = typed_attempt_rig(SavedOpts::default()).await;
+    rig.ask("s1", 2).await;
+    rig.send(not_sent("s1", 0, rig.handoff)).await;
+    assert_eq!(rig.next_answer().await, waiting(2, "unlock failed"));
+
+    // Expiry (a small attempt limit): the saved PIN, then a typed one.
+    let short = || SavedOpts {
+        attempt_limit: Duration::from_millis(300),
+        ..SavedOpts::with_items(item_2468())
+    };
+    let mut rig = saved_attempt_rig(short()).await;
+    rig.ask("s1", 3).await;
+    assert_eq!(rig.next_answer().await, waiting(3, "unlock not confirmed"));
+    let mut rig = typed_attempt_rig(SavedOpts {
+        attempt_limit: Duration::from_millis(300),
+        ..Default::default()
+    })
+    .await;
+    rig.ask("s1", 4).await;
+    assert_eq!(rig.next_answer().await, waiting(4, "unlock not confirmed"));
+
+    // A new session: the saved PIN, then a typed one.
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.ask("s1", 5).await;
+    rig.send(connected("s1")).await;
+    assert_eq!(rig.next_answer().await, waiting(5, "unlock not confirmed"));
+    let mut rig = typed_attempt_rig(SavedOpts::default()).await;
+    rig.ask("s1", 6).await;
+    rig.send(connected("s1")).await;
+    assert_eq!(rig.next_answer().await, waiting(6, "unlock not confirmed"));
+
+    // The lookup "not used" (the wallet locked), asked while it runs.
+    let mut rig = Rig::start_saved(
+        remember_view(),
+        echo_prompt("1357"),
+        SavedOpts {
+            fake: Some(FakeSecrets {
+                items: item_2468(),
+                collection_locked: true,
+                delay: Some(Duration::from_millis(600)),
+                ..Default::default()
+            }),
+            call: Duration::from_secs(2),
+            op: Duration::from_secs(4),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.send(agent_locked()).await;
+    rig.ask("s1", 7).await;
+    // Held for the lookup (each wallet call takes 600 ms here), not answered at once.
+    rig.assert_no_answer_within(Duration::from_millis(300))
+        .await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(7, unlock_detail::NO_SAVED_PIN)
+    );
+    assert_locked_notice(&rig, 1).await;
+
+    // A typed PIN's own result.
+    let mut rig = typed_attempt_rig(SavedOpts::default()).await;
+    rig.ask("s1", 8).await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    assert_eq!(rig.next_answer().await, waiting(8, "wrong PIN"));
+
+    // A late result swallowed by the marker drops the typed PIN in flight: its asks are
+    // answered "unlock not confirmed", never the expired attempt's own reason.
+    let mut rig = saved_attempt_rig(SavedOpts {
+        attempt_limit: Duration::from_millis(500),
+        ..SavedOpts::with_items(item_2468())
+    })
+    .await;
+    assert_unconfirmed_notice(&rig, 1).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    assert_eq!(rig.next_pin().await, pin("1357"));
+    rig.ask("s1", 9).await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    assert_eq!(rig.next_answer().await, waiting(9, "unlock not confirmed"));
+}
+
+#[tokio::test]
+async fn two_asks_get_their_own_numbers() {
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.ask("s1", 7).await;
+    rig.ask("s1", 9).await;
+    rig.send(result(false, Some("lock screen not reached")))
+        .await;
+    let mut got = vec![rig.next_answer().await, rig.next_answer().await];
+    got.sort_by_key(|a| a.ask);
+    assert_eq!(
+        got,
+        [
+            waiting(7, "lock screen not reached"),
+            waiting(9, "lock screen not reached")
+        ]
+    );
+    rig.assert_no_answer_within(Duration::from_millis(300))
+        .await;
+}
+
+#[tokio::test]
+async fn ask_for_another_phone_is_independent() {
+    let mut rig = Rig::start_view(two_view(), echo_prompt("1234")).await;
+    rig.send(locked("a")).await;
+    let id = rig.notify_id(1).await;
+    rig.click(id, "unlock").await;
+    let (serial, _) = rig.next_tagged_pin().await;
+    assert_eq!(serial, "a");
+    rig.ask("a", 1).await;
+    rig.ask("b", 2).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(2));
+    rig.assert_no_answer_within(Duration::from_millis(300))
+        .await;
+    rig.send(LockEvent::Result {
+        serial: "a".into(),
+        ok: true,
+        reason: None,
+    })
+    .await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(1));
+}
+
+#[tokio::test]
+async fn repeated_asks_send_no_unlock() {
+    let mut rig = Rig::start(true, echo_prompt("1234")).await;
+    rig.send(agent_locked()).await;
+    let first = rig.notify_id(1).await;
+    for n in 1..=20 {
+        rig.ask("s1", n).await;
+    }
+    for n in 1..=20 {
+        assert_eq!(
+            rig.next_answer().await,
+            waiting(n, unlock_detail::NO_SAVED_PIN)
+        );
+    }
+    rig.assert_no_pin().await;
+    // One notice, never stacked or re-raised by the asks (G4, fix round 1).
+    let ids = notify_ids(&rig);
+    assert_eq!(ids, [(first, 0)], "{ids:?}");
+    assert!(!rig.calls().contains(&Call::Close(first)));
+}
+
+/// A saved-PIN attempt with asks waiting, answered and repeated: no captured line and no
+/// `Debug` of an `AgentUnlock` or an `AgentAsk` carries the PIN (2468).
+#[tokio::test]
+async fn agent_unlock_paths_log_no_pin() {
+    let capture = common::capture::start();
+    let mut seen = Vec::new();
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    for n in [1, 2] {
+        let ask = LockEvent::AgentAsk {
+            serial: "s1".into(),
+            ask: n,
+        };
+        seen.push(format!("{ask:?}"));
+        rig.send(ask).await;
+    }
+    rig.send(result(false, Some("wrong PIN"))).await;
+    for _ in 0..2 {
+        let got = rig.next_answer().await;
+        seen.push(format!("{got:?}"));
+    }
+    rig.ask("s1", 3).await;
+    let got = rig.next_answer().await;
+    assert_eq!(got, waiting(3, unlock_detail::SAVED_PIN_TRIED));
+    seen.push(format!("{got:?}"));
+    rig.items_until("s1", 0).await;
+    let text = capture.log.without_timestamps();
+    assert!(
+        text.contains("saved PIN: handed to the session"),
+        "captured"
+    );
+    assert!(!text.contains("2468"), "the log carries the PIN");
+    let seen = seen.join("\n");
+    assert!(
+        seen.contains("AgentAsk") && seen.contains("Waiting"),
+        "{seen}"
+    );
+    assert!(!seen.contains("2468"), "a Debug carries the PIN");
+}
+
+/// Task 2's review: a stale `locked` read racing the helper's poll reaches the prompt as an ask
+/// just after the `Unlocked`; when the helper reopened its stretch for it (`locked{agent}`),
+/// that stretch ends at its next poll. The ask never hangs: answered `unlocked` when no
+/// stretch is open; with the reopened stretch, answered at once from it (no saved PIN: the
+/// notice, `waiting`, closed at the next `Unlocked`), or, while its saved attempt is in flight,
+/// `unlocked` at that `Unlocked`.
+#[tokio::test]
+async fn stale_locked_read_after_the_unlock() {
+    // Not reopened: no stretch, `unlocked` at once.
+    let mut rig = Rig::start(true, echo_prompt("1234")).await;
+    rig.send(locked("s1")).await;
+    let id = rig.notify_id(1).await;
+    rig.send(unlocked("s1")).await;
+    rig.ask("s1", 1).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(1));
+    assert!(rig.calls().contains(&Call::Close(id)));
+
+    // Reopened, no saved PIN: answered at once; the next poll closes the notice; a retry
+    // reads the stretch ended.
+    rig.send(agent_locked()).await;
+    rig.ask("s1", 2).await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(2, unlock_detail::NO_SAVED_PIN)
+    );
+    let id = rig.notify_id(2).await;
+    rig.send(unlocked("s1")).await;
+    wait_for("the notice closed", Duration::from_secs(5), || {
+        rig.calls().contains(&Call::Close(id)).then_some(())
+    })
+    .await;
+    rig.ask("s1", 3).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(3));
+
+    // Reopened with a saved PIN: the ask waits for the attempt and is answered `unlocked` at
+    // the next poll's `Unlocked`, not at the limit.
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.ask("s1", 4).await;
+    rig.send(unlocked("s1")).await;
+    let got = tokio::time::timeout(Duration::from_secs(1), rig.answers.recv())
+        .await
+        .expect("the ask waited past the stretch's end")
+        .unwrap();
+    assert_eq!(got, unlocked_answer(4));
+}
+
+/// G3 (fix round 1): an attempt still in flight from an earlier stretch is not this stretch's:
+/// its result never answers an ask made in the newer stretch. That stretch made no automatic
+/// attempt of its own because the old one was still running (its saved PIN could not be
+/// tried): its asks get the fixed detail `busy`, never the old attempt's reason and never `no
+/// saved PIN`; the old attempt's `ok` still ends the stretch (`unlocked`).
+#[tokio::test]
+async fn late_result_of_an_old_stretch_is_not_given_to_a_new_stretch_ask() {
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.ask("s1", 1).await;
+    rig.send(unlocked("s1")).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(1));
+    // A new stretch while the old saved attempt is still in flight.
+    rig.send(agent_locked()).await;
+    rig.ask("s1", 2).await;
+    rig.assert_no_answer_within(Duration::from_millis(300))
+        .await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    assert_eq!(rig.next_answer().await, waiting(2, "busy"));
+    rig.ask("s1", 3).await;
+    assert_eq!(rig.next_answer().await, waiting(3, "busy"));
+    rig.assert_no_pin().await;
+
+    // The old attempt's `ok` unlocks the phone: the new stretch's ask is answered `unlocked`.
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.send(unlocked("s1")).await;
+    rig.send(agent_locked()).await;
+    rig.ask("s1", 4).await;
+    rig.send(result(true, None)).await;
+    assert_eq!(rig.next_answer().await, unlocked_answer(4));
+}
+
+/// G4 (fix round 1): an agent's ask shows "Unlock your <phone>" only when no Lantern notice of
+/// that phone is on screen; it never replaces Plan 7's failure notices.
+#[tokio::test]
+async fn agent_ask_keeps_a_failure_notice() {
+    // The saved PIN was refused: "Lantern forgot it." stays.
+    let mut rig = saved_attempt_rig(SavedOpts::with_items(item_2468())).await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    let (summary, ..) = rig.notice(1).await;
+    assert_eq!(summary, "The saved PIN didn't unlock Test Phone");
+    for n in 1..=3 {
+        rig.ask("s1", n).await;
+        assert_eq!(
+            rig.next_answer().await,
+            waiting(n, unlock_detail::SAVED_PIN_TRIED)
+        );
+    }
+    assert_eq!(rig.notifies().len(), 1, "{:?}", rig.notifies());
+
+    // Unconfirmed: "Check the phone before trying again." stays.
+    let mut rig = saved_attempt_rig(SavedOpts {
+        attempt_limit: Duration::from_millis(300),
+        ..SavedOpts::with_items(item_2468())
+    })
+    .await;
+    assert_unconfirmed_notice(&rig, 1).await;
+    rig.ask("s1", 4).await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(4, unlock_detail::SAVED_PIN_TRIED)
+    );
+    assert_eq!(rig.notifies().len(), 1, "{:?}", rig.notifies());
+
+    // A typed PIN refused: "That PIN didn't unlock" with Try again stays.
+    let mut rig = typed_attempt_rig(SavedOpts::default()).await;
+    rig.send(result(false, Some("wrong PIN"))).await;
+    let (summary, ..) = rig.notice(2).await;
+    assert_eq!(summary, "That PIN didn't unlock Test Phone");
+    rig.ask("s1", 5).await;
+    assert_eq!(
+        rig.next_answer().await,
+        waiting(5, unlock_detail::NO_SAVED_PIN)
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.notifies().len(), 2, "{:?}", rig.notifies());
 }

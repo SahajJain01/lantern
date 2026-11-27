@@ -17,9 +17,11 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use lantern_proto::{
-    code, AgentApp, AgentCall, AgentPhone, AgentWindow, KeyAction, PointerAction, ShotPng, UiText,
-    UiTreeJson, MAX_SHOT_PNG,
+    code, AgentApp, AgentCall, AgentNotif, AgentPhone, AgentWindow, ClipText, KeyAction, LockRead,
+    PointerAction, ShotPng, UiText, UiTreeJson, UnlockOutcome, MAX_SHOT_PNG,
 };
+
+use crate::unlock::AgentUnlock;
 
 use super::super::agent_input::{self, Gesture, UserActivity};
 use super::*;
@@ -61,6 +63,25 @@ pub(super) struct AgentState {
     /// restores his window's focus with no reply (fix 6 round 2, re-review Minor 3). They do not
     /// hold the phone. Gone with their result, their phone's session or their window.
     pub(super) late_types: HashMap<u64, (String, u32)>,
+    /// Plan 8b: each live phone's current notifications as its helper forwarded them, oldest
+    /// first, at most [`MAX_LISTED`] (Decision 8). Emptied at the session's end, when its
+    /// `notif_state` goes from ready to unavailable and when the `notifications` setting reads
+    /// off. Never on disk, never logged.
+    pub(super) notifs: HashMap<String, Vec<Listed>>,
+}
+
+/// Most notifications listed per phone (the companion's own cap); the oldest goes first.
+pub const MAX_LISTED: usize = 256;
+
+/// One listed notification (its title and text are [`NotifText`]: never logged).
+pub(super) struct Listed {
+    pub(super) key: String,
+    pub(super) pkg: String,
+    pub(super) user: u32,
+    pub(super) title: NotifText,
+    pub(super) text: NotifText,
+    /// When it was posted, in ms since the epoch.
+    pub(super) when: u64,
 }
 
 /// Releases owed to one phone's helper, oldest first; `warned` once a flush failed.
@@ -82,11 +103,15 @@ pub(super) struct Pending {
 /// What a [`Pending`] request waits for.
 pub(super) enum Wait {
     /// `open_app`: the window of `serial|pkg:user` to get `opened` (`win` once it is known).
+    /// `open_notification` (Plan 8b) waits the same way with `notif`, the notification's key:
+    /// at the window's first `opened` the helper gets `notif_open{key, win}` if it is still
+    /// listed.
     Open {
         serial: String,
         pkg: String,
         user: u32,
         win: Option<u32>,
+        notif: Option<String>,
     },
     /// `close_window`: the window's release.
     Close { win: u32 },
@@ -114,6 +139,39 @@ pub(super) enum Wait {
         /// The session's helper queue the task sends to (a cancel goes there too).
         helper: mpsc::Sender<Frame>,
     },
+    /// `unlock_phone`: phone `serial`'s helper's `lock_state` (a fresh lock read).
+    Lock { serial: String },
+    /// The unlock prompt's [`AgentUnlock`] for phone `serial` (`clip`: asked for a clipboard
+    /// call that found the phone locked, answered as its `locked` error).
+    Unlock { serial: String, clip: bool },
+    /// `read_clipboard` (`write: false`) or `write_clipboard`: phone `serial`'s helper's
+    /// `clip_result`.
+    Clip { serial: String, write: bool },
+}
+
+/// `too_large` of a clipboard the helper found over [`MAX_CLIP`].
+const CLIP_TOO_LARGE: &str = "the phone's clipboard holds more than 1 MiB of text";
+/// `clip_unavailable`: any other code the helper sent (its own words are never passed on).
+const CLIP_UNAVAILABLE: &str = "the phone's clipboard is unavailable";
+/// `stale`: the helper got the write too late and set nothing (P1, as a stale type).
+const CLIP_STALE: &str = "the write reached the phone too late and set nothing; try again";
+/// `notifs_off`'s message.
+const NOTIFS_OFF_MSG: &str = "notifications are off in Lantern settings";
+/// `no_notification` for a key the phone's list does not hold.
+const NO_NOTIFICATION: &str = "no current notification with that key; list them again";
+
+/// `unlock_unavailable`'s message: the prompt never started, or it is gone.
+const NO_PROMPT: &str = "Lantern's unlock prompt is not running";
+
+/// The answer for a request that would wait on a prompt that is not running: the tool
+/// `unlock_unavailable`, a clipboard call (`clip`) `locked`.
+fn no_prompt(clip: bool) -> AgentError {
+    if clip {
+        let msg = "phone locked; Lantern's unlock prompt is not running";
+        error(code::LOCKED, msg)
+    } else {
+        error(code::UNLOCK_UNAVAILABLE, NO_PROMPT)
+    }
 }
 
 /// What an action's task and the hub share. The task sends each frame only while holding the
@@ -346,6 +404,11 @@ fn op_name(call: &AgentCall) -> &'static str {
         AgentCall::Scroll { .. } => "scroll",
         AgentCall::Key { .. } => "key",
         AgentCall::Type { .. } => "type",
+        AgentCall::Unlock { .. } => "unlock",
+        AgentCall::ReadClip { .. } => "read_clip",
+        AgentCall::WriteClip { .. } => "write_clip",
+        AgentCall::ListNotifs { .. } => "list_notifs",
+        AgentCall::OpenNotif { .. } => "open_notif",
     }
 }
 
@@ -371,7 +434,12 @@ fn call_serial(call: &AgentCall) -> Option<&str> {
         AgentCall::Connect { serial }
         | AgentCall::Disconnect { serial }
         | AgentCall::ListApps { serial }
-        | AgentCall::OpenApp { serial, .. } => Some(serial),
+        | AgentCall::OpenApp { serial, .. }
+        | AgentCall::Unlock { serial }
+        | AgentCall::ReadClip { serial }
+        | AgentCall::WriteClip { serial, .. }
+        | AgentCall::ListNotifs { serial }
+        | AgentCall::OpenNotif { serial, .. } => Some(serial),
         AgentCall::ListWindows { serial } => serial.as_deref(),
         _ => None,
     }
@@ -478,6 +546,11 @@ impl Hub {
                     format!("the phone did not set the text within {}", span(l.tree))
                 }
                 Wait::Act { .. } => "the action did not finish in time".to_owned(),
+                Wait::Lock { .. } => "the phone did not answer the lock read".to_owned(),
+                Wait::Unlock { .. } => {
+                    format!("the unlock did not finish within {}", span(l.unlock))
+                }
+                Wait::Clip { .. } => "the phone did not answer the clipboard request".to_owned(),
             };
             tracing::info!(rid, "agent request timed out");
             if let Wait::Type { serial, win, .. } = wait {
@@ -536,7 +609,7 @@ impl Hub {
                 .pending
                 .iter()
                 .filter(|(_, e)| {
-                    matches!(&e.wait, Wait::Open { serial: s, pkg: p, user: u, win: None }
+                    matches!(&e.wait, Wait::Open { serial: s, pkg: p, user: u, win: None, notif: _ }
                         if *s == serial && *p == pkg && *u == user)
                 })
                 .map(|(rid, _)| *rid)
@@ -550,7 +623,7 @@ impl Hub {
     /// Whether an agent waits for a spawn of `serial|pkg:user` that has no window yet.
     fn spawn_pending(&self, serial: &str, pkg: &str, user: u32) -> bool {
         self.agents.pending.values().any(|e| {
-            matches!(&e.wait, Wait::Open { serial: s, pkg: p, user: u, win: None }
+            matches!(&e.wait, Wait::Open { serial: s, pkg: p, user: u, win: None, notif: _ }
                 if s == serial && p == pkg && *u == user)
         })
     }
@@ -750,6 +823,18 @@ impl Hub {
             AgentCall::ReadTree { win } => return self.agent_read_tree(cid, id, win).await,
             AgentCall::Screenshot { win } => return self.agent_screenshot(cid, id, win).await,
             AgentCall::Type { win, text } => return self.agent_type(cid, id, win, text).await,
+            AgentCall::Unlock { serial } => return self.agent_unlock_call(cid, id, serial).await,
+            AgentCall::ReadClip { serial } => return self.agent_clip(cid, id, serial, None).await,
+            AgentCall::WriteClip { serial, text } => {
+                return self.agent_clip(cid, id, serial, Some(text)).await
+            }
+            AgentCall::ListNotifs { serial } => {
+                let reply = self.agent_list_notifs(serial);
+                self.reply_now(cid, id, reply);
+            }
+            AgentCall::OpenNotif { serial, key } => {
+                return self.agent_open_notif(cid, id, serial, key).await
+            }
             call => return self.agent_act(cid, id, call).await,
         }
         Ok(())
@@ -923,6 +1008,7 @@ impl Hub {
                     pkg,
                     user,
                     win: Some(win),
+                    notif: None,
                 };
                 self.wait_for(cid, id, limit, wait);
             }
@@ -946,6 +1032,7 @@ impl Hub {
             pkg,
             user,
             win: None,
+            notif: None,
         };
         self.wait_for(cid, id, limit, wait);
     }
@@ -1031,6 +1118,171 @@ impl Hub {
             control(0, Control::UiTree { id: rid, win }),
         )
         .await
+    }
+
+    /// `unlock_phone` (Plan 8b): a fresh lock read, `lock_query{id: rid}` to the phone's helper
+    /// on stream 0, answered by its `lock_state` with that id ([`Self::agents_lock_state`]).
+    /// Not paused by his input (Decision 4): it injects nothing. It never makes an attempt of
+    /// its own: a locked phone is the unlock prompt's (Plan 7's) to unlock.
+    async fn agent_unlock_call(
+        &mut self,
+        cid: u64,
+        id: u64,
+        serial: String,
+    ) -> Result<(), HelperWedged> {
+        let Some(helper) = self.link(&serial).map(|link| link.helper.clone()) else {
+            let reply = if self.view.phone(&serial).is_some() {
+                error(code::NOT_CONNECTED, NOT_CONNECTED)
+            } else {
+                error(code::NO_PHONE, "no such phone; list phones")
+            };
+            self.reply_now(cid, id, Err(reply));
+            return Ok(());
+        };
+        if !self.prompt_running() {
+            // A prompt found gone by a refused event: nothing may still wait on it.
+            self.unlock_waits_end();
+            self.reply_now(cid, id, Err(error(code::UNLOCK_UNAVAILABLE, NO_PROMPT)));
+            return Ok(());
+        }
+        let limit = self.agent_limits.lock;
+        let wait = Wait::Lock {
+            serial: serial.clone(),
+        };
+        let rid = self.wait_for(cid, id, limit, wait);
+        tracing::info!(serial, rid, "agent unlock asked");
+        self.flush_owed(&serial).await?;
+        to_helper(&serial, &helper, control(0, Control::LockQuery { id: rid })).await
+    }
+
+    /// A `lock_state` from phone `serial`'s helper: credited only to the waiting lock read
+    /// with that `id` of that phone; anything else is dropped.
+    pub(super) fn agents_lock_state(&mut self, serial: &str, id: u64, state: LockRead) {
+        let ours = self
+            .agents
+            .pending
+            .get(&id)
+            .is_some_and(|p| matches!(&p.wait, Wait::Lock { serial: s } if s == serial));
+        if !ours {
+            tracing::debug!(id, serial, "lock state for no waiting read; dropped");
+            return;
+        }
+        match state {
+            LockRead::Unlocked => {
+                let reply = AgentResult::Unlock {
+                    serial: serial.to_owned(),
+                    outcome: UnlockOutcome::AlreadyUnlocked,
+                    detail: None,
+                };
+                self.answer(id, Ok(reply));
+            }
+            LockRead::Unknown => {
+                let msg = "the phone's lock state could not be read; try again";
+                self.answer(id, Err(error(code::LOCK_UNKNOWN, msg)));
+            }
+            LockRead::Locked => self.await_unlock(id, serial, false),
+        }
+    }
+
+    /// Waiting request `rid` found phone `serial` locked: it now waits (up to the `unlock`
+    /// limit) for the unlock prompt's answer to `AgentAsk{serial, ask: rid}`. With no prompt,
+    /// or one that did not take the ask, it is answered at once: the tool `unlock_unavailable`,
+    /// a clipboard call (`clip`) `locked`.
+    pub(super) fn await_unlock(&mut self, rid: u64, serial: &str, clip: bool) {
+        if !self.agents.pending.contains_key(&rid) {
+            return;
+        }
+        if self.prompt_running() {
+            let deadline = Instant::now() + self.agent_limits.unlock;
+            if let Some(pending) = self.agents.pending.get_mut(&rid) {
+                pending.wait = Wait::Unlock {
+                    serial: serial.to_owned(),
+                    clip,
+                };
+                pending.deadline = deadline;
+            }
+            self.lock_event(LockEvent::AgentAsk {
+                serial: serial.to_owned(),
+                ask: rid,
+            });
+            // A refused send only marks the prompt gone: never wait out the limit for it (this
+            // ask and any other still waiting on the prompt).
+            if !self.prompt_running() {
+                self.unlock_waits_end();
+            }
+            return;
+        }
+        self.answer(rid, Err(no_prompt(clip)));
+    }
+
+    /// The unlock prompt is gone (its task ended: its answers channel closed, or it refused an
+    /// event): from now on it counts as not running, and every request waiting on its answer
+    /// is answered at once (the tool `unlock_unavailable`, a clipboard call `locked`).
+    pub fn unlock_prompt_gone(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.lock_events.is_some() && !self.prompt_gone.swap(true, Ordering::Relaxed) {
+            tracing::warn!("unlock prompt gone; agents' unlocks are answered unavailable");
+        }
+        self.unlock_waits_end();
+    }
+
+    /// Answers every `Wait::Unlock` at once as with no prompt.
+    fn unlock_waits_end(&mut self) {
+        let waiting: Vec<(u64, bool)> = self
+            .agents
+            .pending
+            .iter()
+            .filter_map(|(rid, p)| match &p.wait {
+                Wait::Unlock { clip, .. } => Some((*rid, *clip)),
+                _ => None,
+            })
+            .collect();
+        for (rid, clip) in waiting {
+            self.answer(rid, Err(no_prompt(clip)));
+        }
+    }
+
+    /// The unlock prompt's answer: credited only to the waiting `Wait::Unlock` with its `ask`
+    /// (the `rid`); anything else (late, duplicate, unknown) is dropped. `detail` is one of
+    /// `agent::unlock_detail`'s fixed values.
+    pub fn agent_unlock(&mut self, answer: AgentUnlock) {
+        let AgentUnlock {
+            ask,
+            outcome,
+            detail,
+        } = answer;
+        let Some((serial, clip)) = self.agents.pending.get(&ask).and_then(|p| match &p.wait {
+            Wait::Unlock { serial, clip } => Some((serial.clone(), *clip)),
+            _ => None,
+        }) else {
+            tracing::debug!(ask, "unlock answer for no waiting request; dropped");
+            return;
+        };
+        tracing::info!(
+            rid = ask,
+            ?outcome,
+            detail = detail.unwrap_or(""),
+            "agent unlock answered"
+        );
+        let reply = if clip {
+            let msg = match outcome {
+                UnlockOutcome::Unlocked => "phone locked; unlock attempted: unlocked".to_owned(),
+                // The prompt's fixed detail as is (never re-mapped: `of` knows only the
+                // helper's reasons and would turn `no saved PIN` into `unlock failed`).
+                _ => format!(
+                    "phone locked; unlock attempted: waiting ({})",
+                    detail.unwrap_or("unlock failed")
+                ),
+            };
+            Err(error(code::LOCKED, msg))
+        } else {
+            Ok(AgentResult::Unlock {
+                serial,
+                outcome,
+                detail: detail.map(str::to_owned),
+            })
+        };
+        self.answer(ask, reply);
     }
 
     /// `screenshot`: `shot{id: rid}` to the window's client on its stream; answered by its
@@ -1805,6 +2057,9 @@ impl Hub {
                 | Wait::Tree { serial: s, .. }
                 | Wait::Type { serial: s, .. }
                 | Wait::Act { serial: s, .. }
+                | Wait::Lock { serial: s }
+                | Wait::Unlock { serial: s, .. }
+                | Wait::Clip { serial: s, .. }
                     if s == serial =>
                 {
                     ended.push(*rid)
@@ -1820,6 +2075,8 @@ impl Hub {
             self.answer(rid, Err(error(code::SESSION_ENDED, msg)));
         }
         self.agents.apps.remove(serial);
+        // Its notifications went with the companion's session (Decision 8).
+        self.agents.notifs.remove(serial);
         self.agents.late_types.retain(|_, (s, _)| s != serial);
         self.agents.opens.retain(|(s, ..)| s != serial);
         self.agents.reopens.retain(|(s, ..)| s != serial);
@@ -1883,6 +2140,7 @@ impl Hub {
                 pkg: p,
                 user: u,
                 win: w @ None,
+                notif: _,
             } = &mut e.wait
             {
                 if s == serial && p == pkg && *u == user {
@@ -1892,11 +2150,427 @@ impl Hub {
         }
     }
 
-    /// Window `win`'s first `opened`: every agent waiting for it gets `opened`.
-    pub(super) fn agents_opened(&mut self, win: u32) {
+    /// Window `win`'s first `opened`: every agent waiting for it gets `opened`, except the
+    /// notifications' opens: their requests are returned, still waiting, for
+    /// [`Self::agents_notif_opens`] after the `opened` has reached the window (this runs
+    /// before, and `to_helper` is async).
+    pub(super) fn agents_opened(&mut self, win: u32) -> Vec<u64> {
+        let mut notif = Vec::new();
         for rid in self.open_waits(win) {
-            self.answer(rid, Ok(AgentResult::Opened { win, reused: false }));
+            let of_notif = self
+                .agents
+                .pending
+                .get(&rid)
+                .is_some_and(|p| matches!(p.wait, Wait::Open { notif: Some(_), .. }));
+            if of_notif {
+                notif.push(rid);
+            } else {
+                self.answer(rid, Ok(AgentResult::Opened { win, reused: false }));
+            }
         }
+        notif
+    }
+
+    /// The notifications' opens of window `win` on phone `serial` (its first `opened` has
+    /// gone to the window, [`Self::agents_opened`]): each key still in the phone's list gets
+    /// `notif_open{key, win}` to the helper and its agent `opened{win, reused: false}`; one
+    /// that went meanwhile sends nothing and is answered `no_notification`, and one whose phone
+    /// he is using now (8a's pause, checked again here) sends nothing and is answered
+    /// `user_active` with its `retry_ms`. Nothing goes to the window. A wedged helper leaves
+    /// the rest waiting: the session's end answers them.
+    pub(super) async fn agents_notif_opens(
+        &mut self,
+        serial: &str,
+        win: u32,
+        rids: Vec<u64>,
+    ) -> Result<(), HelperWedged> {
+        for rid in rids {
+            let key = self.agents.pending.get(&rid).and_then(|p| match &p.wait {
+                Wait::Open {
+                    serial: s,
+                    win: Some(w),
+                    notif: Some(key),
+                    ..
+                } if s == serial && *w == win => Some(key.clone()),
+                _ => None,
+            });
+            let Some(key) = key else {
+                continue;
+            };
+            match self.listed(serial, &key) {
+                None => {
+                    tracing::info!(
+                        rid,
+                        serial,
+                        key,
+                        win,
+                        "agent notif_open: the notification went before its window opened"
+                    );
+                    let msg = format!(
+                        "the notification was removed before its app opened; window {win} is open"
+                    );
+                    self.answer(rid, Err(error(code::NO_NOTIFICATION, msg)));
+                }
+                Some((pkg, user)) => {
+                    // An action: his input since the call pauses it as at the call (Decision 8).
+                    if let Err(paused) = self.paused(serial) {
+                        tracing::info!(
+                            rid,
+                            serial,
+                            key,
+                            win,
+                            "agent notif_open: he used the phone before its window opened"
+                        );
+                        self.answer(rid, Err(paused));
+                        continue;
+                    }
+                    self.notif_open(serial, &key, &pkg, user, win).await?;
+                    self.answer(rid, Ok(AgentResult::Opened { win, reused: false }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `notif_open{key, win}` to phone `serial`'s helper (after its owed releases).
+    async fn notif_open(
+        &mut self,
+        serial: &str,
+        key: &str,
+        pkg: &str,
+        user: u32,
+        win: u32,
+    ) -> Result<(), HelperWedged> {
+        let Some(helper) = self.link(serial).map(|link| link.helper.clone()) else {
+            return Ok(());
+        };
+        tracing::info!(serial, key, pkg, user, win, "agent notif_open");
+        self.flush_owed(serial).await?;
+        let open = Control::NotifOpen {
+            key: key.to_owned(),
+            win,
+        };
+        to_helper(serial, &helper, control(0, open)).await
+    }
+
+    /// The error for a phone with no live link: `not_connected` when the run loop knows it.
+    fn not_live(&self, serial: &str) -> AgentError {
+        if self.view.phone(serial).is_some() {
+            error(code::NOT_CONNECTED, NOT_CONNECTED)
+        } else {
+            error(code::NO_PHONE, "no such phone; list phones")
+        }
+    }
+
+    /// `read_clipboard` (`text: None`) or `write_clipboard` (Plan 8b): `clip_read{id: rid}` or
+    /// `clip_write{id: rid, text}` to the phone's helper on stream 0, answered by its
+    /// `clip_result` with that id ([`Self::agents_clip_result`]). A write is an action
+    /// (paused by his input, Decision 8); a read is not. Neither touches clipboard sync: no
+    /// PC clipboard, no other phone, no echo memory, and both work with sync off. The text is
+    /// never logged.
+    async fn agent_clip(
+        &mut self,
+        cid: u64,
+        id: u64,
+        serial: String,
+        text: Option<ClipText>,
+    ) -> Result<(), HelperWedged> {
+        let Some(helper) = self.link(&serial).map(|link| link.helper.clone()) else {
+            let reply = self.not_live(&serial);
+            self.reply_now(cid, id, Err(reply));
+            return Ok(());
+        };
+        if let Some(text) = &text {
+            let refused = if let Err(e) = self.paused(&serial) {
+                Some(e)
+            } else if text.is_empty() {
+                Some(error(code::BAD_REQUEST, "text is empty"))
+            } else if text.len() > MAX_CLIP {
+                Some(error(code::TOO_LARGE, "text is over 1 MiB"))
+            } else {
+                None
+            };
+            if let Some(e) = refused {
+                self.reply_now(cid, id, Err(e));
+                return Ok(());
+            }
+        }
+        let write = text.is_some();
+        let limit = self.agent_limits.clip;
+        let wait = Wait::Clip {
+            serial: serial.clone(),
+            write,
+        };
+        let rid = self.wait_for(cid, id, limit, wait);
+        tracing::info!(
+            cid,
+            id,
+            rid,
+            serial,
+            write,
+            bytes = text.as_ref().map_or(0, ClipText::len),
+            "agent clipboard: asking the phone"
+        );
+        self.flush_owed(&serial).await?;
+        let ask = match text {
+            Some(text) => Control::ClipWrite { id: rid, text },
+            None => Control::ClipRead { id: rid },
+        };
+        to_helper(&serial, &helper, control(0, ask)).await
+    }
+
+    /// A `clip_result` from phone `serial`'s helper: credited only to the waiting clipboard
+    /// call with that `id` of that phone; anything else is dropped. Its `code` is the helper's
+    /// free text: `locked` waits for the unlock prompt's answer (Decision 5), `too_large` and a
+    /// write's `stale` (P1) get fixed messages, any other `clip_unavailable`; its `error` is
+    /// never read. Logged by id, serial, the agent's code and the size only.
+    pub(super) fn agents_clip_result(
+        &mut self,
+        serial: &str,
+        id: u64,
+        text: Option<ClipText>,
+        sensitive: bool,
+        failed: Option<String>,
+    ) {
+        let write = self.agents.pending.get(&id).and_then(|p| match &p.wait {
+            Wait::Clip { serial: s, write } if s == serial => Some(*write),
+            _ => None,
+        });
+        let Some(write) = write else {
+            tracing::debug!(id, serial, "clip result for no waiting request; dropped");
+            return;
+        };
+        let bytes = text.as_ref().map_or(0, ClipText::len);
+        let reply = match failed.as_deref().filter(|c| !c.is_empty()) {
+            Some(code::LOCKED) => {
+                tracing::info!(id, serial, write, "agent clipboard: the phone is locked");
+                self.await_unlock(id, serial, true);
+                return;
+            }
+            Some(code::TOO_LARGE) => Err(error(code::TOO_LARGE, CLIP_TOO_LARGE)),
+            Some(code::STALE) if write => Err(AgentError {
+                retry_ms: Some(STALE_RETRY_MS),
+                ..error(code::STALE, CLIP_STALE)
+            }),
+            Some(_) => Err(error(code::CLIP_UNAVAILABLE, CLIP_UNAVAILABLE)),
+            None if write => Ok(AgentResult::ClipWritten {
+                serial: serial.to_owned(),
+            }),
+            None if bytes > MAX_CLIP => Err(error(code::CLIP_UNAVAILABLE, CLIP_UNAVAILABLE)),
+            None => Ok(AgentResult::Clip {
+                serial: serial.to_owned(),
+                text,
+                sensitive,
+            }),
+        };
+        tracing::info!(
+            id,
+            serial,
+            write,
+            bytes,
+            sensitive,
+            code = reply.as_ref().err().map_or("", |e| e.code.as_str()),
+            "agent clipboard: the phone answered"
+        );
+        self.answer(id, reply);
+    }
+
+    /// The `notifications` setting (no settings: on). Read off, every phone's list empties
+    /// (Decision 8).
+    pub(super) fn notifs_on(&mut self) -> bool {
+        let on = self
+            .settings
+            .as_ref()
+            .is_none_or(|settings| settings.borrow().notifications);
+        if !on && !self.agents.notifs.is_empty() {
+            tracing::debug!("notifications off: the agents' lists emptied");
+            self.agents.notifs.clear();
+        }
+        on
+    }
+
+    /// A checked `notif` from phone `serial`'s live session, into its list: an entry with that
+    /// key is replaced in place, else it goes last and the oldest goes past [`MAX_LISTED`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn agents_list_notif(
+        &mut self,
+        serial: &str,
+        key: &str,
+        pkg: &str,
+        user: u32,
+        title: NotifText,
+        text: NotifText,
+        when: u64,
+    ) {
+        let entry = Listed {
+            key: key.to_owned(),
+            pkg: pkg.to_owned(),
+            user,
+            title,
+            text,
+            when,
+        };
+        let list = self.agents.notifs.entry(serial.to_owned()).or_default();
+        match list.iter_mut().find(|l| l.key == key) {
+            Some(slot) => *slot = entry,
+            None => {
+                list.push(entry);
+                if list.len() > MAX_LISTED {
+                    list.remove(0);
+                }
+            }
+        }
+    }
+
+    /// A valid `notif_removed` from phone `serial`: that notification leaves its list.
+    pub(super) fn agents_unlist_notif(&mut self, serial: &str, key: &str) {
+        if let Some(list) = self.agents.notifs.get_mut(serial) {
+            list.retain(|l| l.key != key);
+        }
+    }
+
+    /// Phone `serial`'s notifications stopped (its `notif_state` went from ready to
+    /// unavailable: the companion's key table is gone): its list empties.
+    pub(super) fn agents_notifs_stopped(&mut self, serial: &str) {
+        self.agents.notifs.remove(serial);
+    }
+
+    /// The listed notification `key` of phone `serial`: its `(pkg, user)`.
+    fn listed(&self, serial: &str, key: &str) -> Option<(String, u32)> {
+        self.agents
+            .notifs
+            .get(serial)?
+            .iter()
+            .find(|l| l.key == key)
+            .map(|l| (l.pkg.clone(), l.user))
+    }
+
+    /// `notifs_off`, while the setting is off.
+    fn notifs_off() -> AgentError {
+        error(code::NOTIFS_OFF, NOTIFS_OFF_MSG)
+    }
+
+    /// `list_notifications` (Plan 8b): the live phone's list, oldest first, each with its
+    /// app's launcher label when the catalogue has it. Not paused by his input (a read).
+    fn agent_list_notifs(&mut self, serial: String) -> Result<AgentResult, AgentError> {
+        let Some(state) = self.link(&serial).map(|link| link.notif.clone()) else {
+            return Err(self.not_live(&serial));
+        };
+        if !self.notifs_on() {
+            return Err(Self::notifs_off());
+        }
+        if let Some((CompanionState::Unavailable, msg)) = state {
+            let msg = self
+                .access_note(&serial)
+                .map(str::to_owned)
+                .or(msg)
+                .unwrap_or_else(|| "the phone's notifications are unavailable".to_owned());
+            return Err(error(code::NOTIFS_UNAVAILABLE, msg));
+        }
+        let apps = self.agents.apps.get(&serial);
+        let notifs: Vec<AgentNotif> = self
+            .agents
+            .notifs
+            .get(&serial)
+            .map(|list| {
+                list.iter()
+                    .map(|l| AgentNotif {
+                        key: l.key.clone(),
+                        pkg: l.pkg.clone(),
+                        user: l.user,
+                        label: apps
+                            .and_then(|apps| apps.entries.get(&(l.pkg.clone(), l.user)))
+                            .map(|(label, _)| label.clone()),
+                        title: l.title.clone(),
+                        text: l.text.clone(),
+                        when: l.when,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        tracing::debug!(serial, n = notifs.len(), "notifications listed");
+        Ok(AgentResult::Notifs { serial, notifs })
+    }
+
+    /// `open_notification` (Plan 8b): an action (paused by his input). The listed
+    /// notification's app window on that phone, if opened, gets nothing (Decision 9: no
+    /// `focus`, no token); the helper gets `notif_open{key, win}` and the agent `opened{win,
+    /// reused: true}`, then his PC-focused window of that phone gets the phone's focus back as
+    /// after an action (P2). Otherwise it waits like `open_app` (one spawn per app, no token)
+    /// and the `notif_open` goes at the window's first `opened` ([`Self::agents_notif_opens`]).
+    async fn agent_open_notif(
+        &mut self,
+        cid: u64,
+        id: u64,
+        serial: String,
+        key: String,
+    ) -> Result<(), HelperWedged> {
+        let refused = if !valid_notif_key(&key) {
+            Some(error(code::BAD_REQUEST, "key is not a notification key"))
+        } else if self.link(&serial).is_none() {
+            Some(self.not_live(&serial))
+        } else if !self.notifs_on() {
+            Some(Self::notifs_off())
+        } else {
+            self.paused(&serial).err()
+        };
+        if let Some(e) = refused {
+            self.reply_now(cid, id, Err(e));
+            return Ok(());
+        }
+        let Some((pkg, user)) = self.listed(&serial, &key) else {
+            self.reply_now(cid, id, Err(error(code::NO_NOTIFICATION, NO_NOTIFICATION)));
+            return Ok(());
+        };
+        let limit = self.agent_limits.open;
+        let open = self.open_window_of(&serial, &pkg, user);
+        if let Some(win) = open.filter(|win| self.opened.contains(win)) {
+            if let Err(wedged) = self.notif_open(&serial, &key, &pkg, user, win).await {
+                let msg = format!("phone {serial}'s helper is not reading");
+                self.reply_now(cid, id, Err(error(code::BUSY, msg)));
+                return Err(wedged);
+            }
+            self.reply_now(cid, id, Ok(AgentResult::Opened { win, reused: true }));
+            // The open may move the phone's focus to `win`: his PC-focused window of this phone
+            // (read now) gets it back at once, as at an action's end, unless an action runs
+            // (its own restore does it at its end), as after an agent's open (P2).
+            let back = self
+                .restore_target(&serial, win)
+                .filter(|_| !self.phone_acting(&serial));
+            if let Some(back) = back {
+                tracing::debug!(
+                    win,
+                    back,
+                    "agent notif_open: phone focus back to his window"
+                );
+                self.focus_back(&serial, back).await?;
+            }
+            return Ok(());
+        }
+        let spawn = open.is_none() && !self.spawn_pending(&serial, &pkg, user);
+        tracing::info!(
+            cid,
+            id,
+            serial,
+            key,
+            pkg,
+            user,
+            win = open.map_or_else(String::new, |w| w.to_string()),
+            spawn,
+            "agent notif_open: waiting for the window"
+        );
+        if spawn {
+            self.agents.opens.push((serial.clone(), pkg.clone(), user));
+        }
+        let wait = Wait::Open {
+            serial,
+            pkg,
+            user,
+            win: open,
+            notif: Some(key),
+        };
+        self.wait_for(cid, id, limit, wait);
+        Ok(())
     }
 
     /// Window `win` got an `error` before `opened`: the helper's `msg`, or `None` when the
@@ -2101,6 +2775,131 @@ mod tests {
 
     fn close(win: u32) -> Wait {
         Wait::Close { win }
+    }
+
+    /// The next reply on `ours` as an error: (code, msg).
+    async fn reply_err(ours: &mut UnixStream) -> (String, String) {
+        let frame = timeout(Duration::from_secs(2), read_frame_async(ours))
+            .await
+            .expect("no reply")
+            .unwrap()
+            .unwrap();
+        match Control::decode(&frame.payload).unwrap() {
+            Control::AgentReply { err: Some(e), .. } => (e.code, e.msg),
+            _ => panic!("not an error agent_reply"),
+        }
+    }
+
+    /// A hub with phone `dev`'s session up (its helper queue's receiver kept alive).
+    fn hub_with_dev() -> (Hub, mpsc::Receiver<Frame>) {
+        let mut hub = Hub::new(None);
+        let (tx, rx) = mpsc::channel(8);
+        hub.session_up("dev", tx, "sha");
+        (hub, rx)
+    }
+
+    fn notif_key(n: usize) -> String {
+        format!("{n:032x}")
+    }
+
+    fn feed(hub: &mut Hub, key: &str, text: &str, when: u64) {
+        hub.on_notif(
+            "dev",
+            key.to_owned(),
+            "com.example.app".to_owned(),
+            0,
+            NotifText::new("Lantern test".into()),
+            NotifText::new(text.into()),
+            when,
+            false,
+        );
+    }
+
+    fn listed_keys(hub: &Hub) -> Vec<String> {
+        hub.agents.notifs["dev"]
+            .iter()
+            .map(|l| l.key.clone())
+            .collect()
+    }
+
+    /// Decision 8: at most [`MAX_LISTED`] per phone, the oldest dropped first.
+    #[tokio::test]
+    async fn list_is_capped() {
+        let (mut hub, _rx) = hub_with_dev();
+        for n in 0..=MAX_LISTED {
+            feed(&mut hub, &notif_key(n), "x", n as u64);
+        }
+        let keys = listed_keys(&hub);
+        assert_eq!(MAX_LISTED, 256);
+        assert_eq!(keys.len(), 256);
+        assert_eq!(keys[0], notif_key(1), "the first one is not gone");
+        assert_eq!(keys[255], notif_key(256));
+    }
+
+    /// An update replaces its entry in place (and does not count twice against the cap).
+    #[tokio::test]
+    async fn update_keeps_its_place() {
+        let (mut hub, _rx) = hub_with_dev();
+        for n in 0..3 {
+            feed(&mut hub, &notif_key(n), "x", n as u64);
+        }
+        feed(&mut hub, &notif_key(0), "y", 9);
+        assert_eq!(
+            listed_keys(&hub),
+            [notif_key(0), notif_key(1), notif_key(2)]
+        );
+        let first = &hub.agents.notifs["dev"][0];
+        assert_eq!((first.text.expose(), first.when), ("y", 9));
+        // The session's end takes the list.
+        hub.session_down("dev");
+        assert!(!hub.agents.notifs.contains_key("dev"));
+    }
+
+    /// G1 (fix round 1): a clipboard call that found the phone locked carries the prompt's own
+    /// fixed detail, never re-mapped.
+    #[tokio::test]
+    async fn clip_locked_message_keeps_the_prompt_detail() {
+        use lantern_proto::unlock_detail::{NO_SAVED_PIN, SAVED_PIN_TRIED};
+        let mut hub = Hub::new(None);
+        let (cid, mut ours) = agent(&mut hub).await;
+        let cases = [
+            (
+                UnlockOutcome::Waiting,
+                Some(NO_SAVED_PIN),
+                "phone locked; unlock attempted: waiting (no saved PIN)",
+            ),
+            (
+                UnlockOutcome::Waiting,
+                Some(SAVED_PIN_TRIED),
+                "phone locked; unlock attempted: waiting (saved PIN already tried)",
+            ),
+            (
+                UnlockOutcome::Waiting,
+                Some("wrong PIN"),
+                "phone locked; unlock attempted: waiting (wrong PIN)",
+            ),
+            (
+                UnlockOutcome::Unlocked,
+                None,
+                "phone locked; unlock attempted: unlocked",
+            ),
+        ];
+        for (outcome, detail, want) in cases {
+            let wait = Wait::Unlock {
+                serial: "dev".into(),
+                clip: true,
+            };
+            let rid = hub.wait_for(cid, 1, Duration::from_secs(5), wait);
+            hub.agent_unlock(AgentUnlock {
+                ask: rid,
+                outcome,
+                detail,
+            });
+            assert_eq!(
+                reply_err(&mut ours).await,
+                (code::LOCKED.to_owned(), want.to_owned())
+            );
+        }
     }
 
     #[tokio::test]
