@@ -58,17 +58,17 @@ report.
 | # | Assumed (8a plan, Task) | Used by |
 |---|---|---|
 | A1 | `host/proto/src/agent.rs` has the private macro `redacting_string!`, `UiText`, `AgentCall`, `AgentResult`, `AgentError { code, msg, retry_ms }`, `agent::code::*` (verified at `5c227e1`) | Task 1 |
-| A2 | `daemon/ipc_agents.rs`: `AgentState { rid, pending: BTreeMap<u64, Pending>, opens, apps, sizes }`, `Pending { cid, id, deadline, wait }`, `enum Wait { Open { serial, pkg, user, win: Option<u32> }, Close, Tree, Shot, Act }`, `fn answer(&mut self, rid, Result<AgentResult, AgentError>)`, `fn reply_now(&mut self, cid, id, reply)`, `Hub::expire_agents`, `Hub::take_agent_opens` | Tasks 3, 4 |
+| A2 | `daemon/ipc_agents.rs`: `AgentState { rid, pending: BTreeMap<u64, Pending>, opens, apps, sizes }`, `Pending { cid, id, deadline, wait }`, `enum Wait { Open { serial, pkg, user, win: Option<u32> }, Close, Tree, Shot, Act }` *(verifier 8b: at HEAD `Wait` and `AgentState` are in `ipc_agents.rs`, not `ipc.rs`; `Wait` is `Open { serial, pkg, user, win }`, `Close { win }`, `Tree { serial, win }`, `Shot { win }`, `Type { serial, win, cancelled }`, `Act { serial, win, task, gate, helper }`; `AgentState` also has `reopens`, `pids`, `handback`, `spawned`, `owed`, `late_types`)*, `fn answer(&mut self, rid, Result<AgentResult, AgentError>)`, `fn reply_now(&mut self, cid, id, reply)`, `Hub::expire_agents`, `Hub::take_agent_opens` | Tasks 3, 4 |
 | A3 | `AgentLimits` (a struct with `Default`, `Parts.agent_limits`, `Hub::set_agent_limits`) | Tasks 3, 4 |
-| A4 | `session_down(serial)` answers every pending entry whose wait names that serial `session_ended` before it releases windows; a dropped agent's entries are removed unanswered | Tasks 3, 4 |
+| A4 | `session_down(serial)` answers every pending entry whose wait names that serial `session_ended` before it releases windows; a dropped agent's entries are removed unanswered *(verifier 8b: true, through `Hub::agents_session_down`, but that function lists the variants it answers (`Open`, `Tree`, `Type`, `Act` by serial; `Close`, `Shot` by window) and ends in `_ => {}`, so the compiler does not ask for new ones: Task 3 adds `Wait::Lock` and `Wait::Unlock` to that list and Task 4 adds `Wait::Clip`; `expire_agents`' match is exhaustive and `agents_release` needs none of them)* | Tasks 3, 4 |
 | A5 | The pause check is one function over `UserActivity::busy(serial, now, user_pause)` answering `user_active` with `retry_ms` | Task 4 |
 | A6 | An open spawns once per `serial|pkg:user` (`opens`), binds every pending `Open { win: None }` of that key at `Claim::New`, and answers every pending `Open { win: Some(w) }` at w's first `opened` (`Opened { win, reused: false }`), on its `error` (`open_failed` / `locked`), release (`window_closed`) or deadline (`timeout`) | Task 4 |
 | A7 | `apps: HashMap<String, Apps>` with `entries: BTreeMap<(String, u32), (String /*label*/, bool)>` | Task 4 |
-| A8 | `mcp::tools` (`list`, `call`, `render`, `Snapshots`, the known-window-id set cleared per connection generation), `mcp::link::Link::call(call, limit)`, `MCP_MARGIN` | Task 5 |
-| A9 | `tests/agent.rs` has `FakeAgent` (`call`, `reply`), `FakeHelper`, `start_daemon_parts`, `open_window`, a recording fake `Opener`; `tests/common/agent_fixture.rs` holds the copies `tests/mcp.rs` uses | Tasks 3–5 |
-| A10 | `tools/device_test.py` has `McpClient` and items 44–49; `tools/acc.py` has `mcp <tool> [<json-args>]` and `a11y` | Tasks 5, 6 |
-| A11 | 8a's refused keys do not include `KEYCODE_PASTE` (279) | Task 5 (item 50) |
-| A12 | The helper's `Router` reads a request `id` for `ui_tree` as a non-negative long and treats a bad one as a protocol error that never quotes the value | Task 2 |
+| A8 | `mcp::tools` (`list`, `call`, `render`, `Snapshots`, the known-window-id set cleared per connection generation), `mcp::link::Link::call(call, limit)`, `MCP_MARGIN` *(verifier 8b: all exist. The per-call limits are `mcp::tools::limit(&AgentCall)` (an op it does not name gets `OTHER_LIMIT`, 2 s); `mcp::mod` sends with `Link::call_on(call, limit, tools::names_window(&call).then_some(generation))`; `tools::KNOWN: [&str; 15]` lists the names; `render` ignores the tool name (every result but `Tree`/`Shot` is the `AgentResult` serialized, `op` included); `Snapshots::learn` makes every `Opened` window id known)* | Task 5 |
+| A9 | `tests/agent.rs` has `FakeAgent` (`call`, `reply`), `FakeHelper`, `start_daemon_parts`, `open_window`, a recording fake `Opener`; `tests/common/agent_fixture.rs` holds the copies `tests/mcp.rs` uses *(verifier 8b: they all live only in `tests/common/agent_fixture.rs`, which `tests/agent.rs` and `tests/mcp.rs` both include with `#[path = "common/agent_fixture.rs"] mod agent_fixture;` (also `recording_opener`, `rig`, `limits_with`, `FakeHelper::assert_quiet`, `FakeAgent::ask`); `tests/agent.rs` holds no copies. `ClipHandle::test_pair()` exists (`clipboard/mod.rs`); `Parts` derives `Default` and every test literal uses `..Default::default()`)* | Tasks 3–5 |
+| A10 | `tools/device_test.py` has `McpClient` and items 44–49 *(verifier 8b: 44–50: 8a's suite has 50 items and item 50 is `agent_types_while_his_window_is_focused` (the KWin focus item), so this plan's items are **51–54** throughout; 8a's agent items open windows through `agent_open(mcp, pkg, owed, item)`, close them with `agent_window_steps(lambda: mcp, wins)` and are listed in `AGENT_ITEMS`, which drives the run-end backstop `stop_agent_windows()`)*; `tools/acc.py` has `mcp <tool> [<json-args>]` and `a11y` | Tasks 5, 6 |
+| A11 | 8a's refused keys do not include `KEYCODE_PASTE` (279) *(verifier 8b: confirmed: `agent_input::key_refused` refuses 272–276 and 280–284, not 279)* | Task 5 (item 51) |
+| A12 | The helper's `Router` reads a request `id` for `ui_tree` as a non-negative long and treats a bad one as a protocol error that never quotes the value *(verifier 8b: confirmed: `Router.uiTree` takes `id instanceof Long && id >= 0`, else `"bad ui_tree"`)* | Task 2 |
 
 ## Decisions made in this plan (Sahaj may override)
 
@@ -117,7 +117,7 @@ report.
     8 s` and `CLIP_LIMIT = 8 s` (the helper's `dumpsys trust` read is capped at 3 s and can queue
     behind one other read on `lantern-clip`), `UNLOCK_LIMIT = 80 s`; a notification open uses
     8a's `OPEN_LIMIT`.
-11. **Device items 50–53** (Task 5) and the run sheet "Plan 8b device acceptance" (Task 6).
+11. **Device items 51–54** *(verifier 8b: 8a already has an item 50)* (Task 5) and the run sheet "Plan 8b device acceptance" (Task 6).
 
 **Known minor issues, not folded** (HANDOFF, in code this plan extends; none is made worse):
 `LockWatch.checkNow`'s read and `onLocked` are not atomic (a notice can show for up to 2 s after
@@ -153,13 +153,13 @@ notification open sees the same `locked`).
   - An open notification takes no keyboard focus and raises nothing: no frame goes to an open
     window's client, and a spawned window gets no activation token. Tests: Task 4
     `open_notification_sends_nothing_to_the_window`, `open_notification_spawns_without_a_token`;
-    device item 51.
+    device item 52 *(verifier 8b: renumbered)*.
   - No agent action while he is using that phone: `write_clipboard` and `open_notification` are
     actions (8a Decision 8); reads and `unlock_phone` are not. Tests: Task 4
     `his_input_pauses_write_and_open_notification`, `reads_and_unlock_work_while_paused`.
   - No phone setting is changed. Tests: helper `agent_clip_never_touches_settings` (static: the
     new and changed helper files hold no `Settings`, `ShellSettings` or `settings put` outside
-    comments).
+    comments) *(verifier 8b: the four files Task 2's test names, `AgentClip.java`, `ClipSync.java`, `LockWatch.java`, `PhoneClipboard.java`: `Main.java`, which Task 2 also changes, already holds `new ShellSettings()` for `Cleanup.forget`)*.
 - **Privacy:** no clipboard text, notification title or text in any log line, error string,
   `Debug` output, panic or assert message of lanternd, the helper or `lantern mcp`: sizes and
   counts only (with `key`, `pkg`, `user` for notifications, as Plan 6 logs them). Rust: agent
@@ -193,7 +193,7 @@ notification open sees the same `locked`).
   `unlock::run` and `unlock::spawn` gain one parameter, `Run` gains the ask bookkeeping. No
   change to the attempt state machine, `secrets.rs`, the hand-off numbers, `send_unlock` or any
   notice text. Every existing test in `tests/unlock.rs` passes unedited except for the new
-  argument at `Rig::spawn_run`'s one call of `unlock::run`.
+  argument at `Rig::spawn_run`'s one call of `unlock::run`. *(verifier 8b: carrying the new receiver also edits the Rig's plumbing, not only adds to it: `spawn_run`'s return tuple, its two callers (`start_full`, `restart`) and the `Rig { .. }` literal; no `#[tokio::test]` body changes. `tests/tray.rs` calls `unlock::run` twice (about lines 581 and 638): both get `None` for the new argument)*
 - **Host test isolation (binding, every task).** Paste
   `~/.hermes/skills/software-development/lantern-development/references/host-test-isolation.md`
   into `implementer-common.md`, with 8a's additions (a scratch `XDG_RUNTIME_DIR` (0700) for every
@@ -241,9 +241,9 @@ notification open sees the same `locked`).
 host/proto/src/{agent.rs,lib.rs}, host/proto/tests/golden.rs, host/proto/golden/*.bin (8 NEW)                T1
 android/helper/src/dev/lantern/helper/{Msg,Router,Main,LockWatch,ClipSync,PhoneClipboard}.java,
   AgentClip.java (NEW); test/…/{AgentClipTest (NEW),LockWatchTest,ClipSyncTest,RouterTest,ProtoTest}.java    T2
-host/lantern/src/unlock.rs, src/daemon/{ipc.rs,ipc_agents.rs,mod.rs}, tests/{unlock.rs,agent.rs}             T3
+host/lantern/src/unlock.rs, src/daemon/{ipc.rs,ipc_agents.rs,mod.rs}, tests/{unlock.rs,agent.rs,tray.rs}     T3
 host/lantern/src/daemon/{ipc.rs,ipc_agents.rs}, tests/agent.rs                                               T4
-host/lantern/src/mcp/{tools.rs,link.rs}, tests/mcp.rs, tools/device_test.py, tools/test_device_test.py       T5
+host/lantern/src/mcp/tools.rs, tests/mcp.rs, tools/device_test.py, tools/test_device_test.py                  T5
 docs/protocol.md, README.md, docs/HANDOFF.md, the design doc, tools/acc.py, tools/test_acc.py                T6
 ```
 
@@ -465,7 +465,7 @@ inside `onLocked` before `query` returns, lanternd always reads `locked{agent}` 
 - [ ] **Step 5: Commit** `feat(helper): a fresh lock read that opens the stretch (reason agent),
   and a fresh clipboard read and a write for agents (one-shot echo, nothing held while locked,
   sizes-only logs)`.
-- [ ] **Device check (DEFERRED to Task 6's run sheet, items 50, 52 and 53).**
+- [ ] **Device check (DEFERRED to Task 6's run sheet, items 51, 53 and 54).**
 
 ---
 
@@ -476,7 +476,7 @@ inside `onLocked` before `query` returns, lanternd always reads `locked{agent}` 
   `host/lantern/src/daemon/ipc_agents.rs` and `ipc.rs` (`Unlock` call, `LockState` arm,
   `Wait::{Lock, Unlock}`, `Hub::agent_unlock`), `host/lantern/src/daemon/mod.rs`
   (`Parts.agent_unlocks`, the select arm, `run()` wiring)
-- Test: `host/lantern/tests/unlock.rs`, `host/lantern/tests/agent.rs`
+- Test: `host/lantern/tests/unlock.rs`, `host/lantern/tests/agent.rs`, `host/lantern/tests/tray.rs` (its two `unlock::run` calls only) *(verifier 8b: it does not compile otherwise)*
 
 **Interfaces:**
 - Consumes: Task 1; A2–A4, A9; `Hub::lock_event`, `Hub.lock_events`, `Hub.prompt_gone`,
@@ -499,13 +499,14 @@ inside `onLocked` before `query` returns, lanternd always reads `locked{agent}` 
     | `on_lookup`, the PIN not handed on (any "not used" reason, `busy` included) | `NO_SAVED_PIN` |
     | `lookup_died` | `NO_SAVED_PIN` |
     | `on_result`, an automatic attempt's result | `unlock_detail::of(reason)` |
-    | `on_result`, a typed PIN's result, and the orphan branch that dropped a typed PIN | `unlock_detail::of(reason)` |
+    | `on_result`, a typed PIN's result | `unlock_detail::of(reason)` |
+    | `on_result`'s orphan branch (a result for no attempt) that dropped a typed PIN | `"unlock not confirmed"` *(verifier 8b: that result belongs to an attempt that expired, and Plan 7 logs the dropped PIN's own result as unknown; `of(reason)` would credit the old attempt's reason, e.g. `wrong PIN`, to asks waiting on the new one)* |
     | `on_not_sent` (saved or typed) | `"unlock failed"` |
     | `expire` (saved or typed) | `"unlock not confirmed"` |
     | `on_connected` | `"unlock not confirmed"` |
   - `daemon/ipc.rs`: `AgentLimits` gains `lock: Duration`, `unlock: Duration`, `clip: Duration`
     (`Default` = `LOCK_LIMIT`, `UNLOCK_LIMIT`, `CLIP_LIMIT`, `pub const` beside 8a's); `Wait`
-    gains `Lock { serial: String }` and `Unlock { serial: String, clip: bool }`.
+    gains `Lock { serial: String }` and `Unlock { serial: String, clip: bool }` *(verifier 8b: `Wait` is in `daemon/ipc_agents.rs`; `AgentLimits` has a hand-written `Default` impl, which gets the three fields)*.
   - `Hub::agent_unlock(&mut self, answer: AgentUnlock)` (the run loop calls it).
   - `fn await_unlock(&mut self, rid: u64, serial: &str, clip: bool)` in `ipc_agents.rs` (Task 4
     calls it for a locked clipboard).
@@ -540,17 +541,17 @@ The hub:
 - **`await_unlock(rid, serial, clip)`:** with no prompt (as above) it answers at once: the tool
   `unlock_unavailable`, a clipboard call `locked` "phone locked; Lantern's unlock prompt is not
   running". Else the entry's wait becomes `Wait::Unlock { serial, clip }`, its deadline now +
-  the `unlock` limit, and `LockEvent::AgentAsk { serial, ask: rid }` is sent.
+  the `unlock` limit, and `LockEvent::AgentAsk { serial, ask: rid }` is sent. *(verifier 8b: `Hub::lock_event` swallows a failed send and only sets `prompt_gone`, so right after this send a set `prompt_gone` answers the entry at once exactly as "no prompt" above; otherwise an ask the prompt never received waits out the 80 s, against Bounded waits)*
 - **`agent_unlock(AgentUnlock { ask, outcome, detail })`:** the pending entry `ask` must be a
   `Wait::Unlock`, else dropped (debug). `clip: false` → `Unlock { serial, outcome, detail }`.
   `clip: true` → `AgentError { code: locked, msg }` with `msg` `phone locked; unlock attempted:
   unlocked` for `Unlocked`, else `phone locked; unlock attempted: waiting (<detail>)`.
 - Deadlines: `Wait::Lock` → `timeout` "the phone did not answer the lock read"; `Wait::Unlock` →
-  `timeout` "the unlock did not finish within 80 s". Session end → `session_ended` (A4). A late
+  `timeout` "the unlock did not finish within <limit>" *(verifier 8b: `expire_agents` words each limit with `span(l.…)`, so this is `span(l.unlock)`: "80 s" by default, "300 ms" under a test's limit)*. Session end → `session_ended` (A4). A late
   `lock_state` or `AgentUnlock` finds no entry.
 - `LockState`, `ClipResult` on a window stream, and `LockQuery`/`ClipRead`/`ClipWrite` from a
   helper or a window client, are dropped with a debug line (type and size) like 8a's host-only
-  types.
+  types. *(verifier 8b: `on_helper`'s window-stream drop list is a `matches!` the compiler does not check: the five new types are added to it by hand, else a helper's `lock_state`/`clip_result` on a window stream reaches the window client; its stream-0 host-only arm gets `LockQuery`, `ClipRead`, `ClipWrite`. A window client's frames already pass only `client_frame_for_helper`'s whitelist (`focus`, `resize`, `close`, `ime`, input), so its new types are dropped there (with that path's existing warn) with no change)*
 - Logs (info): `agent unlock asked serial=… rid=…`, `agent unlock answered rid=… outcome=…
   detail=…`; nothing else new.
 
@@ -619,7 +620,7 @@ started). `drive` gets one arm: `answer = agent_unlocks.recv(), if agent_unlocks
 - [ ] **Step 3: Implement** per the interfaces and the two tables.
 - [ ] **Step 4: Run** both test binaries 3 times, the capture test 200 times filtered, the
   workspace and the lints; all pass, fingerprint clean. `git diff` of `tests/unlock.rs` shows
-  additions and the one changed `unlock::run` call only.
+  additions, the one changed `unlock::run` call and the Rig plumbing named in Global Constraints only *(verifier 8b: and `tests/tray.rs` its two calls only)*.
 - [ ] **Step 5: Commit** `feat(unlock, daemon): unlock_phone asks for a fresh lock read, lets
   the helper open the stretch (reason agent) and reports how Plan 7's attempt ended; never an
   attempt of its own`.
@@ -688,7 +689,7 @@ Notifications:
   - unclaimed: pending `Wait::Open { …, win: None, notif: Some(key) }`, joining or starting the
     spawn under A6's one-spawn-per-key rule (no activation token).
 - **Resolving an `Open` with `notif: Some(key)`** (in A6's code, at the window's first
-  `opened`): if the key is still in the phone's list, `notif_open{key, win}` goes to the helper
+  `opened`) *(verifier 8b: `Hub::agents_opened` is a sync fn that `on_helper` calls before it forwards the `opened` to the window; `to_helper` is async, so the keys are taken there and their `notif_open`s sent after `send_to_client`, where `opened_clicks` sends Plan 6's. The `Wait::Open` patterns with `win: None` in `fail_agent_opens`, `spawn_pending` and `agents_bind` have no `..` and take the new field explicitly)*: if the key is still in the phone's list, `notif_open{key, win}` goes to the helper
   and the entry is answered `Opened { win, reused: false }`; if it is gone, nothing is sent and
   the entry is answered `no_notification` "the notification was removed before its app opened;
   window <win> is open". Its `error`, release, session end and deadline answer as A6 says.
@@ -770,13 +771,14 @@ Notifications:
 
 ---
 
-### Task 5: The five tools in `lantern mcp`, and device items 50–53
+### Task 5: The five tools in `lantern mcp`, and device items 51–54
 
 **Files:**
-- Modify: `host/lantern/src/mcp/tools.rs`, `host/lantern/src/mcp/link.rs` (per-call limits),
+- Modify: `host/lantern/src/mcp/tools.rs` (`list`, `call`, `KNOWN`, `names_window`, `limit`,
+  `render`, and the existing unit test `tools_list_shapes`, which asserts 15 tools and `names == KNOWN`) *(verifier 8b: the per-call limits are `tools::limit`; `link.rs` needs no change)*,
   `host/lantern/tests/mcp.rs`
-- Modify: `tools/device_test.py` (items 50–53, `ITEMS`, `MANUAL`, `STEPS`), `tools/test_device_
-  test.py`
+- Modify: `tools/device_test.py` (items 51–54, `ITEMS`, `MANUAL`, `STEPS`, `AGENT_ITEMS`,
+  `LOCKED_WARNING`), `tools/test_device_test.py` *(verifier 8b: its `self.assertEqual(len(dt.ITEMS), 50)` becomes 54, and its `LOCKED_WARNING` checks gain 52 and 54)*
 
 **Interfaces:**
 - Consumes: Tasks 1, 3, 4; A8–A11.
@@ -797,14 +799,15 @@ Notifications:
     `write_clipboard` → `{"serial", "written": true}`; `list_notifications` → `{"serial",
     "notifications": [{"key", "package", "user", "app"?, "title", "text", "when"}]}`;
     `open_notification` → `{"window", "reused"}`, and the window id joins the known set (A8).
-  - Limits per call (`link`): `Unlock` = `LOCK_LIMIT + UNLOCK_LIMIT`; `ReadClip`/`WriteClip` =
+  - Limits per call (`tools::limit` *(verifier 8b: not `link`)*): `Unlock` = `LOCK_LIMIT + UNLOCK_LIMIT`; `ReadClip`/`WriteClip` =
     `CLIP_LIMIT + UNLOCK_LIMIT`; `ListNotifs` 2 s; `OpenNotif` = `OPEN_LIMIT`; each plus
     `MCP_MARGIN`.
+  - `names_window` *(verifier 8b: its list of calls that name no window is a negative `matches!`: the five new calls join it, else `mcp::mod` sends them only on the connection whose window ids were checked and after a lanternd restart they are refused `no_window`)*.
   - The `initialize` `instructions` paragraph gains: "The phone's PIN is never available;
     unlock_phone only reports whether the phone got unlocked."
 
 - [ ] **Step 1: Failing tests.**
-  - Unit (`mcp::tools`): `tools_list_has_20` (each new schema an object with its `required`);
+  - Unit (`mcp::tools`): `tools_list_has_20` (each new schema an object with its `required`) *(verifier 8b: or 8a's `tools_list_shapes` updated to 20, not both asserting different counts)*;
     `write_clipboard_needs_text` (a missing or non-string `text` → a tool error naming `text`,
     never echoing a value); `render_unlock_waiting_has_the_note`; `render_clip_null_text`;
     `render_notifications_shape`; `open_notification_window_joins_the_known_set` (a later `tap`
@@ -815,20 +818,20 @@ Notifications:
     → `open_notification` with the app's window open → `{"window": w, "reused": true}`);
     `stdout_is_only_protocol` (8a's) extended with the five tools at `LANTERN_LOG=debug`: stderr
     holds no clipboard or notification text.
-  - `tools/test_device_test.py`: `test_items_50_53_registered` (in `ITEMS` with these numbers
-    and names; 53 in `MANUAL` with `STEPS`; 51 and 53 listed in the locked-desktop warning);
-    `test_item_50_restores_pc_clipboard_first` (the cleanup's first step restores Klipper's
-    text, and removing that step fails the test); `test_item_50_never_prints_clipboard_text`
+  - `tools/test_device_test.py`: `test_items_51_54_registered` (in `ITEMS` with these numbers
+    and names; 54 in `MANUAL` with `STEPS`; 52 and 54 listed in the locked-desktop warning);
+    `test_item_51_restores_pc_clipboard_first` (the cleanup's first step restores Klipper's
+    text, and removing that step fails the test); `test_item_51_never_prints_clipboard_text`
     (static, over the whole item source: the phone's previous clipboard text is never passed to
-    `note`, `print`, `check` or a file); `test_item_53_refusals` (one per refusal below, each
-    failing when its guard is removed); `test_item_53_types_no_pin_itself` (static: no `input
+    `note`, `print`, `check` or a file); `test_item_54_refusals` (one per refusal below, each
+    failing when its guard is removed); `test_item_54_types_no_pin_itself` (static: no `input
     text`, no `unlock` frame, no PIN literal); `test_agent_items_8b_leave_nothing` (each item's
     cleanup closes its windows, cancels its test notifications before disabling the test
-    screen, each step guarded, inside `cleanup_block`).
+    screen, each step guarded, inside `cleanup_block`; *(verifier 8b: windows closed through 8a's `agent_window_steps(lambda: mcp, wins)`, as `test_agent_items_leave_nothing` checks for 8a's items)*).
 - [ ] **Step 2: Run** them; they fail.
 - [ ] **Step 3: Implement** the tools, then the items (all through `McpClient`, on `SERIAL`
   unless marked, following `references/device-acceptance.md` §8):
-  - **50 `agent_clipboard` (automatic).** Refuses a phone that reads locked or unreadable
+  - **51 `agent_clipboard` (automatic).** Refuses a phone that reads locked or unreadable
     (`device_locked()`), before any change. Inside the `try`: save Klipper's text; read the
     phone's clipboard through `read_clipboard` and keep the result in memory only (for the
     restore). Abort before writing if it is sensitive or has no restorable plain text. Then:
@@ -836,7 +839,7 @@ Notifications:
        saved one, and again after step 3 (a negative check that can fail late).
     2. `read_clipboard` → that text, `sensitive` false.
     3. The test screen (enabled once the companion is ready on the current link), opened with
-       `open_app`; `tap` its editable element; `press_key 279` (paste) → logcat `LanternTest`
+       `open_app` *(verifier 8b: through 8a's `agent_open(mcp, COMPANION, wins, "51")`, so the window is in the `agent_owed` state file and the item joins `AGENT_ITEMS`)*; `tap` its editable element; `press_key 279` (paste) → logcat `LanternTest`
        `text=lantern-agent-<tag>` within 10 s.
     4. The helper's logcat since step 1 has `clip: agent write (<n> chars) set on the phone`
        once and no `clip: phone copy (` line (the echo did not go to the PC), and no line holds
@@ -846,27 +849,27 @@ Notifications:
     Cleanup, in this order, each guarded: restore Klipper's text; restore settings.toml; write
     the phone's earlier text back when there was one and it was not sensitive (else say "the
     phone's clipboard holds the test text"); close the window; disable the test screen.
-  - **51 `agent_notifications` (automatic; real desktop: refuses `--nested` with
-    `real_bus_only(51)` and a locked desktop, where the active-window read means nothing;
+  - **52 `agent_notifications` (automatic; real desktop: refuses `--nested` with
+    `real_bus_only(52)` and a locked desktop, where the active-window read means nothing;
     Lantern's own popups for the test notifications appear on his desktop, and the item does
     not depend on them).** `_notif_setup()`, no companion window open at the start (else refuse). Post a
-    synthetic notification (`Lantern test 51 <marker>`); within 10 s `list_notifications` holds
+    synthetic notification (`Lantern test 52 <marker>`); within 10 s `list_notifications` holds
     one entry whose title equals it (compared in memory) and whose package is the companion;
     the active window's class is read (8a item 48's KWin script); `open_notification` →
-    `reused: false` and a window id; logcat `notif=<marker> display=<d>` with `d` a Lantern
+    `reused: false` and a window id *(verifier 8b: the window it spawns is an agent's spawn: recorded in `agent_owed` the way `agent_open` records `open_app`'s (the before-set of the companion's window ids, then the exact id), closed by `agent_window_steps`; the item joins `AGENT_ITEMS`)*; logcat `notif=<marker> display=<d>` with `d` a Lantern
     display other than 0; the active window's class is unchanged; within 5 s the list no longer
     holds that key. With the window still open: post a second one, `open_notification` →
     `reused: true`, the same window id, fired on the same display. Cleanup: close the window,
     cancel ids, disable the test screen (`notif_cleanup_steps`).
-  - **52 `agent_unlock_when_unlocked` (automatic).** Refuses a phone that reads locked or
+  - **53 `agent_unlock_when_unlocked` (automatic).** Refuses a phone that reads locked or
     unreadable. `unlock_phone` → `already_unlocked`; the helper's logcat since the call has
     `lock: agent query: unlocked` and no `lock: phone locked`; `lantern status` does not list
     the phone locked; a second call gives the same.
-  - **53 `agent_unlock_pin_phone` (manual; the Motorola `ZD222LMDFV` only; real session bus).**
+  - **54 `agent_unlock_pin_phone` (manual; the Motorola `ZD222LMDFV` only; real session bus).**
     Refuses before any change: `--nested`, without `--manual`, another phone, a locked desktop,
     Do Not Disturb, the phone locked or its lock unreadable, its "Remember <phone>'s PIN" row on
     (the record's `remember_pin`; the saved-PIN path is the run sheet's B4), clipboard sync
-    off. Steps, with `NotifyMonitor("53")` started inside the `try`:
+    off. Steps, with `NotifyMonitor("54")` started inside the `try`:
     1. `unlock_phone` → `already_unlocked`.
     2. `adb shell input keyevent KEYCODE_SLEEP`; wait for `deviceLocked=1` (15 s).
     3. `unlock_phone` → `waiting`, detail `no saved PIN`; the monitor saw one `Unlock your
@@ -888,7 +891,7 @@ Notifications:
 - [ ] **Step 4: Run** the unit and `tests/mcp.rs` tests (3 times), the workspace, the lints, the
   suite self-tests (`Ran` = baseline + the new ones) and syntax; fingerprint clean.
 - [ ] **Step 5: Commit** `feat(mcp): unlock_phone, read_clipboard, write_clipboard,
-  list_notifications and open_notification; device items 50-53`.
+  list_notifications and open_notification; device items 51-54`.
 - [ ] **Device check (DEFERRED to Task 6's run sheet).**
 
 ---
@@ -898,7 +901,7 @@ Notifications:
 **Files:**
 - Modify: `docs/protocol.md`, `README.md`, `docs/HANDOFF.md`,
   `docs/superpowers/specs/2026-11-22-lantern-mcp-design.md`, `tools/device_test.py` (module
-  docstring only: 53 items), `tools/acc.py`, `tools/test_acc.py`
+  docstring only: 54 items *(verifier 8b: its count is stale at HEAD, "Items (49; …" for 50 items, and its usage lines list 44-50: both rewritten)*), `tools/acc.py`, `tools/test_acc.py`
 
 - [ ] **Step 1: Docs.**
   - `protocol.md`: the control-message table (`lock_query`, `lock_state`, `clip_read`,
@@ -910,7 +913,7 @@ Notifications:
     agent's open sends no `focus`); 8a's "Agents (MCP)" section (the five calls, their results
     and error codes, the limits, what is and is not paused); the later-additions paragraph and
     "Golden vectors" (the eight files).
-  - The design doc, appended to "Amendments from planning": 12 the five tool names; 13 the
+  - The design doc, appended to "Amendments from planning" *(verifier 8b: it already holds 1–22 (8a's planning, reviews and acceptance), so this plan's are numbered **23–27**: 23 = the 12 below, 24 = 13, 25 = 14, 26 = 15, 27 = 16)*: 12 the five tool names; 13 the
     helper sends `locked{agent}` in answer to `lock_query` (Decision 2, replacing "the tool
     opens one" and the outline's "only lanternd creates"); 14 `unlock_phone`'s three outcomes,
     the `detail` list, the 80 s bound, not paused; 15 clipboard on a locked phone answers after
@@ -933,7 +936,7 @@ Notifications:
   `read_clipboard` → `ok chars=<n> sensitive=<yes|no>` or `ok empty`; `write_clipboard` (its
   text is read from a file named in the arguments, never from argv) → `ok written`;
   `list_notifications` → `ok notifications=<n>`; `open_notification` → `ok window=<id>
-  reused=<yes|no>`. `list_notifications` joins `READ_ONLY`; the others do not. Self-tests with
+  reused=<yes|no>`. `list_notifications` joins `READ_ONLY`; the others do not *(verifier 8b: `READ_ONLY` is acc.py's set of read-only subcommands; the tool tuples are `MCP_TOOLS` (all five join it) and `MCP_READ_ONLY` (only `list_notifications` joins it). `acc.py mcp`'s session limit is `--secs`, default `MCP_SECS = 60`, while `lantern mcp` waits up to 93 s for `unlock_phone`, `read_clipboard` and `write_clipboard` (8 + 80 + 5): those three get a default of at least 100 s, else B4 can end `TIMEOUT` while Plan 7's attempt still runs)*. Self-tests with
   the fake `lantern` on a scratch PATH: each result word, a clipboard text and a notification
   title holding the run's marker that must not appear in the output, an error result printed as
   its code only.
@@ -942,19 +945,19 @@ Notifications:
   its reviewer's named risks). When: after Plan 8a's sheet and its restore, in the same desk
   session if he likes, with its own marks in `~/lantern-acceptance`. Every step starts with
   `acc.py attached <serial>` and is skipped, not failed, when the phone is absent. Steps:
-  - B0: what it costs. He types the Motorola's PIN once (item 53, step 6), once more per re-run
-    of item 53, and never elsewhere. If his "Remember <phone>'s PIN" row is on (B4), Lantern
+  - B0: what it costs. He types the Motorola's PIN once (item 54, step 6), once more per re-run
+    of item 54, and never elsewhere. If his "Remember <phone>'s PIN" row is on (B4), Lantern
     types the saved PIN once by itself, which costs nothing when that PIN is right. The Xiaomi's
     clipboard is replaced by a test text and put back when it held plain text. Test
     notifications pop up on his desktop. The PC clipboard is not changed (items check it). Each
     phone's own Do Not Disturb is read first (`acc.py zen <serial>`): with it on the phone
-    forwards no notification and item 51 fails; he switches it off himself.
+    forwards no notification and item 52 fails; he switches it off himself.
   - B1: install (`build.py install`), record step 1 as the 8a sheet does.
   - B2 (Xiaomi): with Sahaj’s go-ahead, seed the phone clipboard with a disposable plain-text
-    marker (item 50 refuses an empty, non-text or sensitive clip it cannot restore); run
-    `device_test.py --only 50 51 52`.
+    marker (item 51 refuses an empty, non-text or sensitive clip it cannot restore); run
+    `device_test.py --only 51 52 53`.
   - B3 (Motorola, with him, only when its Remember row is off): `device_test.py --manual --only
-    53`.
+    54`.
   - B4 (Motorola, only when `acc.py flags` shows its `remember_pin` on as step 1 found it and
     `acc.py saved-pins` reads the wallet open and counts one item; skipped otherwise and
     recorded as "the saved-PIN path through an agent was not run on a phone"; this sheet never
@@ -968,14 +971,14 @@ Notifications:
     clipboard as found, the Remember row as found.
 - [ ] **Step 4:** run the host tests, `python3 tools/build.py all`, both suite self-tests and
   syntax; all pass, fingerprint clean.
-- [ ] **Step 5: Commit** `docs: Plan 8b (protocol, README, design amendments 12-16, HANDOFF
+- [ ] **Step 5: Commit** `docs: Plan 8b (protocol, README, design amendments 23-27, HANDOFF
   decisions and the Plan 8b acceptance run sheet); acc.py mcp for the five tools`.
 - [ ] **Steps 6+ (acceptance, with Sahaj, after the final review):** run the sheet; record the
   results in HANDOFF in a separate docs commit.
 
 **Still unverified until the run** (Task 6 writes these into HANDOFF): that the shell-uid
 helper's `getPrimaryClip()` returns the clip at any moment, not only inside a change callback
-(item 50); that `KEYCODE_PASTE` pastes into the test screen's field (item 50; if it does not,
+(item 51); that `KEYCODE_PASTE` pastes into the test screen's field (item 51; if it does not,
 the item's step 3 is dropped and step 2 stands alone); how long `dumpsys trust` takes on the
-Motorola while it sleeps (inside `LOCK_LIMIT` or not: item 53 step 3); whether Plasma shows
+Motorola while it sleeps (inside `LOCK_LIMIT` or not: item 54 step 3); whether Plasma shows
 Lantern's unlock notice at all while the PC is locked (it is in the history after he unlocks).
