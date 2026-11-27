@@ -77,8 +77,14 @@ final class ClipSync {
             if (stamp != 0 && stamp == lastStamp) {
                 return;
             }
-            lastStamp = stamp;
-            if (agentEcho != null) {
+            // A null or empty read (the phone locked between two fires of one clip, or an empty
+            // clip) is not other text: it neither records its stamp nor spends or clears the
+            // agent's echo, so a repeat fire of the agent's write is still skipped.
+            boolean blank = text == null || text.isEmpty();
+            if (!blank) {
+                lastStamp = stamp;
+            }
+            if (agentEcho != null && !blank) {
                 if (agentEcho.equals(text)) {
                     // The agent's own write: nothing sent, nothing else changed. A stamped fire
                     // spends the skip (its repeat is dropped by the stamp check above, and his

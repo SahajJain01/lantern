@@ -194,6 +194,40 @@ public final class ClipSyncTest {
         eq(Arrays.asList("y", "agent"), r.toHost, "the skip is gone: his copy of the text is sent");
     }
 
+    /**
+     * F1: a null or empty read between two listener fires of one agent write (the phone locked
+     * and unlocked in between) is not other text: it neither spends nor clears the echo skip and
+     * leaves the last stamp, so the repeat fire of the agent's text is not sent. Stamped and
+     * stamp-0 fires; the lock is still reported.
+     */
+    static void null_read_between_fires_keeps_the_skip() {
+        for (String blank : new String[] {null, ""}) {
+            String what = blank == null ? "null" : "empty";
+            LockRig r = new LockRig();
+            r.locked = false;
+            r.sync.agentWrites("agent");
+            r.sync.phoneChanged("agent", false, 500);
+            r.locked = blank == null;
+            r.sync.phoneChanged(blank, false, 0);
+            r.locked = false;
+            r.sync.phoneChanged("agent", false, 500);
+            eq(new ArrayList<String>(), r.toHost, what + ", stamped: the repeat fire is not sent");
+            eq(blank == null ? Arrays.asList("clipboard") : new ArrayList<String>(), r.onLocked,
+                what + ": a locked null read is still reported");
+            r.sync.phoneChanged("agent", false, 501);
+            eq(Arrays.asList("agent"), r.toHost, what + ", stamped: his later copy is sent");
+
+            Rig z = new Rig();
+            z.sync.agentWrites("agent");
+            z.sync.phoneChanged("agent", false, 0);
+            z.sync.phoneChanged(blank, false, 0);
+            z.sync.phoneChanged("agent", false, 0);
+            eq(new ArrayList<String>(), z.toHost, what + ", stamp 0: the repeat fire is not sent");
+            z.sync.phoneChanged("y", false, 0);
+            eq(Arrays.asList("y"), z.toHost, what + ", stamp 0: other text is sent");
+        }
+    }
+
     static void other_change_clears_the_agent_echo() {
         Rig r = new Rig();
         r.sync.agentWrites("x");
@@ -249,6 +283,7 @@ public final class ClipSyncTest {
             {"recopy_after_agent_write_is_sent", (Case) ClipSyncTest::recopy_after_agent_write_is_sent},
             {"stamp_zero_double_fire_does_not_send_agent_text",
                 (Case) ClipSyncTest::stamp_zero_double_fire_does_not_send_agent_text},
+            {"null_read_between_fires_keeps_the_skip", (Case) ClipSyncTest::null_read_between_fires_keeps_the_skip},
             {"other_change_clears_the_agent_echo", (Case) ClipSyncTest::other_change_clears_the_agent_echo},
             {"failed_agent_write_clears_the_echo", (Case) ClipSyncTest::failed_agent_write_clears_the_echo},
             {"agent_write_forgets_the_pc_echo", (Case) ClipSyncTest::agent_write_forgets_the_pc_echo},
