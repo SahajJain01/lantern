@@ -5847,6 +5847,27 @@ class Fake8bWorld(FakeAgentWorld):
         self.he_types_pin = True
         self.he_unlocks_by_hand = False
         self.owed_at_open = []
+        # Fix 1 F4: one knob per key check of items 51-54 (each test makes the item fail with
+        # that check's own message).
+        self.answers = {}  # (tool, nth call from 1) -> (ok, body) answered instead
+        self.counts = {}  # tool -> calls so far
+        self.listed_locked = None  # list_phones' `locked`, else the stretch
+        self.test_screen_reset_by_open = False  # a new companion link disables it again
+        self.companion_field = True  # the test screen's tree has its editable field
+        self.paste_lost = False  # the paste never reaches the test screen
+        self.write_lines = 1  # times the helper logs an agent write
+        self.write_leaks = False  # the helper logs a line holding the written text
+        self.write_lock_lines = []  # helper lines logged with each agent write
+        self.unlock_lines = []  # helper lines logged before each unlock_phone's answer
+        self.notif_package = dt.COMPANION
+        self.notif_listed_twice = False
+        self.opened_stay_listed = False
+        self.second_fire_display = None
+        self.double_notice = False  # step 3's call shows two notices
+        self.renotify_unreplaced = False  # later calls Notify again with replaces 0
+        self.router_line = False  # the helper logs `router: unlock requested` in step 4
+        self.stays_locked_after_pin = False
+        self.unlocks_by_hand_at_dismiss = False
 
     def log(self, msg):
         self.logcat.append(("lantern", msg))
@@ -5866,25 +5887,43 @@ class Fake8bWorld(FakeAgentWorld):
 
     def show_notice(self):
         if self.notice is None and (not self.dismissed or self.renotify_after_dismiss):
-            nid = self.next_nid
-            self.next_nid += 1
-            self.bus.append({"member": "Notify", "app": "Lantern", "icon": "", "replaces": 0,
-                             "summary": f"Unlock your {self.record['name']}", "body": "",
-                             "actions": ["default", "Enter PIN…"], "hints": {}, "id": nid})
-            self.notice = nid
+            for _ in range(2 if self.double_notice else 1):
+                nid = self.next_nid
+                self.next_nid += 1
+                self.bus.append({"member": "Notify", "app": "Lantern", "icon": "", "replaces": 0,
+                                 "summary": f"Unlock your {self.record['name']}", "body": "",
+                                 "actions": ["default", "Enter PIN…"], "hints": {}, "id": nid})
+                if self.notice is None:
+                    self.notice = nid
 
     # -- the 8b tools
     def mcp_call(self, name, args):
+        if name == "read_tree" and not self.companion_field \
+                and self.windows.get(args.get("window")) == dt.COMPANION:
+            self.calls.append(("mcp", name, dict(args)))
+            return True, {"window": args["window"], "snapshot": 1, "width": 721,
+                          "height": 1447, "truncated": False,
+                          "elements": [{"id": "1:0", "flags": []}]}
         if name in ("unlock_phone", "read_clipboard", "write_clipboard", "list_notifications",
                     "open_notification", "list_phones") or (name == "press_key"
                                                            and args.get("key") == 279):
             self.calls.append(("mcp", name, dict(args)))
+            n = self.counts[name] = self.counts.get(name, 0) + 1
+            if (name, n) in self.answers:
+                return self.answers[(name, n)]
             if name in self.refuse:
                 return False, self.refuse[name]
             return getattr(self, "tool_" + name)(args)
         return super().mcp_call(name, args)
 
     def tool_unlock_phone(self, args):
+        for line in self.unlock_lines:
+            self.log(line)
+        if self.router_line and self.locked and self.stretch:
+            self.log("router: unlock requested")
+        if self.renotify_unreplaced and self.locked and self.stretch and self.notice is not None:
+            self.bus.append(dict(self.bus[-1], replaces=0, id=self.next_nid))
+            self.next_nid += 1
         if not self.locked:
             self.log("lock: agent query: unlocked")
             return True, {"serial": args["serial"], "outcome": "already_unlocked"}
@@ -5924,13 +5963,20 @@ class Fake8bWorld(FakeAgentWorld):
         if self.locked:
             return self.locked_error()
         self.phone_clip = {"text": args["text"], "sensitive": False}
-        self.log(f"clip: agent write ({len(args['text'])} chars) set on the phone")
+        for line in self.write_lock_lines:
+            self.log(line)
+        for _ in range(self.write_lines):
+            self.log(f"clip: agent write ({len(args['text'])} chars) set on the phone")
+        if self.write_leaks:
+            self.log(f"clip: debug {args['text']}")
         return True, {"serial": args["serial"], "written": True}
 
     def tool_list_notifications(self, args):
-        return True, {"serial": args["serial"], "notifications": [
-            {"key": n["key"], "package": n["package"], "user": 0, "title": n["title"],
-             "text": "Synthetic", "when": 1} for n in self.notifs.values()]}
+        listed = [{"key": n["key"], "package": n["package"], "user": 0, "title": n["title"],
+                   "text": "Synthetic", "when": 1} for n in self.notifs.values()]
+        if self.notif_listed_twice:
+            listed += [dict(e) for e in listed]
+        return True, {"serial": args["serial"], "notifications": listed}
 
     def tool_open_notification(self, args):
         owed = json.loads(self.state_path.read_text())["agent_owed"]["windows"]
@@ -5946,18 +5992,23 @@ class Fake8bWorld(FakeAgentWorld):
             w, reused = self.next_win, False
             self.next_win += 1
             self.windows[w] = dt.COMPANION
-        self.logcat.append(("LanternTest", f"notif={n['marker']} display={self.fire_display}"))
-        del self.notifs[nid]
+        display = self.fire_display
+        if reused and self.second_fire_display is not None:
+            display = self.second_fire_display
+        self.logcat.append(("LanternTest", f"notif={n['marker']} display={display}"))
+        if not self.opened_stay_listed:
+            del self.notifs[nid]
         return True, {"op": "opened", "win": w, "reused": reused}
 
     def tool_list_phones(self, args):
         return True, {"op": "phones", "phones": [
-            {"serial": dt.SERIAL, "name": self.NAME, "state": "ready", "locked": self.stretch,
+            {"serial": dt.SERIAL, "name": self.NAME, "state": "ready",
+             "locked": self.stretch if self.listed_locked is None else self.listed_locked,
              "windows": []}]}
 
     def tool_press_key(self, args):
         check = self.windows.get(args["window"]) == dt.COMPANION
-        if check:
+        if check and not self.paste_lost:
             self.logcat.append(("LanternTest", f"text={self.phone_clip['text']}"))
         return True, {"op": "done", "win": args["window"], "w": 721, "h": 1447}
 
@@ -5978,13 +6029,16 @@ class Fake8bWorld(FakeAgentWorld):
         self.calls.append(("test_notify", op, nid))
         if op == "post":
             self.notifs[nid] = {"key": f"0123456789abcdef0123456789abcd{self.next_key:02d}",
-                                "package": dt.COMPANION, "title": title, "marker": marker}
+                                "package": self.notif_package, "title": title,
+                                "marker": marker}
             self.next_key += 1
         else:
             self.notifs.pop(nid, None)
 
     def ask(self, msg):
         self.calls.append(("ask", msg))
+        if msg.startswith("Dismiss") and self.unlocks_by_hand_at_dismiss:
+            self.locked = False
         if msg.startswith("Dismiss") and self.he_dismisses and self.notice is not None:
             if self.he_clicks_enter_pin:
                 self.bus_signals.append({"member": "ActionInvoked", "id": self.notice,
@@ -5999,6 +6053,8 @@ class Fake8bWorld(FakeAgentWorld):
                 return
             self.log("unlock: start")
             self.log("unlock: ok in 1500 ms")
+            if self.stays_locked_after_pin:
+                return
             self.locked = False
             self.log("lock: phone unlocked (PIN)")
             self.stretch = False
@@ -6054,7 +6110,11 @@ class Fake8bWorld(FakeAgentWorld):
                  NotifyMonitor=self.monitor, ask=self.ask, do_not_disturb=lambda: False,
                  tray_name=lambda: "tray", tray_rows=self.tray_rows, MANUAL_RUN=True,
                  MANUAL_WAIT=2, DISMISS_WAIT=2, QUIET=0.05, UNLOCK_LOG_GRACE=0.05,
-                 CLIP_PC_QUIET=0.05, SETTINGS_APPLY=0.01, FOCUS_SETTLE=0.05, POSTED={})
+                 CLIP_PC_QUIET=0.05, SETTINGS_APPLY=0.01, FOCUS_SETTLE=0.05, POSTED={},
+                 test_activity_listed=lambda serial=None: not (
+                     self.test_screen_reset_by_open and dt.COMPANION in self.windows.values()),
+                 FIELD_WAIT=0.6, PASTE_WAIT=0.6, LIST_WAIT=0.6, FIRE_WAIT=0.6,
+                 NOTIF_GONE_WAIT=0.6, HELPER_LOG_WAIT=0.6, LOCK_CHANGE_WAIT=0.6, NOTICE_WAIT=0.6)
         p.update(extra)
         return super().patches(**p)
 
@@ -6519,6 +6579,109 @@ class Plan8bItemsTests(unittest.TestCase):
         self.assertIn("left locked", out)
         self.assertIn(("monitor stop",), world.calls)
         self.assertIn(("mcp close",), world.calls)
+
+    # -- Fix 1 F4: every key check of items 51-54 fails the item with its own message
+
+    def test_each_key_check_fails_with_its_own_message(self):
+        """One fake-world knob per key check (the review's removal table, and every other check
+        the removal sweep found): with the knob the item fails, and the error is that check's
+        own message, so removing the check fails this test. `^` marks a message that must
+        start the error (it is also part of a later check's message)."""
+        S = dt.SERIAL
+
+        def opens(w):
+            return w.counts.get("open_notification", 0)
+
+        def answer(tool, n, ok, body):
+            return lambda w: w.answers.__setitem__((tool, n), (ok, body))
+
+        def knob(**kw):
+            return lambda w: [setattr(w, k, v) for k, v in kw.items()]
+
+        def focus_after(n):
+            return lambda w: {"active_class": lambda: "lantern.x" if opens(w) >= n
+                              else "org.kde.konsole"}
+        waiting = {"serial": S, "outcome": "waiting", "detail": "no saved PIN", "note": "n"}
+        unlocked = {"serial": "ZD222LMDFV", "outcome": "already_unlocked"}
+        cases = [
+            # 51
+            (51, lambda w: w.windows.__setitem__(3, dt.COMPANION),
+             "a companion window is already open (the agent would act in it)"),
+            (51, answer("write_clipboard", 1, True, {"serial": S}),
+             "^write_clipboard did not answer written: true"),
+            (51, knob(test_screen_reset_by_open=True), "the test screen was disabled again"),
+            (51, knob(companion_field=False), "the test screen's editable field: not within"),
+            (51, knob(paste_lost=True), "the test screen logs the pasted text: not within"),
+            (51, knob(write_lines=2), "set on the phone` 2 times, want once"),
+            (51, knob(write_leaks=True), "helper log line(s) hold the written text"),
+            (51, knob(write_lock_lines=["lock: agent query: locked"]),
+             "^`lock: agent query: locked` came with no `lock: phone locked"),
+            (51, answer("write_clipboard", 2, True, {"serial": S}),
+             "with clipboard_sync = false: write_clipboard did not answer written: true"),
+            (51, answer("read_clipboard", 3, True,
+                        {"serial": S, "text": "Lantern test other", "sensitive": False}),
+             "with clipboard_sync = false: read_clipboard did not answer the second"),
+            # 52
+            (52, knob(notif_package="org.example.other"),
+             "the test notification is listed for 'org.example.other'"),
+            (52, knob(notif_listed_twice=True),
+             "entries with the test notification's title, want one"),
+            (52, answer("open_notification", 1, True, {"op": "opened", "win": 7,
+                                                       "reused": True}),
+             "open_notification reused a window (no companion window was open)"),
+            (52, focus_after(1), "the window open_notification opened took the keyboard focus"),
+            (52, knob(opened_stay_listed=True),
+             "the opened notification no longer listed: not within"),
+            (52, answer("open_notification", 2, True, {"op": "opened", "win": 99,
+                                                       "reused": False}),
+             "the second open_notification answered window 99"),
+            (52, knob(second_fire_display="56"), "the second notification fired on display 56"),
+            (52, focus_after(2), "KWin's active window changed after the second"),
+            # 53
+            (53, knob(unreadable=True), "item 53: the phone's lock state is unreadable"),
+            (53, answer("unlock_phone", 1, True, {"serial": S, "outcome": "already_unlocked",
+                                                  "detail": "x"}),
+             "call 1: unlock_phone answered 'already_unlocked' (detail 'x'), want "
+             "already_unlocked alone"),
+            (53, knob(unlock_lines=["lock: agent query: locked"]),
+             "call 1: `lock: agent query: locked` came with no `lock: phone locked"),
+            (53, knob(listed_locked=True), "call 1: list_phones lists the phone locked"),
+            (53, answer("unlock_phone", 2, True, {"serial": S, "outcome": "waiting"}),
+             "call 2: unlock_phone answered 'waiting'"),
+            # 54
+            (54, answer("unlock_phone", 1, True, waiting), "step 1: unlock_phone answered"),
+            (54, answer("unlock_phone", 2, True, dict(waiting, detail="unlock failed")),
+             "step 3: unlock_phone answered 'waiting' (detail 'unlock failed')"),
+            (54, knob(double_notice=True), "step 3: 2 Notify"),
+            (54, answer("unlock_phone", 3, True, unlocked),
+             "step 4: unlock_phone call 2 answered 'already_unlocked', want waiting"),
+            (54, knob(listed_locked=False), "step 3: list_phones does not list the phone locked"),
+            (54, knob(renotify_unreplaced=True), "did not replace id"),
+            (54, knob(router_line=True),
+             "step 4: the helper logged `router: unlock requested` with no PIN typed"),
+            (54, answer("read_clipboard", 1, True, {"serial": S, "text": "x",
+                                                    "sensitive": False}),
+             "step 5: read_clipboard on the locked phone answered its clipboard"),
+            (54, answer("unlock_phone", 5, True, unlocked),
+             "step 5a: unlock_phone answered 'already_unlocked', want waiting"),
+            (54, knob(unlocks_by_hand_at_dismiss=True), "was unlocked by hand during step 5a"),
+            (54, knob(stays_locked_after_pin=True), "deviceLocked=0: not within"),
+            (54, answer("unlock_phone", 6, True, waiting),
+             "step 7: unlock_phone answered 'waiting', want already_unlocked"),
+            (54, answer("read_clipboard", 2, False, {"error": "busy", "message": "m"}),
+             "step 7: read_clipboard after the unlock"),
+        ]
+        for i, (n, setup, want) in enumerate(cases):
+            with self.subTest(i=i, item=n, want=want):
+                world = Fake8bWorld()
+                extra = setup(world)
+                extra = extra if isinstance(extra, dict) else {}
+                _, error, _ = self.run_item(n, world, **extra)
+                self.assertIsInstance(error, dt.Fail)
+                if want.startswith("^"):
+                    self.assertTrue(str(error).startswith(want[1:]), str(error))
+                else:
+                    self.assertIn(want, str(error))
 
     # -- every 8b item
 

@@ -3360,6 +3360,15 @@ CLIP_PC_QUIET = 2.0  # item 51: s after an agent write that Klipper must still h
 SETTINGS_APPLY = 3.0  # item 51: s for a settings.toml edit to apply (as item 17)
 DISMISS_WAIT = 600  # item 54: s it waits for his dismissal of the unlock notice (capped)
 UNLOCK_LOG_GRACE = 3.0  # item 54: s for `unlock: ok in` to follow a read of unlocked
+# Items 51-54's deadlines (s) for state they wait on.
+FIELD_WAIT = 10  # 51: the test screen's editable field in read_tree
+PASTE_WAIT = 10  # 51: the test screen logs the pasted text
+LIST_WAIT = 10  # 52: list_notifications lists a posted test notification
+FIRE_WAIT = 15  # 52: the opened notification's intent fires (its marker in logcat)
+NOTIF_GONE_WAIT = 5  # 52: an opened notification is no longer listed
+HELPER_LOG_WAIT = 5  # 53: the helper logs the agent's lock read
+LOCK_CHANGE_WAIT = 15  # 54: deviceLocked follows KEYCODE_SLEEP / his unlock
+NOTICE_WAIT = 10  # 54: Lantern's "Unlock your <phone>" Notify after unlock_phone
 # Item 52 reads the phone's focused display again this long after an open settles (Task 4 P2: a
 # late PendingIntent.send could move the phone's focus after the focus-back).
 FOCUS_SETTLE = 3.0
@@ -6742,11 +6751,12 @@ class Suite:
             def field():
                 got, tree = read_tree(mcp, win)
                 return got and editable_element(tree)
-            target, _ = wait_until("the test screen's editable field", 10, field, interval=0.5)
+            target, _ = wait_until("the test screen's editable field", FIELD_WAIT, field,
+                                   interval=0.5)
             tool_ok(mcp, "tap", window=win, element=target)
             tool_ok(mcp, "press_key", window=win, key=PASTE_KEY)
             want = f"text={text1}"
-            _, secs = wait_until("the test screen logs the pasted text", 10,
+            _, secs = wait_until("the test screen logs the pasted text", PASTE_WAIT,
                                  lambda: want in [m for _, m in
                                                   logcat_since(since, ["LanternTest"])],
                                  interval=0.5)
@@ -6849,7 +6859,8 @@ class Suite:
                 title, text = synthetic(marker, 52)
                 posted.append(nid)
                 test_notify("post", nid, title, text, marker)
-                entry, secs = wait_until("list_notifications lists the test notification", 10,
+                entry, secs = wait_until("list_notifications lists the test notification",
+                                         LIST_WAIT,
                                          lambda: synthetic_entry(mcp, title), interval=0.5)
                 check(entry.get("package") == COMPANION,
                       f"the test notification is listed for {entry.get('package')!r}, want "
@@ -6858,7 +6869,7 @@ class Suite:
                 return marker, entry["key"]
 
             def fired(marker):
-                ds, secs = wait_until(f"notif={marker} in logcat", 15,
+                ds, secs = wait_until(f"notif={marker} in logcat", FIRE_WAIT,
                                       lambda: notif_markers(since, marker), interval=0.5)
                 at_once = top_focused_display()
                 time.sleep(FOCUS_SETTLE)  # an observation for the run sheet, not judged
@@ -6877,7 +6888,7 @@ class Suite:
             check(active_class() == before, "the window open_notification opened took the "
                                             "keyboard focus (KWin's active window changed; not "
                                             "printed)")
-            wait_until("the opened notification no longer listed", 5,
+            wait_until("the opened notification no longer listed", NOTIF_GONE_WAIT,
                        lambda: all(n.get("key") != key1 for n in tool_ok(
                            mcp, "list_notifications", serial=SERIAL).get("notifications", [])),
                        interval=0.5)
@@ -6925,7 +6936,8 @@ class Suite:
                       and "note" not in body,
                       f"call {n}: unlock_phone answered {body.get('outcome')!r} (detail "
                       f"{body.get('detail')!r}), want already_unlocked alone")
-                lines, _ = wait_until("the helper's `lock: agent query: unlocked`", 5,
+                lines, _ = wait_until("the helper's `lock: agent query: unlocked`",
+                                      HELPER_LOG_WAIT,
                                       lambda: (got := helper_lock_lines(since))
                                       and "lock: agent query: unlocked" in got and got,
                                       interval=0.3)
@@ -7018,8 +7030,8 @@ class Suite:
             since2 = phone_now()
             locked_by_item.append(True)
             adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
-            _, secs = wait_until("deviceLocked=1", 15, lambda: device_locked() is True,
-                                 interval=0.3)
+            _, secs = wait_until("deviceLocked=1", LOCK_CHANGE_WAIT,
+                                 lambda: device_locked() is True, interval=0.3)
             note(f"step 2: phone locked {secs:.1f} s after KEYCODE_SLEEP")
             # 3.
             calls3 = len(monitor.calls())
@@ -7028,7 +7040,7 @@ class Suite:
                   and body.get("note"),
                   f"step 3: unlock_phone answered {body.get('outcome')!r} (detail "
                   f"{body.get('detail')!r}), want waiting (no saved PIN) with its note")
-            shown, secs = wait_until(f"Notify {want!r}", 10, lambda: [
+            shown, secs = wait_until(f"Notify {want!r}", NOTICE_WAIT, lambda: [
                 c for c in notices_titled(monitor, want, calls3) if c["id"] is not None],
                 interval=0.2)
             check(len(shown) == 1, f"step 3: {len(shown)} Notify {want!r}, want one")
@@ -7119,7 +7131,8 @@ class Suite:
             got, secs = wait_until("the helper's `unlock: ok in` (Lantern's attempt)",
                                    MANUAL_WAIT, lantern_unlocked, interval=0.5)
             note(f"step 6: helper {got[-1]!r} {secs:.1f} s after the step was printed")
-            wait_until("deviceLocked=0", 15, lambda: device_locked() is False, interval=0.3)
+            wait_until("deviceLocked=0", LOCK_CHANGE_WAIT, lambda: device_locked() is False,
+                       interval=0.3)
             locked_by_item.clear()
             note("step 6: deviceLocked=0")
             # 7.
