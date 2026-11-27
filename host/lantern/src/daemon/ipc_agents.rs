@@ -126,6 +126,17 @@ pub(super) enum Wait {
 /// `unlock_unavailable`'s message: the prompt never started, or it is gone.
 const NO_PROMPT: &str = "Lantern's unlock prompt is not running";
 
+/// The answer for a request that would wait on a prompt that is not running: the tool
+/// `unlock_unavailable`, a clipboard call (`clip`) `locked`.
+fn no_prompt(clip: bool) -> AgentError {
+    if clip {
+        let msg = "phone locked; Lantern's unlock prompt is not running";
+        error(code::LOCKED, msg)
+    } else {
+        error(code::UNLOCK_UNAVAILABLE, NO_PROMPT)
+    }
+}
+
 /// What an action's task and the hub share. The task sends each frame only while holding the
 /// lock and only while not `stopped`, and records where its pointer is down; the hub stops it
 /// under the same lock and cancels the pointer at `down`. So once the hub has stopped a task,
@@ -1074,6 +1085,8 @@ impl Hub {
             return Ok(());
         };
         if !self.prompt_running() {
+            // A prompt found gone by a refused event: nothing may still wait on it.
+            self.unlock_waits_end();
             self.reply_now(cid, id, Err(error(code::UNLOCK_UNAVAILABLE, NO_PROMPT)));
             return Ok(());
         }
@@ -1137,18 +1150,41 @@ impl Hub {
                 serial: serial.to_owned(),
                 ask: rid,
             });
-            // A refused send only marks the prompt gone: never wait out the limit for it.
-            if self.prompt_running() {
-                return;
+            // A refused send only marks the prompt gone: never wait out the limit for it (this
+            // ask and any other still waiting on the prompt).
+            if !self.prompt_running() {
+                self.unlock_waits_end();
             }
+            return;
         }
-        let reply = if clip {
-            let msg = "phone locked; Lantern's unlock prompt is not running";
-            error(code::LOCKED, msg)
-        } else {
-            error(code::UNLOCK_UNAVAILABLE, NO_PROMPT)
-        };
-        self.answer(rid, Err(reply));
+        self.answer(rid, Err(no_prompt(clip)));
+    }
+
+    /// The unlock prompt is gone (its task ended: its answers channel closed, or it refused an
+    /// event): from now on it counts as not running, and every request waiting on its answer
+    /// is answered at once (the tool `unlock_unavailable`, a clipboard call `locked`).
+    pub fn unlock_prompt_gone(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.lock_events.is_some() && !self.prompt_gone.swap(true, Ordering::Relaxed) {
+            tracing::warn!("unlock prompt gone; agents' unlocks are answered unavailable");
+        }
+        self.unlock_waits_end();
+    }
+
+    /// Answers every `Wait::Unlock` at once as with no prompt.
+    fn unlock_waits_end(&mut self) {
+        let waiting: Vec<(u64, bool)> = self
+            .agents
+            .pending
+            .iter()
+            .filter_map(|(rid, p)| match &p.wait {
+                Wait::Unlock { clip, .. } => Some((*rid, *clip)),
+                _ => None,
+            })
+            .collect();
+        for (rid, clip) in waiting {
+            self.answer(rid, Err(no_prompt(clip)));
+        }
     }
 
     /// The unlock prompt's answer: credited only to the waiting `Wait::Unlock` with its `ask`

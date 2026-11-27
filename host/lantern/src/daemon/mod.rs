@@ -1136,9 +1136,11 @@ where
                 match answer {
                     // The prompt's answer to an agent's `unlock_phone` (Plan 8b).
                     Some(answer) => hub.agent_unlock(answer),
+                    // The prompt's task ended: whatever waits on it is answered now.
                     None => {
                         tracing::debug!("agent unlock answers closed");
                         agent_unlocks = None;
+                        hub.unlock_prompt_gone();
                     }
                 }
             }

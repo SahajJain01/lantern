@@ -3772,6 +3772,34 @@ mod unlock_phone {
         daemon.shutdown().await;
     }
 
+    /// G2 (fix round 1): the prompt ends (its task gone: both of its channels close) while
+    /// asks wait on it: they are answered `unlock_unavailable` at once, never at the limit, and
+    /// later calls are answered so without a `lock_query`.
+    #[tokio::test]
+    async fn prompt_gone_mid_ask_answers_unlock_unavailable_at_once() {
+        let want = (
+            code::UNLOCK_UNAVAILABLE.to_owned(),
+            "Lantern's unlock prompt is not running".to_owned(),
+        );
+        // The default 80 s unlock limit: an answer within STEP is not the deadline's.
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let (first, _) = asked(&mut agent, &mut helper, &mut prompt, true).await;
+        let (second, _) = asked(&mut agent, &mut helper, &mut prompt, false).await;
+        let started = Instant::now();
+        drop(prompt);
+        let mut got = vec![agent.next_reply().await, agent.next_reply().await];
+        assert!(started.elapsed() < STEP, "waited for the limit");
+        got.sort_by_key(|(id, _)| *id);
+        assert_eq!((got[0].0, got[1].0), (first, second));
+        for (_, reply) in got {
+            assert_eq!(err_code(reply), want);
+        }
+        assert_eq!(err_code(agent.ask(unlock("dev")).await), want);
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+    }
+
     #[tokio::test]
     async fn unlock_is_not_paused() {
         let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
