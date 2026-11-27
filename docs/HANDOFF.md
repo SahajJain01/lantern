@@ -15,8 +15,8 @@ Start here in a new session. Read this file, then `README.md`, then the spec
 - **Plan 8b** (`docs/superpowers/plans/2026-11-25-lantern-mcp-b.md`; design amendments 23–27):
   five more agent tools, `unlock_phone`, `read_clipboard`, `write_clipboard`,
   `list_notifications`, `open_notification`. **Built on branch `plan8b-mcp`** (worktree
-  `.worktrees/plan8b`, base `main` `87903fb`), **device acceptance not run yet** (see "Plan 8b
-  device acceptance (pending)"). Device steps were deferred to that one run. Tasks 1–4 passed
+  `.worktrees/plan8b`, base `main` `87903fb`), **device acceptance passed on 28 Nov** (see "Plan 8b
+  device acceptance (passed 28 Nov)"; item 54 not run: his Remember row was on, so B4 ran). Device steps were deferred to that one run. Tasks 1–4 passed
   review (Task 2 after a rulings round, Task 3 after one fix round); Task 5 passed after one fix
   round; these docs (Task 6) after two fix rounds. The carry-over
   wave A (the clipboard's stamp-0 echo, the pause re-check for a deferred notification open,
@@ -449,9 +449,33 @@ Connect, or is switched on from its tray row. While connected it is kept awake, 
 selected, and its screen stays on unless `screen_off = true`. Each phone's apps are a top-level
 category in the launcher, named after the phone.
 
-### Plan 8b device acceptance (pending)
+### Plan 8b device acceptance (passed 28 Nov)
 
-Not run yet. Run from `.worktrees/plan8b` (branch `plan8b-mcp`, on `main` `87903fb` with Plan
+**Result (27-28 Nov, operator W56, build `plan8b-mcp` `48f1723`/`681a3b0`, docs-only between):**
+- B1 (27 Nov 20:34): Xiaomi found unlocked, Motorola locked; both live; Motorola `remember_pin=True`,
+  1 saved, so B4 ran and B3 (item 54) was skipped ("item 54 not run: the Remember row is on").
+  The install was pinned to the Motorola (`LANTERN_SERIAL`) while another workstream held the
+  Xiaomi; the pin came off and `plan8b-mcp` was reinstalled before B2 (28 Nov 04:28).
+- B4 PASS: locked after 2 s; `unlock_phone` `outcome=unlocked detail=none` in 7.3 s; one
+  `saved PIN: handed to the session`, `unlock result ok=true`, `saved PIN: unlocked the phone`, no
+  forgotten; no unlock notice on screen; the second call `already_unlocked` (0.36 s); 1 saved.
+- B2: item 53 PASS; item 51 PASS (after his OK to seed: the Xiaomi's clipboard held no text);
+  item 52 PASS on four consecutive runs after one FAIL on its first run ("KWin's active window
+  changed after the second open_notification"; lanternd's journal shows no open, activation or
+  token at that reused open, and the check compares with a sample taken about 7 s earlier, so a
+  desktop activation in between fails it; known minor). Klipper's text was unchanged throughout.
+- Checked while there: `getPrimaryClip()` works outside a change callback; `KEYCODE_PASTE` pastes
+  into the test screen; item 52's focused display was the notification's display at once and 3 s
+  later (no other window of his was open); a 409600-char clip wrote and read back whole (no
+  binder failure at 400 KB).
+- B5: every compare `SAME`/`AS FOUND` (flags, 1 saved, `same3`, `a11y`, `toml`, `choices`, `unit`,
+  both phones' lock after locking the Motorola back with the one `KEYCODE_SLEEP` line). The
+  Quit was the tray's own Quit row (sent through the tray menu's D-Bus `Event`). The sheet missed
+  one step, run as the Plan 5 + 6 sheet's 9f right after the Quit: `device_test.py
+  --restore-permissions` (item 52 grants the Xiaomi's `POST_NOTIFICATIONS`; it was revoked, not
+  granted before). The Xiaomi's clipboard holds the disposable seed text.
+
+Run from `.worktrees/plan8b` (branch `plan8b-mcp`, on `main` `87903fb` with Plan
 8a; wave A merged at `14259d8`), after its final review and the full gate passed. It follows the
 Plan 8a sheet's rules and adds its own below. It reads the item descriptions from the code of
 `plan8b-mcp` (items 51–54 in `tools/device_test.py`).
@@ -925,6 +949,7 @@ B5. **Restore** (also the end after any stop). Each phone as B1 found it. With l
 
    ```sh
    python3 tools/acc.py --dir ~/lantern-acceptance-8b wait-down 20e9318 ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run -- python3 tools/device_test.py --restore-permissions
    python3 tools/acc.py --dir ~/lantern-acceptance-8b flags
    python3 tools/acc.py --dir ~/lantern-acceptance-8b saved-pins ZD222LMDFV
    python3 tools/acc.py --dir ~/lantern-acceptance-8b same3 20e9318
@@ -4550,6 +4575,14 @@ Lantern, so the phone display keeps that aspect and the PC window letterboxes in
     the state-file write, and the test drops its rig once it sees the item, which can cancel the
     task before the line (a missing log line, never a PIN in the log). Fix: wait for the line
     before dropping the rig. Seen once in six gate runs on 27 Nov.
+  - (Item 52) Its "KWin's active window unchanged" check after the second open compares with a
+    sample taken before the first open (about 7 s earlier), so an unrelated desktop activation
+    in that span fails it (seen once in five runs on 28 Nov). Fix: sample right before the
+    second open.
+  - (Self-test) `test_device_test.py`'s `test_two_phones_refuses_before_changing_anything`
+    reached the real `qdbus6` (a Klipper read) on 28 Nov with both phones attached and lanternd
+    live, on `681a3b0` as well (passed in the five gates on 27 Nov): the leak guard caught it;
+    its fake world misses the PC-clipboard read for that state. Found by W64.
   - (m-PC2) `lantern mcp`'s `tools/call` tasks are unbounded: each 6 MiB `write_clipboard` holds
     about 13 MiB of the agent's own process until lanternd answers (lanternd refuses past 8 in
     flight).
