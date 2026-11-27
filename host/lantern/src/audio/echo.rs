@@ -232,6 +232,48 @@ context.modules = [
         });
     }
 
+    /// The conf is rewritten at each canceller start with mode 0600, also over an existing file
+    /// with other text and mode 0644; an existing `lantern/` dir keeps its mode.
+    #[test]
+    fn conf_is_rewritten_0600_at_each_start() {
+        let stubs = Stubs::new();
+        stubs.write("default-source", "alsa_input.x\n");
+        let dir = stubs.dir.join("run/lantern");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let conf = dir.join("echo-cancel.conf");
+        let spoil = || {
+            std::fs::write(&conf, "context.modules = [ ]\nnot lantern's conf\n").unwrap();
+            std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        rt().block_on(async {
+            let mut audio = Audio::new(stubs.config());
+            audio.opened(3, meta());
+            for round in 1..=2 {
+                spoil();
+                audio.recording(3, true, true, mic(), Instant::now());
+                let on = pump(&mut audio, Duration::from_secs(5), |a| {
+                    a.state(3).echo == Some(EchoUse::On)
+                })
+                .await;
+                assert!(on, "round {round}: {:?}", audio.state(3));
+                assert_eq!(stubs.pipewire_pids().len(), round);
+                assert_eq!(
+                    std::fs::read_to_string(&conf).unwrap(),
+                    echo_conf(),
+                    "round {round}"
+                );
+                let mode = std::fs::metadata(&conf).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "round {round}");
+                let pw = stubs.pipewire_pids()[round - 1];
+                audio.recording(3, false, true, mic(), Instant::now());
+                assert!(wait(Duration::from_secs(1), || !alive(pw)).await);
+            }
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o750, "an existing dir's mode was changed");
+        });
+    }
+
     #[test]
     fn echo_not_ready_falls_back_to_the_default_source() {
         let stubs = Stubs::new();

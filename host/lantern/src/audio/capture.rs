@@ -8,7 +8,7 @@
 //! and the canceller lease, which kills them.
 
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
@@ -58,8 +58,10 @@ pub(super) struct Capture {
     pub(super) state: PcState,
     pub(super) echo: Option<EchoUse>,
     run: Option<Run>,
-    /// When the last start failed or was refused; the next waits `restart_every` after it.
-    last_fail: Option<Instant>,
+    /// When this window's last capture attempt failed or was refused, set by the capture task
+    /// itself (so it holds even when the app toggles recording before the hub handled the
+    /// failure); the next start waits until `restart_every` after it.
+    last_fail: Arc<Mutex<Option<Instant>>>,
 }
 
 /// A capture task (its number and stop flag). Dropping it sets the flag (from then on no block
@@ -83,7 +85,7 @@ impl Capture {
             state: PcState::Idle,
             echo: None,
             run: None,
-            last_fail: None,
+            last_fail: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -116,10 +118,13 @@ impl Capture {
         let every = ctx.config.restart_every;
         let delay = self
             .last_fail
+            .lock()
+            .unwrap()
             .map(|t| (t + every).saturating_duration_since(now))
             .unwrap_or_default();
         let stop = Arc::new(Stop::default());
         let job = Job {
+            last_fail: self.last_fail.clone(),
             stop: stop.clone(),
             config: ctx.config.clone(),
             events: ctx.events.clone(),
@@ -151,7 +156,7 @@ impl Capture {
         }
     }
 
-    pub(super) fn on_note(&mut self, note: &Note, now: Instant) {
+    pub(super) fn on_note(&mut self, note: &Note, _now: Instant) {
         if self.run.as_ref().map(|r| r.n) != Some(note.n) {
             return; // a stopped capture's news
         }
@@ -169,7 +174,6 @@ impl Capture {
             What::Refused(why) => {
                 self.state = PcState::Refused(why);
                 self.echo = None;
-                self.last_fail = Some(now);
                 tracing::warn!(
                     win = note.win,
                     n = note.n,
@@ -179,7 +183,6 @@ impl Capture {
             What::Failed | What::Exited | What::Stuck | What::NotStarted(_) => {
                 self.state = PcState::Failed(CAPTURE_FAILED);
                 self.echo = None;
-                self.last_fail = Some(now);
                 tracing::warn!(
                     win = note.win,
                     n = note.n,
@@ -193,6 +196,7 @@ impl Capture {
 
 /// What a capture task needs.
 struct Job {
+    last_fail: Arc<Mutex<Option<Instant>>>,
     stop: Arc<Stop>,
     config: Arc<AudioConfig>,
     events: mpsc::UnboundedSender<AudioEvent>,
@@ -221,6 +225,9 @@ impl Job {
             let Some(what) = self.once().await else {
                 return; // stopped
             };
+            if !matches!(what, What::Running(_)) {
+                *self.last_fail.lock().unwrap() = Some(Instant::now());
+            }
             self.send(what);
             tokio::time::sleep_until(started + self.config.restart_every).await;
         }
@@ -698,6 +705,50 @@ mod tests {
             );
             audio.recording(3, false, false, mic(), Instant::now());
             stubs.assert_no_monitor();
+        });
+    }
+
+    /// The once-a-minute restart limit holds when the app toggles recording off and on before
+    /// the hub handled the failure; a healthy capture toggled off and on starts again at once.
+    #[test]
+    fn toggling_does_not_bypass_the_restart_limit() {
+        let stubs = Stubs::new();
+        stubs.write("default-source", "alsa_input.x\n");
+        stubs.write("exit-now", "");
+        rt().block_on(async {
+            let mut audio = Audio::new(stubs.config());
+            audio.opened(3, meta());
+            audio.recording(3, true, false, mic(), Instant::now());
+            assert!(wait(Duration::from_secs(5), || stubs.pids().len() == 1).await);
+            let pid = stubs.pids()[0];
+            assert!(wait(Duration::from_secs(5), || !alive(pid)).await);
+            // Let the task see the end of its child; no event is handed to `audio`.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            audio.recording(3, false, false, mic(), Instant::now());
+            audio.recording(3, true, false, mic(), Instant::now());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                stubs.starts(),
+                1,
+                "a toggle restarted a failed capture at once"
+            );
+        });
+        let stubs = Stubs::new();
+        stubs.write("default-source", "alsa_input.x\n");
+        rt().block_on(async {
+            let mut audio = Audio::new(stubs.config());
+            audio.opened(3, meta());
+            audio.recording(3, true, false, mic(), Instant::now());
+            assert!(running(&mut audio, 3).await);
+            assert!(wait(Duration::from_secs(5), || stubs.starts() == 1).await);
+            audio.recording(3, false, false, mic(), Instant::now());
+            audio.recording(3, true, false, mic(), Instant::now());
+            assert!(running(&mut audio, 3).await);
+            let two = wait(Duration::from_secs(2), || stubs.starts() == 2).await;
+            assert!(
+                two,
+                "a healthy capture toggled off and on did not start again at once"
+            );
         });
     }
 
