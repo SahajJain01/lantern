@@ -4927,6 +4927,32 @@ mod clip_and_notifs {
         daemon.shutdown().await;
     }
 
+    /// His input between the spawn and the window's first `opened`: the deferred `notif_open`
+    /// is checked again at the `opened`; nothing goes to the helper and the agent gets
+    /// `user_active` with a `retry_ms`.
+    #[tokio::test]
+    async fn notif_open_deferred_to_opened_respects_his_input() {
+        let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
+        let (daemon, mut helper, opens) = rig(limits).await;
+        let (mut c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        helper.send(notif(K2, TWO, "Lantern test", "deferred", 1));
+        notifs_matching(&mut agent, |l| l.len() == 1).await;
+        let id = agent.call(open_notif(K2)).await;
+        let got = opens_until(&opens, 1).await;
+        assert_eq!(got[0].1, TWO);
+        his_frame(&mut c, &mut helper, his(w, PointerAction::Down)).await;
+        let (_c2, win) = start_window(&daemon.sock, &mut helper, TWO, 0).await;
+        helper.send(opened(win, 720, 1440));
+        let Err(e) = agent.reply(id).await else {
+            panic!("the deferred open was not paused");
+        };
+        assert_eq!(e.code, code::USER_ACTIVE);
+        assert!(e.retry_ms.is_some_and(|ms| ms > 0));
+        helper.assert_quiet(Duration::from_millis(300)).await;
+        daemon.shutdown().await;
+    }
+
     #[tokio::test]
     async fn reads_and_unlock_work_while_paused() {
         use lantern_proto::LockRead;

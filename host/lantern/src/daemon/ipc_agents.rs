@@ -2174,8 +2174,10 @@ impl Hub {
     /// The notifications' opens of window `win` on phone `serial` (its first `opened` has
     /// gone to the window, [`Self::agents_opened`]): each key still in the phone's list gets
     /// `notif_open{key, win}` to the helper and its agent `opened{win, reused: false}`; one
-    /// that went meanwhile sends nothing and is answered `no_notification`. Nothing goes to
-    /// the window. A wedged helper leaves the rest waiting: the session's end answers them.
+    /// that went meanwhile sends nothing and is answered `no_notification`, and one whose phone
+    /// he is using now (8a's pause, checked again here) sends nothing and is answered
+    /// `user_active` with its `retry_ms`. Nothing goes to the window. A wedged helper leaves
+    /// the rest waiting: the session's end answers them.
     pub(super) async fn agents_notif_opens(
         &mut self,
         serial: &str,
@@ -2210,6 +2212,18 @@ impl Hub {
                     self.answer(rid, Err(error(code::NO_NOTIFICATION, msg)));
                 }
                 Some((pkg, user)) => {
+                    // An action: his input since the call pauses it as at the call (Decision 8).
+                    if let Err(paused) = self.paused(serial) {
+                        tracing::info!(
+                            rid,
+                            serial,
+                            key,
+                            win,
+                            "agent notif_open: he used the phone before its window opened"
+                        );
+                        self.answer(rid, Err(paused));
+                        continue;
+                    }
                     self.notif_open(serial, &key, &pkg, user, win).await?;
                     self.answer(rid, Ok(AgentResult::Opened { win, reused: false }));
                 }
