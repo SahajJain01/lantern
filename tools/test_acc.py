@@ -4553,7 +4553,9 @@ class Plan8bSheetTests(unittest.TestCase):
         text = " ".join((HERE.parent / "docs/HANDOFF.md").read_text().split())
         for words in ("Plan 8a** was accepted and merged to local `main` (`87903fb`, 27 Nov), "
                       "**except its run-sheet step R7**",
-                      "**Built on branch `plan8b-mcp`**", "**device acceptance not run yet**",
+                      "**Built on branch `plan8b-mcp`**", "**device acceptance passed on 28 Nov**",
+                      "### Plan 8b device acceptance (passed 28 Nov)",
+                      "--restore-permissions` (item 52 grants the Xiaomi's `POST_NOTIFICATIONS`;",
                       "## Plan 8b decisions (Sahaj may override)",
                       "- **All of Plan 8b on a device**", "- **Plan 8b (deferred after the final"):
             self.assertIn(words, text)
@@ -4654,13 +4656,19 @@ class Plan8bSheetTests(unittest.TestCase):
             for i, l in enumerate(lines):
                 argv = plan8b_argv(l)
                 if (argv[:1] in (["connect"], ["restore-flags"], ["reconnect"])
-                        or "build.py install" in l or "device_test.py" in l
+                        or "build.py install" in l
+                        or ("device_test.py" in l and "--restore-permissions" not in l)
                         or "systemctl --user start lanternd" in l):
                     starts += 1
                     with self.subTest(b=b, line=l):
                         self.assertGreater(i, 0)
                         self.assertEqual(plan8b_argv(lines[i - 1])[:2], ["journal", "pin"])
         self.assertEqual(starts, 8)  # B1 1, B2 1, B3 2, B4 1, B5 restore-flags, start, reconnect
+        # B5's --restore-permissions runs with lanternd down (it starts no session): right after
+        # the Quit's wait-down, before the start.
+        b5 = [plan8b_argv(l) for l in plan8b_lines(steps["B5"]) if l.startswith(PREFIX8B)]
+        rp = next(i for i, a in enumerate(b5) if "--restore-permissions" in a)
+        self.assertEqual(b5[rp - 1][:1], ["wait-down"])
         b5 = steps["B5"]
         first = plan8a_blocks(b5)[0].split("\n")
         first = [l.strip() for l in first if l.strip()]
