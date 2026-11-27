@@ -98,11 +98,26 @@ impl TryFrom<u8> for Kind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One frame. Its `Debug` prints an audio payload as its size only (never a sample); other kinds
+/// print their payload bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Frame {
     pub kind: Kind,
     pub stream: u32,
     pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("Frame");
+        d.field("kind", &self.kind).field("stream", &self.stream);
+        if self.kind == Kind::Audio {
+            d.field("payload", &format_args!("{} bytes", self.payload.len()));
+        } else {
+            d.field("payload", &self.payload);
+        }
+        d.finish()
+    }
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -3133,6 +3148,41 @@ mod tests {
         for x in secret.iter().filter(|x| **x >= 100) {
             assert!(!e.contains(&x.to_string()), "sample {x} in {e}");
         }
+    }
+
+    /// Fix round 1 (G4): a frame's `Debug` never prints an audio payload's samples (only their
+    /// count), so a stray `?frame` in lanternd can't log a call.
+    #[test]
+    fn frame_debug_never_prints_audio_samples() {
+        let secret = SECRET.as_bytes();
+        let mut payload = golden_block().encode()[..9].to_vec();
+        payload.extend_from_slice(&secret[..20]);
+        let f = Frame {
+            kind: Kind::Audio,
+            stream: 3,
+            payload,
+        };
+        for text in [format!("{f:?}"), format!("{f:#?}")] {
+            assert!(text.contains("29 bytes"), "{text}");
+            assert!(!text.contains("zq7") && !text.contains("5813"), "{text}");
+            for x in secret[..20].iter().filter(|x| **x >= 100) {
+                assert!(!text.contains(&x.to_string()), "sample {x} in {text}");
+            }
+        }
+        assert_eq!(
+            format!("{f:?}"),
+            "Frame { kind: Audio, stream: 3, payload: 29 bytes }"
+        );
+        // Other kinds keep their payload in Debug (test messages rely on it).
+        let v = Frame {
+            kind: Kind::Video,
+            stream: 1,
+            payload: vec![7, 8],
+        };
+        assert_eq!(
+            format!("{v:?}"),
+            "Frame { kind: Video, stream: 1, payload: [7, 8] }"
+        );
     }
 
     #[test]
