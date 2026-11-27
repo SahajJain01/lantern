@@ -1808,6 +1808,122 @@ pub async fn spawn(
 }
 
 #[cfg(test)]
+mod agent_ask_tests {
+    use super::*;
+    use std::process::{Child, Command};
+
+    /// A private `dbus-daemon` in a scratch dir (never the real session bus), killed on drop.
+    struct PrivateBus {
+        child: Child,
+        dir: PathBuf,
+        address: String,
+    }
+
+    impl PrivateBus {
+        fn start() -> Self {
+            let dir = std::env::temp_dir().join(format!("lantern-unit-bus-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let config = dir.join("bus.conf");
+            std::fs::write(
+                &config,
+                format!(
+                    "<busconfig><type>session</type><listen>unix:dir={}</listen>\
+                     <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                     <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n",
+                    dir.display()
+                ),
+            )
+            .unwrap();
+            let mut child = Command::new("dbus-daemon")
+                .args(["--nofork", "--print-address=1"])
+                .arg(format!("--config-file={}", config.display()))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("run dbus-daemon");
+            let mut line = String::new();
+            let stdout = child.stdout.take().unwrap();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line).unwrap();
+            let address = line.trim().to_owned();
+            assert!(address.starts_with("unix:"), "dbus-daemon printed {line:?}");
+            Self {
+                child,
+                dir,
+                address,
+            }
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// G5 (fix round 1): a lookup task that died (it never panics in Lantern; forced here)
+    /// answers the asks waiting on it; nothing hangs.
+    #[tokio::test]
+    async fn a_lookup_that_died_answers_its_asks() {
+        tokio::time::timeout(Duration::from_secs(20), lookup_died_case())
+            .await
+            .expect("the case did not finish within 20 s");
+    }
+
+    async fn lookup_died_case() {
+        let bus = PrivateBus::start();
+        let conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let (notices, _actions) = Notices::new(conn).await.unwrap();
+        let (_view_tx, view) = watch::channel(View::default());
+        let (pins, _pins_rx) = mpsc::channel(1);
+        let (agent, mut answers) = mpsc::unbounded_channel();
+        let mut run = Run {
+            notices,
+            locks: HashMap::new(),
+            generation: 0,
+            asking: None,
+            queued: VecDeque::new(),
+            view,
+            prompt: Prompt::kdialog(),
+            pins,
+            saved: None,
+            rejected: Rejections::default(),
+            lookups: JoinSet::new(),
+            lookup_ids: HashMap::new(),
+            chores: JoinSet::new(),
+            mutexes: HashMap::new(),
+            handoffs: 0,
+            agent: Some(agent),
+            agent_gone: false,
+        };
+        let lock = run.lock("s1");
+        lock.stretch = true;
+        lock.auto = Auto::Looking { stretch: 0 };
+        run.on_agent_ask("s1".into(), 7).await;
+        assert!(answers.try_recv().is_err(), "held for the lookup");
+        let task = run.lookups.spawn(async { panic!("forced lookup death") });
+        run.lookup_ids.insert(task.id(), ("s1".into(), 0));
+        let done = run.lookups.join_next_with_id().await;
+        run.on_lookup_done(done).await;
+        assert_eq!(
+            answers.try_recv().unwrap(),
+            AgentUnlock {
+                ask: 7,
+                outcome: UnlockOutcome::Waiting,
+                detail: Some(unlock_detail::NO_SAVED_PIN),
+            }
+        );
+        assert!(!run.lock("s1").auto.busy());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     /// (g): a save's completion handled after a newer rejection of that phone keeps it
     /// rejected; one spawned after the last rejection lifts it.

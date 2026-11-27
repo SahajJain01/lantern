@@ -3800,6 +3800,50 @@ mod unlock_phone {
         daemon.shutdown().await;
     }
 
+    /// G5 (fix round 1): a `lock_state` whose id is another kind of waiting request (a tree
+    /// read on the same phone) answers nothing; that request still takes its own answer.
+    #[tokio::test]
+    async fn lock_state_for_another_kind_of_request_is_dropped() {
+        let (daemon, mut helper, _prompt) = prompt_rig(AgentLimits::default()).await;
+        let (_c, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(AgentCall::ReadTree { win: w }).await;
+        let rid = ui_tree_id(&mut helper, w).await;
+        helper.send(lock_state(rid, LockRead::Unlocked));
+        helper.send(lock_state(rid, LockRead::Locked));
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        helper.send(golden_tree(rid, w));
+        assert!(matches!(
+            agent.reply(id).await,
+            Ok(AgentResult::Tree { .. })
+        ));
+        daemon.shutdown().await;
+    }
+
+    /// G5 (fix round 1): an `AgentUnlock` for a request still waiting on its lock read (not yet
+    /// asked of the prompt) answers nothing; the read's own `lock_state` still answers it.
+    #[tokio::test]
+    async fn unlock_answer_for_a_lock_read_is_dropped() {
+        let (daemon, mut helper, mut prompt) = prompt_rig(AgentLimits::default()).await;
+        let mut agent = FakeAgent::connect(&daemon.sock).await;
+        let id = agent.call(unlock("dev")).await;
+        let rid = lock_query_id(&mut helper).await;
+        prompt.answer(rid, UnlockOutcome::Unlocked, None);
+        prompt.answer(
+            rid,
+            UnlockOutcome::Waiting,
+            Some(unlock_detail::NO_SAVED_PIN),
+        );
+        assert_no_reply(&mut agent, Duration::from_millis(300)).await;
+        helper.send(lock_state(rid, LockRead::Unlocked));
+        assert_eq!(
+            agent.reply(id).await,
+            unlock_result(UnlockOutcome::AlreadyUnlocked, None)
+        );
+        prompt.assert_quiet(Duration::from_millis(100)).await;
+        daemon.shutdown().await;
+    }
+
     #[tokio::test]
     async fn unlock_is_not_paused() {
         let limits = limits_with(|l| l.user_pause = Duration::from_secs(60));
@@ -3915,13 +3959,10 @@ mod unlock_phone {
                 agent.reply(id).await,
                 unlock_result(UnlockOutcome::Unlocked, None)
             );
-            assert!(
-                !agent
-                    .ask(AgentCall::ListPhones)
-                    .await
-                    .is_ok_and(|r| matches!(r, AgentResult::Phones { phones } if phones[0].locked)),
-                "the phone still reads locked"
-            );
+            let Ok(AgentResult::Phones { phones }) = agent.ask(AgentCall::ListPhones).await else {
+                panic!("list_phones failed");
+            };
+            assert!(!phones[0].locked, "the phone still reads locked");
         }
         assert_no_unlock_frame(&mut helper).await;
         daemon.shutdown().await;

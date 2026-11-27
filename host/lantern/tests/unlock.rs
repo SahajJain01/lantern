@@ -3507,7 +3507,7 @@ async fn asks_are_answered_on_every_attempt_end() {
             fake: Some(FakeSecrets {
                 items: item_2468(),
                 collection_locked: true,
-                delay: Some(Duration::from_millis(300)),
+                delay: Some(Duration::from_millis(600)),
                 ..Default::default()
             }),
             call: Duration::from_secs(2),
@@ -3518,6 +3518,9 @@ async fn asks_are_answered_on_every_attempt_end() {
     .await;
     rig.send(agent_locked()).await;
     rig.ask("s1", 7).await;
+    // Held for the lookup (each wallet call takes 600 ms here), not answered at once.
+    rig.assert_no_answer_within(Duration::from_millis(300))
+        .await;
     assert_eq!(
         rig.next_answer().await,
         waiting(7, unlock_detail::NO_SAVED_PIN)
