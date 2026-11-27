@@ -30,6 +30,12 @@ final class ClipSync {
     private long lastStamp;
     /** The latest PC copy that arrived while the phone was locked, until unlock. Guarded by this. */
     private String held;
+    /**
+     * The text an agent's {@code clip_write} is setting, while its echo is owed: the listener's
+     * fire for it is not sent to the PC. Spent by the first matching change with a non-zero
+     * stamp; with stamp 0 it holds until a change with other text. Guarded by this.
+     */
+    private String agentEcho;
 
     /**
      * @param toHost sends {@code clip{text}} to lanternd
@@ -71,7 +77,26 @@ final class ClipSync {
             if (stamp != 0 && stamp == lastStamp) {
                 return;
             }
-            lastStamp = stamp;
+            // A null or empty read (the phone locked between two fires of one clip, or an empty
+            // clip) is not other text: it neither records its stamp nor spends or clears the
+            // agent's echo, so a repeat fire of the agent's write is still skipped.
+            boolean blank = text == null || text.isEmpty();
+            if (!blank) {
+                lastStamp = stamp;
+            }
+            if (agentEcho != null && !blank) {
+                if (agentEcho.equals(text)) {
+                    // The agent's own write: nothing sent, nothing else changed. A stamped fire
+                    // spends the skip (its repeat is dropped by the stamp check above, and his
+                    // later copy of the same text, a new stamp, is sent). An unstamped fire can't
+                    // be told from its repeat, so the skip holds until other text arrives.
+                    if (stamp != 0) {
+                        agentEcho = null;
+                    }
+                    return;
+                }
+                agentEcho = null; // another change: the echo is no longer owed
+            }
             if (text != null) {
                 held = null; // the phone is readable and its copy is newer than any held PC copy
             }
@@ -127,6 +152,27 @@ final class ClipSync {
             lastFromHost = text;
         }
         writeHeld.accept(text);
+    }
+
+    /**
+     * An agent is about to set {@code text} as the phone's clip: the next phone change, if it is
+     * that text, is its echo and is not sent. The PC's echo is forgotten and a PC copy held
+     * while locked is dropped (the agent's text replaces the PC's on the phone, and the older
+     * copy must not land on top of it at the unlock). Call before the clip is set.
+     */
+    void agentWrites(String text) {
+        synchronized (this) {
+            agentEcho = text;
+            lastFromHost = null;
+            held = null;
+        }
+    }
+
+    /** The agent's write failed: no echo to expect. */
+    void agentWriteFailed() {
+        synchronized (this) {
+            agentEcho = null;
+        }
     }
 
     /** The session is over: forgets the held PC copy, so a late {@link #unlocked} writes nothing. */

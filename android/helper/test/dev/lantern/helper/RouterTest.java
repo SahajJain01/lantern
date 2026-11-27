@@ -1480,6 +1480,186 @@ public final class RouterTest {
         }
     }
 
+    /** Extras that record lock_query, clip_read and clip_write calls; clip_write texts kept apart. */
+    static Router.Extras agentRecording(List<String> got, List<String> texts) {
+        return new Router.Extras() {
+            @Override
+            public void ime(int display, String op, String text) {
+            }
+
+            @Override
+            public void clip(String text) {
+            }
+
+            @Override
+            public void lockQuery(long id) {
+                got.add("lock_query " + id);
+            }
+
+            @Override
+            public void clipRead(long id) {
+                got.add("clip_read " + id);
+            }
+
+            @Override
+            public void clipWrite(long id, String text) {
+                texts.add(text);
+                got.add("clip_write " + id);
+            }
+        };
+    }
+
+    /** Sends {@code json} on stream 0 and returns the extras call it made; the router answers nothing itself. */
+    static void agentCall(String json, String want, String wantText) throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        List<String> texts = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(agentRecording(got, texts)))) {
+            r.hello();
+            r.send(0, json);
+            Rig.await(want, 2000, () -> got.size() == 1);
+            eq(want, got.get(0), "extras call");
+            if (wantText != null) {
+                check(wantText.equals(texts.get(0)), "the text reaches extras whole");
+            }
+            r.open(1); // the session goes on
+            r.send(0, "{\"t\":\"bye\"}");
+            r.awaitExit(2000);
+            for (Proto.Frame f = r.frame(); f != null; f = r.frame()) {
+                String p = new String(f.payload, java.nio.charset.StandardCharsets.UTF_8);
+                check(!p.contains("lock_state") && !p.contains("clip_result"), "the router answered itself");
+            }
+            synchronized (r.logs) {
+                for (String l : r.logs) {
+                    check(!l.contains("5813"), "a log line carries the text: " + l);
+                }
+            }
+        }
+    }
+
+    static void lock_query_calls_extras_with_the_id() throws Exception {
+        agentCall("{\"t\":\"lock_query\",\"id\":51}", "lock_query 51", null);
+    }
+
+    static void clip_read_calls_extras_with_the_id() throws Exception {
+        agentCall("{\"t\":\"clip_read\",\"id\":52}", "clip_read 52", null);
+    }
+
+    static void clip_write_calls_extras_with_id_and_text() throws Exception {
+        agentCall("{\"t\":\"clip_write\",\"id\":53,\"text\":\"zq7-agent-secret-5813 \u2713\"}", "clip_write 53",
+            "zq7-agent-secret-5813 \u2713");
+        char[] max = new char[Proto.MAX_CLIP];
+        java.util.Arrays.fill(max, 'b');
+        agentCall("{\"t\":\"clip_write\",\"id\":0,\"text\":\"" + new String(max) + "\"}", "clip_write 0",
+            new String(max)); // exactly MAX_CLIP: fine
+    }
+
+    /** A protocol error on stream 0 for {@code json}; extras never called, nothing of {@code secret} logged. */
+    static Msg agentProtocolError(int stream, String json) throws Exception {
+        List<String> got = Collections.synchronizedList(new ArrayList<>());
+        List<String> texts = Collections.synchronizedList(new ArrayList<>());
+        try (Rig r = new Rig(rt -> rt.setExtras(agentRecording(got, texts)))) {
+            r.hello();
+            r.open(1);
+            r.send(stream, json);
+            Msg e = r.control(0);
+            eq("error", e.t, "error for a frame of " + json.length() + " chars on stream " + stream);
+            r.awaitExit(2000);
+            check(got.isEmpty(), "nothing reached extras");
+            synchronized (r.logs) {
+                for (String l : r.logs) {
+                    check(!l.contains("5813") && !l.contains("aaaa"), "log carries the value");
+                }
+            }
+            return e;
+        }
+    }
+
+    static void clip_write_over_max_clip_is_a_protocol_error_by_size() throws Exception {
+        char[] over = new char[Proto.MAX_CLIP];
+        java.util.Arrays.fill(over, 'a');
+        over[0] = '\u00e9'; // one UTF-8 byte over
+        Msg e = agentProtocolError(0, "{\"t\":\"clip_write\",\"id\":1,\"text\":\"" + new String(over) + "\"}");
+        eq("clip_write.text of " + (Proto.MAX_CLIP + 1) + " bytes exceeds MAX_CLIP", e.str("msg"), "msg names the size");
+    }
+
+    static void empty_clip_write_is_a_protocol_error() throws Exception {
+        for (String json : new String[] {
+            "{\"t\":\"clip_write\",\"id\":1,\"text\":\"\"}",
+            "{\"t\":\"clip_write\",\"id\":1}",
+            "{\"t\":\"clip_write\",\"id\":1,\"text\":5813}",
+            "{\"t\":\"clip_write\",\"id\":1,\"text\":true}",
+        }) {
+            eq("bad clip_write", agentProtocolError(0, json).str("msg"), "msg");
+        }
+    }
+
+    static void bad_ids_are_protocol_errors_without_the_value() throws Exception {
+        String[][] frames = {
+            {"bad lock_query", "{\"t\":\"lock_query\"}"},
+            {"bad lock_query", "{\"t\":\"lock_query\",\"id\":-5813}"},
+            {"bad lock_query", "{\"t\":\"lock_query\",\"id\":\"zq7-agent-secret-5813\"}"},
+            {"bad clip_read", "{\"t\":\"clip_read\"}"},
+            {"bad clip_read", "{\"t\":\"clip_read\",\"id\":-5813}"},
+            {"bad clip_read", "{\"t\":\"clip_read\",\"id\":\"zq7-agent-secret-5813\"}"},
+            {"bad clip_write", "{\"t\":\"clip_write\",\"text\":\"zq7-agent-secret-5813\"}"},
+            {"bad clip_write", "{\"t\":\"clip_write\",\"id\":-5813,\"text\":\"zq7-agent-secret-5813\"}"},
+            {"bad clip_write", "{\"t\":\"clip_write\",\"id\":true,\"text\":\"zq7-agent-secret-5813\"}"},
+        };
+        for (String[] f : frames) {
+            eq(f[0], agentProtocolError(0, f[1]).str("msg"), "msg");
+        }
+    }
+
+    static void agent_requests_on_a_window_stream_are_protocol_errors() throws Exception {
+        for (String json : new String[] {
+            "{\"t\":\"lock_query\",\"id\":1}",
+            "{\"t\":\"clip_read\",\"id\":1}",
+            "{\"t\":\"clip_write\",\"id\":1,\"text\":\"zq7-agent-secret-5813\"}",
+            "{\"t\":\"lock_state\",\"id\":1,\"state\":\"locked\"}",
+            "{\"t\":\"clip_result\",\"id\":1}",
+        }) {
+            Msg e = agentProtocolError(1, json);
+            check(!e.str("msg").contains("5813"), "msg never names the value");
+        }
+    }
+
+    static void lock_state_and_clip_result_from_the_host_are_protocol_errors() throws Exception {
+        for (String json : new String[] {
+            "{\"t\":\"lock_state\",\"id\":1,\"state\":\"locked\"}",
+            "{\"t\":\"clip_result\",\"id\":1,\"text\":\"zq7-agent-secret-5813\"}",
+        }) {
+            Msg e = agentProtocolError(0, json);
+            check(e.str("msg").contains("not valid"), "msg: " + e.str("msg"));
+        }
+    }
+
+    static void a_throwing_clip_write_handler_is_logged_by_class() throws Exception {
+        try (Rig r = new Rig(rt -> rt.setExtras(new Router.Extras() {
+            @Override
+            public void ime(int display, String op, String text) {
+            }
+
+            @Override
+            public void clip(String text) {
+            }
+
+            @Override
+            public void clipWrite(long id, String text) {
+                throw new IllegalStateException("Synthetic " + text);
+            }
+        }))) {
+            r.hello();
+            r.send(0, "{\"t\":\"clip_write\",\"id\":3,\"text\":\"zq7-agent-secret-5813\"}");
+            r.open(4); // still serving
+            synchronized (r.logs) {
+                check(r.logs.contains("router: clip_write handler failed: java.lang.IllegalStateException"), "logged: " + r.logs);
+                for (String l : r.logs) {
+                    check(!l.contains("Synthetic") && !l.contains("5813"), "a handler's message reached the log: " + l);
+                }
+            }
+        }
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -1550,6 +1730,15 @@ public final class RouterTest {
             {"ui_type_for_unknown_window_answers_no_window", (Case) RouterTest::ui_type_for_unknown_window_answers_no_window},
             {"ui_type_bad_fields_are_a_protocol_error_without_the_value", (Case) RouterTest::ui_type_bad_fields_are_a_protocol_error_without_the_value},
             {"ui_type_result_from_the_host_is_a_protocol_error", (Case) RouterTest::ui_type_result_from_the_host_is_a_protocol_error},
+            {"lock_query_calls_extras_with_the_id", (Case) RouterTest::lock_query_calls_extras_with_the_id},
+            {"clip_read_calls_extras_with_the_id", (Case) RouterTest::clip_read_calls_extras_with_the_id},
+            {"clip_write_calls_extras_with_id_and_text", (Case) RouterTest::clip_write_calls_extras_with_id_and_text},
+            {"clip_write_over_max_clip_is_a_protocol_error_by_size", (Case) RouterTest::clip_write_over_max_clip_is_a_protocol_error_by_size},
+            {"empty_clip_write_is_a_protocol_error", (Case) RouterTest::empty_clip_write_is_a_protocol_error},
+            {"bad_ids_are_protocol_errors_without_the_value", (Case) RouterTest::bad_ids_are_protocol_errors_without_the_value},
+            {"agent_requests_on_a_window_stream_are_protocol_errors", (Case) RouterTest::agent_requests_on_a_window_stream_are_protocol_errors},
+            {"lock_state_and_clip_result_from_the_host_are_protocol_errors", (Case) RouterTest::lock_state_and_clip_result_from_the_host_are_protocol_errors},
+            {"a_throwing_clip_write_handler_is_logged_by_class", (Case) RouterTest::a_throwing_clip_write_handler_is_logged_by_class},
             {"ui_tree_for_unknown_window_answers_no_window", (Case) RouterTest::ui_tree_for_unknown_window_answers_no_window},
             {"ui_tree_on_a_window_stream_is_a_protocol_error", (Case) RouterTest::ui_tree_on_a_window_stream_is_a_protocol_error},
             {"ui_tree_bad_id_is_a_protocol_error_without_the_value", (Case) RouterTest::ui_tree_bad_id_is_a_protocol_error_without_the_value},

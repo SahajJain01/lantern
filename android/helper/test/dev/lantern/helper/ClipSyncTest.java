@@ -159,6 +159,103 @@ public final class ClipSyncTest {
         eq(new ArrayList<String>(), r.heldWrites, "nothing held, nothing written");
     }
 
+    /** The agent's write fires the phone listener (twice on some phones): neither is sent. */
+    static void agent_echo_is_skipped_once() {
+        Rig r = new Rig();
+        r.sync.agentWrites("x");
+        r.sync.phoneChanged("x", false, 7);
+        eq(new ArrayList<String>(), r.toHost, "the agent's write is not sent");
+        r.sync.phoneChanged("x", false, 7);
+        eq(new ArrayList<String>(), r.toHost, "nor the listener's second fire");
+    }
+
+    /** Only once: the user copying the same text again (a new clip) is sent. */
+    static void recopy_after_agent_write_is_sent() {
+        Rig r = new Rig();
+        r.sync.agentWrites("x");
+        r.sync.phoneChanged("x", false, 7);
+        r.sync.phoneChanged("x", false, 8);
+        eq(Arrays.asList("x"), r.toHost, "the re-copy is sent once");
+    }
+
+    /**
+     * An unstamped clip (stamp 0) is never deduped by stamp: every fire of the agent's text is
+     * skipped until a change with other text arrives; after that the same text is sent again.
+     */
+    static void stamp_zero_double_fire_does_not_send_agent_text() {
+        Rig r = new Rig();
+        r.sync.agentWrites("agent");
+        r.sync.phoneChanged("agent", false, 0);
+        r.sync.phoneChanged("agent", false, 0);
+        eq(new ArrayList<String>(), r.toHost, "no fire of the agent's text is sent");
+        r.sync.phoneChanged("y", false, 0);
+        eq(Arrays.asList("y"), r.toHost, "a change with other text is sent");
+        r.sync.phoneChanged("agent", false, 0);
+        eq(Arrays.asList("y", "agent"), r.toHost, "the skip is gone: his copy of the text is sent");
+    }
+
+    /**
+     * F1: a null or empty read between two listener fires of one agent write (the phone locked
+     * and unlocked in between) is not other text: it neither spends nor clears the echo skip and
+     * leaves the last stamp, so the repeat fire of the agent's text is not sent. Stamped and
+     * stamp-0 fires; the lock is still reported.
+     */
+    static void null_read_between_fires_keeps_the_skip() {
+        for (String blank : new String[] {null, ""}) {
+            String what = blank == null ? "null" : "empty";
+            LockRig r = new LockRig();
+            r.locked = false;
+            r.sync.agentWrites("agent");
+            r.sync.phoneChanged("agent", false, 500);
+            r.locked = blank == null;
+            r.sync.phoneChanged(blank, false, 0);
+            r.locked = false;
+            r.sync.phoneChanged("agent", false, 500);
+            eq(new ArrayList<String>(), r.toHost, what + ", stamped: the repeat fire is not sent");
+            eq(blank == null ? Arrays.asList("clipboard") : new ArrayList<String>(), r.onLocked,
+                what + ": a locked null read is still reported");
+            r.sync.phoneChanged("agent", false, 501);
+            eq(Arrays.asList("agent"), r.toHost, what + ", stamped: his later copy is sent");
+
+            Rig z = new Rig();
+            z.sync.agentWrites("agent");
+            z.sync.phoneChanged("agent", false, 0);
+            z.sync.phoneChanged(blank, false, 0);
+            z.sync.phoneChanged("agent", false, 0);
+            eq(new ArrayList<String>(), z.toHost, what + ", stamp 0: the repeat fire is not sent");
+            z.sync.phoneChanged("y", false, 0);
+            eq(Arrays.asList("y"), z.toHost, what + ", stamp 0: other text is sent");
+        }
+    }
+
+    static void other_change_clears_the_agent_echo() {
+        Rig r = new Rig();
+        r.sync.agentWrites("x");
+        r.sync.phoneChanged("y", false, 3);
+        eq(Arrays.asList("y"), r.toHost, "another change is sent");
+        r.sync.phoneChanged("x", false, 4);
+        eq(Arrays.asList("y", "x"), r.toHost, "the echo is gone: x is sent");
+    }
+
+    static void failed_agent_write_clears_the_echo() {
+        Rig r = new Rig();
+        r.sync.agentWrites("x");
+        r.sync.agentWriteFailed();
+        r.sync.phoneChanged("x", false, 5);
+        eq(Arrays.asList("x"), r.toHost, "the user's own copy of x is sent");
+    }
+
+    /** The agent's write replaces the PC's text on the phone: the PC's echo is forgotten. */
+    static void agent_write_forgets_the_pc_echo() {
+        Rig r = new Rig();
+        r.sync.fromHost("p");
+        r.sync.agentWrites("x");
+        r.sync.phoneChanged("x", false, 6);
+        eq(new ArrayList<String>(), r.toHost, "the agent's echo is skipped");
+        r.sync.phoneChanged("p", false, 7);
+        eq(Arrays.asList("p"), r.toHost, "p copied on the phone is sent");
+    }
+
     static void eq(Object want, Object got, String what) {
         if (want == null ? got != null : !want.equals(got)) {
             throw new AssertionError(what + ": want " + want + ", got " + got);
@@ -182,6 +279,14 @@ public final class ClipSyncTest {
             {"lockedHoldsLatestAndWritesOnUnlock", (Case) ClipSyncTest::lockedHoldsLatestAndWritesOnUnlock},
             {"lockedNullPhoneReadReportsLocked", (Case) ClipSyncTest::lockedNullPhoneReadReportsLocked},
             {"phoneCopyAfterHoldDropsTheHeldCopy", (Case) ClipSyncTest::phoneCopyAfterHoldDropsTheHeldCopy},
+            {"agent_echo_is_skipped_once", (Case) ClipSyncTest::agent_echo_is_skipped_once},
+            {"recopy_after_agent_write_is_sent", (Case) ClipSyncTest::recopy_after_agent_write_is_sent},
+            {"stamp_zero_double_fire_does_not_send_agent_text",
+                (Case) ClipSyncTest::stamp_zero_double_fire_does_not_send_agent_text},
+            {"null_read_between_fires_keeps_the_skip", (Case) ClipSyncTest::null_read_between_fires_keeps_the_skip},
+            {"other_change_clears_the_agent_echo", (Case) ClipSyncTest::other_change_clears_the_agent_echo},
+            {"failed_agent_write_clears_the_echo", (Case) ClipSyncTest::failed_agent_write_clears_the_echo},
+            {"agent_write_forgets_the_pc_echo", (Case) ClipSyncTest::agent_write_forgets_the_pc_echo},
         };
         int failed = 0;
         for (Object[] c : cases) {

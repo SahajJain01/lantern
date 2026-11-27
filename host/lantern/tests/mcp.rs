@@ -16,10 +16,14 @@ use std::time::Duration;
 
 use agent_fixture::*;
 use lantern::daemon::Parts;
-use lantern_proto::{CompanionState, Control, PointerAction, UiTreeJson};
+use lantern::unlock::{AgentUnlock, LockEvent};
+use lantern_proto::{
+    ClipText, CompanionState, Control, LockRead, NotifText, PointerAction, UiTreeJson, MAX_CLIP,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::mpsc;
 use tokio::time::{timeout, Instant};
 
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
@@ -259,15 +263,83 @@ async fn ui_tree(helper: &mut FakeHelper) -> (u64, u32) {
 
 /// A daemon on `scratch`'s runtime dir with phone `dev` on a fresh fake helper.
 async fn daemon_in(scratch: &Scratch) -> (Daemon, FakeHelper) {
+    daemon_with(scratch, |_| {}).await
+}
+
+/// [`daemon_in`] with `f` applied to its parts first.
+async fn daemon_with(scratch: &Scratch, f: impl FnOnce(&mut Parts)) -> (Daemon, FakeHelper) {
     let (mut helper, port) = FakeHelper::spawn().await;
     let (opener, _) = recording_opener();
-    let parts = Parts {
+    let mut parts = Parts {
         opener: Some(opener),
         ..Default::default()
     };
+    f(&mut parts);
     let daemon = start_phones_in(&scratch.run(), &[("dev", port)], parts);
     helper.next_session().await;
     (daemon, helper)
+}
+
+/// The test plays lanternd's unlock prompt (Plan 7): its lock events and answers' channels,
+/// held so the prompt counts as running.
+struct Prompt {
+    _events: mpsc::UnboundedReceiver<LockEvent>,
+    _answers: mpsc::UnboundedSender<AgentUnlock>,
+}
+
+fn with_prompt(parts: &mut Parts) -> Prompt {
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let (answers, answers_rx) = mpsc::unbounded_channel();
+    parts.lock_events = Some(events_tx);
+    parts.agent_unlocks = Some(answers_rx);
+    Prompt {
+        _events: events,
+        _answers: answers,
+    }
+}
+
+/// The next frame the helper got, on stream 0, decoded (`bye`s skipped).
+async fn helper_control(helper: &mut FakeHelper) -> Control {
+    let f = helper.next_not_bye().await;
+    assert_eq!(f.stream, 0, "8b's helper frames go on stream 0");
+    decode(&f)
+}
+
+const NOTIF_KEY: &str = "0123456789abcdef0123456789abcd01";
+const NOTIF_TITLE: &str = "Lantern test notif-title-4407";
+const NOTIF_TEXT: &str = "Lantern test notif-text-9921";
+
+fn notif_frame(key: &str) -> lantern_proto::Frame {
+    control(
+        0,
+        Control::Notif {
+            key: key.into(),
+            pkg: SETTINGS.into(),
+            user: 0,
+            title: NotifText::new(NOTIF_TITLE.into()),
+            text: NotifText::new(NOTIF_TEXT.into()),
+            when: 1234,
+            silent: false,
+        },
+    )
+}
+
+/// `list_notifications` on `dev` until it lists `n` notifications; the last answer's body.
+async fn notifs_until(mcp: &mut Mcp, n: usize) -> Value {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let r = mcp
+            .tool("list_notifications", json!({"serial": "dev"}))
+            .await;
+        if r["isError"] == false {
+            let body = text(&r);
+            if body["notifications"].as_array().unwrap().len() == n {
+                return body;
+            }
+        }
+        assert!(Instant::now() < deadline, "never {n} notifications listed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// `list_windows` until window `win` is listed (its id then counts on this connection).
@@ -296,6 +368,10 @@ fn path_has_no_daemon(p: &Path) -> bool {
 
 // ---------------------------------------------------------------------------------------------
 
+/// With no lanternd running, every stdout line is one JSON-RPC response and no argument (the
+/// SECRET serial, text and key, also of Plan 8b's five tools) is echoed in an answer or in
+/// stderr. Clipboard and notification text flowing from a phone is checked against stderr by
+/// `end_to_end_clipboard` and `end_to_end_notifications`, which run with lanternd.
 #[tokio::test]
 async fn stdout_is_only_protocol() {
     let scratch = Scratch::new();
@@ -318,6 +394,25 @@ async fn stdout_is_only_protocol() {
     ids.push(
         mcp.call("type_text", json!({"window": 1, "text": SECRET}))
             .await,
+    );
+    // Plan 8b's five tools (lanternd is not running: each a not_connected tool error, which
+    // shows only that their arguments are not echoed; see the doc comment).
+    ids.push(mcp.call("unlock_phone", json!({"serial": SECRET})).await);
+    ids.push(mcp.call("read_clipboard", json!({"serial": SECRET})).await);
+    ids.push(
+        mcp.call("write_clipboard", json!({"serial": SECRET, "text": SECRET}))
+            .await,
+    );
+    ids.push(
+        mcp.call("list_notifications", json!({"serial": SECRET}))
+            .await,
+    );
+    ids.push(
+        mcp.call(
+            "open_notification",
+            json!({"serial": SECRET, "key": SECRET}),
+        )
+        .await,
     );
     ids.push(mcp.request("ping", json!({})).await);
     ids.push(mcp.request("resources/list", json!({})).await);
@@ -348,14 +443,31 @@ async fn stdout_is_only_protocol() {
     assert_eq!(get(&ids[0])["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(
         get(&ids[1])["result"]["tools"].as_array().unwrap().len(),
-        15
+        20
     );
     assert_eq!(error_code(&get(&ids[2])["result"]), "not_connected");
     assert_eq!(error_code(&get(&ids[3])["result"]), "not_connected");
     assert_eq!(error_code(&get(&ids[4])["result"]), "bad_request");
     assert_eq!(error_code(&get(&ids[5])["result"]), "no_window");
-    assert_eq!(get(&ids[6])["result"], json!({}));
-    assert_eq!(get(&ids[7])["error"]["code"], -32601);
+    for (i, tool) in [
+        "unlock_phone",
+        "read_clipboard",
+        "write_clipboard",
+        "list_notifications",
+        "open_notification",
+    ]
+    .iter()
+    .enumerate()
+    {
+        // They name no window: sent to lanternd (here: none) at once, never refused no_window.
+        assert_eq!(
+            error_code(&get(&ids[6 + i])["result"]),
+            "not_connected",
+            "{tool}"
+        );
+    }
+    assert_eq!(get(&ids[11])["result"], json!({}));
+    assert_eq!(get(&ids[12])["error"]["code"], -32601);
     // The logs are on stderr: the calls by tool and id, nothing of their arguments.
     let err = scratch.stderr();
     assert!(
@@ -363,8 +475,242 @@ async fn stdout_is_only_protocol() {
         "stderr has no call log"
     );
     assert!(err.contains("mcp: call connect_phone id=4 ok=false"));
+    assert!(
+        err.contains("mcp: call write_clipboard id=")
+            && err.contains("mcp: call open_notification id=")
+    );
     assert!(!err.contains("5813"), "an argument reached the log");
     assert!(!all.contains("5813"), "an argument came back in an answer");
+}
+
+/// `write_clipboard` then `read_clipboard` through `lantern mcp` (at `LANTERN_LOG=debug`):
+/// the write reaches the fake helper as one `clip_write` with the text, answered `{serial,
+/// written: true}`; the read's `clip_result` text and `sensitive` come back in the text item's
+/// JSON. Neither text reaches `lantern mcp`'s stderr.
+#[tokio::test]
+async fn end_to_end_clipboard() {
+    let scratch = Scratch::new();
+    let (daemon, mut helper) = daemon_in(&scratch).await;
+    let mut mcp = Mcp::spawn(&scratch, "debug");
+    mcp.initialize().await;
+    let id = mcp
+        .call("write_clipboard", json!({"serial": "dev", "text": SECRET}))
+        .await;
+    let Control::ClipWrite { id: rid, text: got } = helper_control(&mut helper).await else {
+        panic!("the helper got something else than clip_write");
+    };
+    assert!(got.expose() == SECRET, "the helper got another text");
+    let written = Control::ClipResult {
+        id: rid,
+        text: None,
+        sensitive: false,
+        code: None,
+        error: None,
+    };
+    helper.send(control(0, written));
+    let r = mcp.result(&id).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(text(&r), json!({"serial": "dev", "written": true}));
+
+    let read = "Lantern test clip-7316";
+    let id = mcp.call("read_clipboard", json!({"serial": "dev"})).await;
+    let Control::ClipRead { id: rid } = helper_control(&mut helper).await else {
+        panic!("the helper got something else than clip_read");
+    };
+    let clip = Control::ClipResult {
+        id: rid,
+        text: Some(ClipText::new(read.into())),
+        sensitive: true,
+        code: None,
+        error: None,
+    };
+    helper.send(control(0, clip));
+    let r = mcp.result(&id).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        text(&r),
+        json!({"serial": "dev", "text": read, "sensitive": true})
+    );
+    // An empty clipboard: text null.
+    let id = mcp.call("read_clipboard", json!({"serial": "dev"})).await;
+    let Control::ClipRead { id: rid } = helper_control(&mut helper).await else {
+        panic!("the helper got something else than clip_read");
+    };
+    let empty = Control::ClipResult {
+        id: rid,
+        text: None,
+        sensitive: false,
+        code: None,
+        error: None,
+    };
+    helper.send(control(0, empty));
+    assert_eq!(
+        text(&mcp.result(&id).await),
+        json!({"serial": "dev", "text": null, "sensitive": false})
+    );
+    drop(mcp);
+    let err = scratch.stderr();
+    assert!(
+        err.contains("mcp: call read_clipboard id=")
+            && err.contains("mcp: call write_clipboard id="),
+        "stderr has no call log"
+    );
+    assert!(
+        !err.contains(SECRET) && !err.contains("5813"),
+        "the written text reached stderr"
+    );
+    assert!(!err.contains("clip-7316"), "the read text reached stderr");
+    daemon.shutdown().await;
+}
+
+/// How long a 6 MiB line may take through `lantern mcp` and lanternd (debug build, and the
+/// workspace's tests running in parallel): parsing, encoding and framing it is not instant.
+const BIG: Duration = Duration::from_secs(30);
+
+/// The next helper frame that is not a `bye`, within [`BIG`].
+async fn big_helper_control(helper: &mut FakeHelper) -> Control {
+    loop {
+        let f = timeout(BIG, helper.from_daemon.recv())
+            .await
+            .expect("helper received nothing from the daemon")
+            .unwrap();
+        if f.stream == 0 && decode(&f) == Control::Bye {
+            continue;
+        }
+        assert_eq!(f.stream, 0, "8b's helper frames go on stream 0");
+        return decode(&f);
+    }
+}
+
+/// Fix round 1 F1: a `write_clipboard` of exactly `MAX_CLIP` bytes of worst-case text (each
+/// byte a control character, six bytes once JSON-escaped) fits `lantern mcp`'s line and reaches
+/// the helper whole; one byte more is answered `too_large` by lanternd, under the request's own
+/// id (not a `message too large` with a null id).
+#[tokio::test]
+async fn write_clipboard_of_max_clip_reaches_lanternd() {
+    let scratch = Scratch::new();
+    let (daemon, mut helper) = daemon_in(&scratch).await;
+    let mut mcp = Mcp::spawn(&scratch, "info");
+    mcp.initialize().await;
+    let max = "\u{1}".repeat(MAX_CLIP);
+    let args = json!({"serial": "dev", "text": max});
+    assert!(
+        args.to_string().len() > 6 * MAX_CLIP,
+        "the text is not worst-case escaped"
+    );
+    let id = mcp.call("write_clipboard", args).await;
+    let Control::ClipWrite { id: rid, text: got } = big_helper_control(&mut helper).await else {
+        panic!("the helper got something else than clip_write");
+    };
+    assert!(got.expose() == max, "the helper got another text");
+    let written = Control::ClipResult {
+        id: rid,
+        text: None,
+        sensitive: false,
+        code: None,
+        error: None,
+    };
+    helper.send(control(0, written));
+    let r = mcp.answer_within(&id, BIG).await["result"].clone();
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(text(&r), json!({"serial": "dev", "written": true}));
+    // One byte more: lanternd's too_large, under this request's id; nothing reaches the helper.
+    let over = "\u{1}".repeat(MAX_CLIP + 1);
+    let id = mcp
+        .call("write_clipboard", json!({"serial": "dev", "text": over}))
+        .await;
+    let v = mcp.answer_within(&id, BIG).await;
+    assert_eq!(v["id"], id);
+    let r = v.get("result").cloned().expect("a protocol error");
+    assert_eq!(error_code(&r), "too_large");
+    assert_eq!(text(&r)["message"], "text is over 1 MiB");
+    helper.assert_quiet(Duration::from_millis(200)).await;
+    drop(mcp);
+    daemon.shutdown().await;
+}
+
+/// `unlock_phone` of an unlocked phone: one `lock_query` to the helper, its `lock_state`
+/// unlocked, answered `{serial, outcome: already_unlocked}` (no detail, no note).
+#[tokio::test]
+async fn end_to_end_unlock_already_unlocked() {
+    let scratch = Scratch::new();
+    let mut prompt = None;
+    let (daemon, mut helper) = daemon_with(&scratch, |p| prompt = Some(with_prompt(p))).await;
+    let mut mcp = Mcp::spawn(&scratch, "info");
+    mcp.initialize().await;
+    for _ in 0..2 {
+        let id = mcp.call("unlock_phone", json!({"serial": "dev"})).await;
+        let Control::LockQuery { id: rid } = helper_control(&mut helper).await else {
+            panic!("the helper got something else than lock_query");
+        };
+        let state = Control::LockState {
+            id: rid,
+            state: LockRead::Unlocked,
+        };
+        helper.send(control(0, state));
+        let r = mcp.result(&id).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            text(&r),
+            json!({"serial": "dev", "outcome": "already_unlocked"})
+        );
+    }
+    helper.assert_quiet(Duration::from_millis(200)).await;
+    drop(mcp);
+    drop(prompt);
+    daemon.shutdown().await;
+}
+
+/// A `notif` from the fake helper is listed by `list_notifications` (its key, package, user,
+/// title, text and time); `open_notification` of that key with the app's window open sends the
+/// helper `notif_open{key, win}` and answers open_app's result `{op: opened, win, reused:
+/// true}` (P4); the window id then counts (a `tap` on it is sent). Neither the title nor the
+/// text reaches `lantern mcp`'s stderr at debug.
+#[tokio::test]
+async fn end_to_end_notifications() {
+    let scratch = Scratch::new();
+    let (daemon, mut helper) = daemon_in(&scratch).await;
+    let (_client, w) = open_window(&daemon.sock, &mut helper, SETTINGS, 0, (720, 1440)).await;
+    let mut mcp = Mcp::spawn(&scratch, "debug");
+    mcp.initialize().await;
+    helper.send(notif_frame(NOTIF_KEY));
+    let body = notifs_until(&mut mcp, 1).await;
+    assert_eq!(
+        body,
+        json!({"serial": "dev", "notifications": [
+            {"key": NOTIF_KEY, "package": SETTINGS, "user": 0, "title": NOTIF_TITLE,
+             "text": NOTIF_TEXT, "when": 1234}]})
+    );
+    let key = body["notifications"][0]["key"].as_str().unwrap().to_owned();
+    let r = mcp
+        .tool("open_notification", json!({"serial": "dev", "key": key}))
+        .await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(text(&r), json!({"op": "opened", "win": w, "reused": true}));
+    assert_eq!(
+        helper_control(&mut helper).await,
+        Control::NotifOpen {
+            key: NOTIF_KEY.into(),
+            win: w
+        }
+    );
+    // Not listed on this connection before: the open taught it.
+    let r = mcp
+        .tool("tap", json!({"window": w, "x": 10, "y": 10}))
+        .await;
+    assert_eq!(r["isError"], false, "{r}");
+    drop(mcp);
+    let err = scratch.stderr();
+    assert!(
+        err.contains("mcp: call list_notifications id=")
+            && err.contains("mcp: call open_notification id="),
+        "stderr has no call log"
+    );
+    assert!(
+        !err.contains("notif-title-4407") && !err.contains("notif-text-9921"),
+        "a notification text reached stderr"
+    );
+    daemon.shutdown().await;
 }
 
 #[tokio::test]
@@ -526,7 +872,7 @@ async fn oversize_line_is_refused_and_the_server_goes_on() {
     let mut mcp = Mcp::spawn(&scratch, "info");
     let big = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}",
-        "a".repeat(2 << 20)
+        "a".repeat(lantern::mcp::MAX_MCP_LINE + 1)
     );
     mcp.send_line(&big).await;
     let v = mcp.next_line(STEP).await;

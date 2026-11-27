@@ -220,7 +220,10 @@ the text above where they differ.
   marked sensitive is returned with `sensitive: true`: no policy in Lantern, and the harness
   decides. Write sets the phone clipboard only. It does not change the PC clipboard or other
   phones, so an agent never overwrites what Sahaj copied. Its echo is suppressed like a PC
-  `clip`. Both tools work with `clipboard_sync = false`.
+  `clip`. Both tools work with `clipboard_sync = false`. (Amendment 26 replaces "an agent never
+  overwrites what Sahaj copied" (a PC copy held for after the unlock is dropped by an agent's
+  write, T2-R1) and "suppressed like a PC `clip`" (the echo is a skip of its own in `ClipSync`,
+  not the PC echo memory).)
 - **Opening and reuse.** lanternd spawns `lantern open --phone S [--user N] -- pkg` itself
   without an activation token (like a notification click) and replies once `opened` arrives
   (or with the open's error). An app already open on that phone is reused, and nothing is
@@ -577,3 +580,119 @@ text above wrong or not buildable, the rule is changed here. My calls unless mar
     action runs on that phone, or no other window of his has the PC focus) now counts the
     phone's focus on the late type's window, so his next key, `ime` or scroll in his window
     sends its `focus` first (14); a running action's later restore is newer and wins.
+
+### Plan 8b (planning 2026-11-25, its verifier, pre-flight rulings P1–P4 and the task reviews)
+
+Plan 8b is `docs/superpowers/plans/2026-11-25-lantern-mcp-b.md`; its "Decisions made in this plan"
+are in HANDOFF ("Plan 8b decisions"). These amendments win over the text above, as 1–22 do.
+
+23. **The five tools and where they sit.** `unlock_phone {serial}`, `read_clipboard {serial}`,
+    `write_clipboard {serial, text}`, `list_notifications {serial}`, `open_notification {serial,
+    key}`: with 8a's fifteen, twenty. None of them names a window: `lantern mcp` sends them on
+    whatever lanternd connection it has, so after a lanternd restart they reach the new lanternd
+    instead of being refused `no_window` (they are in `tools::names_window`'s list of calls that
+    name no window). Their device items are 51–54 (8a's item 50 already exists): 51 clipboard
+    (Xiaomi), 52 notifications (real desktop), 53 unlock of an unlocked phone, 54 the PIN phone
+    with Sahaj (`--manual`, Motorola).
+24. **The helper opens the agent's stretch, not lanternd (replaces "the tool opens one" above and
+    the outline's "only lanternd creates").** A stretch ends only when the helper's own 2 s poll
+    reads the phone unlocked; a stretch the helper did not know about would never end after he
+    unlocks by hand, and `list_phones` would say `locked` until the session ends. So `unlock_phone`
+    sends the helper a new `lock_query`; on a sure read of locked with no stretch open the helper
+    sends `locked{reason:"agent"}` (one new value, one new golden, protocol v1) before its
+    `lock_state` answer. `"agent"` is sent only in answer to `lock_query`; it starts Plan 7's
+    stretch like any other reason, with its one automatic saved-PIN attempt.
+25. **`unlock_phone`: three outcomes, a fixed detail, bounded, not paused.** It never makes an
+    attempt of its own and never sees a PIN. Outcomes: `already_unlocked` (the fresh read),
+    `unlocked` (the stretch ended in an unlock while it waited: Plan 7's saved PIN, his PIN in
+    Lantern's dialog, or his unlock by hand), or `waiting` with a `detail` from a fixed list: `no
+    saved PIN`, `saved PIN already tried`, or how the attempt it waited for ended (`wrong PIN`,
+    `unlock not confirmed`, `lock screen not reached`, `lock state unknown`, `busy`, `unlock
+    failed`; any other reason is `unlock failed`). It is not paused by his input: it injects
+    nothing into a Lantern window, and the attempt is Plan 7's own, the one a PC copy triggers.
+    *Decision 3 amended (Task 3 re-review):* with `waiting`, a Lantern unlock notice for that
+    phone is on screen unless he dismissed it; the tray's Unlock row remains. An agent's ask shows
+    "Unlock your <phone>" only when no Lantern notice for that phone is on screen, so it never
+    replaces Plan 7's failure notices ("Lantern forgot it", "check the phone"), and a notice he
+    dismissed is not shown again by later asks (cost: an agent that loops sees `waiting` with no
+    new popup; the row and the history still have it).
+    *Results per stretch (Task 3 fix round):* an attempt's result answers only the asks of the
+    lock stretch it was made for. An ask of a newer stretch whose saved PIN could not be tried
+    because an older attempt was still running answers `busy`; it means Lantern did not try the
+    saved PIN at this lock, and calling again does not make it try (he unlocks the phone, or the
+    next lock gets its own attempt).
+    *Verifier corrections that change meaning:* a result that belongs to no attempt (it came
+    after its attempt's 60 s limit and dropped a typed PIN that waited) answers the waiting asks
+    `unlock not confirmed`, never the old attempt's reason. A prompt that is gone (its channel
+    closed, an event refused) answers every waiting ask `unlock_unavailable` at once, and every
+    later ask too; nothing waits out the limit for a party that is gone.
+    *The bound (ruling P3):* `UNLOCK_LIMIT` stays 80 s: the wallet's `OP_LIMIT` 10 s +
+    `HANDOFF_WAIT` 2 s + `ATTEMPT_LIMIT` 60 s ≈ 72 s, plus a possible wait for the wallet's mutex.
+    In the rare case that is not enough the agent gets `timeout` and the late answer is dropped.
+    A retry starts with a fresh lock read, so it answers `already_unlocked` (unlocked since),
+    `unlocked`, or `waiting` with the stretch's detail: usually `saved PIN already tried`; the
+    attempt's own reason (e.g. `wrong PIN`) when it was still running and then ended so; `no saved
+    PIN` when the slow wallet lookup then handed nothing on. `lantern mcp` waits
+    `LOCK_LIMIT` 8 s + 80 s + its 5 s margin = 93 s.
+    *What `waiting` tells the agent (ruling C5, Task 5 re-review):* `unlock_phone`'s description
+    and the note on a `waiting` result say that Lantern has made the lock known, that its unlock
+    notice is shown unless he dismissed it, that the tray's Unlock row remains, and to call
+    `unlock_phone` again to check (matching Decision 3 as amended; no promise that a retry makes
+    Lantern try). Built in the final code wave (`02a8f38`): `WAITING_NOTE` reads "Lantern has
+    made the lock known: its unlock notice is shown unless the user dismissed it, and the tray's
+    Unlock row remains. The user unlocks the phone. Call unlock_phone again to check." (it
+    replaced "Lantern showed its unlock notice; …", which a dismissed notice made untrue).
+26. **Clipboard on a locked phone, and the write's echo.** On a phone whose lock reads locked
+    the read and the write answer after the unlock outcome (the same wait as `unlock_phone`) with
+    the error `locked`, message `phone locked; unlock attempted: unlocked` or `… waiting
+    (<detail>)`, the prompt's own detail as it is (Task 3 fix round: never re-mapped to `unlock
+    failed`). Nothing is written and nothing is held for later: the agent calls again. The
+    write's echo is skipped by `ClipSync` itself, not by the PC echo memory: using that memory
+    would also swallow his own later copy of the same text on the phone, which the PC never had.
+    On a phone whose clips carry a timestamp the skip is spent by the first change that echoes
+    the agent's text (its repeat fire is dropped by the timestamp), so his later copy of the same
+    text is sent. *Stamp 0 (ruling C1, wave A):* on a phone whose clips carry no timestamp, a fire
+    can't be told from its repeat, so the skip holds until a change with other text arrives, and
+    the agent's text never reaches the PC. Cost: on such a phone, his own copy of the very same
+    text is not sent to the PC until he copies something else. *A blank read between two fires
+    (phone F1, final code wave `120ae4f`):* a null or empty read (the phone locked between two
+    fires of one clip, or an empty clip) is not other text: it neither records its timestamp nor
+    spends or clears the skip, so a repeat fire of the agent's write is still skipped.
+    *An agent write supersedes a held PC copy (ruling T2-R1):* a PC copy the helper holds for
+    after the unlock is dropped by an agent's write, so the older PC copy never overwrites the
+    agent's later text. Cost: a PC copy made while the phone was locked is lost if an agent writes
+    first.
+    *A late write is refused (ruling P1, as 8a's `ui_type` `stale`):* the helper sets nothing when
+    the write would start more than 5 s after its receipt and answers `stale`; lanternd answers the
+    agent `stale` with `retry_ms` 500. *(Ruling T2-R2)* The stale rule is checked again right before
+    the set, so a late write is bounded at 5 s, not about 8 s. Cost: one more retry.
+    A sensitive clip is returned marked `sensitive: true` (no policy in Lantern; the harness
+    decides), and clipboard sync still never sends one to the PC. Both tools work with
+    `clipboard_sync = false` and never touch the PC clipboard or another phone.
+27. **The notification list and `open_notification`.** Per live session at most 256 entries (the
+    companion's cap), oldest dropped first, an update replaced in place, fed before the
+    focused-window filter (so the app he has focused is listed too). Emptied when the session
+    ends, when that phone's `notif_state` goes from ready to unavailable (the companion's key table
+    is gone, so nothing listed could be opened), and when the `notifications` setting reads off.
+    Never on disk, never in a log. `open_notification` sends nothing to the notification's window:
+    no `focus`, no activation token (a token-less `focus` makes the window ask for attention); the
+    agent path sends only the helper's `notif_open`.
+    *His window gets the phone's focus back (ruling P2):* when the app's window is already open,
+    lanternd then gives his PC-focused Lantern window of that phone the phone's focus as at the
+    end of an agent action (8a's restore, read when the open is handled), because firing the
+    intent on the app window's display can move the phone's focus there (the same bug class as
+    amendments 14, 19 and 22). Still nothing is sent to the
+    notification's own window. A spawned window relies on 8a's focus-back after an agent open
+    (amendment 19). Cost: one extra focus frame for his own window.
+    *The result (ruling P4):* `open_notification` returns exactly `open_app`'s `Opened`
+    (`{"op":"opened","win":…,"reused":…}`).
+    *The lock:* when the app's window has to be spawned, an open that the phone's lock blocks
+    answers `locked`; after the unlock lanternd reopens the app as an agent's (amendment 18) but
+    does not replay the notification: the agent calls `open_notification` again. When the app's
+    window is already open, the call answers `opened` (`reused`) at once with no lock check: on a
+    locked phone that may be an open the lock stopped (Plan 6's click behaviour, unchanged).
+    *The deferred open is paused too (ruling C3, wave A):* a notification open waiting for its
+    spawned window's first `opened` is checked against his input once more when the window opens
+    (after the key is found still listed): if he is using the phone then (input within 3 s, or
+    something held), the call is answered `user_active` with `retry_ms` and nothing is sent to the
+    phone. Input earlier in the wait that is over by then does not refuse it.

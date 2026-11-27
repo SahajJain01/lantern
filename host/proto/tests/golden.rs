@@ -101,6 +101,35 @@
 //!                                             code: Some("not_applied") }
 //!                     payload = {"t":"ui_type_result","id":43,"win":3,"error":"the field did not take the text","code":"not_applied"}
 //!                     (helper -> lanternd; `done` is the same without error and code)
+//! control_locked_agent.bin : kind=Control(1), stream=0, Control::Locked { reason: Agent }
+//!                     payload = {"t":"locked","reason":"agent"}
+//!                     (helper -> lanternd: an agent's lock_query read the phone locked; Plan 8b)
+//! control_lock_query.bin : kind=Control(1), stream=0, Control::LockQuery { id: 51 }
+//!                     payload = {"t":"lock_query","id":51}  (lanternd -> helper)
+//! control_lock_state.bin : kind=Control(1), stream=0,
+//!                     Control::LockState { id: 51, state: Locked }
+//!                     payload = {"t":"lock_state","id":51,"state":"locked"}  (helper -> lanternd)
+//! control_clip_read.bin : kind=Control(1), stream=0, Control::ClipRead { id: 52 }
+//!                     payload = {"t":"clip_read","id":52}  (lanternd -> helper)
+//! control_clip_write.bin : kind=Control(1), stream=0,
+//!                     Control::ClipWrite { id: 53, text: "Lantern test ✓ \"q\"" }
+//!                     payload = {"t":"clip_write","id":53,"text":"Lantern test ✓ \"q\""}
+//!                     (lanternd -> helper; raw UTF-8, no \u escapes)
+//! control_clip_result.bin : kind=Control(1), stream=0,
+//!                     Control::ClipResult { id: 52, text: Some("Lantern test ✓ \"q\""),
+//!                                           sensitive: true, code: None, error: None }
+//!                     payload = {"t":"clip_result","id":52,"text":"Lantern test ✓ \"q\"","sensitive":true}
+//!                     (helper -> lanternd; sensitive: false is omitted)
+//! control_clip_result_err.bin : kind=Control(1), stream=0,
+//!                     Control::ClipResult { id: 53, text: None, sensitive: false,
+//!                                           code: Some("locked"), error: Some("phone locked") }
+//!                     payload = {"t":"clip_result","id":53,"code":"locked","error":"phone locked"}
+//!                     (helper -> lanternd; a clip_write's success is the same without code and error)
+//! control_agent_reply_unlock.bin : kind=Control(1), stream=0,
+//!                     Control::AgentReply { id: 9, ok: Some(Unlock { serial: "20e9318",
+//!                                           outcome: Waiting, detail: Some("no saved PIN") }), err: None }
+//!                     payload = {"t":"agent_reply","id":9,"ok":{"op":"unlock","serial":"20e9318","outcome":"waiting","detail":"no saved PIN"}}
+//!                     (host-only: lanternd -> lantern mcp)
 //! input_pointer.bin : kind=Input(3), stream=1,
 //!                     InputEvent::Pointer { action: Move(2), id: 7, x: 0.25, y: 0.75, buttons: 1, pressure: 0.5 }
 //! input_key.bin     : kind=Input(3), stream=1,
@@ -260,7 +289,101 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
             "control_shot_result_err",
             frame_bytes(Kind::Control, 3, shot_result_err().encode()),
         ),
+        (
+            "control_locked_agent",
+            frame_bytes(Kind::Control, 0, locked_agent().encode()),
+        ),
+        (
+            "control_lock_query",
+            frame_bytes(Kind::Control, 0, lock_query().encode()),
+        ),
+        (
+            "control_lock_state",
+            frame_bytes(Kind::Control, 0, lock_state().encode()),
+        ),
+        (
+            "control_clip_read",
+            frame_bytes(Kind::Control, 0, clip_read().encode()),
+        ),
+        (
+            "control_clip_write",
+            frame_bytes(Kind::Control, 0, clip_write().encode()),
+        ),
+        (
+            "control_clip_result",
+            frame_bytes(Kind::Control, 0, clip_result().encode()),
+        ),
+        (
+            "control_clip_result_err",
+            frame_bytes(Kind::Control, 0, clip_result_err().encode()),
+        ),
+        (
+            "control_agent_reply_unlock",
+            frame_bytes(Kind::Control, 0, agent_reply_unlock().encode()),
+        ),
     ]
+}
+
+const CLIP: &str = "Lantern test ✓ \"q\"";
+
+fn locked_agent() -> Control {
+    Control::Locked {
+        reason: LockReason::Agent,
+    }
+}
+
+fn lock_query() -> Control {
+    Control::LockQuery { id: 51 }
+}
+
+fn lock_state() -> Control {
+    Control::LockState {
+        id: 51,
+        state: LockRead::Locked,
+    }
+}
+
+fn clip_read() -> Control {
+    Control::ClipRead { id: 52 }
+}
+
+fn clip_write() -> Control {
+    Control::ClipWrite {
+        id: 53,
+        text: ClipText::new(CLIP.into()),
+    }
+}
+
+fn clip_result() -> Control {
+    Control::ClipResult {
+        id: 52,
+        text: Some(ClipText::new(CLIP.into())),
+        sensitive: true,
+        code: None,
+        error: None,
+    }
+}
+
+fn clip_result_err() -> Control {
+    Control::ClipResult {
+        id: 53,
+        text: None,
+        sensitive: false,
+        code: Some(code::LOCKED.into()),
+        error: Some("phone locked".into()),
+    }
+}
+
+fn agent_reply_unlock() -> Control {
+    Control::AgentReply {
+        id: 9,
+        ok: Some(AgentResult::Unlock {
+            serial: "20e9318".into(),
+            outcome: UnlockOutcome::Waiting,
+            detail: Some(unlock_detail::NO_SAVED_PIN.into()),
+        }),
+        err: None,
+    }
 }
 
 fn agent_call() -> Control {
@@ -696,6 +819,64 @@ fn golden_files_decode() {
                     br#"{"t":"shot_result","id":42,"w":720,"h":1440,"scale":1,"error":"no picture yet","code":"no_picture"}"#
                 );
                 assert_eq!(Control::decode(&f.payload).unwrap(), shot_result_err());
+            }
+            "control_locked_agent" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(f.payload, br#"{"t":"locked","reason":"agent"}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), locked_agent());
+            }
+            "control_lock_query" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(f.payload, br#"{"t":"lock_query","id":51}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), lock_query());
+            }
+            "control_lock_state" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(f.payload, br#"{"t":"lock_state","id":51,"state":"locked"}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), lock_state());
+            }
+            "control_clip_read" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(f.payload, br#"{"t":"clip_read","id":52}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), clip_read());
+            }
+            "control_clip_write" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    r#"{"t":"clip_write","id":53,"text":"Lantern test ✓ \"q\""}"#.as_bytes()
+                );
+                let c = Control::decode(&f.payload).unwrap();
+                assert_eq!(c, clip_write());
+                let Control::ClipWrite { text, .. } = c else {
+                    unreachable!()
+                };
+                assert_eq!(text.expose(), CLIP);
+            }
+            "control_clip_result" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    r#"{"t":"clip_result","id":52,"text":"Lantern test ✓ \"q\"","sensitive":true}"#
+                        .as_bytes()
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), clip_result());
+            }
+            "control_clip_result_err" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"clip_result","id":53,"code":"locked","error":"phone locked"}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), clip_result_err());
+            }
+            "control_agent_reply_unlock" => {
+                assert_eq!(f.stream, 0);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"agent_reply","id":9,"ok":{"op":"unlock","serial":"20e9318","outcome":"waiting","detail":"no saved PIN"}}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), agent_reply_unlock());
             }
             _ => unreachable!(),
         }

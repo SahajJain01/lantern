@@ -1,9 +1,50 @@
-# Lantern — handoff (Plans 5, 6 and 7 in device acceptance, Plan 8a implemented, 2026-11-25)
+# Lantern — handoff (Plan 8a merged except its step R7, Plan 8b built on its branch, 2026-11-27)
 
 Start here in a new session. Read this file, then `README.md`, then the spec
 `docs/superpowers/specs/2026-11-07-lantern-design.md`.
 
 ## Where things stand
+
+**As of 27 Nov** (the paragraphs after this block are older; where they differ, this block wins):
+
+- **Plan 8a** was accepted and merged to local `main` (`87903fb`, 27 Nov), **except its run-sheet
+  step R7** (an agent's window on a locked PC), which has **not** run. R7 decides whether Plan 8c
+  is needed, so Plan 8c stays gated on it. R7 is run from the Plan 8a sheet below, on its own,
+  **after** the Plan 8b sheet (never in the middle of it: both restart lanternd and R7 locks the
+  PC), on the build the Plan 8b sheet installed, with a fresh rotation baseline (R7 says how).
+- **Plan 8b** (`docs/superpowers/plans/2026-11-25-lantern-mcp-b.md`; design amendments 23–27):
+  five more agent tools, `unlock_phone`, `read_clipboard`, `write_clipboard`,
+  `list_notifications`, `open_notification`. **Built on branch `plan8b-mcp`** (worktree
+  `.worktrees/plan8b`, base `main` `87903fb`), **device acceptance passed on 28 Nov** (see "Plan 8b
+  device acceptance (passed 28 Nov)"; item 54 not run: his Remember row was on, so B4 ran). Device steps were deferred to that one run. Tasks 1–4 passed
+  review (Task 2 after a rulings round, Task 3 after one fix round); Task 5 passed after one fix
+  round; these docs (Task 6) after two fix rounds. The carry-over
+  wave A (the clipboard's stamp-0 echo, the pause re-check for a deferred notification open,
+  three timing tests) was built on the side branch `plan8b-wave` and merged into `plan8b-mcp` at
+  `14259d8`. The whole-branch final review's binding code rulings were built in the final code
+  wave (`4f64222`..`d1a35cb`; see "Known minor issues", Plan 8b). What it adds:
+  - Proto (v1, new types only): stream-0 `lock_query`/`lock_state`, `clip_read`/`clip_write`/
+    `clip_result`, the `locked.reason` value `"agent"`, five `agent_call` ops and four results;
+    the redacting `ClipText`; eight new goldens, every old one unchanged.
+  - Helper: `lock_query` (a fresh `dumpsys trust` read that opens the stretch with reason
+    `agent` on a sure locked read), an agent's clipboard read and write on `lantern-clip`
+    (`AgentClip`; sensitive clips returned marked; nothing held while locked; a write over 5 s
+    late is `stale`; the write's echo never sent to the PC: skipped once on a phone whose clips
+    carry a timestamp, until other text arrives on one whose clips carry none).
+  - lanternd: `unlock_phone` through the unlock prompt (never an attempt of its own; outcomes
+    and fixed details; 80 s bound), the clipboard tools (that phone only, also with sync off;
+    the unlock outcome on a locked phone), the per-session notification list (256, three emptying
+    rules) and `open_notification` (no focus or token to the window; his window gets the phone's
+    focus back).
+  - `lantern mcp`: 20 tools. Suite: items 51–54. `acc.py mcp` runs the five tools (result words
+    and counts only); `acc.py phone-lock` reads a phone's own lock.
+  - Tests at the branch head: `cargo test --workspace --offline` 1060 passed, 0 failed, 1 ignored;
+    helper and companion host-JVM 449; `tools/test_device_test.py` 291; `tools/test_acc.py` 166
+    (cargo, JVM and the suite's count from the final code wave's gate at `79ff558`; `test_acc.py`
+    after the docs' last fix round).
+  - The SDD ledger and reports are in the worktree's gitignored
+    `.superpowers/sdd/2026-11-25-lantern-mcp-b/` (copy it to the main checkout before removing
+    the worktree).
 
 **Plans 5, 6 and 7: device acceptance under way (25 Nov); results are recorded on their own
 branches; merge order 5, 6, 7, then 8a.** The Plan 5, 6 and 7 lines below are as this branch
@@ -408,6 +449,582 @@ Connect, or is switched on from its tray row. While connected it is kept awake, 
 selected, and its screen stays on unless `screen_off = true`. Each phone's apps are a top-level
 category in the launcher, named after the phone.
 
+### Plan 8b device acceptance (passed 28 Nov)
+
+**Result (27-28 Nov, operator W56, build `plan8b-mcp` `48f1723`/`681a3b0`, docs-only between):**
+- B1 (27 Nov 20:34): Xiaomi found unlocked, Motorola locked; both live; Motorola `remember_pin=True`,
+  1 saved, so B4 ran and B3 (item 54) was skipped ("item 54 not run: the Remember row is on").
+  The install was pinned to the Motorola (`LANTERN_SERIAL`) while another workstream held the
+  Xiaomi; the pin came off and `plan8b-mcp` was reinstalled before B2 (28 Nov 04:28).
+- B4 PASS: locked after 2 s; `unlock_phone` `outcome=unlocked detail=none` in 7.3 s; one
+  `saved PIN: handed to the session`, `unlock result ok=true`, `saved PIN: unlocked the phone`, no
+  forgotten; no unlock notice on screen; the second call `already_unlocked` (0.36 s); 1 saved.
+- B2: item 53 PASS; item 51 PASS (after his OK to seed: the Xiaomi's clipboard held no text);
+  item 52 PASS on four consecutive runs after one FAIL on its first run ("KWin's active window
+  changed after the second open_notification"; lanternd's journal shows no open, activation or
+  token at that reused open, and the check compares with a sample taken about 7 s earlier, so a
+  desktop activation in between fails it; known minor). Klipper's text was unchanged throughout.
+- Checked while there: `getPrimaryClip()` works outside a change callback; `KEYCODE_PASTE` pastes
+  into the test screen; item 52's focused display was the notification's display at once and 3 s
+  later (no other window of his was open); a 409600-char clip wrote and read back whole (no
+  binder failure at 400 KB).
+- B5: every compare `SAME`/`AS FOUND` (flags, 1 saved, `same3`, `a11y`, `toml`, `choices`, `unit`,
+  both phones' lock after locking the Motorola back with the one `KEYCODE_SLEEP` line). The
+  Quit was the tray's own Quit row (sent through the tray menu's D-Bus `Event`). The sheet missed
+  one step, run as the Plan 5 + 6 sheet's 9f right after the Quit: `device_test.py
+  --restore-permissions` (item 52 grants the Xiaomi's `POST_NOTIFICATIONS`; it was revoked, not
+  granted before). The Xiaomi's clipboard holds the disposable seed text.
+
+Run from `.worktrees/plan8b` (branch `plan8b-mcp`, on `main` `87903fb` with Plan
+8a; wave A merged at `14259d8`), after its final review and the full gate passed. It follows the
+Plan 8a sheet's rules and adds its own below. It reads the item descriptions from the code of
+`plan8b-mcp` (items 51–54 in `tools/device_test.py`).
+
+**When, and the one order.** Plan 8a's sheet ran and its restore is done, except its step R7
+(the locked PC), which is still open. The one order: the full gate on `plan8b-mcp` (`cargo test
+--workspace --offline`, `python3 tools/build.py all`, both suite self-tests); then this sheet, B0
+to B5; then, on its own and never interleaved with this sheet, Plan 8a's R7 and its restore (R7
+locks the PC; this sheet restarts lanternd). R7 run after this sheet runs on the build B1
+installed (from `plan8b-mcp`), and its rotation compare uses the fresh baseline R7 reads first
+(the Plan 8a sheet's R7 says how): Plan 8a's R1 baseline is stale (see below) and would give a
+known false `DIFFERS`.
+
+**Its own backup directory: `~/lantern-acceptance-8b`**, a top-level directory of its own. This
+sheet never reads or writes `~/lantern-acceptance` or `~/lantern-acceptance-8a` (R7 still uses
+the latter). Every command is `python3 tools/acc.py --dir ~/lantern-acceptance-8b <subcommand>`,
+run from the worktree's top directory. B1's `record-pc`, `record` and `a11y --record` write this
+sheet's own step-1 records there; B5 restores to them. Its other files: `install8b.log`,
+`items51-53.log`, `item54.log`, `windows-b1.json`, `opened.txt`, `phone-lock-<serial>.json` (each
+phone's lock as B1 found it), `b2-seed` and `b2-big` (only if B2 seeds) and the marks `b3`, `b4`.
+
+**Known facts this sheet starts from (27 Nov):**
+- The Xiaomi's `accelerometer_rotation` read 1 on 27 Nov, while Plan 8a's R1 baseline recorded 0.
+  It changed between the runs, not through Lantern. So B1 takes **its own** baseline (`a11y
+  --record`) before anything of Lantern's attaches, and every compare in this sheet is against
+  that baseline, never against Plan 8a's.
+- **The Motorola is shared:** it supplies TCS codes, and another workstream runs a live adb
+  helper on it for his call audio. This sheet never runs `adb kill-server`, `adb start-server`,
+  `adb reconnect` or a reboot, and never asks him to replug the Motorola. Before **every**
+  Motorola step, and before every step that restarts lanternd (B1's install, each suite run,
+  B5's Quit and start), the Motorola gate:
+
+  ```sh
+  sh -c 'f=$HOME/.hermes/state/tcs_login.lock; p=$(cut -d" " -f1 "$f" 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "TCS BUSY (pid $p)"; elif pgrep -f "[t]cs_(mail|login|timesheet)\.py|[b]ridge_run\.py" >/dev/null; then echo "TCS BUSY (a tcs run)"; else echo "TCS FREE"; fi'
+  ```
+
+  `TCS FREE` is needed; on `TCS BUSY` wait and read it again (never stop the TCS run). Then ask
+  on the workstream's card whether a call is running on the Motorola (the call-audio helper is
+  in use); there is no tool check for it, and this sheet never looks for, stops or restarts that
+  helper. Go on only with "no call".
+
+**The tools added for this sheet** (each prints a result word; numbers only):
+- `mcp unlock_phone '{"serial": "<S>"}'` → `unlock_phone: ok`, `outcome=<already_unlocked |
+  unlocked | waiting>`, `detail=<none | one of Lantern's fixed details>`. `mcp read_clipboard
+  '{"serial": "<S>"}'` → `read_clipboard: ok` and `chars=<n> sensitive=<yes|no>` or `empty`
+  (never the text). `mcp write_clipboard '{"serial": "<S>"}' --text-file <file>` → `written` (the
+  text only from a file in this backup directory). `mcp list_notifications '{"serial": "<S>"}'`
+  → `notifications=<n>`. `mcp open_notification '{"serial": "<S>"}' --notif-title <exact title>`
+  → `window=<id> reused=<yes|no>` (never a key or a title printed). An error prints
+  `<tool>: <code>` only. `unlock_phone`, `read_clipboard` and `write_clipboard` wait up to 100 s
+  by default (lanternd may wait 80 s for Plan 7's attempt; never pass a shorter `--secs`).
+- `phone-lock <serial> [--wait-locked <s> | --record | --compare]`: the phone's own lock from
+  `dumpsys trust` (`PHONE LOCKED`, `PHONE UNLOCKED`, `PHONE LOCK UNKNOWN (…)`; read only on the
+  phone). `--wait-locked` polls until it reads locked (an UNKNOWN read never counts);
+  `--record` keeps the found word once (B1), `--compare` says `AS FOUND` or `DIFFERS: found …,
+  now …` (B5).
+- The rest as in the Plan 8a sheet (`attached`, `phones`, `settle`, `zen`, `flags`,
+  `saved-pins`, `journal pin`, `mark`, `a11y`, `windows-save`/`windows-new`, `test-screen`,
+  `suite-state`, `restore-flags`, `wait-down`, `same3`, `toml`, `reconnect`, `choices`, `unit`).
+
+**Rules added for this sheet** (the Plan 8a sheet's rules apply too: one command per line, result
+words, `BAD ENV`, settle, the approval gate, raw `adb` only through `run --` and only as written
+here, never a raw `journalctl`):
+- **Every step starts with `attached <serial>`** for each phone it uses. `NOT ATTACHED`: that
+  phone's part is skipped (recorded "not run: <phone> not attached", with what stays unverified),
+  never failed; B5 still runs.
+- **The operator does every click.** The suite's `>>>` lines that say "click" or "dismiss" are
+  done by the operator with computer_use: screenshot first and confirm the intended popup or tray
+  menu is in front, then click; never send a click you couldn't confirm. Sahaj's only own actions
+  are typing the Motorola's PIN into Lantern's dialog (B3) and his answers. No cable is pulled in
+  this sheet.
+- **No lock, sleep, disconnect, restart or Quit while `journal pin` says `ATTEMPT IN FLIGHT` or
+  `UNKNOWN`** for the Motorola (wait 60 s and read it again; three such reads: stop and report,
+  restore nothing, as the Plan 7 sheet's stop rule).
+- **A fresh `journal pin` right before every line that can start a Motorola session or stop
+  lanternd:** the install, each suite run, each `connect`, `restore-flags`, the Quit, the start
+  and `reconnect`. The line just before each of them is `journal pin`, and it must show no
+  attempt in flight for ZD222LMDFV (`NO ATTEMPT IN FLIGHT`, `NO HAND-OFF SINCE THE MARK` or `NO
+  PIN LINE`) before the next line runs (the rule above when it doesn't). Why: a lanternd restart
+  while Plan 7's saved-PIN attempt awaits its result counts that attempt as maybe typed and makes
+  Lantern **forget his saved PIN** (Plan 7 decision 2).
+- **Raw `adb` in this sheet:** only `run -- adb -s ZD222LMDFV shell input keyevent KEYCODE_SLEEP`
+  (B4 once, B5 at most once, to lock the Motorola back as found). Every argument is one word,
+  so nothing needs quoting for the phone's shell.
+
+**PIN attempts, per path** (say this up front, B0). The Xiaomi has a swipe lock: no PIN there.
+On the Motorola:
+- B3 (item 54, only when its Remember row is off): he types the PIN **once**, in Lantern's dialog
+  at item 54's step 6. Each re-run of item 54 costs one more. If the Motorola is locked when B3
+  starts (item 54 refuses a locked phone), he unlocks it first on the phone (one PIN, or a
+  fingerprint, which costs none). A mistyped PIN is the only way B3 costs a wrong-PIN attempt
+  (it counts toward the phone's lockout; "Try again" brings the dialog back). Nothing in B3
+  types a PIN by itself.
+- B4 (only when his Remember row is on, as B1 found it): **he types nothing**. Lantern types the
+  saved PIN once by itself. That costs nothing when the saved PIN is still the phone's PIN; if he
+  changed the phone's PIN since saving it, that one attempt is a wrong-PIN attempt and Lantern
+  forgets the saved PIN (the row stays ticked with nothing stored; his next PIN typed in
+  Lantern's dialog saves it again). If B4 ends with the phone still locked, he unlocks it when
+  he likes (one PIN or a fingerprint, his choice).
+- **Lantern's automatic saved-PIN attempts** (only while his Remember row is on with a saved
+  PIN; none on B3's path): Plan 7 types the saved PIN once each time a Motorola session starts
+  while the phone is locked. This sheet starts Motorola sessions at B1's install, at the start
+  and the end of B2's suite run (both restart lanternd), at B4's `connect`, at B5's
+  `restore-flags`, start and `reconnect` (only if B1 found it live), and at every re-run of
+  these. So: at most one automatic attempt per such start that finds the Motorola locked, plus
+  B4's own one (its deliberate lock). Each is free when the
+  saved PIN is still the phone's PIN, and each leaves the phone unlocked (B5 locks it back if B1
+  found it locked). If he changed the phone's PIN since saving it, the first one is **one wrong
+  attempt** (it counts toward the phone's lockout) and Lantern forgets the saved PIN, so no later
+  one types anything.
+- No step types a wrong PIN on purpose. At most on the all-pass path: one PIN (B3) or none (B4).
+
+> **If you stop before the end** (any step, any reason), do this, in this order:
+>
+> 1. If item 54 or the items 51–53 run is still running, stop it as the Plan 5 + 6 sheet's
+>    "Stopping a suite run" says (its cleanup puts back the PC clipboard, settings.toml and the
+>    phone's clipboard, closes its windows, cancels its test notifications and switches the test
+>    screen off).
+> 2. `journal pin --since-mark b4` (once B4 has marked it) until `ZD222LMDFV: NO ATTEMPT IN
+>    FLIGHT` or `NO HAND-OFF SINCE THE MARK` (the rule above).
+> 3. `windows-new b1` (once B1 saved it): close with `mcp close_window '{"window": <W>}'` each
+>    window marked `(opened by this sheet)`; ask him about one marked `(not opened by this
+>    sheet)` and close it only when he says he didn't open it.
+> 4. `test-screen 20e9318 off`.
+> 5. Then B5 as written (it also puts each phone's lock back as B1 recorded it: `phone-lock
+>    <serial> --compare`; a Motorola found locked and now unlocked is locked again with the one
+>    `KEYCODE_SLEEP` line; one found unlocked and now locked: tell him, he unlocks it himself).
+>
+> Nothing here switches the Remember row, stores or deletes a saved PIN, or unlocks a phone, so
+> a stop leaves no option on that wasn't on before.
+
+B0. **Tell Sahaj first** (one message, before B1):
+   > This checks Plan 8b's agent tools (unlock, clipboard, notifications) on your phones. What it
+   > costs you: on the Motorola you type its PIN once, in Lantern's dialog during item 54 (B3),
+   > once more per re-run of item 54, and never anywhere else, unless the Motorola is locked when
+   > B3 starts (then unlock it on the phone first, a fingerprint is fine). B3 runs only if your
+   > "Remember edge 50 pro's PIN" row is off. If that row is on, B3 is skipped and B4 runs
+   > instead: I lock the Motorola and an agent call makes Lantern type your saved PIN once by
+   > itself, which costs nothing when that PIN is right (if you changed the phone's PIN since,
+   > that is one wrong attempt and Lantern forgets the saved PIN). This sheet never switches the
+   > row on or off. With that row on, Lantern also types your saved PIN once by itself whenever
+   > this sheet starts a Motorola session while the phone is locked (the install, each Lantern
+   > restart, a connect; each is listed in the sheet); free when the saved PIN is right, and if you changed the phone's
+   > PIN since saving it, the first of them is one wrong attempt and Lantern forgets the saved
+   > PIN. I never restart Lantern while such an attempt is running. I note whether each phone is
+   > locked before anything and leave it so at the end (I lock the Motorola again myself if it
+   > was locked; if it ends locked and you found it unlocked, you unlock it yourself). The
+   > Xiaomi's clipboard is replaced by a test text and put back afterwards when it held plain
+   > text; if it holds nothing, a picture or something marked sensitive, I'll ask before
+   > replacing it with a disposable text (what it held is then lost). Your PC clipboard is not
+   > changed (the items check that; if I write that disposable text, I'll ask you to check your
+   > PC clipboard right after) — please don't copy on the PC during items 51 and 54.
+   > Test notifications pop up on your desktop during item 52 and Lantern's "Unlock your edge 50
+   > pro" during item 54; I click those (dismiss, tray row) myself. Each phone's own Do Not
+   > Disturb must be off (I read it first; you switch it off yourself if it's on), and the PC's
+   > Do Not Disturb too. Lantern restarts at the install and each suite run (its windows close on
+   > both phones), never during a call on the Motorola, and each phone ends as found.
+   - **Sahaj:** says go, whether the Motorola takes part, and confirms no call is running. **PIN:**
+     none.
+
+B1. **Records, install** (restarts lanternd; the Motorola gate first, and ask whether he is using
+   a Lantern window):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b attached ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock 20e9318 --record
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV --record
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b record-pc
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b record 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b record ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b procs 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b procs ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b a11y 20e9318 --record
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b a11y ZD222LMDFV --record
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b saved-pins ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b zen 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b zen ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b suite-state
+   ```
+
+   - `phone-lock --record`: `RECORDED: <serial> PHONE LOCKED` or `PHONE UNLOCKED`, first, before
+     anything else (B5 puts each phone back to it; the Xiaomi's swipe lock reads unlocked).
+     `NOT RECORDED: … UNKNOWN`: read it again; still unknown: record "lock not recorded" and B5
+     leaves that phone's lock to him.
+
+   - `record-pc`/`record` as in the Plan 8a sheet's R1 (a `REFUSED` first run means an earlier
+     attempt's records: show their time and move `~/lantern-acceptance-8b` aside only with his
+     OK). `record-pc` must end `NO LANTERN_ VARIABLES`. Write down each phone's choice: B5's
+     targets.
+   - `procs`: `uiautomator: NONE` on both, read **before** `a11y --record`; a uiautomator pid on
+     either (Lantern's UiAutomation detaches 2 s after an agent's last tree read): wait 5 s and
+     read it again; still there: ask him (as the Plan 8a sheet's R10) and record the baseline only
+     with `NONE` on both.
+   - `a11y --record`: `RECORDED: …` per phone. This is this sheet's baseline (see "Known facts":
+     never compare with Plan 8a's values), taken before the install and any agent item.
+   - `flags`: write down the Motorola's `remember_pin` (B3 runs when `False`, B4 when `True`) and
+     both phones' `remember_pin`/`pin_rejected` (B5's targets). `saved-pins`: write down `wallet:
+     …` and the count (B4 needs `wallet: open` and `ZD222LMDFV: 1 saved`; B5 compares).
+   - `zen`: `DND OFF` for each phone that takes part; `DND ON`: he switches it off himself (item
+     52 needs the Xiaomi's off, item 54 the Motorola's); this sheet never changes it.
+     `suite-state`: `NONE` or `READS CLEANLY`.
+
+   Then the install:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run --log install8b.log -- python3 tools/build.py install
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phones
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b windows-save b1
+   ```
+
+   - Expect `EXIT 0`; then `settle <serial> ready` for each phone connected before the install.
+     `windows-save b1` ends `SAVED: windows-b1.json: N windows`.
+   - `journal pin` first: nothing in flight for ZD222LMDFV (the rule above).
+   - **Sahaj:** nothing. **PIN:** if the Motorola connects locked, its notice shows as always, or
+     with the row on Lantern types the saved PIN once (counted in B0); nothing here needs it
+     unlocked.
+   - **If it fails:** `EXIT` not 0: stop and report (the old build keeps running).
+
+B2. **Items 51–53 on the Xiaomi** (automatic; restarts lanternd; the Motorola gate first).
+   First the Xiaomi's clipboard, connected and ready, and the PC's Do Not Disturb:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phones
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp read_clipboard '{"serial": "20e9318"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run -- busctl --user get-property org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications Inhibited
+   ```
+
+   - The Xiaomi not `ready` in `phones`: `connect 20e9318` (a test-step connect; B5 puts his
+     choice back). The `busctl` line must print `b false` (`b true`: he switches the PC's Do Not
+     Disturb off).
+   - `chars=<n> sensitive=no`: plain text item 51 can put back; go on. `empty` or
+     `sensitive=yes` (empty, a picture, a file link, or a clip marked sensitive): item 51 would
+     refuse it. Ask him: "Item 51 can't put back what your Xiaomi's clipboard holds now (nothing,
+     a non-text clip, or a sensitive one). May I replace it with a disposable text? What it holds
+     is then lost." Only on his yes:
+
+     ```sh
+     sh -c 'printf "%s" "lantern-acceptance-8b seed" > $HOME/lantern-acceptance-8b/b2-seed'
+     python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp write_clipboard '{"serial": "20e9318"}' --text-file b2-seed
+     python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp read_clipboard '{"serial": "20e9318"}'
+     ```
+
+     Expect `written`, then `chars=26 sensitive=no`. Right after, ask him to check that his PC
+     clipboard still holds what he last copied there (an agent's write never reaches the PC:
+     wave A's fix, merged; nothing else checks the seed's write); a change: stop and report. On
+     his no to the seed: skip item 51 (run `--only 52 53` below) and record "item 51 not run: the
+     Xiaomi's clipboard can't be restored".
+
+   Tell him: "For the next few minutes please don't open Settings or Lantern's test screen on the
+   Xiaomi and don't copy anything on the PC; test notifications will pop up." Then (one run):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run --log items51-53.log -- python3 -u tools/device_test.py --only 51 52 53
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b settle 20e9318 ready
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b a11y 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp read_clipboard '{"serial": "20e9318"}'
+   ```
+
+   - Expect `3/3 PASS`. Item 51 notes: the write and read-back, Klipper unchanged (twice), the
+     paste into the test screen, the helper's one write line and no phone-copy line, the same
+     with `clipboard_sync = false`, and its cleanup putting back Klipper's text only when Klipper
+     holds the item's own `lantern-agent-` text (a passing run writes no PC clipboard; a copy he
+     made during the item is never overwritten), settings.toml and the Xiaomi's earlier text.
+     Klipper's history keeps a leaked `lantern-agent-` entry even after a restore (item 51
+     restores only the current text): if a run shows a leak, delete that entry from Klipper's
+     history by hand (with his OK; it is the item's marker, not his text). Item 52
+     notes: the
+     test notification listed, opened on a Lantern display (not 0), KWin's active window
+     unchanged, the key gone from the list, the second opened `reused` on the same display, and
+     the phone's focused display after each open, read at once and again 3 s later (ruling P2;
+     an observation, not judged: record both, the focus-back may come before the companion's
+     open has landed; if the 3 s read still shows the notification's display, record that
+     explicitly: a later fix would send the focus-back again after the open lands). Item 53: `already_unlocked` twice, `lock: agent
+     query: unlocked` with no stretch.
+   - `a11y --compare`: `SAME AS RECORDED` (B1's values). A `DIFFERS` on a rotation key: record it
+     and tell him which; he sets it himself (the sheet never writes it).
+   - The last `read_clipboard`: the same `chars=` as before the run (his text put back), or
+     `chars=26` when B2 seeded it (tell him the Xiaomi's clipboard holds the disposable text).
+   - **A large clip (observation, safe either way):** only when B2 seeded the Xiaomi (it then
+     holds the disposable text, never his own; otherwise skipped, recorded "large clip:
+     unverified"). A clip of a few hundred KB may exceed Android's 1 MB binder limit and answer
+     `clip_unavailable` instead of `too_large` (or read back whole):
+
+     ```sh
+     sh -c 'head -c 409600 /dev/zero | tr "\0" a > $HOME/lantern-acceptance-8b/b2-big'
+     python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp write_clipboard '{"serial": "20e9318"}' --text-file b2-big
+     python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp read_clipboard '{"serial": "20e9318"}'
+     python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp write_clipboard '{"serial": "20e9318"}' --text-file b2-seed
+     python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp read_clipboard '{"serial": "20e9318"}'
+     ```
+
+     Record the first write's word and the first read's answer (`chars=409600 sensitive=no`,
+     `read_clipboard: clip_unavailable`, or another code): an observation, not judged. The
+     last two lines put the disposable text back: `written`, `chars=26 sensitive=no`; then
+     `rm -f ~/lantern-acceptance-8b/b2-big` with B5's cleanup.
+   - **Sahaj:** keeps his hands off the Xiaomi and the PC clipboard during the run. **PIN:** none
+     on the Xiaomi; with the Motorola's row on, the run's two lanternd restarts may each make
+     Lantern type its saved PIN once (counted in B0; `journal pin` before the run).
+   - **If it fails:** re-run that item alone after settling (`--only <n>`, its own `--log`).
+     `SKIP 51 … (cannot judge: …)`: its clip could not be restored; see the seed step above.
+     Item 52 refuses a locked desktop or an open companion window: fix that and re-run it.
+
+B3. **Item 54 on the Motorola** (manual, with him; only when B1's `flags` showed its
+   `remember_pin=False`; skipped otherwise, recorded "item 54 not run: the Remember row is on";
+   restarts lanternd; the Motorola gate first):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b attached ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b zen ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phones
+   ```
+
+   - `remember_pin=False` for ZD222LMDFV (else skip to B4), `ZD222LMDFV DND OFF`. In `phones`,
+     the Motorola is not `ready` after B2's run (the pinned run cleared its `live` flag), and
+     item 54 refuses a phone that isn't ready. Not `ready` (B5 puts his choice back):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b connect ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b settle ZD222LMDFV ready
+   ```
+
+   Then, the Motorola `ready`:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b mark b3
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   ```
+
+   - `PHONE UNLOCKED` (`PHONE LOCKED`: he unlocks it on the phone; **PIN:** possibly, or a
+     fingerprint; the row is off, so the connect typed nothing). `journal pin`: nothing in
+     flight (the item restarts lanternd).
+   - Start a `>>>` watcher, `terminal(background=true, notify=['>>>'])` on `tail -n0 -F
+     ~/lantern-acceptance-8b/item54.log`, then the item in the background
+     (`terminal(background=true, notify=true)`):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run --log item54.log -- env LANTERN_SERIAL=ZD222LMDFV python3 -u tools/device_test.py --manual --only 54
+   ```
+
+   Tell him, in one message: "Keep the Motorola at hand and unlocked, and don't touch it: the
+   suite locks it and asks Lantern to unlock it. Don't copy on the PC meanwhile. When I tell you,
+   type the Motorola's PIN once in Lantern's dialog (I open it for you). A mistype counts toward
+   the phone's lockout; the dialog comes back with 'Try again'. Don't unlock the phone by hand."
+   Then, as the watcher reports each `>>>`:
+   - `>>> Dismiss 'Unlock your edge 50 pro' now …`: screenshot, confirm the popup, click its ×
+     (or remove it from the notification history, bell in the tray). Never click Enter PIN… or
+     the notice itself: that opens Lantern's PIN dialog and item 54 ends at once (the Motorola
+     stays locked: one more PIN to unlock it, then a re-run, one more).
+   - `>>> Click 'Unlock edge 50 pro…' in Lantern's tray menu …`: screenshot, open Lantern's tray
+     menu, confirm the row, click it (and **Enter PIN…** if asked); when Lantern's PIN dialog is
+     in front, tell him "type the PIN now".
+   Stop the watcher (by PID) when the run prints `EXIT`. Then:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin --since-mark b3
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b flags
+   ```
+
+   - Expect `1/1 PASS` with the notes: step 1 `already_unlocked`; step 2 locked after
+     `KEYCODE_SLEEP`; step 3 `waiting (no saved PIN)`, one Notify, the helper's `lock: phone
+     locked (agent)` before `lock: agent query: locked`, `list_phones: locked`; step 4 no second
+     notice and no unlock sent; step 5 `read_clipboard -> locked` with `phone locked; unlock
+     attempted: waiting`; step 5a dismissed, `waiting`, no notice back, the tray row there (a
+     click on the notice seen after its quiet wait ends the step as a click, not a dismissal); step 6 the helper's `unlock: ok in …`; step 7
+     `already_unlocked` and `read_clipboard` answers. `journal pin`: `PIN handed to the session`
+     and `unlock result ok=true` for ZD222LMDFV (his typed PIN), no `saved PIN: handed to the
+     session`, then `NO ATTEMPT IN FLIGHT`. `PHONE UNLOCKED`. `flags`: `remember_pin=False` as B1 found it.
+   - Record also (open facts): step 2's lock time after `KEYCODE_SLEEP`, and how long step 3's
+     call took (the `dumpsys trust` read on a sleeping Motorola against `LOCK_LIMIT` 8 s).
+   - **Sahaj:** types the PIN once when told. **PIN:** once in Lantern's dialog (plus once on the
+     phone if it was locked at the start); a mistype costs one wrong attempt.
+   - **If it fails** (a re-run costs one more PIN: ask first): a refusal before step 1 changes
+     nothing: fix it and re-run. A failure before step 6 leaves the phone locked with its notice
+     or the tray row: he unlocks it through Lantern's dialog (one PIN) or on the phone.
+
+B4. **The saved PIN through an agent** (Motorola; only when B1's `flags` showed its
+   `remember_pin=True` and `saved-pins` showed `wallet: open` and `ZD222LMDFV: 1 saved`; skipped
+   otherwise and recorded "the saved-PIN path through an agent was not run on a phone"; this
+   sheet never switches the row on). The Motorola gate first; nothing in flight:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b attached ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b saved-pins ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phones
+   ```
+
+   - Still `remember_pin=True` **and `pin_rejected=False`** for ZD222LMDFV (a set `pin_rejected`
+     blocks the saved PIN: skip B4, recorded "the saved-PIN path through an agent was not run on
+     a phone: pin_rejected"), `wallet: open`, `ZD222LMDFV: 1 saved`. Nothing is asked of him; a
+     PIN he changed on the phone since it was saved makes B4's attempt one wrong attempt (said
+     in B0). The Motorola not `ready` in `phones` (after B2's run it never is; B5 puts his choice
+     back); this connect can make Lantern type the saved PIN once if the phone is locked
+     (counted in B0):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b connect ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b settle ZD222LMDFV ready
+   ```
+
+   Then:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV
+   ```
+
+   - `journal pin` ends `ZD222LMDFV: NO ATTEMPT IN FLIGHT` (or `NO HAND-OFF …`); `PHONE UNLOCKED`
+     (a locked phone: he unlocks it first, or skip B4). Tell him: "I'm locking the Motorola now and an agent asks
+     Lantern to unlock it; please leave the phone alone for two minutes and don't copy on the
+     PC." Then:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b mark b4
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run -- adb -s ZD222LMDFV shell input keyevent KEYCODE_SLEEP
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV --wait-locked 30
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp unlock_phone '{"serial": "ZD222LMDFV"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin --since-mark b4
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b mcp unlock_phone '{"serial": "ZD222LMDFV"}'
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b saved-pins ZD222LMDFV
+   ```
+
+   - `PHONE LOCKED after N s` (`NOT LOCKED`: the phone's own lock delay; record it, unlock nothing,
+     skip the rest of B4). The first `unlock_phone`: `outcome=unlocked`, `detail=none`. `journal
+     pin`: for ZD222LMDFV one `saved PIN: handed to the session`, its `unlock result ok=true` and
+     `saved PIN: unlocked the phone`, no `saved PIN: forgotten`, and `ZD222LMDFV: NO ATTEMPT IN
+     FLIGHT`. Right after, take a screenshot of his desktop's notifications (or the history): no
+     "Unlock your edge 50 pro" from this lock (he may confirm). The second `unlock_phone`:
+     `outcome=already_unlocked`. `PHONE UNLOCKED`; `ZD222LMDFV: 1 saved`.
+   - `outcome=waiting`: record its `detail` (`saved PIN already tried`, `wrong PIN`, `busy`, …),
+     read `journal pin --since-mark b4` until `NO ATTEMPT IN FLIGHT` before anything else, then
+     `saved-pins` (a `wrong PIN` forgets the saved PIN: `0 saved`, the row still ticked; tell
+     him). The phone stays locked: he unlocks it when he likes.
+   - No step locks, disconnects or restarts anything while the attempt is in flight.
+   - **Sahaj:** leaves the phone alone. **PIN:** none typed by him (Lantern types the saved one
+     once).
+
+B5. **Restore** (also the end after any stop). Each phone as B1 found it. With lanternd running:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b env
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b windows-new b1
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b test-screen 20e9318 off
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b suite-state
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b restore-flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   ```
+
+   - `NO LANTERN_ VARIABLES`; `windows-new b1` as in the stop box; `TEST SCREEN OFF`;
+     `suite-state` `NONE` or `READS CLEANLY` with no agent record owed (the agent items closed
+     their windows and cancelled their notifications; anything owed: stop and show the
+     controller, never edit the file); each `journal pin` `NO ATTEMPT IN FLIGHT` for the
+     Motorola (the rule above; `restore-flags` may connect it, the second read is the Quit's);
+     `restore-flags` as the Plan 5 + 6 sheet's 9b.
+   - Then Lantern's **Quit** from the tray (the Motorola gate first), right after that second
+     `journal pin`: the operator clicks it (screenshot, confirm the menu, click Quit), as the
+     Plan 5 + 6 sheet's 9c (its fallback if the tray can't be reached, and the approval gate).
+     Then:
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b wait-down 20e9318 ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run -- python3 tools/device_test.py --restore-permissions
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b flags
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b saved-pins ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b same3 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b same3 ZD222LMDFV
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b a11y 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b a11y ZD222LMDFV --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b toml
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run -- systemctl --user start lanternd
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b reconnect
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b choices
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b unit
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b journal pin
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock 20e9318 --compare
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV --compare
+   ```
+
+   - `DOWN AND RELEASED`; `flags` with `remember_pin` and `pin_rejected` as B1 found them (a B4
+     `wrong PIN`: `pin_rejected` may differ; say so); `saved-pins` the count B1 found (or `0
+     saved` after a B4 `wrong PIN`: tell him his next PIN in Lantern's dialog saves it again);
+     `same3` `SAME` on both; `a11y --compare` `SAME AS RECORDED` on both (B1's baseline); `toml`
+     `SAME` (item 51 switched `clipboard_sync` off and back); the start and `reconnect` as the
+     Plan 8a sheet's R10 (only the phones B1 found live); `choices` `AS FOUND` per phone; `unit`
+     `SAME`.
+   - Each phone's lock, after the last session start (the start and `reconnect` may have made
+     Lantern type the saved PIN, which unlocks the Motorola) and with the last `journal pin`
+     showing nothing in flight: `phone-lock --compare` `AS FOUND` on both. `ZD222LMDFV DIFFERS:
+     found PHONE LOCKED, now PHONE UNLOCKED`: lock it back (this sheet's lock line; a plain lock
+     opens no stretch, so Lantern types nothing; a later PC copy may get it unlocked by his
+     saved PIN, as on any day with Lantern running):
+
+   ```sh
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b run -- adb -s ZD222LMDFV shell input keyevent KEYCODE_SLEEP
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV --wait-locked 30
+   python3 tools/acc.py --dir ~/lantern-acceptance-8b phone-lock ZD222LMDFV --compare
+   ```
+
+     ending `AS FOUND: PHONE LOCKED` (`NOT LOCKED`: tell him the Motorola is unlocked and
+     unattended, he locks it himself). `DIFFERS: found PHONE UNLOCKED, now PHONE LOCKED`: tell
+     him; he unlocks it himself when he likes (this sheet never types his PIN). A Xiaomi
+     `DIFFERS` (swipe lock, not expected): record it and tell him. `NOT COMPARED` (UNKNOWN):
+     read it again; still unknown: tell him to check the phone's lock himself.
+   - His PC clipboard: nothing in this sheet writes it; item 51 checked Klipper unchanged and puts
+     back only its own text if it ever landed there (its notes). The Xiaomi's clipboard holds his earlier text (item
+     51 put it back) or, after B2's seed, the disposable text: tell him which.
+   - Tell him which phone is connected, the Remember row's state, and anything left different
+     with the one action that gets it back. Then `rm -f ~/lantern-acceptance-8b/b2-seed
+     ~/lantern-acceptance-8b/b2-big`; after
+     Plan 8b is merged, `rm -rf ~/lantern-acceptance-8b` (it holds his records).
+   - **Sahaj:** nothing unless a hand restore is needed. **PIN:** none typed by him unless he
+     chooses to unlock a phone left locked; with the row on, the start and `reconnect` may make
+     Lantern type the saved PIN once (counted in B0).
+
+**Check while you're there** (record each answer, or "unverified" with why):
+- Whether the shell-uid helper's `getPrimaryClip()` returns the clip at any moment, not only
+  inside a change callback (item 51's read-back).
+- Whether `KEYCODE_PASTE` pastes into the test screen's field (item 51 step 3; if it does not,
+  that step is dropped and step 2 stands alone).
+- How long `dumpsys trust` takes on the Motorola while it sleeps: inside `LOCK_LIMIT` 8 s or not
+  (item 54 step 3's call time).
+- Whether Plasma shows Lantern's unlock notice at all while the PC is locked (it is in the
+  history after he unlocks): not run here (no step locks the PC); unverified until a locked-PC
+  run.
+- Whether the phone's focused display is his window's after `open_notification` on an open
+  window (item 52; the focus-back may precede the companion's open landing). If it stays on the
+  notification's display, record it: a later fix would send the focus-back again after the
+  open lands.
+- A large clip: whether a clip of a few hundred KB answers `clip_unavailable` instead of
+  `too_large` or reading back whole (B2's large-clip observation; Android's 1 MB binder limit can
+  fail the read before Lantern's own 1 MiB limit is reached).
+- What an `open_notification` on an **already open** window of a locked Motorola does: the
+  agent is answered `opened` (`reused`) with no lock check; record whether the phone opened
+  anything (not run by this sheet's steps; unverified until a run with the Motorola locked).
+
 ### Plan 8a device acceptance (pending)
 
 Not run yet. Run from `.worktrees/plan8` (branch `plan8-mcp`, which contains Plans 5, 6 and 7),
@@ -441,8 +1058,9 @@ there (his PC files, the unit's state, each phone's on/off choice and settings, 
 accessibility and rotation values); R10 restores to them and compares with them. Its other
 files: `windows-r1.json`, `windows-r7.json`, `opened.txt` (every window this sheet's `mcp
 open_app` opened, id and lanternd's pid), `install8a.log`, `passA8a.log`, `item48.log`,
-`holder.log`, `r2-package`, `r6d.txt`, `r7.txt`. Delete `~/lantern-acceptance-8a` once Plan 8a
-is merged (R10's last line).
+`holder.log`, `r2-package`, `r6d.txt`, `r7.txt`. Delete `~/lantern-acceptance-8a` only after R7
+and its restore have run (R10's last line; R7 gates Plan 8c and still needs this directory,
+although Plan 8a is merged).
 
 **The tool for agent calls.** `acc.py mcp <tool> [<json-args>]` is one MCP session through
 `lantern mcp`, like an AI agent's: for a tool that names a window it first calls `list_windows` in
@@ -1103,15 +1721,25 @@ R6d. **A mouse button he holds still keeps the phone busy** (final review; Xiaom
      keeps it busy, which doesn't show the rule); run R6d again once.
    - **Sahaj:** holds the button still, then says done. **PIN:** none.
 
-R7. **The locked PC** (decides whether Plan 8c is needed; Xiaomi; with him). Before he locks,
-   check the phone and save the window list, then start the third command in the background from
-   the worktree's top directory (`terminal(background=true)`). It waits up to 5 minutes for the
+R7. **The locked PC** (decides whether Plan 8c is needed; Xiaomi; with him). **Run on its own,
+   after the Plan 8b sheet** (the one order, in that sheet's "When"): it then runs on the build
+   the Plan 8b sheet's B1 installed (from `plan8b-mcp`), and R10 after it restores to R1's
+   records except the rotation keys: the Xiaomi's `accelerometer_rotation` changed between the
+   runs, not through Lantern (R1 recorded 0, it read 1 on 27 Nov), so R1's values give a known
+   false `DIFFERS`. Its fresh baseline is the plain `a11y` reads of both phones below, taken
+   before he locks: write down both rotation values; R10's rotation compare is against those,
+   and a `DIFFERS` against R1 on a rotation key that matches them is not a finding (he is not
+   asked to set it back). Before he locks, check the phone and save the window list, then start
+   the third command in the background from the worktree's top directory
+   (`terminal(background=true)`). It waits up to 5 minutes for the
    lock (`locked --wait`; `NOT LOCKED` at the end: it does nothing more), then 15 s more, then
    makes each call with the time and the lock state before and after it, writing result lines
    only to `r7.txt`:
 
    ```sh
    python3 tools/acc.py --dir ~/lantern-acceptance-8a attached 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y 20e9318
+   python3 tools/acc.py --dir ~/lantern-acceptance-8a a11y ZD222LMDFV
    python3 tools/acc.py --dir ~/lantern-acceptance-8a windows-save r7
    sh -c 'A="python3 tools/acc.py --dir $HOME/lantern-acceptance-8a"; F=$HOME/lantern-acceptance-8a/r7.txt; $A locked --wait 300 > $F 2>&1 || exit 0; sleep 15; $A locked >> $F 2>&1; $A mcp open_app "{\"serial\": \"20e9318\", \"package\": \"com.android.settings\"}" >> $F 2>&1; $A locked >> $F 2>&1; W=$(sed -n "s/^window \([0-9]*\) reused=.*/\1/p" $F); [ -n "$W" ] || W=0; $A mcp read_tree "{\"window\": $W}" >> $F 2>&1; $A locked >> $F 2>&1; $A mcp screenshot "{\"window\": $W}" >> $F 2>&1; $A locked >> $F 2>&1; $A mcp tap "{\"window\": $W}" --element-text Battery >> $F 2>&1; $A locked >> $F 2>&1; echo R7-DONE >> $F'
    ```
@@ -1222,7 +1850,9 @@ R10. **Restore** (also the end after any stop). Everything goes back to what R1 
 
    - `DOWN AND RELEASED`; `same3` `SAME` on both (as the Plan 5 + 6 sheet's 9d: `put-back` for a
      `DIFFERENT`); `a11y --compare` `SAME AS RECORDED` on both (`accessibility_enabled`, his
-     bound services and both rotation keys as R1 recorded them; a `DIFFERS` on a rotation key:
+     bound services and both rotation keys as R1 recorded them; after R7 run on its own, the
+     rotation keys are judged against R7's fresh reads instead: a `DIFFERS` against R1 that
+     matches them is the known change, not a finding; any other `DIFFERS` on a rotation key:
      tell him which, he sets the phone's rotation the way he wants it himself; the sheet never
      writes it); `toml` `SAME`; the start and `reconnect` as 9h (only the phones R1 found live
      are connected); `choices` `AS FOUND` per phone and `unit` `SAME` (Start at login: as 9i,
@@ -1234,7 +1864,8 @@ R10. **Restore** (also the end after any stop). Everything goes back to what R1 
    rm -f ~/lantern-acceptance-8a/r2-package
    ```
 
-   - After Plan 8a is merged: `rm -rf ~/lantern-acceptance-8a` (it names his apps' records).
+   - Only after R7 and this restore have run (R7 gates Plan 8c and needs this directory; Plan 8a
+     being merged is not enough): `rm -rf ~/lantern-acceptance-8a` (it names his apps' records).
    - **Sahaj:** clicks Quit; nothing else unless a hand restore is needed. **PIN:** only at a
      Motorola connect (`reconnect`), optional.
 
@@ -2827,6 +3458,22 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
    acceptance*.
 
 ### Still unverified
+- **All of Plan 8b on a device** (pending acceptance above): host-tested against a fake helper,
+  a fake prompt side and a fake MCP client only. Open until the run: that the shell-uid helper's
+  `getPrimaryClip()` returns the clip at any moment, not only inside a change callback (item 51);
+  that `KEYCODE_PASTE` pastes into the test screen's field (item 51; if it does not, the item's
+  step 3 is dropped and step 2 stands alone); how long `dumpsys trust` takes on the Motorola
+  while it sleeps (inside `LOCK_LIMIT` or not: item 54 step 3); whether Plasma shows Lantern's
+  unlock notice at all while the PC is locked (it is in the history after he unlocks; the sheet
+  doesn't lock the PC); the saved-PIN path through an agent on a real phone (B4, only when his
+  Remember row is on); and whether the phone's focused display is his window's after an agent's
+  `open_notification` on an open window (item 52; the focus-back may precede the companion's
+  open landing); what an `open_notification` on an already open window of a locked phone does
+  (the agent is answered `opened` with no lock check); whether a clip of a few hundred KB
+  answers `clip_unavailable` (Android's 1 MB binder limit) rather than `too_large` or reading back
+  whole (B2's large-clip observation). Not checked on a device, by design: an `unlock_phone` at
+  the moment he unlocks (m-PC1, host-tested only; a forced race could type his PIN into the app
+  in front).
 - **Lantern's KWin script on his desktop** (fix round 2 for item 48): host-tested against a fake
   KWin on a private bus and under node with a fake `workspace`; a throwaway copy of the same
   mechanism kept a test window from taking focus in the live KWin, but that run was on a locked
@@ -2963,9 +3610,9 @@ by Plan 4a (device-checked 2026-11-13); Plan 5 works on 2 and 3 (device results 
 | `docs/protocol.md` | The wire spec, including the companion link. Keep it in step with both sides. |
 | `docs/spikes/RESULTS.md` | Risk-spike measurements, plus the Plan 2 IME display policy finding. |
 | `tools/build.py` | Targets: `helper`, `companion`, `all`, `install` (also the Lantern launcher `dev.lantern.Lantern.desktop`), `uninstall` (runs `lantern undo-setup` best effort, removes the launcher). |
-| `tools/acc.py` | The device-acceptance run sheet's helper ("Plan 5 + Plan 6 device acceptance" and "Plan 7 device acceptance"): `--dir <backup dir>` (outside the repository) then a subcommand (`--help` lists them). Records each phone's on/off choice and settings and his PC files once, checks them during the session, and puts them back; it never writes a phone setting while a session is live there, and reads every write back. Plan 7's `saved-pins` reads KDE Wallet only as counts (the collection's `Locked`, then `SearchItems` paths, never a secret) and `journal pin` lanternd's saved-PIN lines. Plan 8a's `a11y` (`--record`/`--compare`: `accessibility_enabled`, bound services and the two rotation keys), `procs`, `mcp` (one agent call through `lantern mcp`, result words and counts only; `open_app` ids go to `opened.txt`), `test-screen`, `test-text`, `holder`/`kill-holder` (R1b's holder by the pid its own shell printed, never another), `locked` (logind's `LockedHint`, read only), `windows-save`/`windows-new` and `suite-state` serve the "Plan 8a device acceptance" sheet (backup directory `~/lantern-acceptance-8a`). Self-tests: `python3 -m unittest tools/test_acc.py`. |
+| `tools/acc.py` | The device-acceptance run sheet's helper ("Plan 5 + Plan 6 device acceptance" and "Plan 7 device acceptance"): `--dir <backup dir>` (outside the repository) then a subcommand (`--help` lists them). Records each phone's on/off choice and settings and his PC files once, checks them during the session, and puts them back; it never writes a phone setting while a session is live there, and reads every write back. Plan 7's `saved-pins` reads KDE Wallet only as counts (the collection's `Locked`, then `SearchItems` paths, never a secret) and `journal pin` lanternd's saved-PIN lines. Plan 8a's `a11y` (`--record`/`--compare`: `accessibility_enabled`, bound services and the two rotation keys), `procs`, `mcp` (one agent call through `lantern mcp`, result words and counts only; `open_app` ids go to `opened.txt`), `test-screen`, `test-text`, `holder`/`kill-holder` (R1b's holder by the pid its own shell printed, never another), `locked` (logind's `LockedHint`, read only), `windows-save`/`windows-new` and `suite-state` serve the "Plan 8a device acceptance" sheet (backup directory `~/lantern-acceptance-8a`). Plan 8b: `mcp` also runs the five new tools (`write_clipboard` text from `--text-file`, `open_notification` by `--notif-title`; counts only; 100 s default limit for unlock and the clipboard) and `phone-lock` (the phone's own `deviceLocked`, read only) serve the "Plan 8b device acceptance" sheet (`~/lantern-acceptance-8b`). Self-tests: `python3 -m unittest tools/test_acc.py`. |
 | `tools/key_probe.py` | Ctrl-shortcut probe for Windows App (field finding 3): types four encodings of Ctrl+Backspace through the helper jar's `KeyProbe` into the focused remote field, then `--readout "<line>"` judges which work. Needs `--serial`; never runs on its own. |
-| `tools/device_test.py` | On-device acceptance suite, items 1–50 (see its docstring; 44–50 are Plan 8a's agent items through `lantern mcp`, 48 and 50 on the real desktop; each checks `accessibility_enabled` and the rotation keys at its end; 49 kills only its own holder, by the pid its own shell printed; 44 and 49 `SKIP … (cannot judge: …)` with an accessibility service on, not a pass; a later run's cleanup closes only exact recorded agent window ids and deletes item 44's dump file; the list below dates from items 1–26; 38–42 are Plan 6's notification items, 39 runs only when named in `--only`, 42 and 43 need `--manual`, 43 is Plan 7's saved PIN on the Motorola; `--restore-permissions` puts back the companion's `POST_NOTIFICATIONS` after a run): `--manual` adds the manual items (8, 14, 21, 24–27, 33, 42, 43: replugs, PIN, clicks; each wait for Sahaj prints `>>>` and lasts up to `LANTERN_MANUAL_WAIT`, default 3600 s; the suite never uses `adb reconnect`), `--only N…` (numbers or names), `--nested` (headless KWin for a locked desktop; items 20 and 26 still need the real session bus), `--state`. The preflight pins `LANTERN_SERIAL` (restored afterwards), so other phones may stay plugged in, except for items 24–26: they lift it and refuse to run while another phone is attached (run them as their own pass). |
+| `tools/device_test.py` | On-device acceptance suite, items 1–54 (see its docstring; 51–54 are Plan 8b's: 51 clipboard, 52 notifications on the real desktop, 53 unlock of an unlocked phone, 54 the PIN phone with `--manual` on the Motorola; 44–50 are Plan 8a's agent items through `lantern mcp`, 48 and 50 on the real desktop; each checks `accessibility_enabled` and the rotation keys at its end; 49 kills only its own holder, by the pid its own shell printed; 44 and 49 `SKIP … (cannot judge: …)` with an accessibility service on, not a pass; a later run's cleanup closes only exact recorded agent window ids and deletes item 44's dump file; the list below dates from items 1–26; 38–42 are Plan 6's notification items, 39 runs only when named in `--only`, 42 and 43 need `--manual`, 43 is Plan 7's saved PIN on the Motorola; `--restore-permissions` puts back the companion's `POST_NOTIFICATIONS` after a run): `--manual` adds the manual items (8, 14, 21, 24–27, 33, 42, 43: replugs, PIN, clicks; each wait for Sahaj prints `>>>` and lasts up to `LANTERN_MANUAL_WAIT`, default 3600 s; the suite never uses `adb reconnect`), `--only N…` (numbers or names), `--nested` (headless KWin for a locked desktop; items 20 and 26 still need the real session bus), `--state`. The preflight pins `LANTERN_SERIAL` (restored afterwards), so other phones may stay plugged in, except for items 24–26: they lift it and refuse to run while another phone is attached (run them as their own pass). |
 
 ## Environment facts
 - Phone: Xiaomi 11T Pro, serial `20e9318`, Android 17 / SDK 37, LineageOS 24, swipe keyguard, USB
@@ -3643,7 +4290,8 @@ winning over the agent's. The plan's numbering, as built:
     requests per connection, 4 waiting tree reads in the helper (a read that waited 10 s is
     `busy`); long press 2000 ms by default (Android's long-press timeout can be 1.5 s), swipe
     300 ms, both 10–5000 ms, a move every 16 ms; `lantern mcp` waits the call's limit plus 5 s,
-    and takes stdin lines up to 1 MiB. A call whose frame could not be written whole (failed,
+    and takes stdin lines up to 1 MiB (superseded by Plan 8b: `MAX_MCP_LINE` = 6 × `MAX_CLIP` + 64
+    KiB, Plan 8b decision 10). A call whose frame could not be written whole (failed,
     or cut by its limit or a cancel) ends that `lantern mcp` connection: every waiting call gets
     `not_connected` at once and the next call reconnects (W3/S3). A 17th agent connection is
     refused with lanternd's `error` and closed (`lantern mcp`: `not_connected`).
@@ -3653,7 +4301,88 @@ winning over the agent's. The plan's numbering, as built:
     helper's UiAutomation; the registration dies with the helper (S9: `accessibility_enabled`
     back to 0 about 155 ms after `kill -9`), and the helper detaches itself at session end.
 
+## Plan 8b decisions (Sahaj may override)
+The plan's "Decisions made in this plan", as built, with the pre-flight rulings (P1–P4) and the
+review rulings folded in (design amendments 23–27 hold the reasons):
+
+1. **Tool names:** `unlock_phone {serial}`, `read_clipboard {serial}`, `write_clipboard {serial,
+   text}`, `list_notifications {serial}`, `open_notification {serial, key}`: twenty tools with
+   8a's fifteen. None names a window (sent on whatever lanternd connection `lantern mcp` has).
+2. **The helper sends `locked{reason:"agent"}`, not lanternd,** in answer to `lock_query` on a
+   sure locked read with no stretch open, so the stretch ends on the helper's own poll like any
+   other. Protocol v1: one new value, one new golden.
+3. **`unlock_phone` never makes an attempt and is bounded.** `already_unlocked`, `unlocked`, or
+   `waiting` with a fixed `detail` (`no saved PIN`, `saved PIN already tried`, `wrong PIN`,
+   `unlock not confirmed`, `lock screen not reached`, `lock state unknown`, `busy`, `unlock
+   failed`). With `waiting`, a Lantern unlock notice for that phone is on screen unless he
+   dismissed it; the tray's Unlock row remains (an agent's ask shows "Unlock your <phone>" only
+   when no Lantern notice for that phone is on screen, never replacing Plan 7's failure
+   notices). Results are credited per lock stretch; `busy` means the saved PIN could not be tried
+   at this lock because an older attempt still ran, and calling again does not make Lantern try
+   it. A late result with no attempt answers `unlock not confirmed`; a gone prompt answers
+   `unlock_unavailable` at once. `UNLOCK_LIMIT = 80 s` (P3): `OP_LIMIT` 10 s + `HANDOFF_WAIT` 2 s
+   + `ATTEMPT_LIMIT` 60 s ≈ 72 s plus a possible wallet-mutex wait; on the rare `timeout` the late
+   answer is dropped, and a retry (a fresh lock read) answers `already_unlocked`, `unlocked`, or
+   `waiting` with the stretch's detail (usually `saved PIN already tried`; the attempt's own
+   reason if it was still running, `no saved PIN` if the wallet handed nothing on). The agent's
+   `waiting` note and the tool's description say the same (final code wave `02a8f38`, ruling C5:
+   "its unlock notice is shown unless the user dismissed it, and the tray's Unlock row
+   remains"). With no prompt, `unlock_unavailable` comes before any lock read.
+   *Unlock at the moment he unlocks (final review m-PC1, not changed, a known minor):* a call
+   whose lock read still saw the phone locked may start Plan 7's wallet lookup and hand the saved
+   PIN to the helper, which re-reads the lock, finds the phone unlocked and types nothing (no
+   second attempt), unless his unlock lands after the helper's last lock read, a few ms before
+   it types. lanternd's journal then shows `unlock result ok=true reason=already unlocked`
+   then `saved PIN: unlocked the phone`. Host-tested only; no sheet step checks it.
+4. **`unlock_phone` is not paused by his input** (it injects nothing into a Lantern window).
+5. **Clipboard on a locked phone waits for the unlock outcome** and answers the error `locked`,
+   `phone locked; unlock attempted: unlocked` or `… waiting (<detail>)` (the prompt's own
+   detail). Nothing is written and nothing is held for later.
+6. **A sensitive phone clip is returned, marked `sensitive: true`** (`AgentClip.RETURN_SENSITIVE`);
+   clipboard sync still never sends one to the PC.
+7. **The agent's write never reaches the PC** (`ClipSync`'s own skip of the change that echoes
+   it, not the PC echo memory). On a phone whose clips carry a timestamp the skip is spent once
+   (his later copy of the same text is sent); on one whose clips carry none (timestamp 0) it holds
+   until other text arrives (wave A, `67a0f01`, ruling C1), at a cost: his own copy of the very
+   same text on that phone is not sent to the PC until he copies something else. A null or empty
+   read between two fires leaves the skip as it is (final code wave `120ae4f`). An agent's
+   write drops a PC copy held for after
+   the unlock (T2-R1: cost, that PC copy is lost). A write more than 5 s past its receipt is
+   refused `stale`, retryable (`retry_ms` 500; P1), checked again right before the set (T2-R2).
+8. **Notification list:** per live session, at most 256, oldest dropped first, an update replaced
+   in place; emptied at session end, at `notif_state` ready → unavailable, and when the
+   `notifications` setting reads off. Never on disk or in a log.
+9. **`open_notification` sends nothing to the notification's window** (no `focus`, no token); it
+   answers `open_app`'s `Opened` (P4). On an already open window it then gives his PC-focused
+   Lantern window of that phone the phone's focus back (P2). On an already open window it answers
+   `opened` at once with no lock check (Plan 6's click behaviour: on a locked phone the intent may
+   not have gone through). When the window has to be spawned, an open the lock blocked answers
+   `locked` and reopens the app after the unlock but not the notification: the agent calls again.
+   A spawned open is checked against his input once more at the window's first `opened` (wave A,
+   `5fb5525`, ruling C3): his input within the 3 s pause then (or something held) answers
+   `user_active` with `retry_ms` and nothing is sent; a notification gone by then answers
+   `no_notification` first.
+10. **Limits:** `LOCK_LIMIT` 8 s, `CLIP_LIMIT` 8 s, `UNLOCK_LIMIT` 80 s; a notification open uses
+    `OPEN_LIMIT` 20 s; `lantern mcp` adds its 5 s (93 s for unlock and the clipboard calls);
+    `acc.py mcp` waits 100 s for those three by default. `lantern mcp` takes stdin lines up to
+    `MAX_MCP_LINE` = 6 × `MAX_CLIP` + 64 KiB (Task 5 fix round: so a 1 MiB `write_clipboard`
+    fits even with every byte JSON-escaped).
+11. **Device items 51–54** (8a owns 50) and the run sheet "Plan 8b device acceptance".
+
 ## Next
+
+**As of 27 Nov:**
+
+A. **Plan 8b:** the code and these docs are built and reviewed (Tasks 1–6, wave A, the final
+   whole-branch review and its code wave). Next: the 5 gate runs on `plan8b-mcp`.
+B. **Plan 8b device acceptance** with Sahaj, after his go-ahead (see "Plan 8b device acceptance
+   (pending)", B0–B5); record the results here in a separate docs commit; then merge Plan 8b into
+   local `main`.
+C. **Plan 8a's R7** (the locked PC), from the Plan 8a sheet, on its own; then **Plan 8c** only if
+   R7 shows it is needed.
+
+The list below is as of 25 Nov (Plan 8a then still unmerged); A–E there are superseded by the
+three lines above.
 
 **Plan 8a (this branch):**
 
@@ -3807,6 +4536,80 @@ Lantern, so the phone display keeps that aspect and the PC window letterboxes in
 - **Packaging:** the unit uses `Restart=on-failure`, because SIGTERM means an operator stop.
 
 ## Known minor issues (deferred; none leaves the phone changed)
+- **Plan 8b (deferred after the final review: every minor the task reviews, wave A's review and
+  the final reviews called OK-TO-DEFER):**
+  - Carried from the plan, in code it extends (none made worse): `LockWatch.checkNow`'s read and
+    `onLocked` are not atomic, and `LockWatch.query` has the same window (a notice can show for up
+    to 2 s after an unlock that races the read); the session-up `dumpsys` read delays
+    `lantern-clip` by up to 3 s (a `lock_query` or `clip_read` then waits behind it, inside the
+    limits); any open error while locked is rewritten (an agent's notification open sees the same
+    `locked`).
+  - (W-m1) `ClipSync` does not record the agent clip's own timestamp: if the echo of an agent's
+    write never fires on a stamped phone, his own copy of the same text right after (a new stamp)
+    is skipped once instead of sent; and on a phone whose clips carry no timestamp an empty read
+    now keeps the skip held too (`120ae4f`), so his same-text copy stays unsent until other text
+    arrives. Never a leak.
+  - (W-m2) A `user_active` answered at a deferred notification open's `opened` does not name the
+    window that opened (it stays open; the agent's retry finds it reused).
+  - (F2) An agent's write clears `ClipSync`'s memory of a PC text still queued on `lantern-clip`,
+    so that PC text's own phone fire is sent back to the PC once (a duplicate in Klipper and to
+    the other phones; never the agent's text).
+  - (F3) `lock_query` and `clip_read` carry no receipt time: queued past lanternd's 8 s limit,
+    each still runs its `dumpsys`, and `lantern-clip`'s queue is unbounded.
+  - (F4) Any throw from the agent write's set clears the echo skip: a set that lands and then
+    throws (practically only a `system_server` death) would let its fire reach the PC.
+  - (F6) A clip of several hundred KB may exceed Android's 1 MB binder buffer: the agent then gets
+    `clip_unavailable`, not `too_large`, for text under `MAX_CLIP` (safe; the message misleads).
+    A device observation in the Plan 8b sheet's B2.
+  - `PhoneClipboard`'s listener-read and PC-write catch lines log the full exception (only its
+    catch-all was made class-only, `8d39f44`); no agent text goes through either path today.
+  - (RR-1) Item 51 ending early right after a write: a leak that reaches Klipper after the
+    cleanup's single read is neither restored nor reported.
+  - (m-PC1) An `unlock_phone` at the moment he unlocks may start Plan 7's wallet lookup and hand
+    the saved PIN on; the helper finds the phone unlocked and types nothing (no second attempt;
+    unless his unlock lands after its last lock read, a few ms before it types):
+    `unlock result ok=true reason=already unlocked` then `saved PIN: unlocked the phone`
+    (Plan 8b decision 3). Host-tested only; no sheet step checks it.
+  - (Plan 7 test, not 8b) `tests/unlock.rs` `pin_never_logged_on_wallet_paths` can fail under
+    heavy load at its `saved PIN: stored` check: lanternd logs that line after the wallet save and
+    the state-file write, and the test drops its rig once it sees the item, which can cancel the
+    task before the line (a missing log line, never a PIN in the log). Fix: wait for the line
+    before dropping the rig. Seen once in six gate runs on 27 Nov.
+  - (Item 52) Its "KWin's active window unchanged" check after the second open compares with a
+    sample taken before the first open (about 7 s earlier), so an unrelated desktop activation
+    in that span fails it (seen once in five runs on 28 Nov). Fix: sample right before the
+    second open.
+  - (Self-test) `test_device_test.py`'s `test_two_phones_refuses_before_changing_anything`
+    reached the real `qdbus6` (a Klipper read) on 28 Nov with both phones attached and lanternd
+    live, on `681a3b0` as well (passed in the five gates on 27 Nov): the leak guard caught it;
+    its fake world misses the PC-clipboard read for that state. Found by W64.
+  - (m-PC2) `lantern mcp`'s `tools/call` tasks are unbounded: each 6 MiB `write_clipboard` holds
+    about 13 MiB of the agent's own process until lanternd answers (lanternd refuses past 8 in
+    flight).
+  - (m-PC3) With no unlock prompt, `unlock_phone` answers `unlock_unavailable` even on an
+    unlocked phone (it never does the lock read; as the plan says).
+  - (T3-R1) A stale locked read with no saved PIN can answer `waiting` (`no saved PIN`) while the
+    phone is already unlocked, and show the notice for up to 2 s; a retry answers
+    `already_unlocked`. A dismissed agent-shown notice is never shown again by later asks in that
+    stretch (the tray row and the history keep it). Asks of a newer stretch wait up to 60 s for an
+    older stretch's attempt. A prompt that is alive but hung is covered only by the 80 s limit; the
+    refused-event sweep without a closed channel is a backstop with no own test.
+  - (M3) `RouterTest`'s throwing-handler test covers `clip_write` only.
+  - (Task 1 m2) The doc lines on `ReadClip`/`ListNotifs` are thin (cosmetic).
+  - Task 4: the list is emptied by the setting only when something reads it while off (a `notif`,
+    a list or an open call): an off→on flip with none in between keeps the list (nothing new was
+    listed while off; removals still applied). While an agent action runs on that phone, an
+    `open_notification` on an open window sends no focus-back (the action's own restore covers
+    it). Plan 8a's `open_app` checks his pause only at the call, not again at its window's
+    `opened` (out of Plan 8b's scope; only the notification open got the re-check, built in wave
+    A, `5fb5525`).
+  - (F7, docs only) An empty clipboard and a non-text clip (a picture, a file link) give the agent
+    the same answer, no text; the docs never say a read tells them apart.
+  - Built in the final code wave (no longer minors): C4 (`biased;` in the prompt's loop,
+    `4f64222`: a tray click queued behind its phone's `Locked` is honoured), phone F1
+    (`120ae4f`), F5 (`8d39f44`), C5 (`02a8f38`), and the suite's S-N1 (`6693f88`, item 54 step 5a
+    looks for a late click), S-N2 (`53e2ff4`, item 51 restores Klipper only when its text holds
+    the item's `lantern-agent-` tag) and S-N3 (`d1a35cb`).
 - **Plan 8a (after the final review: every `minor (deferred)` line of the ledger that the three
   final reviews called OK-TO-DEFER; the final fix wave fixed Task 2 M3 and Task 3 M3):**
   - Task 1: the size-omitted check is tested on `tap` only (the serde attribute is the same on
