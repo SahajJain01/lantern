@@ -534,7 +534,7 @@ here, never a raw `journalctl`):
   while Plan 7's saved-PIN attempt awaits its result counts that attempt as maybe typed and makes
   Lantern **forget his saved PIN** (Plan 7 decision 2).
 - **Raw `adb` in this sheet:** only `run -- adb -s ZD222LMDFV shell input keyevent KEYCODE_SLEEP`
-  (B4 twice, B5 at most once, to lock the Motorola back as found). Every argument is one word,
+  (B4 once, B5 at most once, to lock the Motorola back as found). Every argument is one word,
   so nothing needs quoting for the phone's shell.
 
 **PIN attempts, per path** (say this up front, B0). The Xiaomi has a swipe lock: no PIN there.
@@ -4306,7 +4306,8 @@ review rulings folded in (design amendments 23–27 hold the reasons):
    *Unlock at the moment he unlocks (final review m-PC1, not changed, a known minor):* a call
    whose lock read still saw the phone locked may start Plan 7's wallet lookup and hand the saved
    PIN to the helper, which re-reads the lock, finds the phone unlocked and types nothing (no
-   second attempt). lanternd's journal then shows `unlock result ok=true reason=already unlocked`
+   second attempt), unless his unlock lands after the helper's last lock read, a few ms before
+   it types. lanternd's journal then shows `unlock result ok=true reason=already unlocked`
    then `saved PIN: unlocked the phone`. Host-tested only; no sheet step checks it.
 4. **`unlock_phone` is not paused by his input** (it injects nothing into a Lantern window).
 5. **Clipboard on a locked phone waits for the unlock outcome** and answers the error `locked`,
@@ -4540,9 +4541,15 @@ Lantern, so the phone display keeps that aspect and the PC window letterboxes in
   - (RR-1) Item 51 ending early right after a write: a leak that reaches Klipper after the
     cleanup's single read is neither restored nor reported.
   - (m-PC1) An `unlock_phone` at the moment he unlocks may start Plan 7's wallet lookup and hand
-    the saved PIN on; the helper finds the phone unlocked and types nothing (no second attempt):
+    the saved PIN on; the helper finds the phone unlocked and types nothing (no second attempt;
+    unless his unlock lands after its last lock read, a few ms before it types):
     `unlock result ok=true reason=already unlocked` then `saved PIN: unlocked the phone`
     (Plan 8b decision 3). Host-tested only; no sheet step checks it.
+  - (Plan 7 test, not 8b) `tests/unlock.rs` `pin_never_logged_on_wallet_paths` can fail under
+    heavy load at its `saved PIN: stored` check: lanternd logs that line after the wallet save and
+    the state-file write, and the test drops its rig once it sees the item, which can cancel the
+    task before the line (a missing log line, never a PIN in the log). Fix: wait for the line
+    before dropping the rig. Seen once in six gate runs on 27 Nov.
   - (m-PC2) `lantern mcp`'s `tools/call` tasks are unbounded: each 6 MiB `write_clipboard` holds
     about 13 MiB of the agent's own process until lanternd answers (lanternd refuses past 8 in
     flight).
