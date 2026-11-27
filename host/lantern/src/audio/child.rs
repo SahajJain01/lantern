@@ -15,16 +15,42 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
+
+/// A stop flag shared by a capture and the calls that stop it. `stop` returns only after any
+/// [`Stop::while_running`] section in progress has ended, so after it returns no such section
+/// runs again. Sections only queue a request or hand over a block (never blocking).
+#[derive(Debug, Default)]
+pub struct Stop(Mutex<bool>);
+
+impl Stop {
+    pub fn stop(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `f` unless stopped; `None` when stopped.
+    pub fn while_running<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let stopped = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *stopped {
+            return None;
+        }
+        Some(f())
+    }
+}
 
 struct Request {
     program: PathBuf,
     args: Vec<OsString>,
     stdin: Stdio,
     stdout: Stdio,
+    stop: Option<Arc<Stop>>,
     reply: oneshot::Sender<io::Result<Child>>,
 }
 
@@ -59,7 +85,11 @@ async fn serve(req: Request) {
     if let Some(hold) = test_hold::get(&req.program) {
         tokio::time::sleep(hold).await;
     }
-    let result = fork_here(&req.program, &req.args, req.stdin, req.stdout);
+    let result = if req.stop.as_ref().is_some_and(|s| s.is_stopped()) {
+        Err(io::Error::from(io::ErrorKind::Interrupted))
+    } else {
+        fork_here(&req.program, &req.args, req.stdin, req.stdout)
+    };
     // A requester that is gone drops the child here: kill_on_drop kills and reaps it.
     let _ = req.reply.send(result);
 }
@@ -108,12 +138,43 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    request(program, args, stdin, stdout, None)
+}
+
+/// [`submit`] for a capture: queued only while `stop` is not set (`None` once stopped, checked
+/// and queued under the flag's lock), and the spawner does not fork once it is set.
+pub fn submit_unless<I, S>(
+    stop: &Arc<Stop>,
+    program: &Path,
+    args: I,
+    stdin: Stdio,
+    stdout: Stdio,
+) -> Option<impl Future<Output = io::Result<Child>> + Send + 'static>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    stop.while_running(|| request(program, args, stdin, stdout, Some(stop.clone())))
+}
+
+fn request<I, S>(
+    program: &Path,
+    args: I,
+    stdin: Stdio,
+    stdout: Stdio,
+    stop: Option<Arc<Stop>>,
+) -> impl Future<Output = io::Result<Child>> + Send + 'static
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let (reply, rx) = oneshot::channel();
     let req = Request {
         program: program.to_path_buf(),
         args: args.into_iter().map(|a| a.as_ref().to_owned()).collect(),
         stdin,
         stdout,
+        stop,
         reply,
     };
     let sent = spawner().send(req).is_ok();

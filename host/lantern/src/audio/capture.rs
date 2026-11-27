@@ -15,6 +15,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::child::Stop;
 use super::echo::{Echo, Lease};
 use super::TOOL_LIMIT;
 use super::{child, props, AudioConfig, AudioEvent, Ctx, EchoUse, MicOut, Note, PcState, What};
@@ -61,14 +62,17 @@ pub(super) struct Capture {
     last_fail: Option<Instant>,
 }
 
-/// A capture task (its number); dropping it aborts the task, which kills its children.
+/// A capture task (its number and stop flag). Dropping it sets the flag (from then on no block
+/// is offered and no `pw-cat` is requested) and aborts the task, which kills its children.
 struct Run {
     n: u64,
+    stop: Arc<Stop>,
     task: JoinHandle<()>,
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
+        self.stop.stop();
         self.task.abort();
     }
 }
@@ -114,7 +118,9 @@ impl Capture {
             .last_fail
             .map(|t| (t + every).saturating_duration_since(now))
             .unwrap_or_default();
+        let stop = Arc::new(Stop::default());
         let job = Job {
+            stop: stop.clone(),
             config: ctx.config.clone(),
             events: ctx.events.clone(),
             echo: echo.clone(),
@@ -126,6 +132,7 @@ impl Capture {
         };
         self.run = Some(Run {
             n,
+            stop,
             task: tokio::spawn(job.run(delay)),
         });
         tracing::debug!(win, n, echo_cancel, "audio: PC capture starting");
@@ -186,6 +193,7 @@ impl Capture {
 
 /// What a capture task needs.
 struct Job {
+    stop: Arc<Stop>,
     config: Arc<AudioConfig>,
     events: mpsc::UnboundedSender<AudioEvent>,
     echo: Arc<Echo>,
@@ -210,44 +218,49 @@ impl Job {
         tokio::time::sleep(delay).await;
         loop {
             let started = tokio::time::Instant::now();
-            let what = self.once().await;
+            let Some(what) = self.once().await else {
+                return; // stopped
+            };
             self.send(what);
             tokio::time::sleep_until(started + self.config.restart_every).await;
         }
     }
 
-    /// One capture attempt, from the target's choice to the child's end; returns why it ended.
-    async fn once(&self) -> What {
+    /// One capture attempt, from the target's choice to the child's end; returns why it ended
+    /// (`None`: stopped).
+    async fn once(&self) -> Option<What> {
         let config = &self.config;
-        let (target, echo_use, _lease): (Option<String>, EchoUse, Option<Lease>) =
-            match &config.source {
-                Some(seam) => (Some(seam.clone()), EchoUse::Off, None),
-                None => {
-                    match default_source(config).await {
-                        None => return What::Refused(NO_INPUT),
-                        Some(name) if is_monitor(&name) => return What::Refused(MONITOR_INPUT),
-                        Some(_) => {}
-                    }
-                    if self.echo_cancel {
-                        self.canceller().await
-                    } else {
-                        (None, EchoUse::Off, None)
-                    }
+        let (target, echo_use, _lease): (Option<String>, EchoUse, Option<Lease>) = match &config
+            .source
+        {
+            Some(seam) => (Some(seam.clone()), EchoUse::Off, None),
+            None => {
+                match default_source(config).await {
+                    None => return Some(What::Refused(NO_INPUT)),
+                    Some(name) if is_monitor(&name) => return Some(What::Refused(MONITOR_INPUT)),
+                    Some(_) => {}
                 }
-            };
+                if self.echo_cancel {
+                    self.canceller().await
+                } else {
+                    (None, EchoUse::Off, None)
+                }
+            }
+        };
         let args = capture_args(&self.props, target.as_deref());
-        let mut child = match child::spawn(
+        // Queued only while not stopped: after a stop returns no `pw-cat` is requested.
+        let pending = child::submit_unless(
+            &self.stop,
             &config.programs.pw_cat,
             &args,
             Stdio::null(),
             Stdio::piped(),
-        )
-        .await
-        {
+        )?;
+        let mut child = match pending.await {
             Ok(child) => child,
             Err(e) => {
                 tracing::debug!(win = self.win, n = self.n, error = %e.kind(), "audio: PC capture could not start");
-                return What::Failed;
+                return Some(What::Failed);
             }
         };
         let mut out = child.stdout.take().expect("piped stdout");
@@ -261,15 +274,14 @@ impl Job {
         let what = loop {
             let mut block = vec![0u8; BLOCK_BYTES];
             match tokio::time::timeout(config.stuck, out.read_exact(&mut block)).await {
-                Ok(Ok(_)) => {
-                    if self.mic.offer(block) {
-                        counts.blocks += 1;
-                    } else {
-                        counts.dropped += 1;
-                    }
-                }
-                Ok(Err(_)) => break What::Exited,
-                Err(_) => break What::Stuck,
+                // Handed over under the stop flag: after a stop returns, no block is offered.
+                Ok(Ok(_)) => match self.stop.while_running(|| self.mic.offer(block)) {
+                    Some(true) => counts.blocks += 1,
+                    Some(false) => counts.dropped += 1,
+                    None => break None,
+                },
+                Ok(Err(_)) => break Some(What::Exited),
+                Err(_) => break Some(What::Stuck),
             }
         };
         drop(counts);
@@ -586,6 +598,50 @@ mod tests {
             assert_eq!(stubs.starts(), 2);
             stubs.assert_no_monitor();
         });
+    }
+
+    /// On a multi-thread runtime (lanternd's), a stop is synchronous for the microphone: once
+    /// `recording(false)` / `close` / `mic_off` returned, no block is offered and no second
+    /// record child starts, even while the capture is mid-burst on a worker thread.
+    #[test]
+    fn no_block_after_the_stop_returned() {
+        for how in ["off", "close", "mic_off"] {
+            let stubs = Stubs::new();
+            stubs.write("default-source", "alsa_input.x\n");
+            stubs.write("stub-bytes", (BLOCK_BYTES * 20_000).to_string());
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut audio = Audio::new(stubs.config());
+                audio.opened(3, meta());
+                let out = Arc::new(stubs::Mic::default());
+                audio.recording(3, true, false, out.clone(), Instant::now());
+                let busy = wait(Duration::from_secs(5), || {
+                    out.offers.load(Ordering::SeqCst) > 200
+                })
+                .await;
+                assert!(busy, "{how}: the burst never came");
+                match how {
+                    "off" => audio.recording(3, false, false, out.clone(), Instant::now()),
+                    "close" => audio.close(3),
+                    _ => audio.mic_off(),
+                }
+                let at_return = out.offers.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(
+                    out.offers.load(Ordering::SeqCst),
+                    at_return,
+                    "{how}: a block was offered after the stop returned"
+                );
+                assert_eq!(stubs.starts(), 1, "{how}: a second record child");
+                drop(audio);
+            });
+            drop(rt);
+            stubs.assert_no_monitor();
+        }
     }
 
     #[test]
