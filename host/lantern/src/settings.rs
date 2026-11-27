@@ -311,6 +311,14 @@ pub struct SettingsHandle {
     mic_offs: Arc<AtomicU64>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam (R6): runs once, on this thread, right before `write_key` publishes a file
+    /// write, so a test can land a foreign publish (as the file poll's) exactly there.
+    static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Counts an on→off edge of `pc_microphone` from `old` to `new` in `mic_offs`.
 fn count_mic_off(mic_offs: &AtomicU64, old: &Settings, new: &Settings) {
     if old.pc_microphone && !new.pc_microphone {
@@ -410,6 +418,10 @@ impl SettingsHandle {
         let settings = update(path, key, f)?;
         let value = key.get(&settings);
         tracing::info!(key = key.name(), value, "setting changed");
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_PUBLISH.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
         // Counted inside the publish, against the value replaced (R6: a poll publish can't land
         // between a separate read and the replace).
         self.tx.send_modify(|current| {
@@ -1017,8 +1029,12 @@ mod tests {
             "write_key publishes in two steps"
         );
         assert!(
-            !body.contains(".borrow()"),
+            !body.contains(".borrow()") && !body.contains("self.get()"),
             "write_key reads the watch outside the publish"
+        );
+        assert!(
+            body.contains("count_mic_off(&self.mic_offs, current, &settings)"),
+            "the file path's off edge is not counted against the value it replaces"
         );
         let file_path = &body[body.find("update(path").expect("the file path")..];
         let publish = file_path
@@ -1028,15 +1044,33 @@ mod tests {
             file_path[publish..].contains("count_mic_off"),
             "the off edge is not counted inside the publish"
         );
-        // And by behaviour: on the file path an off edge counts against the value replaced,
-        // also when that value came from a publish write_key did not make.
+    }
+
+    /// B4: R6 by behaviour, through the seam right before the file write's publish.
+    #[test]
+    fn a_poll_publish_right_before_a_write_is_counted() {
+        // A poll publish of `on` lands right before the write's own
+        // publish of `off` (the test seam): that on→off is published, so it must be counted.
+        // With a compare before that point and a replace after it, the count missed it.
         let path = scratch().join("lantern").join("settings.toml");
         let handle = SettingsHandle::new(Some(path));
         let offs = handle.mic_offs();
         handle.set(Key::PcMicrophone, false).unwrap();
-        handle.tx.send_modify(|s| s.pc_microphone = true); // as a poll publish would
+        assert_eq!(offs.load(Ordering::SeqCst), 1);
+        let tx = handle.tx.clone();
+        BEFORE_PUBLISH.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || tx.send_modify(|s| s.pc_microphone = true)))
+        });
         handle.set(Key::PcMicrophone, false).unwrap();
-        assert_eq!(offs.load(Ordering::SeqCst), 2);
+        assert!(
+            BEFORE_PUBLISH.with(|h| h.borrow().is_none()),
+            "the seam ran"
+        );
+        assert_eq!(
+            offs.load(Ordering::SeqCst),
+            2,
+            "a published on→off went uncounted"
+        );
         assert!(!handle.get().pc_microphone);
     }
 }

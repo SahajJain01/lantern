@@ -79,7 +79,8 @@ Unverified, and where it is found out: Android 17 (the Xiaomi); latency; clock d
 hour-long call; how the phone's own ringtone and an ordinary phone call behave while rules are
 held; the recording notice for an app *in the work profile* (the phone's own recording list showed
 that app's recording during the real call, and the notice is fed from that list, but the notice
-itself was measured with a personal-profile app). All go to the acceptance run; the feature must
+itself was measured with a personal-profile app). All go to the acceptance run, except Android 17:
+the first acceptance runs on the Motorola only (amendment 14), so Android 17 stays open; the feature must
 fail safe on each (see Anti-goals). One side effect seen and not explained: for a few seconds after
 a test the phone's audio service listed one extra call-route client, gone at the next read.
 
@@ -361,8 +362,8 @@ beyond this design, with its reason. Where one differs from a section above, the
    Linux's parent-death signal follows the *thread* that forked, and tokio's worker threads come
    and go, so a player forked on one could be killed about 10 s later while lanternd lived (Task 2
    review A1, probe-confirmed). Starts only queue a request to that thread; when the thread can't
-   be created every start fails as a `Failed` player or capture ("the audio spawner is gone"),
-   never a panic. A child whose parent changed between fork and `prctl` exits at once. Cost: forks
+   be created every start fails as a `Failed` player or capture (its status reads "the PC player
+   stopped; Lantern restarts it within a minute" or the microphone's twin), never a panic. A child whose parent changed between fork and `prctl` exits at once. Cost: forks
    are serialized.
 3. **"The microphone setting off" is counted, not only read** (Task 5 fix round G1, ruling R6).
    lanternd's settings count every on→off edge of `pc_microphone` inside the same publish that
@@ -380,8 +381,8 @@ beyond this design, with its reason. Where one differs from a section above, the
    setting says `unavailable` "PC microphone turned off in Lantern settings"; a failed or refused
    PC player or capture says `unavailable` with its reason (stopped and restarted within a minute,
    the default input unreadable or a monitor); `pending` until the helper's first `audio_state`.
-   `recording` is the PC capture's state ("started or starting", ruling S1), not the helper's
-   last `recording` message, and `echo` is shown only while it records.
+   `recording` is the PC capture's state (`true` once its `pw-cat --record` has started), not
+   the helper's last `recording` message, and `echo` is shown only while it records.
 6. **"The phone's limit of audio rules is reached" is reported for any refused registration.**
    Android's `registerAudioPolicy` answers `-1` for every failure, not only for "no room" (Task 1
    review M6, ruling R2); the helper can't tell them apart, so a `-1` for another reason also
@@ -396,3 +397,39 @@ beyond this design, with its reason. Where one differs from a section above, the
    at the test sink and source, each of 55–60 restarts it with the two test seams and again
    without them, which closes every Lantern window and restarts each served phone's session. The
    acceptance run sheet counts that cost and runs the items only while the Motorola is free.
+10. **Device items prove the route before any sound, and never pass what they can't judge**
+    (Task 6 fix round, G1, and pre-flight S4). Before the first tone or capture, items 55–60 read
+    both test seams in lanternd's own environment, play at amplitude 0 until the window's player
+    is shown linked only to the suite's test sink, and accept a capture only linked from the test
+    source; a link anywhere else fails the item at once, a route not shown refuses it. A refusal
+    is `SKIP <n> <name> (REFUSED: <why>)`, never a PASS. This is the device check of the anti-goals
+    "never his real microphone" and "never record what the PC plays" for the suite itself.
+11. **The helper's audio runs on one single-thread executor, and a microphone rule that ends tells
+    lanternd first** (Task 1 review, ruling R1 a, b, f): the helper's audio work runs in order on that one
+    thread (registrations, releases and the follow-ups of their callbacks); when a microphone rule ends (a read or write failure, the watch
+    stopping, the last window of the uid closing) while its app records, the window gets
+    `recording{on:false}` before the `audio_state` that says so, so lanternd never keeps a PC
+    capture open for a rule that is gone; at session end the helper closes `WindowAudio` before
+    `DeviceAudio`.
+12. **`AudioSession` starts the helper's audio and never fails the session** (Task 4 fix round,
+    G2/A5): it builds `DeviceAudio` and catches any `Throwable` (or a null) as a broken backend,
+    so every window then reports both halves `unavailable`; it reads the test cap once.
+13. **A third environment seam, `LANTERN_AUDIO_TOOLS`** (pre-flight D3): a directory holding
+    `pw-cat`, `pipewire` and `pactl`, read by lanternd itself (not only by tests); tests point it at
+    stubs or a missing path, so no test reaches the real programs. Planner's call 12 named only
+    the two device seams and the cap.
+14. **The first acceptance runs on the Motorola only** (pre-flight D4, Sahaj on 27 Nov: the Xiaomi
+    is off-limits). Android 17, `setLooper` on the audio policy included, stays unverified after
+    it; the run sheet keeps the Xiaomi's block, marked not run.
+15. **An audio frame's `Debug` prints its size only, never a sample** (Task 4 fix round, G4): a
+    frame logged anywhere shows the byte count.
+16. **The echo status is a word, not a sentence:** a window whose canceller could not start shows
+    `echo: "unavailable"` in `lantern status` (not the text "echo cancellation unavailable" of
+    "The echo" above); its capture then reads the plain default input.
+17. **The capture's "not a monitor" check is made at each capture start** (Task 7 review B2): a
+    capture that already runs follows the PC's default input and is not checked again; if he
+    switches the default input to a monitor while an app records, the next check is at that app's
+    next recording start. The capture names no `--target` except the echo canceller's source
+    (echo on) or the test seam.
+
+Deferred minor issues of the build are listed in `docs/HANDOFF.md`, "Known minor issues".

@@ -261,10 +261,10 @@ pc_microphone = true      # window apps record this PC's microphone; on: new win
 echo_cancel = true        # remove echo from the PC microphone; applies at the next capture start
 ```
 
-A hand edit is read within one 2 s poll: two edits inside one poll are one change, so a
-`pc_microphone = false` undone (set back to `true`) within those 2 s has no effect at all. To be
-sure the PC microphone is off, untick the tray row (it applies at once) or leave the file at
-`false` for more than 2 s.
+A hand edit is read by a poll every 2 s: two edits inside one poll are one change, so a
+`pc_microphone = false` undone (set back to `true`) before the next poll has no effect at all. To
+be sure the PC microphone is off, untick the tray row (it applies at once), or leave the file at
+`false` for a few seconds, until `lantern status` shows the windows' `mic` `unavailable`.
 
 With `lantern_keyboard = false` the session changes only stay-awake: the phone's keyboard settings
 are left alone and PC text can't be typed into phone apps (keys and shortcuts still work).
@@ -634,8 +634,10 @@ app on the phone is left alone.
 - **What plays where.** The window's app plays through the PC's default output (a headset you
   plug in mid-call is followed). The PC's default input feeds the app **only while the app is
   recording**: KDE's microphone indicator shows it like any PC program's. When the app is not
-  recording, the PC microphone is closed. A default input that is a monitor of an output is
-  never recorded (the status says so).
+  recording, the PC microphone is closed. Each time an app starts recording, Lantern checks the
+  default input and refuses one that is a monitor of an output (the status says so); a recording
+  already running follows the default input and is not checked again until the app's next
+  recording start.
 - **Three settings** (tray rows, keys in `settings.toml`, all on by default):
   - **Play window apps' sound on this PC** (`app_sound`): applies to windows opened afterwards;
     an open window keeps what it has.
@@ -739,9 +741,9 @@ even if no window is open:
   while the link is up, and writes no title or text to disk or to its log (logcat gets the
   package, the user and sizes; see [Phone notifications](#phone-notifications)).
 - **Window audio rules** (while `app_sound` or `pc_microphone` is on, the default): for each
-  open window of an app (not a system app, not an agent's window) the helper registers two
-  Android audio rules for that app's uid: one hands Lantern everything the app plays, one makes
-  Lantern its microphone. No setting is written and nothing is journaled; the rules live in the
+  open window of an app (not a system app, not an agent's window) the helper registers up to two
+  Android audio rules for that app's uid, one per setting that is on: one hands Lantern
+  everything the app plays, one makes Lantern its microphone. No setting is written and nothing is journaled; the rules live in the
   helper process, end with the window, and Android drops them within a second if the helper dies.
 - **The clipboard is shared while a session runs** (unless `clipboard_sync = false`): a text
   copied on the PC becomes the phone's clipboard, and the other way round (never sensitive or
@@ -861,15 +863,21 @@ while the app records, 57 the audio settings off, 58 an agent's window gets no a
 helper leaves no audio rule, 60 the rule limit is reported (through the helper's test-only cap
 file, so no six real apps are needed). They never play to your speakers or record your
 microphone: the suite loads a test sink and a test source into PipeWire and restarts lanternd
-pointed at them (the two test seams `LANTERN_DEBUG_AUDIO_SINK`/`_SOURCE`), and before any tone or
-capture each item checks that lanternd runs with both seams and that the window's player and
-capture are linked only to the test sink and source, refusing otherwise. Each of 55–60 restarts
-lanternd at its start and at its end, which closes every Lantern window and restarts the phone's
-session (on the Motorola, his call-audio session too). They refuse during a call (the phone's
-audio mode not normal), on a locked phone, and with `app_sound` or `pc_microphone` off. Their
-cleanup removes the cap file before lanternd restarts, puts `settings.toml` back (item 57 keeps
-its original in the suite's state file), unloads the test modules only once lanternd runs without
-the seams, and uninstalls the test apps. Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
+pointed at them (the two test seams `LANTERN_DEBUG_AUDIO_SINK`/`_SOURCE`). Before the first tone
+or capture each item reads both seams in lanternd's own environment and shows the route: the
+app first plays at amplitude 0 until the window's player is linked only to the test sink (a
+capture likewise only from the test source); a link anywhere else fails the item at once, a
+route not shown within 5 s refuses it. A refusal is `SKIP <n> <name> (REFUSED: <why>)`, never a
+pass. Each of 55–60 restarts lanternd at its start and at its end, which closes every Lantern
+window (your own windows on that phone too, with their sound) and restarts the phone's Lantern
+session. They refuse, before any change, a phone that is not attached, locked or unreadable,
+in a call (its audio mode not normal), a missing test APK, a `pactl` that does not answer, and
+`app_sound` or `pc_microphone` off in settings.toml. Their cleanup removes the cap file before
+lanternd restarts, unloads the test modules only once lanternd is confirmed running without the
+seams (or not running: no unit MainPID and no `lantern daemon` process), and uninstalls the test
+apps. Item 57 records settings.toml's bytes and what it writes in the suite's state file; a later
+run's preflight puts the original back only while the file still holds exactly what item 57
+wrote (changed since: nothing written, one warning). Item 20 also checks that the Remember row is there. `--pair` runs 28–32 with
 exactly two phones attached (`LANTERN_OTHER_SERIAL`, else the only other one) and puts both phones, both records
 and the settings back afterwards. Manual items print every step up front, never read the
 keyboard, and wait on what the suite can see (adb, `lantern status`, the lanternd journal,

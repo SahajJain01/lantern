@@ -5481,7 +5481,7 @@ class WindowAudioSheetTests(unittest.TestCase):
         design = (HERE.parent / "docs/superpowers/specs/"
                   "2026-11-27-lantern-window-audio-design.md").read_text()
         amend = design[design.index("## Amendments from the build"):]
-        self.assertEqual(re.findall(r"(?m)^(\d+)\. ", amend), [str(i) for i in range(1, 10)])
+        self.assertEqual(re.findall(r"(?m)^(\d+)\. ", amend), [str(i) for i in range(1, 18)])
 
     # The sheet end to end in the fake world, its own lines in its order (W3 skipped: not run).
     def run_sheet(self, w, xiaomi_yes):

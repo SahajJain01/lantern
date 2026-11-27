@@ -215,9 +215,12 @@ An app open in a Lantern window plays through the PC and records the PC's microp
   canceller's source (`lantern.echo-cancel.source`, started with the first capture that wants it
   and ended with the last); when the canceller can't start, the plain default input
   (`echo: "unavailable"`).
-- **The capture** follows the PC's default input (read with `pactl get-default-source` at each
-  start; no `--target`). An empty or unreadable default, or one ending in `.monitor`, refuses the
-  capture. A player or capture that fails is restarted at most once per window and direction per
+- **The capture** follows the PC's default input: `pactl get-default-source` is read and checked
+  at each capture start, and `pw-cat --record` names no `--target` except the echo canceller's
+  source (echo on) or the source seam. An empty or unreadable default, or one ending in
+  `.monitor`, refuses the capture. A capture already running is not checked again: if the default
+  input is switched to a monitor while it runs, it follows it until the app's next recording
+  start, which checks again. A player or capture that fails is restarted at most once per window and direction per
   minute.
 - **`status_report.windows[].audio`** is the helper's `audio_state` with lanternd's own word laid
   over it: a half decided off is `off` with msg `"off in Lantern settings"` or `"opened by an
