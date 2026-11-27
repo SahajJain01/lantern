@@ -5872,6 +5872,9 @@ class Fake8bWorld(FakeAgentWorld):
         # click caused, at the 5a unlock_phone ("5a call") or at the tray read ("tray").
         self.late_click_at = None
         self.dismissed_nid = None
+        # Final wave S-N2: what Klipper's text changes to (klipper_changes_after): his own new
+        # copy, or "leak": the phone's current text (the item's written text reaching the PC).
+        self.klipper_change = "his copy"
 
     def log(self, msg):
         self.logcat.append(("lantern", msg))
@@ -6031,7 +6034,8 @@ class Fake8bWorld(FakeAgentWorld):
             self.klipper_reads += 1
             if self.klipper_changes_after is not None and \
                     self.klipper_reads > self.klipper_changes_after:
-                self.pc = "Lantern test his new copy"
+                self.pc = "Lantern test his new copy" if self.klipper_change == "his copy" \
+                    else self.phone_clip["text"]
             self.calls.append(("klipper get",))
             return self.pc + "\n"
         self.calls.append(("klipper set", args[1]))
@@ -6220,6 +6224,7 @@ class Plan8bItemsTests(unittest.TestCase):
         # and its cleanup's first effect puts back the text saved at the start.
         world = Fake8bWorld()
         world.klipper_changes_after = 2
+        world.klipper_change = "leak"
         world, error, _ = self.run_item(51, world)
         self.assertIn("Klipper", str(error))
         sets = [i for i, c in enumerate(world.calls) if c[0] == "klipper set"]
@@ -6234,6 +6239,7 @@ class Plan8bItemsTests(unittest.TestCase):
                     del n.args[1]
         world = Fake8bWorld()
         world.klipper_changes_after = 2
+        world.klipper_change = "leak"
         world, error, _ = self.run_item(51, world, fn=_mutated("agent_clipboard",
                                                                drop_first_step))
         self.assertNotIn(("klipper set", Fake8bWorld.PC), world.calls)
@@ -6248,16 +6254,31 @@ class Plan8bItemsTests(unittest.TestCase):
         self.assertNotIn("restored the PC clipboard", out)
 
     def test_item51_changed_pc_text_is_restored(self):
-        """Fix 1 F3: Klipper's text changed under the item: the cleanup puts back the text
-        saved before the item, once."""
+        """Fix 1 F3: Klipper's text changed under the item to the item's own text (a leak): the
+        cleanup puts back the text saved before the item, once."""
         world = Fake8bWorld()
         world.klipper_changes_after = 2
+        world.klipper_change = "leak"
         world, error, out = self.run_item(51, world)
         self.assertIn("Klipper", str(error))
         self.assertEqual([c for c in world.calls if c[0] == "klipper set"],
                          [("klipper set", Fake8bWorld.PC)])
         self.assertEqual(world.pc, Fake8bWorld.PC)
         self.assertIn("restored the PC clipboard", out)
+
+    def test_item51_never_overwrites_his_own_new_copy(self):
+        """Final wave S-N2: Klipper's text changed under the item to a text without the item's
+        `lantern-agent-` tag (his own copy, made during the item): the item fails, and the
+        cleanup leaves his copy and says it did not restore."""
+        world = Fake8bWorld()
+        world.klipper_changes_after = 2
+        world, error, out = self.run_item(51, world)
+        self.assertIn("Klipper", str(error))
+        self.assertEqual([c for c in world.calls if c[0] == "klipper set"], [])
+        self.assertEqual(world.pc, "Lantern test his new copy")
+        self.assertNotIn("restored the PC clipboard", out)
+        self.assertIn("not restored", out)
+        self.assertNotIn("Lantern test his new copy", out)
 
     def test_item_51_never_prints_clipboard_text(self):
         import ast

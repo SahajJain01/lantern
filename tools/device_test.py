@@ -6692,7 +6692,8 @@ class Suite:
         agent's write once, no phone copy to the PC and no line with the tag; no agent lock read
         broke the stretch order (ruling C2). With `clipboard_sync = false` (settings.toml saved
         and restored as item 17 does) a second write and read work and Klipper is unchanged.
-        Cleanup, each step guarded: Klipper's text (only if it changed), settings.toml, the
+        Cleanup, each step guarded: Klipper's text (only if it changed to a text holding the
+        item's tag; a copy he made during the item is left alone), settings.toml, the
         phone's earlier text written back (else it says the phone holds the test text), the
         window, the test screen."""
         locked = device_locked()
@@ -6796,9 +6797,19 @@ class Suite:
                 def restore_pc():
                     # Only when it changed: a set makes a new PC selection, which lanternd
                     # (clipboard sync on) sends to every live phone, racing the write-back below.
-                    if pc is not None and pc_clipboard() != pc:
+                    # And only when the text there is the item's own (its tag, a leak): a text
+                    # without it is a copy he made during the item, never overwritten (S-N2).
+                    if pc is None:
+                        return
+                    now = pc_clipboard()
+                    if now == pc:
+                        return
+                    if f"{CLIP_TAG}{tag}" in now:
                         klipper("setClipboardContents", pc)
                         note("restored the PC clipboard text")
+                    else:
+                        note("Klipper holds a newer copy without the item's tag (his own): not "
+                             "restored")
 
                 def restore_file():
                     if saved_file is None:
