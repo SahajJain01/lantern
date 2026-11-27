@@ -368,6 +368,10 @@ fn path_has_no_daemon(p: &Path) -> bool {
 
 // ---------------------------------------------------------------------------------------------
 
+/// With no lanternd running, every stdout line is one JSON-RPC response and no argument (the
+/// SECRET serial, text and key, also of Plan 8b's five tools) is echoed in an answer or in
+/// stderr. Clipboard and notification text flowing from a phone is checked against stderr by
+/// `end_to_end_clipboard` and `end_to_end_notifications`, which run with lanternd.
 #[tokio::test]
 async fn stdout_is_only_protocol() {
     let scratch = Scratch::new();
@@ -391,7 +395,8 @@ async fn stdout_is_only_protocol() {
         mcp.call("type_text", json!({"window": 1, "text": SECRET}))
             .await,
     );
-    // Plan 8b's five tools (lanternd is not running: each a not_connected tool error).
+    // Plan 8b's five tools (lanternd is not running: each a not_connected tool error, which
+    // shows only that their arguments are not echoed; see the doc comment).
     ids.push(mcp.call("unlock_phone", json!({"serial": SECRET})).await);
     ids.push(mcp.call("read_clipboard", json!({"serial": SECRET})).await);
     ids.push(

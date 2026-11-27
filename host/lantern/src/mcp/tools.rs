@@ -301,8 +301,9 @@ pub fn list() -> Value {
         tool(
             "unlock_phone",
             "Check whether a phone is unlocked and, if it is locked, wait for Lantern's own \
-              unlock (a saved PIN Lantern may try once); this can take up to 80 s. It never \
-              returns the PIN and never types one. outcome is already_unlocked, unlocked, or \
+              unlock; this can take up to 80 s. It never returns the PIN, and Lantern never \
+              types a PIN for the agent: at most Lantern makes its one saved-PIN attempt (when \
+              the user chose to save the PIN). outcome is already_unlocked, unlocked, or \
               waiting: waiting means Lantern's unlock notice is on the user's desktop and the \
               user unlocks the phone.",
             json!({"serial": serial}),
@@ -312,16 +313,18 @@ pub fn list() -> Value {
             "read_clipboard",
             "Read the phone's clipboard only (never the PC's): its text, or null when it \
               holds none. sensitive is true when the phone flags the clip as sensitive (e.g. a \
-              copied password). On a locked phone it answers locked with Lantern's unlock \
-              outcome.",
+              copied password). On a locked phone it waits for Lantern's unlock (up to about \
+              80 s) and then answers locked with Lantern's unlock outcome.",
             json!({"serial": serial}),
             &["serial"]
         ),
         tool(
             "write_clipboard",
             "Set the phone's clipboard only, never the PC's, to the text (at most 1 MiB). On \
-              a locked phone nothing is written: it answers locked with Lantern's unlock \
-              outcome; retry once the phone is unlocked.",
+              a locked phone nothing is written: it waits for Lantern's unlock (up to about \
+              80 s) and answers locked with Lantern's unlock outcome; retry once the phone is \
+              unlocked. While the owner is using the phone it is refused user_active, and a \
+              write that reached the phone too late is refused stale; both carry retry_ms.",
             json!({"serial": serial,
                     "text": {"type": "string", "description": "the text to put on the phone's clipboard"}}),
             &["serial", "text"]
@@ -338,7 +341,8 @@ pub fn list() -> Value {
             "open_notification",
             "Open a listed notification in its app's Lantern window (opening the window if \
               the app has none; it takes no keyboard focus) and return that window's id, as \
-              open_app does.",
+              open_app does. While the owner is using the phone it is refused user_active with \
+              retry_ms.",
             json!({"serial": serial,
                     "key": {"type": "string", "description": "a notification key from list_notifications"}}),
             &["serial", "key"]
@@ -1689,6 +1693,8 @@ mod tests {
         let unlock = desc("unlock_phone");
         for want in [
             "never returns the PIN",
+            "never types a PIN for the agent",
+            "one saved-PIN attempt",
             "80 s",
             "waiting",
             "unlock notice",
@@ -1697,11 +1703,24 @@ mod tests {
             assert!(unlock.contains(want), "{want}: {unlock}");
         }
         let read = desc("read_clipboard");
-        for want in ["phone's clipboard", "sensitive"] {
+        for want in [
+            "phone's clipboard",
+            "sensitive",
+            "locked phone",
+            "about 80 s",
+        ] {
             assert!(read.contains(want), "{want}: {read}");
         }
         let write = desc("write_clipboard");
-        for want in ["phone's clipboard only", "never the PC's"] {
+        for want in [
+            "phone's clipboard only",
+            "never the PC's",
+            "locked phone",
+            "about 80 s",
+            "user_active",
+            "stale",
+            "retry_ms",
+        ] {
             assert!(write.contains(want), "{want}: {write}");
         }
         let list_n = desc("list_notifications");
@@ -1709,7 +1728,7 @@ mod tests {
             assert!(list_n.contains(want), "{want}: {list_n}");
         }
         let open_n = desc("open_notification");
-        for want in ["Lantern window", "window's id"] {
+        for want in ["Lantern window", "window's id", "user_active", "retry_ms"] {
             assert!(open_n.contains(want), "{want}: {open_n}");
         }
         assert!(INSTRUCTIONS.contains(
