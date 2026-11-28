@@ -309,8 +309,11 @@ Prints one PASS/FAIL line per item; exits 1 if any item failed.
 The window items (2-6, 11-13, 17, 22) need frames from the compositor, which a locked Plasma session
 does not give. --nested (or LANTERN_TEST_NESTED=1) runs every test window in a private headless
 `kwin_wayland --virtual` (no Xwayland, no DISPLAY) on its own D-Bus instead, with scratch XDG
-config/data/state/cache and runtime dirs (removed afterwards, with every service that bus
-activated); the windows keep the real XDG_RUNTIME_DIR and reach it by absolute WAYLAND_DISPLAY.
+config/data/state/cache and runtime dirs (removed afterwards, with anything that ran in them);
+the windows keep the real XDG_RUNTIME_DIR and reach it by absolute WAYLAND_DISPLAY. That bus
+starts from a config file without service directories (BUS_CONFIG, not `--session`), so it can
+activate nothing; `--nested-check` (no phone, no lanternd) starts the nested KWin, runs one
+script on it and checks nothing else runs with its scratch path, then stops it.
 That compositor gives no keyboard focus, so the text items prepend the window's `focus` debug
 step there. The clipboard still goes through the real session (lanternd's clipboard client and
 Klipper).
@@ -2399,6 +2402,25 @@ class two_phones:
 
 # --- KWin scripting ------------------------------------------------------------------------
 
+# The nested compositor's private bus: no <servicedir>, no <standard_session_servicedirs/>, no
+# <include>, so it can activate nothing (a `--session` bus activated xdg-desktop-portal-kde,
+# which aborted and put a crash dialog on the real desktop). RUNTIME is the scratch runtime dir.
+BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <keep_umask/>
+  <listen>unix:dir=RUNTIME</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+
 class Nested:
     """A private headless KWin (`--virtual`) on its own D-Bus, for a locked desktop."""
 
@@ -2428,9 +2450,11 @@ class Nested:
             d = self.home / var.lower()
             d.mkdir()
             self.env[var] = str(d)
+        self.bus_config = self.home / "bus.conf"
+        self.bus_config.write_text(BUS_CONFIG.replace("RUNTIME", str(self.runtime)))
         try:
-            out = sh("dbus-daemon", "--session", "--fork", "--print-address=1", "--print-pid=1",
-                     env=self.env)
+            out = sh("dbus-daemon", f"--config-file={self.bus_config}", "--fork",
+                     "--print-address=1", "--print-pid=1", env=self.env)
             addr, pid = out.split()[:2]
             self.bus_pid = int(pid)
             self.env["DBUS_SESSION_BUS_ADDRESS"] = addr
@@ -2506,6 +2530,56 @@ class Nested:
             if not pids:
                 return
         note(f"nested session processes still running: {pids}")
+
+    def extra_processes(self):
+        """The pids carrying the scratch path in their environment other than the bus, KWin and
+        KWin's descendants (followed by parent pid): what the private bus started."""
+        def parent(pid):
+            try:  # the field after the parenthesised command name: state, then the parent pid
+                return int((Path("/proc") / str(pid) / "stat").read_text()
+                           .rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                return None
+
+        def from_kwin(pid):
+            seen = set()
+            while pid and pid not in seen:
+                if self.kwin and pid == self.kwin.pid:
+                    return True
+                seen.add(pid)
+                pid = parent(pid)
+            return False
+        return [pid for pid in self._started_here()
+                if pid != self.bus_pid and not from_kwin(pid)]
+
+
+NESTED_CHECK_WAIT = 3  # seconds after the script for anything the bus started to show up
+
+
+def nested_check():
+    """--nested-check: starts Nested, runs the ACTIVE script on it, waits NESTED_CHECK_WAIT s and
+    checks that nothing but the bus and KWin runs with the scratch path. Needs no phone and
+    never reads lanternd; stops Nested on every path. Returns the exit code."""
+    global NESTED
+    try:
+        NESTED = Nested()  # a failed start stops what it started
+        lines = kwin(ACTIVE, "lantern_nested_check")
+        if not lines or not lines[0].startswith("active="):
+            raise Fail(f"the ACTIVE script did not answer ({lines})")
+        time.sleep(NESTED_CHECK_WAIT)
+        extra = NESTED.extra_processes()
+        if extra:
+            raise Fail(f"the private bus started processes {extra}")
+    except Exception as e:
+        print(f"nested-check: FAIL {e}", flush=True)
+        return 1
+    finally:
+        with cleanup_block():
+            nested, NESTED = NESTED, None
+            if nested:
+                nested.stop()
+    print("nested-check: PASS (bus started nothing)", flush=True)
+    return 0
 
 
 def kwin(js, name):
@@ -9320,6 +9394,9 @@ def main():
     ap.add_argument("--nested", action="store_true",
                     default=os.environ.get("LANTERN_TEST_NESTED") == "1",
                     help="run test windows in a private headless KWin (for a locked desktop)")
+    ap.add_argument("--nested-check", action="store_true",
+                    help="start the private headless KWin and its bus, run one KWin script, "
+                         "check the bus started nothing, stop it and exit (no phone)")
     ap.add_argument("--pair", action="store_true",
                     help="run only the two-phone items (SERIAL and OTHER: LANTERN_OTHER_SERIAL, "
                          "else the only other attached phone)")
@@ -9330,6 +9407,8 @@ def main():
     global KILL_SIGNAL, NESTED, MANUAL_RUN, OTHER
     KILL_SIGNAL = args.signal
     MANUAL_RUN = args.manual
+    if args.nested_check:
+        return nested_check()
     if args.restore_permissions:
         return restore_permissions()
     if args.state:
