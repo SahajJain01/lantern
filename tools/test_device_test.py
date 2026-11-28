@@ -71,6 +71,15 @@ def _seal(mod):
     mod.sh = _no_subprocess
 
 
+# The LANTERN_ variables device_test.py reads (found in its source, so a new one is covered) are
+# taken out of this process while the module's tests run: a shell that pins, say, LANTERN_SERIAL
+# for a phone run would otherwise change what the self-tests see. A test may still set one
+# through `_load`'s env_over. tearDownModule puts them back.
+TOOL_VARS = sorted(set(re.findall(
+    r"""os\.environ(?:\.get\(|\[)["'](LANTERN_[A-Z0-9_]+)["']""",
+    (HERE / "device_test.py").read_text())))
+_saved_tool_vars = {var: os.environ.pop(var) for var in TOOL_VARS if var in os.environ}
+
 dt = _load()
 XDG = {var: os.path.join(SCRATCH, var.lower()) for var in
        ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME")}
@@ -91,6 +100,7 @@ def tearDownModule():
             os.environ.pop(var, None)
         else:
             os.environ[var] = v
+    os.environ.update(_saved_tool_vars)
     shutil.rmtree(SCRATCH, ignore_errors=True)
 
 
@@ -441,6 +451,32 @@ class DeviceTestSelfTests(unittest.TestCase):
             dt.OTHER, dt.sh = saved_other, saved_sh
         self.assertIn("ZD222LMDFV", str(refused.exception))
         self.assertEqual(calls, [("adb", "devices")])
+
+    def test_the_tools_lantern_variables_are_taken_out_for_the_whole_module(self):
+        self.assertLessEqual({"LANTERN_SERIAL", "LANTERN_OTHER_SERIAL", "LANTERN_MANUAL_WAIT",
+                              "LANTERN_STAY_ON_RESTORED", "LANTERN_TEST_NESTED"}, set(TOOL_VARS))
+        self.assertEqual([v for v in TOOL_VARS if v in os.environ], [])
+        self.assertEqual((dt.SERIAL, dt.OTHER, dt.MANUAL_WAIT), ("20e9318", None, 3600))
+        self.assertEqual(_load({"LANTERN_SERIAL": "S9"}).SERIAL, "S9")  # a test may still set one
+
+    def test_a_pinned_shell_cannot_change_a_selftest(self):
+        env = dict(os.environ, LANTERN_SERIAL="ZD222LMDFV", LANTERN_OTHER_SERIAL="20e9318",
+                   LANTERN_MANUAL_WAIT="1", LANTERN_STAY_ON_RESTORED="3", LANTERN_TEST_NESTED="1",
+                   TMPDIR=SCRATCH, PYTHONDONTWRITEBYTECODE="1")
+        r = subprocess.run([PYTHON, "-m", "unittest", "tools/test_device_test.py",
+                            "-k", "test_two_phones_refuses_before_changing_anything",
+                            "-k", "test_the_tools_lantern_variables_are_taken_out"],
+                           cwd=HERE.parent, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn("Ran 2 tests", r.stderr)
+
+    def test_two_phones_refuses_the_same_phone_twice(self):
+        calls = []
+        with patched(dt, OTHER=dt.SERIAL, sh=lambda *a, **k: calls.append(a)):
+            with self.assertRaises(dt.Fail) as refused:
+                dt.two_phones()
+        self.assertIn("two different phones", str(refused.exception))
+        self.assertEqual(calls, [])
 
 
     def two_phones_exit(self, entered):

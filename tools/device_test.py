@@ -2289,6 +2289,9 @@ class two_phones:
 
     def __init__(self):
         check(OTHER, "two_phones: no OTHER phone (run with --pair or set LANTERN_OTHER_SERIAL)")
+        check(OTHER != SERIAL,
+              f"two_phones: OTHER is SERIAL ({SERIAL}): --pair needs two different phones "
+              f"(LANTERN_OTHER_SERIAL names the second)")
         self.phones = [SERIAL, OTHER]
         self.clipboard = None
         self.settings = None  # (saved?, bytes or None)
