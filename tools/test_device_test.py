@@ -637,6 +637,135 @@ class DeviceTestSelfTests(unittest.TestCase):
         self.assertNotIn("Traceback", err)
 
 
+def _run_sh(*args, timeout=20, check_rc=True, env=None):
+    """The suite's `sh` for the fake-tool tests (the module's own is sealed)."""
+    r = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout,
+                       env=env)
+    if check_rc and r.returncode != 0:
+        raise dt.Fail(f"{args} -> {r.returncode}")
+    return r.stdout
+
+
+class NestedBusTests(unittest.TestCase):
+    """The nested compositor's private bus starts from a config without service directories,
+    so it can activate nothing; --nested-check proves it. Fakes only: no real dbus-daemon,
+    kwin_wayland or qdbus6 runs."""
+
+    def fake_tools(self):
+        d = Path(tempfile.mkdtemp(dir=SCRATCH))
+        bin_dir = d / "bin"
+        bin_dir.mkdir()
+        common = f"#!{PYTHON}\nimport json, os, sys\n"
+        record = (f"open({str(d)!r} + '/' + os.path.basename(sys.argv[0]) + '.argv', 'a')"
+                  ".write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        (bin_dir / "dbus-daemon").write_text(
+            common + record +
+            "for a in sys.argv[1:]:\n"
+            "    if a.startswith('--config-file='):\n"
+            f"        open({str(d / 'bus.conf.copy')!r}, 'w').write(open(a.split('=', 1)[1]).read())\n"
+            "print('unix:path=/nonexistent/lantern-selftest-bus,guid=0')\n"
+            "print(os.getpid())\n")
+        (bin_dir / "kwin_wayland").write_text(
+            common + record +
+            "sock = sys.argv[sys.argv.index('--socket') + 1]\n"
+            "open(os.path.join(os.environ['XDG_RUNTIME_DIR'], sock), 'w').close()\n"
+            "import time\ntime.sleep(30)\n")
+        (bin_dir / "qdbus6").write_text(common + record + "print('ok')\n")
+        for f in bin_dir.iterdir():
+            f.chmod(0o755)
+        return d, bin_dir
+
+    def argvs(self, d, tool):
+        f = d / f"{tool}.argv"
+        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
+    def test_nested_bus_is_started_from_a_config_without_service_dirs(self):
+        d, bin_dir = self.fake_tools()
+        with patched(dt, subprocess=subprocess, sh=_run_sh, LOG_DIR=d), \
+                mock.patch.dict(os.environ, {"PATH": str(bin_dir)}), \
+                mock.patch.object(tempfile, "tempdir", SCRATCH):
+            nested = dt.Nested()
+            try:
+                home, runtime = nested.home, nested.runtime
+                self.assertTrue(str(nested.bus_config).startswith(str(home)), nested.bus_config)
+            finally:
+                nested.stop()
+        [argv] = self.argvs(d, "dbus-daemon")
+        self.assertIn(f"--config-file={nested.bus_config}", argv)
+        self.assertNotIn("--session", argv)
+        self.assertEqual(argv, [f"--config-file={nested.bus_config}", "--fork",
+                                "--print-address=1", "--print-pid=1"])
+        conf = (d / "bus.conf.copy").read_text()
+        self.assertNotIn("servicedir", conf)
+        self.assertNotIn("include", conf)
+        self.assertIn(f"<listen>unix:dir={runtime}</listen>", conf)
+        self.assertTrue(self.argvs(d, "kwin_wayland"))
+        self.assertFalse(home.exists(), "the scratch home outlived stop()")
+
+    def test_bus_config_has_no_service_dirs(self):
+        self.assertNotIn("servicedir", dt.BUS_CONFIG)
+        self.assertNotIn("<include", dt.BUS_CONFIG)
+        self.assertIn("<listen>unix:dir=RUNTIME</listen>", dt.BUS_CONFIG)
+
+    def run_check(self, extra=(), start_raises=False, answer=("active=",)):
+        """--nested-check through main() with Nested's start, the KWin script and
+        extra_processes faked; returns (rc, stdout, the calls seen)."""
+        calls = []
+
+        class FakeNested:
+            def __init__(self):
+                calls.append("start")
+                if start_raises:
+                    with dt.cleanup_block():
+                        self.stop()  # as the real one does on a failed start
+                        raise dt.Fail("nested KWin up: not within 10 s")
+
+            def extra_processes(self):
+                calls.append("extra")
+                return list(extra)
+
+            def stop(self):
+                calls.append("stop")
+
+        def kwin(js, name):
+            calls.append(("kwin", js == dt.ACTIVE, dt.NESTED is not None))
+            return list(answer)
+
+        out = io.StringIO()
+        with patched(dt, Nested=FakeNested, kwin=kwin, NESTED_CHECK_WAIT=0,
+                     status=lambda: self.fail("--nested-check read lanternd")), \
+                mock.patch.object(sys, "argv", ["device_test.py", "--nested-check"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = dt.main()
+        self.assertIsNone(dt.NESTED, "--nested-check left NESTED set")
+        return rc, out.getvalue(), calls
+
+    def test_nested_check_fails_when_the_bus_started_a_service(self):
+        rc, out, calls = self.run_check(extra=[4242])
+        self.assertEqual(rc, 1)
+        self.assertIn("nested-check: FAIL", out)
+        self.assertIn("4242", out)
+        self.assertNotIn("PASS", out)
+        self.assertEqual(calls[-1], "stop")
+
+    def test_nested_check_passes_and_stops(self):
+        rc, out, calls = self.run_check()
+        self.assertEqual(rc, 0)
+        self.assertIn("nested-check: PASS (bus started nothing)", out)
+        self.assertEqual(calls, ["start", ("kwin", True, True), "extra", "stop"])
+        # A script that did not answer fails, and still stops.
+        rc, out, calls = self.run_check(answer=())
+        self.assertEqual(rc, 1)
+        self.assertIn("nested-check: FAIL", out)
+        self.assertEqual(calls[-1], "stop")
+
+    def test_nested_check_stops_when_the_start_raises(self):
+        rc, out, calls = self.run_check(start_raises=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("nested-check: FAIL", out)
+        self.assertEqual(calls, ["start", "stop"])
+
+
 class AdbWithoutPathTests(unittest.TestCase):
     """Item 35's pure helpers (no adb, systemctl or journalctl)."""
 
