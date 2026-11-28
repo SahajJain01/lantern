@@ -2639,6 +2639,15 @@ mod tests {
         rx
     }
 
+    /// `pause` and `resume` from a window go to its helper exactly as they came.
+    #[test]
+    fn pause_and_resume_from_a_window_are_forwarded() {
+        for c in [Control::Pause, Control::Resume] {
+            let frame = control(3, c);
+            assert_eq!(client_frame_for_helper(frame.clone()), Some(frame));
+        }
+    }
+
     /// R7: a blocked open is reopened only after an unlock of the phone it was blocked on.
     /// A phone's session end keeps its own entries and leaves every other phone's alone.
     #[tokio::test]

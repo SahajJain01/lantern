@@ -2159,6 +2159,58 @@ mod tests {
     }
 
     #[test]
+    fn pause_and_resume_roundtrip() {
+        assert_eq!(Control::Pause.encode(), br#"{"t":"pause"}"#);
+        assert_eq!(Control::Resume.encode(), br#"{"t":"resume"}"#);
+        assert_eq!(Control::decode(br#"{"t":"pause"}"#).unwrap(), Control::Pause);
+        assert_eq!(
+            Control::decode(br#"{"t":"resume"}"#).unwrap(),
+            Control::Resume
+        );
+        assert_eq!(
+            Control::decode(br#"{"t":"pause","x":1}"#).unwrap(),
+            Control::Pause
+        );
+    }
+
+    #[test]
+    fn video_paused_is_omitted_when_false() {
+        let before = r#"{"t":"status_report","state":"ready","serial":"20e9318","helper":"ab12","windows":[{"id":1,"pkg":"com.android.settings","user":0}]}"#;
+        let report = Control::StatusReport(StatusReport {
+            state: SessionState::Ready,
+            serial: Some("20e9318".into()),
+            helper: Some("ab12".into()),
+            windows: vec![WindowInfo {
+                id: 1,
+                pkg: "com.android.settings".into(),
+                user: 0,
+                phone: None,
+                audio: None,
+                video_paused: false,
+            }],
+            companion: None,
+            phones: vec![],
+        });
+        assert_eq!(String::from_utf8(report.encode()).unwrap(), before);
+        // A report without the key decodes as not paused.
+        assert_eq!(Control::decode(before.as_bytes()).unwrap(), report);
+        let paused = WindowInfo {
+            id: 2,
+            pkg: "com.x".into(),
+            user: 0,
+            phone: None,
+            audio: None,
+            video_paused: true,
+        };
+        let paused_json = r#"{"id":2,"pkg":"com.x","user":0,"video_paused":true}"#;
+        assert_eq!(serde_json::to_string(&paused).unwrap(), paused_json);
+        assert_eq!(
+            serde_json::from_str::<WindowInfo>(paused_json).unwrap(),
+            paused
+        );
+    }
+
+    #[test]
     fn blur_is_its_own_type() {
         assert_eq!(Control::Blur.encode(), br#"{"t":"blur"}"#);
         assert_eq!(Control::decode(br#"{"t":"blur"}"#).unwrap(), Control::Blur);

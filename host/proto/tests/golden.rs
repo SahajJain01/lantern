@@ -154,6 +154,10 @@
 //!                     payload = {"t":"open","pkg":"com.android.settings","user":0,"w":1280,"h":800,"dpi":160,"sound":false,"mic":false}
 //!                     (lanternd -> helper; sound: true and mic: true are omitted, so every
 //!                     other open keeps its v1 bytes)
+//! control_pause.bin : kind=Control(1), stream=3, Control::Pause
+//!                     payload = {"t":"pause"}  (window -> lanternd -> helper; a helper never sends it)
+//! control_resume.bin : kind=Control(1), stream=3, Control::Resume
+//!                     payload = {"t":"resume"}  (window -> lanternd -> helper; a helper never sends it)
 //! ```
 
 use std::path::PathBuf;
@@ -353,6 +357,14 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
         (
             "control_open_audio_off",
             frame_bytes(Kind::Control, 3, open_audio_off().encode()),
+        ),
+        (
+            "control_pause",
+            frame_bytes(Kind::Control, 3, Control::Pause.encode()),
+        ),
+        (
+            "control_resume",
+            frame_bytes(Kind::Control, 3, Control::Resume.encode()),
         ),
     ]
 }
@@ -976,6 +988,16 @@ fn golden_files_decode() {
                     br#"{"t":"open","pkg":"com.android.settings","user":0,"w":1280,"h":800,"dpi":160,"sound":false,"mic":false}"#
                 );
                 assert_eq!(Control::decode(&f.payload).unwrap(), open_audio_off());
+            }
+            "control_pause" => {
+                assert_eq!(f.stream, 3);
+                assert_eq!(f.payload, br#"{"t":"pause"}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), Control::Pause);
+            }
+            "control_resume" => {
+                assert_eq!(f.stream, 3);
+                assert_eq!(f.payload, br#"{"t":"resume"}"#);
+                assert_eq!(Control::decode(&f.payload).unwrap(), Control::Resume);
             }
             _ => unreachable!(),
         }

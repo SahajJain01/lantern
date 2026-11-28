@@ -5728,3 +5728,212 @@ async fn remember_pin_refused_during_undo_and_off_after() {
     ctl.shutdown().await;
     let _ = std::fs::remove_dir_all(&state);
 }
+
+/// Starts capturing every `tracing` line on this (current-thread) test runtime.
+fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (captured, tracing::subscriber::set_default(subscriber))
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Encoder pause: a window's `pause` and `resume` on its own stream reach its helper as they
+/// came, in order.
+#[tokio::test]
+async fn pause_and_resume_reach_the_helper_unchanged() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let (mut client, win) = open_window(&daemon.sock, &mut helper, "com.example", 0).await;
+    let pause = control(win, Control::Pause);
+    let resume = control(win, Control::Resume);
+    send(&mut client, &pause).await;
+    send(&mut client, &resume).await;
+    assert_eq!(helper.next().await, pause);
+    assert_eq!(helper.next().await, resume);
+    helper.assert_quiet().await;
+    daemon.shutdown().await;
+}
+
+/// `lantern status` shows `video_paused` between a window's `pause` and its `resume`; a repeat
+/// changes nothing (and logs nothing).
+#[tokio::test]
+async fn status_reports_video_paused() {
+    let (logs, _guard) = capture_logs();
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let (mut client, win) = open_window(&daemon.sock, &mut helper, "com.example", 0).await;
+    assert!(!status(&daemon.sock).await.windows[0].video_paused);
+    // Each frame is handled (status set) before it reaches the helper.
+    let mut step = async |c: Control, paused: bool| {
+        let frame = control(win, c);
+        send(&mut client, &frame).await;
+        assert_eq!(helper.next().await, frame);
+        let report = status(&daemon.sock).await;
+        assert_eq!(report.windows[0].id, win);
+        assert_eq!(report.windows[0].video_paused, paused, "after {frame:?}");
+    };
+    step(Control::Pause, true).await;
+    step(Control::Resume, false).await;
+    step(Control::Pause, true).await;
+    step(Control::Pause, true).await;
+    step(Control::Resume, false).await;
+    step(Control::Resume, false).await;
+    daemon.shutdown().await;
+    let text = logs.text();
+    assert_eq!(
+        text.matches("window video paused").count(),
+        2,
+        "logged once per change:\n{text}"
+    );
+    assert_eq!(
+        text.matches("window video resumed").count(),
+        2,
+        "logged once per change:\n{text}"
+    );
+}
+
+/// Bound to its window: `pause` on another window's stream is a protocol error for its sender
+/// only; nothing is paused and the helper gets only a close for it.
+#[tokio::test]
+async fn pause_on_another_stream_drops_only_that_client() {
+    let (logs, _guard) = capture_logs();
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let (mut a, a_win) = open_window(&daemon.sock, &mut helper, "com.a", 0).await;
+    let (mut b, b_win) = open_window(&daemon.sock, &mut helper, "com.b", 0).await;
+    assert_eq!(b_win, a_win + 1);
+    send(&mut a, &control(a_win + 1, Control::Pause)).await;
+    assert_eof(&mut a).await;
+    let close = helper.next().await;
+    assert_eq!(
+        (close.stream, decode(&close)),
+        (a_win, Control::Close),
+        "the helper gets only a close for A, never a pause"
+    );
+    let report = status(&daemon.sock).await;
+    assert!(
+        report.windows.iter().all(|w| !w.video_paused),
+        "{report:?}"
+    );
+    // B and the session go on.
+    let resize = control(
+        b_win,
+        Control::Resize {
+            w: 1000,
+            h: 700,
+            dpi: 160,
+        },
+    );
+    send(&mut b, &resize).await;
+    assert_eq!(helper.next().await, resize);
+    let resized = control(b_win, Control::Resized { w: 1000, h: 700 });
+    helper.send(resized.clone());
+    assert_eq!(recv(&mut b).await, Some(resized));
+    helper.assert_quiet().await;
+    daemon.shutdown().await;
+    let text = logs.text();
+    assert!(
+        !text.contains("window video paused"),
+        "a pause on another stream paused a window:\n{text}"
+    );
+}
+
+/// A helper never sends `pause` or `resume`: dropped on a window stream and on stream 0.
+#[tokio::test]
+async fn helper_pause_is_not_forwarded_to_the_window() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let (mut client, win) = open_window(&daemon.sock, &mut helper, "com.example", 0).await;
+    for stream in [win, 0] {
+        helper.send(control(stream, Control::Pause));
+        helper.send(control(stream, Control::Resume));
+        let resized = control(win, Control::Resized { w: 1000, h: 700 });
+        helper.send(resized.clone());
+        assert_eq!(
+            recv(&mut client).await,
+            Some(resized),
+            "the window got a helper pause or resume on stream {stream}"
+        );
+    }
+    assert!(!status(&daemon.sock).await.windows[0].video_paused);
+    daemon.shutdown().await;
+}
+
+/// A window closed while paused leaves nothing paused: the next window of that app starts
+/// with video.
+#[tokio::test]
+async fn closed_window_forgets_video_paused() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let (mut client, win) = open_window(&daemon.sock, &mut helper, "com.example", 0).await;
+    let pause = control(win, Control::Pause);
+    send(&mut client, &pause).await;
+    assert_eq!(helper.next().await, pause);
+    assert!(status(&daemon.sock).await.windows[0].video_paused);
+    let closed = control(
+        win,
+        Control::Closed {
+            reason: CloseReason::Closed,
+        },
+    );
+    helper.send(closed.clone());
+    assert_eq!(recv(&mut client).await, Some(closed));
+    assert_eof(&mut client).await;
+    let (_client, again) = open_window(&daemon.sock, &mut helper, "com.example", 0).await;
+    assert_ne!(again, win);
+    let report = status(&daemon.sock).await;
+    assert_eq!(report.windows.len(), 1, "{report:?}");
+    assert_eq!(report.windows[0].id, again);
+    assert!(!report.windows[0].video_paused, "{report:?}");
+    daemon.shutdown().await;
+}
+
+/// A paused window's video stops on the phone only: its resize, input and focus still reach
+/// the helper, and the helper's `resized` still reaches it.
+#[tokio::test]
+async fn paused_window_still_routes_everything_else() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let (mut client, win) = open_window(&daemon.sock, &mut helper, "com.example", 0).await;
+    let pause = control(win, Control::Pause);
+    send(&mut client, &pause).await;
+    assert_eq!(helper.next().await, pause);
+    let resize = control(
+        win,
+        Control::Resize {
+            w: 640,
+            h: 480,
+            dpi: 120,
+        },
+    );
+    let input = Frame {
+        kind: Kind::Input,
+        stream: win,
+        payload: vec![3, 0, 0, 0, 0, 29, 0, 0, 0, 1, 0, 0, 0, 0],
+    };
+    let focus = control(
+        win,
+        Control::Focus {
+            activation_token: None,
+        },
+    );
+    for frame in [resize, input, focus] {
+        send(&mut client, &frame).await;
+        assert_eq!(helper.next().await, frame);
+    }
+    let resized = control(win, Control::Resized { w: 640, h: 480 });
+    helper.send(resized.clone());
+    assert_eq!(recv(&mut client).await, Some(resized));
+    assert!(status(&daemon.sock).await.windows[0].video_paused);
+    daemon.shutdown().await;
+}

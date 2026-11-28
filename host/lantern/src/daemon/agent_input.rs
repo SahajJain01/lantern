@@ -595,4 +595,17 @@ mod tests {
         };
         assert!(!counts_as_his_input(&junk));
     }
+
+    /// The window's own video pause is not his input: it never stops an agent.
+    #[test]
+    fn pause_and_resume_are_not_his_input() {
+        for c in [Control::Pause, Control::Resume] {
+            let frame = Frame {
+                kind: Kind::Control,
+                stream: 1,
+                payload: c.encode(),
+            };
+            assert!(!counts_as_his_input(&frame));
+        }
+    }
 }
