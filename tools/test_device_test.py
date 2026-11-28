@@ -707,7 +707,8 @@ class NestedBusTests(unittest.TestCase):
         self.assertNotIn("<include", dt.BUS_CONFIG)
         self.assertIn("<listen>unix:dir=RUNTIME</listen>", dt.BUS_CONFIG)
 
-    def run_check(self, extra=(), start_raises=False, answer=("active=",)):
+    def run_check(self, extra=(), start_raises=False, answer=("active=",), on_kwin=None,
+                  on_stop=None):
         """--nested-check through main() with Nested's start, the KWin script and
         extra_processes faked; returns (rc, stdout, the calls seen)."""
         calls = []
@@ -731,14 +732,85 @@ class NestedBusTests(unittest.TestCase):
             calls.append(("kwin", js == dt.ACTIVE, dt.NESTED is not None))
             return list(answer)
 
+        if on_kwin:
+            plain_kwin = kwin
+
+            def kwin(js, name):
+                on_kwin()
+                return plain_kwin(js, name)
+        if on_stop:
+            plain_stop = FakeNested.stop
+
+            def stop(self):
+                plain_stop(self)
+                on_stop()
+            FakeNested.stop = stop
         out = io.StringIO()
-        with patched(dt, Nested=FakeNested, kwin=kwin, NESTED_CHECK_WAIT=0,
-                     status=lambda: self.fail("--nested-check read lanternd")), \
+        # suite_process: --nested-check installs the suite's SIGTERM/SIGHUP handlers.
+        with suite_process(), \
+                patched(dt, Nested=FakeNested, kwin=kwin, NESTED_CHECK_WAIT=0,
+                        status=lambda: self.fail("--nested-check read lanternd")), \
                 mock.patch.object(sys, "argv", ["device_test.py", "--nested-check"]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            rc = dt.main()
+            try:
+                rc = dt.main()
+            except KeyboardInterrupt as e:
+                rc = f"KeyboardInterrupt escaped main: {e}"
         self.assertIsNone(dt.NESTED, "--nested-check left NESTED set")
         return rc, out.getvalue(), calls
+
+    def test_nested_check_stops_once_on_sigterm_and_sighup(self):
+        """A SIGTERM/SIGHUP (a killed check, a closed terminal) unwinds the check: Nested stops
+        once, the FAIL line, exit 1. One that arrives during the stop is held and dropped: the
+        stop finishes and the check keeps its own result."""
+        import signal
+
+        def send(sig):
+            # Never the default action: it would kill the whole self-test run.
+            if signal.getsignal(sig) in (signal.SIG_DFL, None):
+                raise AssertionError(f"--nested-check runs without a handler for {sig.name}")
+            os.kill(os.getpid(), sig)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                def fire():
+                    send(sig)
+                    time.sleep(5)  # the handler interrupts this
+                    raise AssertionError("the signal did not unwind the check")
+                rc, out, calls = self.run_check(on_kwin=fire)
+                self.assertEqual(rc, 1)
+                self.assertIn("nested-check: FAIL", out)
+                self.assertIn(f"nested-check: FAIL interrupted (signal {sig.value})", out)
+                self.assertNotIn("PASS", out)
+                self.assertEqual(calls, ["start", "stop"])
+            with self.subTest(sig=sig, during="stop"):
+                rc, out, calls = self.run_check(on_stop=lambda: send(sig))
+                self.assertEqual(rc, 0)
+                self.assertIn("nested-check: PASS (bus started nothing)", out)
+                self.assertEqual(calls.count("stop"), 1)
+
+    def test_extra_processes_reports_only_what_the_bus_started(self):
+        """Through a scratch /proc (dt.PROC): a stray process carrying the scratch path is
+        reported; the bus, KWin, KWin's descendants (by parent pid) and a process without the
+        scratch path are not."""
+        nested = dt.Nested.__new__(dt.Nested)
+        nested.home = Path(SCRATCH) / "lantern-nested-kwin-abc"
+        nested.bus_pid = 100
+        nested.kwin = types.SimpleNamespace(pid=200)
+        root = Path(tempfile.mkdtemp(prefix="proc-", dir=SCRATCH))
+        (root / "self").mkdir()
+        ours = f"PATH=/usr/bin\0XDG_RUNTIME_DIR={nested.home}/runtime\0".encode()
+        for pid, ppid, env, comm in ((100, 1, ours, "dbus-daemon"),
+                                     (200, 1, ours, "kwin_wayland"),
+                                     (201, 200, ours, "kwin) x (y"),  # a ")" in the name
+                                     (202, 201, ours, "Xwayland"),
+                                     (300, 100, ours, "xdg-desktop-portal-kde"),
+                                     (400, 100, b"PATH=/usr/bin\0", "other")):
+            d = root / str(pid)
+            d.mkdir()
+            (d / "environ").write_bytes(env)
+            (d / "stat").write_text(f"{pid} ({comm}) S {ppid} {pid} {pid} 0 -1\n")
+        with patched(dt, PROC=root):
+            self.assertEqual(sorted(nested.extra_processes()), [300])
 
     def test_nested_check_fails_when_the_bus_started_a_service(self):
         rc, out, calls = self.run_check(extra=[4242])

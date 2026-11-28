@@ -2429,9 +2429,9 @@ class Nested:
         self.bus_pid = self.kwin = self.f = None
         # Scratch XDG config/data/state/cache dirs for the bus and KWin, so nothing they write
         # (kwinoutputconfig.json's Virtual-0 output, kwinrc, caches) lands in the user's real
-        # ones, and a scratch XDG_RUNTIME_DIR (0700), so nothing the private bus activates (the
-        # document portal's FUSE mount, the at-spi bus, ksecretd, dconf) binds or replaces a real
-        # session socket under /run/user. No DISPLAY either: the nested KWin runs without Xwayland
+        # ones, and a scratch XDG_RUNTIME_DIR (0700), so nothing the bus or KWin starts binds or
+        # replaces a real session socket under /run/user (the bus itself activates nothing: see
+        # BUS_CONFIG). No DISPLAY either: the nested KWin runs without Xwayland
         # and nothing it starts may reach the real X server.
         self.home = Path(tempfile.mkdtemp(prefix="lantern-nested-kwin-"))
         self.runtime = self.home / "runtime"
@@ -2503,7 +2503,7 @@ class Nested:
         bus or KWin started it). Read fresh: a pid can exit and be reused at any time."""
         if pid == os.getpid():
             return False
-        d = Path("/proc") / str(pid)
+        d = PROC / str(pid)
         try:
             return (d.stat().st_uid == os.getuid()
                     and str(self.home).encode() in (d / "environ").read_bytes())
@@ -2511,7 +2511,7 @@ class Nested:
             return False
 
     def _started_here(self):
-        return [int(d.name) for d in Path("/proc").iterdir()
+        return [int(d.name) for d in PROC.iterdir()
                 if d.name.isdigit() and self._ours(int(d.name))]
 
     def _reap(self):
@@ -2536,7 +2536,7 @@ class Nested:
         KWin's descendants (followed by parent pid): what the private bus started."""
         def parent(pid):
             try:  # the field after the parenthesised command name: state, then the parent pid
-                return int((Path("/proc") / str(pid) / "stat").read_text()
+                return int((PROC / str(pid) / "stat").read_text()
                            .rsplit(")", 1)[1].split()[1])
             except (OSError, ValueError, IndexError):
                 return None
@@ -2570,11 +2570,16 @@ def nested_check():
         extra = NESTED.extra_processes()
         if extra:
             raise Fail(f"the private bus started processes {extra}")
+    except KeyboardInterrupt as e:  # SIGTERM/SIGHUP (install_signal_handlers) or Ctrl-C
+        print(f"nested-check: FAIL interrupted ({e})", flush=True)
+        return 1
     except Exception as e:
         print(f"nested-check: FAIL {e}", flush=True)
         return 1
     finally:
-        with cleanup_block():
+        # final: a signal during the stop is held until it ends, then dropped (the check keeps
+        # its own result); enter_cleanup already ignores any further one.
+        with cleanup_block(final=True):
             nested, NESTED = NESTED, None
             if nested:
                 nested.stop()
@@ -9408,6 +9413,7 @@ def main():
     KILL_SIGNAL = args.signal
     MANUAL_RUN = args.manual
     if args.nested_check:
+        install_signal_handlers()  # a killed check still stops the nested KWin and its bus
         return nested_check()
     if args.restore_permissions:
         return restore_permissions()
