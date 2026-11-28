@@ -27,6 +27,10 @@ pub enum Action {
     ToggleAutoconnect,
     ToggleScreenOff,
     ToggleNotifications,
+    /// Rows 18-20: window audio (Decision 1).
+    ToggleAppSound,
+    TogglePcMicrophone,
+    ToggleEchoCancel,
     ToggleLogin,
     OpenSettings,
     /// Asks before removing Lantern from that phone (kdialog), then undoes its setup.
@@ -313,6 +317,24 @@ pub fn items(
         action: Action::ToggleNotifications,
     });
     rows.push(Item::Check {
+        id: 18,
+        text: "Play window apps' sound on this PC (new windows)".to_owned(),
+        on: settings.app_sound,
+        action: Action::ToggleAppSound,
+    });
+    rows.push(Item::Check {
+        id: 19,
+        text: "Use this PC's microphone in window apps (on: new windows; off: at once)".to_owned(),
+        on: settings.pc_microphone,
+        action: Action::TogglePcMicrophone,
+    });
+    rows.push(Item::Check {
+        id: 20,
+        text: "Remove echo from the microphone".to_owned(),
+        on: settings.echo_cancel,
+        action: Action::ToggleEchoCancel,
+    });
+    rows.push(Item::Check {
         id: 6,
         text: "Type with the Lantern keyboard (from the next connection)".to_owned(),
         on: settings.lantern_keyboard,
@@ -512,6 +534,10 @@ mod tests {
         button(150, text, enabled, undo("s1"))
     }
 
+    const SOUND_ROW: &str = "Play window apps' sound on this PC (new windows)";
+    const MIC_ROW: &str = "Use this PC's microphone in window apps (on: new windows; off: at once)";
+    const ECHO_ROW: &str = "Remove echo from the microphone";
+
     /// Rows 4–11 with the default settings and login enabled; row 10 only with `remove`
     /// children.
     fn tail(remove: Vec<Item>) -> Vec<Item> {
@@ -524,6 +550,9 @@ mod tests {
                 true,
                 Action::ToggleNotifications,
             ),
+            check(18, SOUND_ROW, true, Action::ToggleAppSound),
+            check(19, MIC_ROW, true, Action::TogglePcMicrophone),
+            check(20, ECHO_ROW, true, Action::ToggleEchoCancel),
             check(
                 6,
                 "Type with the Lantern keyboard (from the next connection)",
@@ -982,6 +1011,9 @@ mod tests {
         let ready = rows(&one(PhoneState::Ready));
         assert_eq!(action(&ready, 5), Some(Action::ToggleClipboard));
         assert_eq!(action(&ready, 17), Some(Action::ToggleNotifications));
+        assert_eq!(action(&ready, 18), Some(Action::ToggleAppSound));
+        assert_eq!(action(&ready, 19), Some(Action::TogglePcMicrophone));
+        assert_eq!(action(&ready, 20), Some(Action::ToggleEchoCancel));
         assert_eq!(action(&ready, 6), Some(Action::ToggleKeyboard));
         assert_eq!(action(&ready, 14), Some(Action::ToggleAutoconnect));
         assert_eq!(action(&ready, 16), Some(Action::ToggleScreenOff));
@@ -1133,16 +1165,22 @@ mod tests {
             autoconnect: true,
             screen_off: true,
             notifications: false,
+            app_sound: false,
+            pc_microphone: false,
+            echo_cancel: false,
         };
         let got = items(&v, &settings, None, true, &mut Slots::default());
         let ids: Vec<i32> = got.iter().map(Item::id).collect();
         // Row 12 right after the phone rows; row 7 hidden without a login state.
-        assert_eq!(ids, [100, 101, 103, 12, 4, 5, 17, 6, 16, 14, 8, 9, 10, 11]);
+        assert_eq!(
+            ids,
+            [100, 101, 103, 12, 4, 5, 17, 18, 19, 20, 6, 16, 14, 8, 9, 10, 11]
+        );
         assert_eq!(
             got[3],
             label(12, "Settings file has an error; using defaults")
         );
-        for (index, id) in [(5, 5), (6, 17), (7, 6)] {
+        for (index, id) in [(5, 5), (6, 17), (7, 18), (8, 19), (9, 20), (10, 6)] {
             assert!(
                 matches!(&got[index], Item::Check { id: i, on: false, .. } if *i == id),
                 "{:?}",
@@ -1150,7 +1188,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            &got[8],
+            &got[11],
             Item::Check {
                 id: 16,
                 on: true,
@@ -1158,7 +1196,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &got[9],
+            &got[12],
             Item::Check {
                 id: 14,
                 on: true,
@@ -1181,5 +1219,63 @@ mod tests {
             }
         )));
         assert!(!off.iter().any(|i| i.id() == 12));
+    }
+
+    /// Rows 18, 19 and 20 (window audio, Decision 1) right after row 17, each ticked from its
+    /// setting; a click toggles that setting.
+    #[test]
+    fn audio_rows_have_ids_18_19_20() {
+        let v = one(PhoneState::Ready);
+        let got = rows(&v);
+        let ids: Vec<i32> = got.iter().map(Item::id).collect();
+        let at = ids.iter().position(|id| *id == 17).unwrap();
+        assert_eq!(ids[at + 1..at + 4], [18, 19, 20]);
+        assert_eq!(
+            find(&got, 18),
+            Some(&check(18, SOUND_ROW, true, Action::ToggleAppSound))
+        );
+        assert_eq!(
+            find(&got, 19),
+            Some(&check(19, MIC_ROW, true, Action::TogglePcMicrophone))
+        );
+        assert_eq!(
+            find(&got, 20),
+            Some(&check(20, ECHO_ROW, true, Action::ToggleEchoCancel))
+        );
+        assert_eq!(action(&got, 18), Some(Action::ToggleAppSound));
+        assert_eq!(action(&got, 19), Some(Action::TogglePcMicrophone));
+        assert_eq!(action(&got, 20), Some(Action::ToggleEchoCancel));
+        for (id, off) in [
+            (
+                18,
+                Settings {
+                    app_sound: false,
+                    ..Settings::default()
+                },
+            ),
+            (
+                19,
+                Settings {
+                    pc_microphone: false,
+                    ..Settings::default()
+                },
+            ),
+            (
+                20,
+                Settings {
+                    echo_cancel: false,
+                    ..Settings::default()
+                },
+            ),
+        ] {
+            let got = items(&v, &off, Some(true), false, &mut Slots::default());
+            for other in [18, 19, 20] {
+                assert!(
+                    matches!(find(&got, other), Some(Item::Check { on, .. }) if *on == (other != id)),
+                    "row {other} with {id} off: {:?}",
+                    find(&got, other)
+                );
+            }
+        }
     }
 }

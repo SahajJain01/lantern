@@ -137,6 +137,23 @@
 //! video_key.bin     : kind=Video(2), stream=1,
 //!                     VideoPacket { pts_us: 1_000_000, config: false, key: true,
 //!                                   data: [00 00 00 01 65 88 84 00] }  (flags byte = 0x02)
+//! audio_block.bin   : kind=Audio(4), stream=3,
+//!                     AudioBlock { pts_us: 1_000_000, format: 1, samples: [1,0,2,0,255,255,0,128] }
+//!                     payload = 00 00 00 00 00 0f 42 40 01 01 00 02 00 ff ff 00 80
+//!                     (window audio; either direction on a window stream, never stream 0)
+//! control_audio_state.bin : kind=Control(1), stream=3,
+//!                     Control::AudioState { sound: On, mic: Unavailable, sound_msg: None,
+//!                                           mic_msg: Some("the phone's limit of audio rules is reached") }
+//!                     payload = {"t":"audio_state","sound":"on","mic":"unavailable","mic_msg":"the phone's limit of audio rules is reached"}
+//!                     (helper -> lanternd)
+//! control_recording.bin : kind=Control(1), stream=3, Control::Recording { on: true }
+//!                     payload = {"t":"recording","on":true}  (helper -> lanternd)
+//! control_open_audio_off.bin : kind=Control(1), stream=3,
+//!                     Control::Open { pkg: "com.android.settings", user: 0, w: 1280, h: 800, dpi: 160,
+//!                                     sound: false, mic: false }
+//!                     payload = {"t":"open","pkg":"com.android.settings","user":0,"w":1280,"h":800,"dpi":160,"sound":false,"mic":false}
+//!                     (lanternd -> helper; sound: true and mic: true are omitted, so every
+//!                     other open keeps its v1 bytes)
 //! ```
 
 use std::path::PathBuf;
@@ -321,7 +338,54 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
             "control_agent_reply_unlock",
             frame_bytes(Kind::Control, 0, agent_reply_unlock().encode()),
         ),
+        (
+            "audio_block",
+            frame_bytes(Kind::Audio, 3, audio_block().encode()),
+        ),
+        (
+            "control_audio_state",
+            frame_bytes(Kind::Control, 3, audio_state().encode()),
+        ),
+        (
+            "control_recording",
+            frame_bytes(Kind::Control, 3, Control::Recording { on: true }.encode()),
+        ),
+        (
+            "control_open_audio_off",
+            frame_bytes(Kind::Control, 3, open_audio_off().encode()),
+        ),
     ]
+}
+
+fn audio_block() -> AudioBlock {
+    AudioBlock {
+        pts_us: 1_000_000,
+        format: AUDIO_FORMAT,
+        samples: vec![1, 0, 2, 0, 255, 255, 0, 128],
+    }
+}
+
+fn audio_state() -> Control {
+    Control::AudioState {
+        sound: AudioOn::On,
+        mic: AudioOn::Unavailable,
+        sound_msg: None,
+        mic_msg: Some("the phone's limit of audio rules is reached".into()),
+    }
+}
+
+fn open_audio_off() -> Control {
+    Control::Open {
+        pkg: "com.android.settings".into(),
+        user: 0,
+        w: 1280,
+        h: 800,
+        dpi: 160,
+        activation_token: None,
+        phone: None,
+        sound: false,
+        mic: false,
+    }
 }
 
 const CLIP: &str = "Lantern test ✓ \"q\"";
@@ -569,6 +633,8 @@ fn open_settings(activation_token: Option<&str>) -> Control {
         dpi: 160,
         activation_token: activation_token.map(str::to_owned),
         phone: None,
+        sound: true,
+        mic: true,
     }
 }
 
@@ -877,6 +943,39 @@ fn golden_files_decode() {
                     br#"{"t":"agent_reply","id":9,"ok":{"op":"unlock","serial":"20e9318","outcome":"waiting","detail":"no saved PIN"}}"#
                 );
                 assert_eq!(Control::decode(&f.payload).unwrap(), agent_reply_unlock());
+            }
+            "audio_block" => {
+                assert_eq!(f.kind, Kind::Audio);
+                assert_eq!(f.stream, 3);
+                assert_eq!(
+                    f.payload,
+                    [0, 0, 0, 0, 0, 0x0f, 0x42, 0x40, 1, 1, 0, 2, 0, 255, 255, 0, 128]
+                );
+                assert_eq!(AudioBlock::decode(&f.payload).unwrap(), audio_block());
+            }
+            "control_audio_state" => {
+                assert_eq!(f.stream, 3);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"audio_state","sound":"on","mic":"unavailable","mic_msg":"the phone's limit of audio rules is reached"}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), audio_state());
+            }
+            "control_recording" => {
+                assert_eq!(f.stream, 3);
+                assert_eq!(f.payload, br#"{"t":"recording","on":true}"#);
+                assert_eq!(
+                    Control::decode(&f.payload).unwrap(),
+                    Control::Recording { on: true }
+                );
+            }
+            "control_open_audio_off" => {
+                assert_eq!(f.stream, 3);
+                assert_eq!(
+                    f.payload,
+                    br#"{"t":"open","pkg":"com.android.settings","user":0,"w":1280,"h":800,"dpi":160,"sound":false,"mic":false}"#
+                );
+                assert_eq!(Control::decode(&f.payload).unwrap(), open_audio_off());
             }
             _ => unreachable!(),
         }

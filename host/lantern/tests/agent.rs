@@ -2872,6 +2872,7 @@ async fn host_only_agent_frames_never_reach_a_helper() {
                 typed |= t == "ui_type";
             }
             Kind::Video => panic!("the helper got video"),
+            Kind::Audio => panic!("the helper got audio"),
         }
     }
     assert!(typed, "type_text sent no ui_type");

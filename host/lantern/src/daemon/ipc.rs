@@ -404,7 +404,8 @@ pub mod limits {
 fn client_frame_for_helper(frame: Frame) -> Option<Frame> {
     match frame.kind {
         Kind::Input => InputEvent::decode(&frame.payload).is_ok().then_some(frame),
-        Kind::Video => None,
+        // A window never sends video or audio: its sound and microphone are lanternd's.
+        Kind::Video | Kind::Audio => None,
         Kind::Control => match Control::decode(&frame.payload).ok()? {
             Control::Focus { .. } => Some(control(
                 frame.stream,
@@ -500,6 +501,10 @@ fn log_catalogue(c: &Control) {
 #[path = "ipc_agents.rs"]
 mod agents;
 
+#[path = "ipc_audio.rs"]
+mod audio_part;
+pub use audio_part::{AGENT_AUDIO_MSG, MIC_RESERVE, QUIET, SOUND_OFF_MSG};
+
 /// Routes frames between window clients and the live phones' helper sessions.
 pub struct Hub {
     listener: Option<UnixListener>,
@@ -582,6 +587,8 @@ pub struct Hub {
     user: UserActivity,
     /// The agents' action tasks (aborted when the hub drops).
     acts: JoinSet<()>,
+    /// Window audio: the PC players and captures, and each window's decision (`ipc_audio.rs`).
+    audio: audio_part::HubAudio,
 }
 
 impl Hub {
@@ -627,6 +634,7 @@ impl Hub {
             focused_on_phone: HashMap::new(),
             user: UserActivity::default(),
             acts: JoinSet::new(),
+            audio: audio_part::HubAudio::new(),
         }
     }
 
@@ -1180,6 +1188,7 @@ impl Hub {
     pub fn set_settings(&mut self, settings: watch::Receiver<Settings>) {
         self.clip_was_on = settings.borrow().clipboard_sync;
         self.settings = Some(settings);
+        self.audio_settings_start();
     }
 
     /// Whether clipboard sync is on now. Turning it back on resets [`ClipFan`]: what it
@@ -1623,7 +1632,15 @@ impl Hub {
     /// helper SHA-256 and companion, else [`Self::not_ready`]; then every open window by id,
     /// with its phone, and every phone in the view.
     pub fn status(&self) -> StatusReport {
-        let mut windows: Vec<WindowInfo> = self.info.values().cloned().collect();
+        let mut windows: Vec<WindowInfo> = self
+            .info
+            .values()
+            .cloned()
+            .map(|mut info| {
+                info.audio = self.audio_status(info.id);
+                info
+            })
+            .collect();
         windows.sort_by_key(|w| w.id);
         let (state, serial, helper, companion) = match self.links.last() {
             Some(link) => (
@@ -1679,6 +1696,8 @@ impl Hub {
             self.focused = None;
             self.agents_focus_changed();
         }
+        // Its player and capture end with it (A5).
+        self.audio_release(win);
         self.opened.remove(&win);
         self.windows.remove(&win);
         self.info.remove(&win);
@@ -2017,6 +2036,9 @@ impl Hub {
             dpi,
             activation_token,
             phone,
+            // A window's own wants are ignored: lanternd decides the open's audio.
+            sound: _,
+            mic: _,
         }) = open
         else {
             tracing::warn!(cid, "first client frame was not open on stream 0");
@@ -2100,8 +2122,12 @@ impl Hub {
                         pkg: pkg.clone(),
                         user,
                         phone: Some(serial.clone()),
+                        audio: None,
                     },
                 );
+                // From the settings; both off for an agent's window and without an audio part
+                // (Decision 10: the app keeps the phone's own speaker and microphone).
+                let (sound, mic) = self.audio_open(win, &serial, agents);
                 let open = Control::Open {
                     pkg,
                     user,
@@ -2110,6 +2136,8 @@ impl Hub {
                     dpi,
                     activation_token: None,
                     phone: None,
+                    sound,
+                    mic,
                 };
                 match self.link(&serial).map(|link| link.helper.clone()) {
                     Some(helper) => {
@@ -2221,6 +2249,12 @@ impl Hub {
                 stream = frame.stream,
                 "frame from a phone with no live link; dropped"
             );
+            return Ok(());
+        }
+        // Decision 2: stream 0 is reserved for the later whole-phone sound. Never decoded.
+        if frame.stream == 0 && frame.kind == Kind::Audio {
+            // One line per phone a minute, with a count.
+            self.audio_stream0(serial, frame.payload.len());
             return Ok(());
         }
         if frame.stream == 0 {
@@ -2424,9 +2458,31 @@ impl Hub {
             );
             return Ok(());
         }
+        // Window audio from the helper: to the window's PC player, never to the window.
+        if frame.kind == Kind::Audio {
+            self.audio_block(win, &frame.payload);
+            return Ok(());
+        }
         let decoded = (frame.kind == Kind::Control)
             .then(|| Control::decode(&frame.payload).ok())
             .flatten();
+        // The window's audio messages stay in lanternd.
+        match decoded {
+            Some(Control::AudioState {
+                sound,
+                mic,
+                sound_msg,
+                mic_msg,
+            }) => {
+                self.audio_phone_state(win, sound, mic, sound_msg, mic_msg);
+                return Ok(());
+            }
+            Some(Control::Recording { on }) => {
+                self.audio_recording(win, on);
+                return Ok(());
+            }
+            _ => {}
+        }
         // Stream-0 only: never to a window (the type and size are logged, never the frame).
         if matches!(
             decoded,
@@ -2482,9 +2538,12 @@ impl Hub {
             _ => None,
         };
         match &decoded {
-            Some(Control::Opened { w, h, .. }) => {
+            Some(Control::Opened { w, h, label, .. }) => {
                 self.agents.sizes.insert(win, (*w, *h));
                 self.opened.insert(win);
+                if first_open {
+                    self.audio_opened(serial, win, label.as_deref());
+                }
             }
             Some(Control::Resized { w, h }) => {
                 self.agents.sizes.insert(win, (*w, *h));

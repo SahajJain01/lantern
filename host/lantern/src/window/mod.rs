@@ -224,7 +224,8 @@ fn read_from(
                     }
                 }
             }
-            Kind::Input => {}
+            // Neither comes from lanternd today (window audio plays in lanternd, never here).
+            Kind::Input | Kind::Audio => {}
         }
     }
     send(UserEvent::Disconnected);
@@ -859,6 +860,8 @@ impl ApplicationHandler<UserEvent> for App {
             dpi,
             activation_token: self.launch_token.clone(),
             phone: self.id.phone.clone(),
+            sound: true,
+            mic: true,
         };
         self.send_control(0, open);
     }

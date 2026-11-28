@@ -58,6 +58,15 @@ pub const MAX_KEYCODE: u32 = 316;
 /// Length of a notification key (`notif.key`), in lowercase hex characters.
 pub const NOTIF_KEY_LEN: usize = 32;
 
+/// The one audio format of v1 (`audio` frames): s16le, 48 kHz, stereo.
+pub const AUDIO_FORMAT: u8 = 1;
+
+/// Samples of one 10 ms block in [`AUDIO_FORMAT`], in bytes (what both sides send in practice).
+pub const AUDIO_BLOCK: usize = 1920;
+
+/// Most sample bytes one `audio` frame may carry (50 ms in [`AUDIO_FORMAT`]).
+pub const MAX_AUDIO_SAMPLES: usize = 9600;
+
 /// Exactly NOTIF_KEY_LEN chars of [0-9a-f].
 pub fn valid_notif_key(key: &str) -> bool {
     key.len() == NOTIF_KEY_LEN && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -72,6 +81,8 @@ pub enum Kind {
     Control = 1,
     Video = 2,
     Input = 3,
+    /// Window audio ([`AudioBlock`]): on window streams only; stream 0 is reserved.
+    Audio = 4,
 }
 
 impl TryFrom<u8> for Kind {
@@ -81,16 +92,32 @@ impl TryFrom<u8> for Kind {
             1 => Ok(Kind::Control),
             2 => Ok(Kind::Video),
             3 => Ok(Kind::Input),
+            4 => Ok(Kind::Audio),
             _ => Err(invalid(format!("unknown frame kind {v}"))),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One frame. Its `Debug` prints an audio payload as its size only (never a sample); other kinds
+/// print their payload bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Frame {
     pub kind: Kind,
     pub stream: u32,
     pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("Frame");
+        d.field("kind", &self.kind).field("stream", &self.stream);
+        if self.kind == Kind::Audio {
+            d.field("payload", &format_args!("{} bytes", self.payload.len()));
+        } else {
+            d.field("payload", &self.payload);
+        }
+        d.finish()
+    }
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -263,6 +290,15 @@ pub enum Control {
         /// `open` is byte-identical.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phone: Option<String>,
+        /// Whether the helper puts the app's sound on the PC (lanternd -> helper; lanternd
+        /// ignores it from a window). Absent on the wire when true, so a v1 `open` is
+        /// byte-identical; a missing field decodes as true.
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        sound: bool,
+        /// Whether the helper feeds the app the PC's microphone while it records (lanternd ->
+        /// helper; lanternd ignores it from a window). Absent when true, like `sound`.
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        mic: bool,
     },
     Opened {
         display: i32,
@@ -539,6 +575,62 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Helper -> daemon, window stream N: the window's audio halves (sent once per open and on
+    /// every change). Each `*_msg` says why its half is `unavailable` and is absent when `None`.
+    /// `pending` is host-only: lanternd ignores it from a helper.
+    AudioState {
+        sound: AudioOn,
+        mic: AudioOn,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sound_msg: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mic_msg: Option<String>,
+    },
+    /// Helper -> daemon, window stream N: the window's app started (`on`) or stopped recording
+    /// while its microphone half is on.
+    Recording {
+        on: bool,
+    },
+}
+
+/// One half of a window's audio (sound or microphone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioOn {
+    /// Host-only: lanternd has not heard the helper's `audio_state` yet.
+    Pending,
+    On,
+    Off,
+    Unavailable,
+}
+
+/// Whether a window's capture runs through lanternd's echo canceller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EchoState {
+    On,
+    Off,
+    Unavailable,
+}
+
+/// One half of `status_report.windows[].audio`: its state and, when it says why, a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioHalf {
+    pub state: AudioOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+}
+
+/// Host-only: a window's audio in `status_report.windows[].audio`. `recording` is absent when
+/// false, `echo` when `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowAudio {
+    pub sound: AudioHalf,
+    pub mic: AudioHalf,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recording: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo: Option<EchoState>,
 }
 
 /// A notification title or text: the bare string on the wire; Debug prints `NotifText(<n> bytes)`,
@@ -672,6 +764,10 @@ pub struct WindowInfo {
     /// absent in a v1 report).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    /// Host-only: the window's audio as lanternd decided it. Absent when `None` (no audio
+    /// decision), so a v1 report is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<WindowAudio>,
 }
 
 /// `serial` is the session's device (`null` when idle); `helper` is the live helper jar's
@@ -812,6 +908,80 @@ impl VideoPacket {
             key: flags & FLAG_KEY != 0,
             data: c.0.to_vec(),
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audio
+
+/// Bytes of an [`AudioBlock`] before its samples: `u64 pts_us` + `u8 format`.
+const AUDIO_HEADER: usize = 9;
+
+/// One audio frame's payload: `u64 pts_us` (the sender's monotonic clock at the block's first
+/// sample, for counters only), `u8 format` ([`AUDIO_FORMAT`]), then whole stereo frames (4 to
+/// [`MAX_AUDIO_SAMPLES`] bytes). Its `Debug` prints the sizes only, never a sample.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AudioBlock {
+    pub pts_us: u64,
+    pub format: u8,
+    pub samples: Vec<u8>,
+}
+
+impl AudioBlock {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(AUDIO_HEADER + self.samples.len());
+        b.extend_from_slice(&self.pts_us.to_be_bytes());
+        b.push(self.format);
+        b.extend_from_slice(&self.samples);
+        b
+    }
+
+    /// Refuses a short header, a format other than [`AUDIO_FORMAT`], no samples, a ragged stereo
+    /// frame and more than [`MAX_AUDIO_SAMPLES`]; the errors name sizes and the format only.
+    pub fn decode(b: &[u8]) -> io::Result<Self> {
+        if b.len() < AUDIO_HEADER {
+            return Err(invalid(format!(
+                "audio frame of {} bytes is shorter than its header",
+                b.len()
+            )));
+        }
+        let format = b[8];
+        if format != AUDIO_FORMAT {
+            return Err(invalid(format!(
+                "audio format {format} is not {AUDIO_FORMAT}"
+            )));
+        }
+        let n = b.len() - AUDIO_HEADER;
+        if n == 0 {
+            return Err(invalid("audio frame without samples"));
+        }
+        if n > MAX_AUDIO_SAMPLES {
+            return Err(invalid(format!(
+                "audio frame of {n} sample bytes is over {MAX_AUDIO_SAMPLES}"
+            )));
+        }
+        if !n.is_multiple_of(4) {
+            return Err(invalid(format!(
+                "audio frame of {n} sample bytes is not whole stereo frames"
+            )));
+        }
+        Ok(AudioBlock {
+            pts_us: u64::from_be_bytes(b[..8].try_into().unwrap()),
+            format,
+            samples: b[AUDIO_HEADER..].to_vec(),
+        })
+    }
+}
+
+impl fmt::Debug for AudioBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AudioBlock {{ pts_us: {}, format: {}, {} bytes }}",
+            self.pts_us,
+            self.format,
+            self.samples.len()
+        )
     }
 }
 
@@ -1116,6 +1286,8 @@ mod tests {
             dpi: 160,
             activation_token: None,
             phone: None,
+            sound: true,
+            mic: true,
         };
         assert_eq!(
             serde_json::to_string(&c).unwrap(),
@@ -1135,6 +1307,7 @@ mod tests {
                 pkg: "com.android.settings".into(),
                 user: 0,
                 phone: None,
+                audio: None,
             }],
             companion: None,
             phones: vec![],
@@ -1148,6 +1321,7 @@ mod tests {
             pkg: "com.x".into(),
             user: 10,
             phone: Some("ZD222LMDFV".into()),
+            audio: None,
         };
         let on_json = r#"{"id":2,"pkg":"com.x","user":10,"phone":"ZD222LMDFV"}"#;
         assert_eq!(serde_json::to_string(&on).unwrap(), on_json);
@@ -1180,6 +1354,8 @@ mod tests {
             dpi: 3,
             activation_token: Some("tok".into()),
             phone: None,
+            sound: true,
+            mic: true,
         };
         let s = serde_json::to_string(&open).unwrap();
         assert_eq!(
@@ -1596,6 +1772,8 @@ mod tests {
             dpi: 160,
             activation_token: None,
             phone: phone.map(str::to_owned),
+            sound: true,
+            mic: true,
         }
     }
 
@@ -2897,5 +3075,255 @@ mod tests {
             assert!(!error.contains("zq7"), "{error}");
             assert!(!error.contains("5813"), "{error}");
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Window audio (frame kind 4, audio_state, recording, open.sound/open.mic, windows[].audio)
+
+    #[test]
+    fn audio_kind_roundtrip() {
+        let f = Frame {
+            kind: Kind::Audio,
+            stream: 3,
+            payload: vec![9, 8, 7],
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &f).unwrap();
+        assert_eq!(buf[4], 4, "kind byte");
+        assert_eq!(read_frame(&mut Cursor::new(buf)).unwrap(), Some(f));
+        assert_eq!(Kind::try_from(4).unwrap(), Kind::Audio);
+        // Kind 5 is still refused.
+        assert!(Kind::try_from(5).is_err());
+        let e = read_frame(&mut Cursor::new(vec![0, 0, 0, 5, 5, 0, 0, 0, 0])).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidData);
+    }
+
+    fn golden_block() -> AudioBlock {
+        AudioBlock {
+            pts_us: 1_000_000,
+            format: AUDIO_FORMAT,
+            samples: vec![1, 0, 2, 0, 255, 255, 0, 128],
+        }
+    }
+
+    #[test]
+    fn audio_block_codec() {
+        assert_eq!(AUDIO_FORMAT, 1);
+        assert_eq!(AUDIO_BLOCK, 1920);
+        assert_eq!(MAX_AUDIO_SAMPLES, 9600);
+        let b = golden_block();
+        let bytes = b.encode();
+        assert_eq!(
+            bytes,
+            [0, 0, 0, 0, 0, 0x0f, 0x42, 0x40, 1, 1, 0, 2, 0, 255, 255, 0, 128]
+        );
+        assert_eq!(AudioBlock::decode(&bytes).unwrap(), b);
+        let full = AudioBlock {
+            pts_us: u64::MAX,
+            format: AUDIO_FORMAT,
+            samples: vec![7; MAX_AUDIO_SAMPLES],
+        };
+        assert_eq!(AudioBlock::decode(&full.encode()).unwrap(), full);
+        let refuse = |b: &[u8]| {
+            let e = AudioBlock::decode(b).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidData);
+            e.to_string()
+        };
+        // Header short, format not 1, empty, not whole stereo frames.
+        refuse(&bytes[..8]);
+        refuse(&[]);
+        let mut two = bytes.clone();
+        two[8] = 2;
+        assert!(refuse(&two).contains('2'));
+        refuse(&bytes[..9]);
+        refuse(&bytes[..15]);
+        // Over MAX_AUDIO_SAMPLES: the error names the sizes, never a sample.
+        let secret = SECRET.as_bytes();
+        let mut over = bytes[..9].to_vec();
+        over.extend((0..9604).map(|i| secret[i % secret.len()]));
+        let e = refuse(&over);
+        assert!(e.contains("9600"), "{e}");
+        assert!(e.contains("9604"), "{e}");
+        assert!(!e.contains("zq7") && !e.contains("5813"), "{e}");
+        for x in secret.iter().filter(|x| **x >= 100) {
+            assert!(!e.contains(&x.to_string()), "sample {x} in {e}");
+        }
+    }
+
+    /// Fix round 1 (G4): a frame's `Debug` never prints an audio payload's samples (only their
+    /// count), so a stray `?frame` in lanternd can't log a call.
+    #[test]
+    fn frame_debug_never_prints_audio_samples() {
+        let secret = SECRET.as_bytes();
+        let mut payload = golden_block().encode()[..9].to_vec();
+        payload.extend_from_slice(&secret[..20]);
+        let f = Frame {
+            kind: Kind::Audio,
+            stream: 3,
+            payload,
+        };
+        for text in [format!("{f:?}"), format!("{f:#?}")] {
+            assert!(text.contains("29 bytes"), "{text}");
+            assert!(!text.contains("zq7") && !text.contains("5813"), "{text}");
+            for x in secret[..20].iter().filter(|x| **x >= 100) {
+                assert!(!text.contains(&x.to_string()), "sample {x} in {text}");
+            }
+        }
+        assert_eq!(
+            format!("{f:?}"),
+            "Frame { kind: Audio, stream: 3, payload: 29 bytes }"
+        );
+        // Other kinds keep their payload in Debug (test messages rely on it).
+        let v = Frame {
+            kind: Kind::Video,
+            stream: 1,
+            payload: vec![7, 8],
+        };
+        assert_eq!(
+            format!("{v:?}"),
+            "Frame { kind: Video, stream: 1, payload: [7, 8] }"
+        );
+    }
+
+    #[test]
+    fn audio_block_debug_prints_sizes() {
+        let mut b = golden_block();
+        b.samples = SECRET.as_bytes()[..20].to_vec();
+        assert_eq!(
+            format!("{b:?}"),
+            "AudioBlock { pts_us: 1000000, format: 1, 20 bytes }"
+        );
+    }
+
+    fn open_audio(sound: bool, mic: bool) -> Control {
+        Control::Open {
+            pkg: "com.android.settings".into(),
+            user: 0,
+            w: 1280,
+            h: 800,
+            dpi: 160,
+            activation_token: None,
+            phone: None,
+            sound,
+            mic,
+        }
+    }
+
+    #[test]
+    fn open_audio_fields_are_omitted_when_true() {
+        let golden = include_bytes!("../golden/control_open.bin");
+        assert_eq!(open_audio(true, true).encode(), &golden[9..]);
+        let v1 = r#"{"t":"open","pkg":"com.android.settings","user":0,"w":1280,"h":800,"dpi":160}"#;
+        assert_eq!(
+            Control::decode(v1.as_bytes()).unwrap(),
+            open_audio(true, true)
+        );
+        let off = open_audio(false, false);
+        let s = String::from_utf8(off.encode()).unwrap();
+        assert_eq!(
+            s,
+            r#"{"t":"open","pkg":"com.android.settings","user":0,"w":1280,"h":800,"dpi":160,"sound":false,"mic":false}"#
+        );
+        assert_eq!(Control::decode(s.as_bytes()).unwrap(), off);
+        let mic_only = String::from_utf8(open_audio(true, false).encode()).unwrap();
+        assert!(
+            mic_only.ends_with(r#""dpi":160,"mic":false}"#),
+            "{mic_only}"
+        );
+        assert!(Control::decode(
+            br#"{"t":"open","pkg":"p","user":0,"w":1,"h":1,"dpi":1,"sound":1}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn audio_state_roundtrip() {
+        let c = Control::AudioState {
+            sound: AudioOn::On,
+            mic: AudioOn::Unavailable,
+            sound_msg: None,
+            mic_msg: Some("the phone's limit of audio rules is reached".into()),
+        };
+        let json = r#"{"t":"audio_state","sound":"on","mic":"unavailable","mic_msg":"the phone's limit of audio rules is reached"}"#;
+        assert_eq!(String::from_utf8(c.encode()).unwrap(), json);
+        assert_eq!(Control::decode(json.as_bytes()).unwrap(), c);
+        let both = Control::AudioState {
+            sound: AudioOn::Off,
+            mic: AudioOn::Pending,
+            sound_msg: Some("s".into()),
+            mic_msg: None,
+        };
+        let s = String::from_utf8(both.encode()).unwrap();
+        assert_eq!(
+            s,
+            r#"{"t":"audio_state","sound":"off","mic":"pending","sound_msg":"s"}"#
+        );
+        assert_eq!(Control::decode(s.as_bytes()).unwrap(), both);
+        assert!(Control::decode(br#"{"t":"audio_state","sound":"loud","mic":"on"}"#).is_err());
+        let r = Control::Recording { on: true };
+        assert_eq!(r.encode(), br#"{"t":"recording","on":true}"#);
+        assert_eq!(
+            Control::decode(br#"{"t":"recording","on":false}"#).unwrap(),
+            Control::Recording { on: false }
+        );
+        for (e, j) in [
+            (EchoState::On, r#""on""#),
+            (EchoState::Off, r#""off""#),
+            (EchoState::Unavailable, r#""unavailable""#),
+        ] {
+            assert_eq!(serde_json::to_string(&e).unwrap(), j);
+        }
+    }
+
+    #[test]
+    fn window_audio_is_omitted_when_none() {
+        let v1 = r#"{"t":"status_report","state":"ready","serial":"20e9318","helper":"ab12","windows":[{"id":1,"pkg":"com.android.settings","user":0}]}"#;
+        let report = Control::StatusReport(StatusReport {
+            state: SessionState::Ready,
+            serial: Some("20e9318".into()),
+            helper: Some("ab12".into()),
+            windows: vec![WindowInfo {
+                id: 1,
+                pkg: "com.android.settings".into(),
+                user: 0,
+                phone: None,
+                audio: None,
+            }],
+            companion: None,
+            phones: vec![],
+        });
+        assert_eq!(String::from_utf8(report.encode()).unwrap(), v1);
+        assert_eq!(Control::decode(v1.as_bytes()).unwrap(), report);
+        let mut w = WindowInfo {
+            id: 2,
+            pkg: "com.x".into(),
+            user: 0,
+            phone: None,
+            audio: Some(WindowAudio {
+                sound: AudioHalf {
+                    state: AudioOn::On,
+                    msg: None,
+                },
+                mic: AudioHalf {
+                    state: AudioOn::Unavailable,
+                    msg: Some("m".into()),
+                },
+                recording: false,
+                echo: None,
+            }),
+        };
+        let json = r#"{"id":2,"pkg":"com.x","user":0,"audio":{"sound":{"state":"on"},"mic":{"state":"unavailable","msg":"m"}}}"#;
+        assert_eq!(serde_json::to_string(&w).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WindowInfo>(json).unwrap(), w);
+        let a = w.audio.as_mut().unwrap();
+        a.recording = true;
+        a.echo = Some(EchoState::On);
+        a.mic = AudioHalf {
+            state: AudioOn::On,
+            msg: None,
+        };
+        let json = r#"{"id":2,"pkg":"com.x","user":0,"audio":{"sound":{"state":"on"},"mic":{"state":"on"},"recording":true,"echo":"on"}}"#;
+        assert_eq!(serde_json::to_string(&w).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WindowInfo>(json).unwrap(), w);
     }
 }

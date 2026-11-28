@@ -34,6 +34,9 @@ that sometimes works.
 8. **PC keyboard** types into apps, including IME-composed text (e.g. Vietnamese via the PC's input
    method). The Android on-screen keyboard never appears.
 9. **Audio** from the phone plays on the PC (one mixed stream). The phone's speaker stays silent.
+   *(Changed 2026-11-27: the sound of apps in windows comes per window, see
+   `2026-11-27-lantern-window-audio-design.md`; the one mixed stream is what remains for sound
+   that has no window.)*
 10. **Gamepads** connected to the PC appear on the phone as real external controllers (Xbox layout,
     one per pad) and drive whichever Lantern window is focused.
 11. **Low latency** good enough for games with native controller support: hardware decode on the PC,
@@ -54,7 +57,9 @@ that sometimes works.
 - Multiple windows of the same app.
 - Per-app volume; image clipboard; notification reply/actions.
 - PC microphone or webcam feeding Android apps (needs root; future optional add-on). Apps use the
-  phone's own mic/camera.
+  phone's own mic/camera. *(Reversed for the microphone on 2026-11-27: an app in a Lantern window
+  uses the PC's microphone, without root; see `2026-11-27-lantern-window-audio-design.md`. The
+  webcam half stands.)*
 - Touch-to-controller mapping for touch-only games.
 - Root-only features (protected/FLAG_SECURE screens, mic injection, clock locking) — future optional
   "root booster", must never be required.

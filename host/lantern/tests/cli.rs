@@ -203,10 +203,13 @@ fn connect_takes_one_optional_serial() {
 fn daemon_runtime_failure_exits_1() {
     // No XDG_RUNTIME_DIR: the daemon cannot place its socket. That is a runtime failure, not
     // a usage error (2) and not a protocol mismatch (3).
+    let dir = scratch("no-runtime");
     let output = lantern()
         .arg("daemon")
         .env_remove("XDG_RUNTIME_DIR")
-        .envs(scratch_xdg(&scratch("no-runtime")))
+        .envs(scratch_xdg(&dir))
+        // Never the real audio programs (a missing scratch path).
+        .env("LANTERN_AUDIO_TOOLS", dir.join("no-audio-tools"))
         .output()
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -234,6 +237,8 @@ fn status_prints_the_running_daemons_state_as_json() {
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
+        // Never the real audio programs (a missing scratch path).
+        .env("LANTERN_AUDIO_TOOLS", dir.join("no-audio-tools"))
         // No tray on the real session bus from a test: the daemon logs "no tray" and runs on.
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
@@ -561,6 +566,8 @@ fn undo_setup_refuses_live_session() {
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
+        // Never the real audio programs (a missing scratch path).
+        .env("LANTERN_AUDIO_TOOLS", dir.join("no-audio-tools"))
         // No tray on the real session bus from a test: the daemon logs "no tray" and runs on.
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
@@ -643,6 +650,8 @@ fn undo_setup_refuses_idle_daemon() {
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
+        // Never the real audio programs (a missing scratch path).
+        .env("LANTERN_AUDIO_TOOLS", dir.join("no-audio-tools"))
         // No tray on the real session bus from a test: the daemon logs "no tray" and runs on.
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
@@ -730,6 +739,8 @@ fn daemon_migrates_the_menu_before_it_answers() {
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", &dir)
         .envs(scratch_xdg(&dir))
+        // Never the real audio programs (a missing scratch path).
+        .env("LANTERN_AUDIO_TOOLS", dir.join("no-audio-tools"))
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&dir))
         .env("PATH", &path)
         .env("LANTERN_ADB", &adb)
@@ -817,6 +828,8 @@ fn spawn_daemon(
         .arg("daemon")
         .env("XDG_RUNTIME_DIR", dir)
         .envs(scratch_xdg(dir))
+        // Never the real audio programs (a missing scratch path).
+        .env("LANTERN_AUDIO_TOOLS", dir.join("no-audio-tools"))
         .env("DBUS_SESSION_BUS_ADDRESS", no_bus(dir))
         .env("PATH", path)
         .env("HOME", home)

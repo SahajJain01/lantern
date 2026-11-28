@@ -94,6 +94,8 @@ fn open(pkg: &str, phone: Option<&str>) -> Frame {
             dpi: 160,
             activation_token: None,
             phone: phone.map(str::to_owned),
+            sound: true,
+            mic: true,
         },
     )
 }

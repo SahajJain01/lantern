@@ -20,6 +20,8 @@ public final class Proto {
     public static final int KIND_CONTROL = 1;
     public static final int KIND_VIDEO = 2;
     public static final int KIND_INPUT = 3;
+    /** Window audio ({@link AudioBlock}): window streams only; stream 0 is reserved (Decision 2). */
+    public static final int KIND_AUDIO = 4;
 
     /** Largest payload accepted on either side (8 MiB). */
     public static final int MAX_PAYLOAD = 8 << 20;
@@ -127,7 +129,7 @@ public final class Proto {
     }
 
     private static void checkKind(int kind) throws IOException {
-        if (kind != KIND_CONTROL && kind != KIND_VIDEO && kind != KIND_INPUT) {
+        if (kind != KIND_CONTROL && kind != KIND_VIDEO && kind != KIND_INPUT && kind != KIND_AUDIO) {
             throw new IOException("unknown frame kind " + kind);
         }
     }

@@ -363,6 +363,12 @@ async fn registers_and_serves_layout() {
             (4, ""),
             (5, "Sync clipboard"),
             (17, "Show phone notifications"),
+            (18, "Play window apps' sound on this PC (new windows)"),
+            (
+                19,
+                "Use this PC's microphone in window apps (on: new windows; off: at once)"
+            ),
+            (20, "Remove echo from the microphone"),
             (
                 6,
                 "Type with the Lantern keyboard (from the next connection)"
@@ -515,35 +521,42 @@ async fn toggle_writes_settings() {
     .await;
 }
 
-/// Row 17 writes `notifications`, and only that key.
+/// Rows 17-20 each write their own key, and only that key (fix round 1, B-M1 for 18-20).
 #[tokio::test(flavor = "multi_thread")]
-async fn toggle_row_17_writes_notifications() {
+async fn toggle_rows_17_to_20_write_their_keys() {
+    use lantern::settings::Settings;
     let tray = Tray::start().await;
     let path = tray.settings_path.clone();
-    let read = move || -> Option<lantern::settings::Settings> {
+    let read = move || -> Option<Settings> {
         let text = std::fs::read_to_string(&path).ok()?;
         lantern::settings::parse(&text).ok().map(|(s, _)| s)
     };
-    tray.click(17).await;
-    let r = read.clone();
-    let after = wait_for("notifications = false", Duration::from_secs(5), || {
-        r().filter(|s| !s.notifications)
-    })
-    .await;
-    assert_eq!(
-        after,
-        lantern::settings::Settings {
-            notifications: false,
-            ..Default::default()
-        },
-        "row 17 changed another key"
-    );
-    tray.click(17).await;
-    let r = read;
-    wait_for("notifications = true", Duration::from_secs(5), || {
-        r().filter(|s| s.notifications).map(|_| ())
-    })
-    .await;
+    for (id, key) in [
+        (17, "notifications"),
+        (18, "app_sound"),
+        (19, "pc_microphone"),
+        (20, "echo_cancel"),
+    ] {
+        // The defaults with only `key` off.
+        let want = lantern::settings::parse(&format!("{key} = false\n"))
+            .unwrap()
+            .0;
+        assert_ne!(want, Settings::default(), "{key}");
+        tray.click(id).await;
+        let r = read.clone();
+        let w = want.clone();
+        let after = wait_for(&format!("{key} = false"), Duration::from_secs(5), || {
+            r().filter(|s| *s == w)
+        })
+        .await;
+        assert_eq!(after, want, "row {id} changed another key than {key}");
+        tray.click(id).await;
+        let r = read.clone();
+        wait_for(&format!("{key} = true"), Duration::from_secs(5), || {
+            r().filter(|s| *s == Settings::default()).map(|_| ())
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

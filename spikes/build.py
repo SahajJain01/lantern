@@ -65,11 +65,13 @@ def main():
     apk(ROOT/"probe-app", work/"app", OUT/"probe.apk", keystore("probe.keystore", "Lantern disposable probe"))
     # S8 "other app": its own signer, so nothing it does can lean on a shared signature with the probe.
     apk(ROOT/"probe-other", work/"other", OUT/"probe-other.apk", keystore("probe-other.keystore", "Lantern disposable probe other"))
+    # S10 "an app that plays and records": its own package and signer, so its uid is not the probe's.
+    apk(ROOT/"probe-audio", work/"audio", OUT/"probe-audio.apk", keystore("probe-audio.keystore", "Lantern disposable probe audio"))
     javac(sorted((ROOT/"probe-shell/src").rglob("*.java")), work/"shell-classes")
     dex(work/"shell-classes", work/"shell-dex")
     with zipfile.ZipFile(OUT/"probe-shell.jar", "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted((work/"shell-dex").glob("*.dex")): z.write(f, f.name)
-    for name in ("probe.apk", "probe-other.apk", "probe-shell.jar"):
+    for name in ("probe.apk", "probe-other.apk", "probe-audio.apk", "probe-shell.jar"):
         f=OUT/name
         print(f"BUILT {f} bytes={f.stat().st_size} sha256={hashlib.sha256(f.read_bytes()).hexdigest()}")
 

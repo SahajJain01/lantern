@@ -128,6 +128,23 @@ public final class Main {
             // An unlock attempt is running (lantern-unlock): a second one is answered busy.
             final java.util.concurrent.atomic.AtomicBoolean unlocking =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
+            // Window audio (design 2026-11-27-lantern-window-audio): built by the session starter
+            // (after a valid hello only), closed in the finally below. One single-thread exec
+            // (R1 a) and one thread factory, both lantern-audio*.
+            final java.util.concurrent.atomic.AtomicReference<DeviceAudio> deviceAudio =
+                new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.concurrent.atomic.AtomicReference<WindowAudio> windowAudio =
+                new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.concurrent.ExecutorService audioExec = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "lantern-audio");
+                t.setDaemon(true);
+                return t;
+            });
+            final java.util.concurrent.ThreadFactory audioThreads = r -> {
+                Thread t = new Thread(r, "lantern-audio-rule");
+                t.setDaemon(true);
+                return t;
+            };
             Router router = new Router(in, out,
                 (win, pkg, user, w, h, dpi, sink) -> AppDisplay.open(win, pkg, user, w, h, dpi, lanternIme.get(), sink),
                 new Input(), Control.CODEC, token,
@@ -165,6 +182,7 @@ public final class Main {
                     if (started.imeSelected) {
                         companionRef[0].setPrevIme(ImeSetup.prevIme(session.journal()));
                     }
+                    startAudio(routerRef[0], deviceAudio, windowAudio, audioExec, audioThreads);
                     return () -> {
                         try {
                             session.close();
@@ -343,6 +361,31 @@ public final class Main {
                     long at = android.os.SystemClock.elapsedRealtime();
                     phoneClip.post(() -> agentClip.write(id, text, at));
                 }
+
+                // Window audio: each hook returns at once (WindowAudio hands the work to its exec).
+                @Override
+                public void windowOpened(int win, String pkg, int user, boolean sound, boolean mic) {
+                    WindowAudio a = windowAudio.get();
+                    if (a != null) {
+                        a.open(win, pkg, user, sound, mic);
+                    }
+                }
+
+                @Override
+                public void windowClosed(int win) {
+                    WindowAudio a = windowAudio.get();
+                    if (a != null) {
+                        a.close(win);
+                    }
+                }
+
+                @Override
+                public void audio(int win, AudioBlock block) {
+                    WindowAudio a = windowAudio.get();
+                    if (a != null) {
+                        a.micIn(win, block);
+                    }
+                }
             });
             router.setLabels((pkg, user) -> {
                 CompanionLink l = companionRef[0];
@@ -386,6 +429,11 @@ public final class Main {
                 // First: waiting reads answered session_ended, the UiAutomation detached now (or by
                 // the running read as it ends; the executor lets it finish).
                 uiTree.close();
+                // Every audio rule released, then the audio work still queued finishes (each within
+                // WindowAudio.CLOSE_MS), then the audio looper ends: a late registration never
+                // meets a quit looper (R1 f, fix round 1 G2).
+                DeviceAudio dev = deviceAudio.get();
+                AudioSession.close(windowAudio.get(), audioExec, dev == null ? null : dev::close, Droid::log);
                 uiExec.shutdown();
                 lockWatch.close();
                 notifOpenExec.shutdownNow();
@@ -434,6 +482,38 @@ public final class Main {
         } catch (RuntimeException e) {
             Droid.log("unlock: failed (" + e.getClass().getName() + ")");
             return new Unlocker.Result(false, "unlock failed");
+        }
+    }
+
+    /**
+     * Builds the session's window audio: {@link DeviceAudio}, wrapped in {@link WindowAudio.Capped}
+     * when the test seam's cap file says so, decided by {@link AudioSession#backend} (D2: only a
+     * {@link DeviceAudio} that cannot be built gives {@link WindowAudio.Broken}; an absent or
+     * unreadable cap file is no cap). Any failure here is logged by class and leaves the session
+     * without window audio: it never fails the session start.
+     */
+    private static void startAudio(Router router, java.util.concurrent.atomic.AtomicReference<DeviceAudio> dev,
+            java.util.concurrent.atomic.AtomicReference<WindowAudio> win, java.util.concurrent.ExecutorService exec,
+            java.util.concurrent.ThreadFactory threads) {
+        try {
+            WindowAudio.Backend backend = AudioSession.backend(() -> {
+                DeviceAudio d = new DeviceAudio(Droid::log);
+                dev.set(d);
+                return d;
+            }, () -> AudioSession.readCapFile(new java.io.File(WindowAudio.Capped.CAP_FILE)), Droid::log);
+            win.set(new WindowAudio(backend, new WindowAudio.Out() {
+                @Override
+                public void sound(int w, long ptsUs, byte[] samples, int len) {
+                    router.sendAudio(w, ptsUs, samples, len);
+                }
+
+                @Override
+                public void send(int w, Msg m) {
+                    router.sendWindow(w, m);
+                }
+            }, exec, threads, Droid::log));
+        } catch (Throwable e) {
+            Droid.log("audio: start failed (" + WindowAudio.name(e) + ")");
         }
     }
 

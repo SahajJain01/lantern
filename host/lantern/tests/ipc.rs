@@ -16,8 +16,8 @@ use lantern::daemon::session::{handshake, HelloOpts, SessionConn};
 use lantern::daemon::{serve, serve_with, Parts, RetryPolicy};
 use lantern::settings::{Key, SettingsHandle};
 use lantern_proto::{
-    read_frame_async, write_frame_async, CloseReason, CompanionState, Control, Frame, ImeOp, Kind,
-    SessionState, StatusReport, WindowInfo, MAX_IME_TEXT,
+    read_frame_async, write_frame_async, AudioBlock, AudioOn, CloseReason, CompanionState, Control,
+    Frame, ImeOp, Kind, SessionState, StatusReport, WindowInfo, AUDIO_FORMAT, MAX_IME_TEXT,
 };
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot};
@@ -61,6 +61,8 @@ fn open(pkg: &str, user: u32, token: Option<&str>) -> Frame {
             dpi: 160,
             activation_token: token.map(str::to_owned),
             phone: None,
+            sound: true,
+            mic: true,
         },
     )
 }
@@ -355,6 +357,9 @@ async fn open_window(
             dpi: 160,
             activation_token: None,
             phone: None,
+            // Decision 10: this daemon has no audio part.
+            sound: false,
+            mic: false,
         },
         "helper must get the Open minus the activation token"
     );
@@ -845,6 +850,8 @@ async fn open_phone_is_stripped_before_helper() {
             dpi: 160,
             activation_token: Some("tok".into()),
             phone: Some("dev".into()),
+            sound: true,
+            mic: true,
         },
     );
     let deadline = Instant::now() + STEP;
@@ -869,7 +876,8 @@ async fn open_phone_is_stripped_before_helper() {
     assert!(raw.get("activation_token").is_none(), "{raw}");
     assert_eq!(
         fwd.payload,
-        br#"{"t":"open","pkg":"com.example","user":10,"w":1280,"h":800,"dpi":160}"#
+        // Decision 10: this daemon has no audio part.
+        br#"{"t":"open","pkg":"com.example","user":10,"w":1280,"h":800,"dpi":160,"sound":false,"mic":false}"#
     );
     daemon.shutdown().await;
 }
@@ -955,6 +963,8 @@ fn open_with(user: u32, w: u32, h: u32, dpi: u32) -> Frame {
             dpi,
             activation_token: None,
             phone: None,
+            sound: true,
+            mic: true,
         },
     )
 }
@@ -995,7 +1005,12 @@ async fn out_of_range_open_is_rejected_and_not_forwarded() {
     let mut client = UnixStream::connect(&daemon.sock).await.unwrap();
     send(&mut client, &edge).await;
     let fwd = helper.next().await;
-    assert_eq!(decode(&fwd), decode(&edge));
+    // Unchanged but for Decision 10: this daemon has no audio part.
+    let mut want = decode(&edge);
+    if let Control::Open { sound, mic, .. } = &mut want {
+        (*sound, *mic) = (false, false);
+    }
+    assert_eq!(decode(&fwd), want);
     daemon.shutdown().await;
 }
 
@@ -1032,6 +1047,132 @@ async fn out_of_range_resize_drops_only_that_client() {
         send(&mut good, &resize).await;
         assert_eq!(helper.next().await, resize, "in-range resize is forwarded");
     }
+    daemon.shutdown().await;
+}
+
+fn audio(stream: u32) -> Frame {
+    Frame {
+        kind: Kind::Audio,
+        stream,
+        payload: AudioBlock {
+            pts_us: 1_000_000,
+            format: AUDIO_FORMAT,
+            samples: vec![1, 0, 2, 0, 255, 255, 0, 128],
+        }
+        .encode(),
+    }
+}
+
+/// Window audio (Task 4): a window never sends audio. A kind-4 frame from one is a protocol error
+/// for that client only, and never reaches the helper.
+#[tokio::test]
+async fn audio_frame_from_a_window_drops_only_that_client() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let (mut a, a_win) = open_window(&daemon.sock, &mut helper, "com.a", 0).await;
+    let (mut b, b_win) = open_window(&daemon.sock, &mut helper, "com.b", 0).await;
+    send(&mut a, &audio(a_win)).await;
+    assert_eof(&mut a).await;
+    let close = helper.next().await;
+    assert_eq!(close.kind, Kind::Control, "the helper got {close:?}");
+    assert_eq!(
+        (close.stream, decode(&close)),
+        (a_win, Control::Close),
+        "the helper gets only a close for A, never its audio"
+    );
+    // B and the session go on.
+    let resize = control(
+        b_win,
+        Control::Resize {
+            w: 1000,
+            h: 700,
+            dpi: 160,
+        },
+    );
+    send(&mut b, &resize).await;
+    assert_eq!(helper.next().await, resize);
+    let resized = control(b_win, Control::Resized { w: 1000, h: 700 });
+    helper.send(resized.clone());
+    assert_eq!(recv(&mut b).await, Some(resized));
+    helper.assert_quiet().await;
+    daemon.shutdown().await;
+}
+
+/// The helper's audio frames, `audio_state` and `recording` (any stream) stay in lanternd until
+/// Task 5 consumes them: the window gets none of them, and the session goes on.
+#[tokio::test]
+async fn helper_audio_is_not_forwarded_to_the_window() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let (mut client, win) = open_window(&daemon.sock, &mut helper, "com.example", 0).await;
+    helper.send(audio(win));
+    helper.send(control(
+        win,
+        Control::AudioState {
+            sound: AudioOn::On,
+            mic: AudioOn::Unavailable,
+            sound_msg: None,
+            mic_msg: Some("the phone's limit of audio rules is reached".into()),
+        },
+    ));
+    helper.send(control(win, Control::Recording { on: true }));
+    // Decision 2: stream 0 is reserved; dropped, the session goes on.
+    helper.send(audio(0));
+    let resized = control(win, Control::Resized { w: 1000, h: 700 });
+    helper.send(resized.clone());
+    assert_eq!(
+        recv(&mut client).await,
+        Some(resized),
+        "the window got a helper audio frame or message"
+    );
+    let resize = control(
+        win,
+        Control::Resize {
+            w: 800,
+            h: 600,
+            dpi: 160,
+        },
+    );
+    send(&mut client, &resize).await;
+    assert_eq!(helper.next().await, resize, "the session went on");
+    daemon.shutdown().await;
+}
+
+/// Decision 10: a daemon without an audio part forwards every `open` with `sound:false,
+/// mic:false`, whatever the window asked, so the app keeps the phone's speaker and microphone.
+#[tokio::test]
+async fn forwarded_open_has_audio_off_without_an_audio_part() {
+    let (mut helper, port) = FakeHelper::spawn().await;
+    let daemon = start_daemon(Some(port));
+    let deadline = Instant::now() + STEP;
+    let _client = loop {
+        let mut client = UnixStream::connect(&daemon.sock).await.unwrap();
+        // A window's open: sound and mic absent (true).
+        send(&mut client, &open("com.example", 0, None)).await;
+        match timeout(Duration::from_millis(200), read_frame_async(&mut client)).await {
+            Err(_) => break client, // forwarded; waiting on the helper
+            Ok(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "phone session never became active"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let fwd = helper.next().await;
+    assert_eq!(
+        std::str::from_utf8(&fwd.payload).unwrap(),
+        r#"{"t":"open","pkg":"com.example","user":0,"w":1280,"h":800,"dpi":160,"sound":false,"mic":false}"#
+    );
+    assert!(matches!(
+        decode(&fwd),
+        Control::Open {
+            sound: false,
+            mic: false,
+            ..
+        }
+    ));
     daemon.shutdown().await;
 }
 
@@ -1178,12 +1319,14 @@ async fn status_reports_ready_session_and_open_windows() {
                 pkg: "com.one".into(),
                 user: 0,
                 phone: Some("dev".into()),
+                audio: None,
             },
             WindowInfo {
                 id: win2,
                 pkg: "com.two".into(),
                 user: 10,
                 phone: Some("dev".into()),
+                audio: None,
             },
         ]
     );
@@ -4207,6 +4350,8 @@ fn open_on(pkg: &str, user: u32, phone: &str) -> Frame {
             dpi: 160,
             activation_token: None,
             phone: Some(phone.into()),
+            sound: true,
+            mic: true,
         },
     )
 }
@@ -4257,7 +4402,8 @@ async fn open_naming_the_live_phone_is_forwarded() {
     assert!(fwd.stream > 0);
     assert_eq!(
         fwd.payload,
-        br#"{"t":"open","pkg":"com.x","user":0,"w":1280,"h":800,"dpi":160}"#
+        // Decision 10: this daemon has no audio part.
+        br#"{"t":"open","pkg":"com.x","user":0,"w":1280,"h":800,"dpi":160,"sound":false,"mic":false}"#
     );
     ctl.assert_no_prompt().await;
     ctl.shutdown().await;
@@ -4561,12 +4707,14 @@ async fn windows_of_two_phones_route_to_their_own_helper() {
                 pkg: "com.x".into(),
                 user: 0,
                 phone: Some("dev".into()),
+                audio: None,
             },
             WindowInfo {
                 id: win_b,
                 pkg: "com.x".into(),
                 user: 0,
                 phone: Some("b".into()),
+                audio: None,
             },
         ]
     );

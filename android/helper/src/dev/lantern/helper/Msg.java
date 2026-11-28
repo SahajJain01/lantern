@@ -24,7 +24,8 @@ public final class Msg {
         "locked", "unlocked", "unlock", "unlock_result",
         "notif", "notif_removed", "notif_open", "notif_state",
         "ui_tree", "ui_tree_result", "ui_type", "ui_type_result",
-        "lock_query", "lock_state", "clip_read", "clip_write", "clip_result")));
+        "lock_query", "lock_state", "clip_read", "clip_write", "clip_result",
+        "audio_state", "recording")));
 
     /**
      * Link-only types: they travel between the helper and the companion, never to lanternd

@@ -1,6 +1,7 @@
 pub mod adb;
 pub mod adb_locate;
 pub mod agent_focus;
+pub mod audio;
 pub mod clipboard;
 pub mod connect;
 pub mod daemon;

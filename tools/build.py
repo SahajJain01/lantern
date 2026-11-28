@@ -3,6 +3,8 @@
 
     python3 tools/build.py helper     # host-JVM tests, then build/helper/lantern-helper.jar
     python3 tools/build.py companion  # host-JVM tests, then build/companion/lantern-companion.apk
+    python3 tools/build.py testaudio  # host-JVM tests, then the throwaway window audio test app:
+                                      # build/testaudio/lantern-test-audio{,-b}.apk (never shipped)
     python3 tools/build.py all        # helper, companion, then cargo build --release (host/)
     python3 tools/build.py install  # all, then ~/.local/bin/lantern + lanternd.service (enabled)
                                     # + the Lantern launcher (dev.lantern.Lantern.desktop)
@@ -54,6 +56,16 @@ SIGNING_KEY = Path(os.environ.get("LANTERN_COMPANION_KEY",
                                   Path.home() / ".local/share/lantern/companion-signing.p12"))
 SIGNING_PASS = "lantern-companion"
 SIGNING_ALIAS = "lantern-companion"
+# The throwaway window audio test app (device items 55-60): built only by `testaudio`, never
+# copied into host/lantern/assets. Two packages from one source (the -b one through aapt2's
+# --rename-manifest-package), both signed with its own key, created on first use under build/.
+TESTAUDIO = ROOT / "android/testaudio"
+TESTAUDIO_OUT = ROOT / "build/testaudio"
+TESTAUDIO_APKS = ((TESTAUDIO_OUT / "lantern-test-audio.apk", None),
+                  (TESTAUDIO_OUT / "lantern-test-audio-b.apk", "dev.lantern.test.audio.b"))
+TESTAUDIO_KEY = TESTAUDIO_OUT / "signing.p12"
+TESTAUDIO_PASS = "lantern-test-audio"
+TESTAUDIO_ALIAS = "lantern-test-audio"
 RELEASE_BIN = ROOT / "host/target/release/lantern"
 UNIT_SRC = ROOT / "host/lantern/packaging/lanternd.service"
 UNIT = "lanternd.service"
@@ -228,13 +240,7 @@ def build_companion():
         "--output", dexes, *sorted(classes.rglob("*.class")))
     # Reproducible: fixed entry time, mode and order, so the same sources give the same APK
     # (lanternd reinstalls the companion whenever the embedded APK's sha changes).
-    with zipfile.ZipFile(unsigned, "a", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(dexes.glob("*.dex")):
-            info = zipfile.ZipInfo(f.name, date_time=(1980, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.create_system = 3  # unix
-            info.external_attr = 0o644 << 16
-            z.writestr(info, f.read_bytes())
+    add_dexes(unsigned, dexes)
     run(BT / "zipalign", "-f", "-p", "4", unsigned, aligned)
     for f in (APK, APK.with_name(APK.name + ".idsig")):
         if f.exists():
@@ -247,6 +253,71 @@ def build_companion():
     digest = hashlib.sha256(APK.read_bytes()).hexdigest()
     print(f"BUILT {APK.relative_to(ROOT)} bytes={APK.stat().st_size} sha256={digest}")
     print(f"COPIED {COMPANION_ASSET.relative_to(ROOT)}")
+
+
+def add_dexes(apk, dexes):
+    """Appends the dex files with a fixed entry time, mode and order (reproducible APKs)."""
+    with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(dexes.glob("*.dex")):
+            info = zipfile.ZipInfo(f.name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3  # unix
+            info.external_attr = 0o644 << 16
+            z.writestr(info, f.read_bytes())
+
+
+def testaudio_key():
+    """The test app's own signing key (never the companion's), created on first use."""
+    if not TESTAUDIO_KEY.exists():
+        TESTAUDIO_KEY.parent.mkdir(parents=True, exist_ok=True)
+        old = os.umask(0o077)
+        try:
+            run(JDK / "bin/keytool", "-genkeypair", "-storetype", "PKCS12", "-keystore", TESTAUDIO_KEY,
+                "-storepass", TESTAUDIO_PASS, "-keypass", TESTAUDIO_PASS, "-alias", TESTAUDIO_ALIAS,
+                "-keyalg", "RSA", "-keysize", "2048", "-validity", "3650",
+                "-dname", "CN=Lantern audio test (throwaway)")
+        finally:
+            os.umask(old)
+        TESTAUDIO_KEY.chmod(0o600)
+        print(f"created signing key {TESTAUDIO_KEY}")
+    return TESTAUDIO_KEY
+
+
+def build_testaudio():
+    """Host-JVM tests, then aapt2 -> javac -> d8 -> zip -> zipalign -> apksigner, once per
+    package (the same dex in both). Never copied into host/lantern/assets."""
+    work = TESTAUDIO_OUT / "work"
+    fresh(work)
+    gen, classes, dexes = work / "gen", work / "classes", work / "dex"
+    for d in (gen, classes, dexes):
+        d.mkdir()
+
+    def link(apk, rename, java=None):
+        extra = ["--rename-manifest-package", rename] if rename else []
+        extra += ["--java", java] if java else []
+        run(BT / "aapt2", "link", "-I", ANDROID_JAR, "--manifest", TESTAUDIO / "AndroidManifest.xml",
+            "--min-sdk-version", MIN_API, "--target-sdk-version", COMPANION_TARGET_SDK,
+            "--version-code", "1", "--version-name", "1", *extra, "-o", apk)
+
+    link(work / "gen.apk", None, gen)  # only for the generated R class
+    javac(java_files(TESTAUDIO / "src", gen), classes, [ANDROID_JAR])
+    run_tests(classes, TESTAUDIO / "test", TESTAUDIO_OUT)
+    run(BT / "d8", "--release", "--lib", ANDROID_JAR, "--min-api", MIN_API,
+        "--output", dexes, *sorted(classes.rglob("*.class")))
+    key = testaudio_key()
+    for apk, rename in TESTAUDIO_APKS:
+        unsigned, aligned = work / f"{apk.stem}-unsigned.apk", work / f"{apk.stem}-aligned.apk"
+        link(unsigned, rename)
+        add_dexes(unsigned, dexes)
+        run(BT / "zipalign", "-f", "-p", "4", unsigned, aligned)
+        for f in (apk, apk.with_name(apk.name + ".idsig")):
+            if f.exists():
+                f.unlink()
+        run(BT / "apksigner", "sign", "--ks", key, "--ks-pass", f"pass:{TESTAUDIO_PASS}",
+            "--ks-key-alias", TESTAUDIO_ALIAS, "--v4-signing-enabled", "false", "--out", apk, aligned)
+        run(BT / "apksigner", "verify", "--verbose", apk)
+    for apk, _ in TESTAUDIO_APKS:
+        print(f"BUILT {apk.relative_to(ROOT)} sha256={hashlib.sha256(apk.read_bytes()).hexdigest()}")
 
 
 def place(src, dst, mode):
@@ -356,7 +427,7 @@ def uninstall():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", choices=["helper", "companion", "all", "install", "uninstall"])
+    ap.add_argument("target", choices=["helper", "companion", "testaudio", "all", "install", "uninstall"])
     target = ap.parse_args().target
     try:
         if target == "uninstall":
@@ -364,6 +435,9 @@ def main():
             return
         if target == "companion":
             build_companion()
+            return
+        if target == "testaudio":
+            build_testaudio()
             return
         build_helper()
         if target in ("all", "install"):
