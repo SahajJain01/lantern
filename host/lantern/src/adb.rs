@@ -68,6 +68,7 @@ impl Adb {
             .arg(&self.serial)
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        crate::adb_server::apply(&mut command);
         command
     }
 
@@ -180,7 +181,8 @@ impl Adb {
     /// Forward removal for `Drop` paths, which cannot await. Bounded by `ADB_DROP_TIMEOUT`; the
     /// adb client is killed if it has not finished by then.
     pub fn remove_forward_blocking(&self, local_tcp: u16) {
-        let child = std::process::Command::new(self.program())
+        let mut command = std::process::Command::new(self.program());
+        command
             .arg("-s")
             .arg(&self.serial)
             .arg("forward")
@@ -188,8 +190,9 @@ impl Adb {
             .arg(format!("tcp:{local_tcp}"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(Stdio::null());
+        crate::adb_server::apply_std(&mut command);
+        let child = command.spawn();
         let mut child = match child {
             Ok(child) => child,
             Err(error) => {
@@ -276,11 +279,14 @@ pub fn devices_text(limit: Duration) -> Result<String> {
 pub fn devices_text_with(program: impl AsRef<std::ffi::OsStr>, limit: Duration) -> Result<String> {
     use std::io::Read;
     let program = program.as_ref();
-    let mut child = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    command
         .arg("devices")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    crate::adb_server::apply_std(&mut command);
+    let mut child = command
         .spawn()
         .with_context(|| format!("run {} devices", program.to_string_lossy()))?;
     // Read on a thread so a full pipe can't stall the child, and a grandchild that keeps the
@@ -466,14 +472,20 @@ pub fn track_devices_from(
         // worked), not on every retry while adb is missing.
         let mut spawn_failing = false;
         loop {
+            // One adb per turn: the server is ensured (a managed lanternd starts a missing one
+            // outside its unit) for the same adb the client then runs.
+            let adb = program();
+            crate::adb_server::ensure(&adb).await;
             let spawned = tokio::time::Instant::now();
-            let child = Command::new(program())
+            let mut command = Command::new(&adb);
+            command
                 .arg("track-devices")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
-                .kill_on_drop(true)
-                .spawn();
+                .kill_on_drop(true);
+            crate::adb_server::apply(&mut command);
+            let child = command.spawn();
             match child {
                 Ok(mut child) => {
                     spawn_failing = false;

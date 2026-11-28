@@ -4,10 +4,15 @@ use std::time::{Duration, Instant};
 /// Every `lantern` a test runs, with `LANTERN_ADB` pinned to a path that never exists, so no
 /// test can resolve the desktop's real adb (`~/.local/bin/adb` is on the agent's PATH and is
 /// also a fallback) and reach a phone. A test with a stub adb sets `LANTERN_ADB` to it again
-/// (the later `env` wins).
+/// (the later `env` wins). Nor does any `lantern` inherit the systemd unit or adb server
+/// address of whatever ran the tests: a test that wants them sets them itself.
 fn lantern() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lantern"));
-    command.env("LANTERN_ADB", no_adb());
+    command
+        .env("LANTERN_ADB", no_adb())
+        .env_remove("SYSTEMD_EXEC_PID")
+        .env_remove("ADB_SERVER_SOCKET")
+        .env_remove("ANDROID_ADB_SERVER_PORT");
     command
 }
 
@@ -822,7 +827,22 @@ fn spawn_daemon(
     home: &std::path::Path,
     adjust: impl FnOnce(&mut Command),
 ) -> StopOnDrop {
-    let err = std::fs::File::create(dir.join("daemon.err")).unwrap();
+    start_daemon(daemon_command(dir, path, home), dir, adjust)
+}
+
+/// [`spawn_daemon`], but the daemon runs as a systemd unit's main process would
+/// ([`as_unit_main`]).
+fn spawn_unit_main(
+    dir: &std::path::Path,
+    path: &str,
+    home: &std::path::Path,
+    adjust: impl FnOnce(&mut Command),
+) -> StopOnDrop {
+    start_daemon(as_unit_main(&daemon_command(dir, path, home)), dir, adjust)
+}
+
+/// `lantern daemon` in scratch dirs under `dir` (no stdio set yet).
+fn daemon_command(dir: &std::path::Path, path: &str, home: &std::path::Path) -> Command {
     let mut command = lantern();
     command
         .arg("daemon")
@@ -835,11 +855,428 @@ fn spawn_daemon(
         .env("HOME", home)
         .env_remove("ANDROID_HOME")
         .env_remove("ANDROID_SDK_ROOT")
-        .env_remove("LANTERN_SERIAL")
-        .stdout(std::process::Stdio::null())
-        .stderr(err);
+        .env_remove("LANTERN_SERIAL");
+    command
+}
+
+fn start_daemon(
+    mut command: Command,
+    dir: &std::path::Path,
+    adjust: impl FnOnce(&mut Command),
+) -> StopOnDrop {
+    let err = std::fs::File::create(dir.join("daemon.err")).unwrap();
+    command.stdout(std::process::Stdio::null()).stderr(err);
     adjust(&mut command);
     StopOnDrop(command.spawn().unwrap())
+}
+
+/// `command` (a `lantern` command line, its environment kept) started as
+/// `/bin/sh -c 'export SYSTEMD_EXEC_PID=$$; exec "$@"' sh <lantern> <args>`: the variable then
+/// names the `lantern` process's own pid, as systemd sets it for a unit's main process.
+fn as_unit_main(command: &Command) -> Command {
+    let mut wrapped = Command::new("/bin/sh");
+    wrapped
+        .arg("-c")
+        .arg("export SYSTEMD_EXEC_PID=$$; exec \"$@\"")
+        .arg("sh")
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => wrapped.env(key, value),
+            None => wrapped.env_remove(key),
+        };
+    }
+    wrapped
+}
+
+/// A port on 127.0.0.1 that was free a moment ago (bound, read, released).
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Runs a freshly written stub once (`--probe`, which it answers with exit 0 and no marker
+/// line) until it starts: another test thread that forked while the script was open for
+/// writing keeps a writer on it until that child execs ("executable file busy").
+fn settle_stub(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Command::new(path).arg("--probe").status() {
+            Ok(status) => {
+                assert!(status.success(), "{} --probe: {status}", path.display());
+                return;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                assert!(Instant::now() < deadline, "{}: {error}", path.display());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{}: {error}", path.display()),
+        }
+    }
+}
+
+fn write_stub(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    settle_stub(path);
+}
+
+/// The `printf '%b'` form of `text` (tab and newline escaped), in single quotes.
+fn printf_b(text: &str) -> String {
+    format!("'{}'", text.replace('\t', "\\t").replace('\n', "\\n"))
+}
+
+/// An adb stub at `path`: every call appends `<ADB_SERVER_SOCKET or empty>|<args>` to
+/// `marker`; `track-devices` prints `list` (a whole track-devices message, `"0000"` for no
+/// phone) and idles; `start-server` exits 0; every other call exits 1. Needs no `PATH`.
+fn env_adb(path: &std::path::Path, marker: &std::path::Path, list: &str) {
+    write_stub(
+        path,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n\
+             printf '%s|%s\\n' \"$ADB_SERVER_SOCKET\" \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+             *track-devices*) printf '%b' {}; exec /bin/sleep 30;;\n\
+             *start-server*) exit 0;;\n\
+             esac\nexit 1\n",
+            marker.display(),
+            printf_b(list),
+        ),
+    );
+}
+
+/// A `systemd-run` stub in `bin` that appends its arguments to `marker`; with `ok` it then runs
+/// the words after `--` and exits with their status, without it exits 1. Needs no `PATH`.
+fn systemd_run_stub(bin: &std::path::Path, marker: &std::path::Path, ok: bool) {
+    let then = if ok {
+        "while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\n\"$@\"\nexit $?\n"
+    } else {
+        "exit 1\n"
+    };
+    write_stub(
+        &bin.join("systemd-run"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\nprintf '%s\\n' \"$*\" >> '{}'\n{then}",
+            marker.display()
+        ),
+    );
+}
+
+/// The lines of `file` (none if it does not exist).
+fn lines_of(file: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Polls `file` until `done` holds for its lines; panics with them (and `context`) after 10 s.
+fn wait_for_lines(
+    file: &std::path::Path,
+    context: &std::path::Path,
+    done: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lines = lines_of(file);
+        if done(&lines) {
+            return lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not within 10 s: {lines:?}\nstderr: {}",
+            std::fs::read_to_string(context).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The set-up the adb server tests share: a scratch dir with stub desktop tools, a `bin` that is
+/// the whole `PATH`, the adb stub's marker `L`, the `systemd-run` stub's marker `R`, and a port
+/// `P` the test owns as `ANDROID_ADB_SERVER_PORT`.
+struct ServerCase {
+    dir: std::path::PathBuf,
+    bin: std::path::PathBuf,
+    adb: std::path::PathBuf,
+    l: std::path::PathBuf,
+    r: std::path::PathBuf,
+    port: u16,
+}
+
+impl ServerCase {
+    fn new(tag: &str) -> Self {
+        let dir = scratch(tag);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        stub_desktop_tools(&bin);
+        Self {
+            adb: bin.join("adb"),
+            l: dir.join("adb.log"),
+            r: dir.join("systemd-run.log"),
+            port: free_port(),
+            bin,
+            dir,
+        }
+    }
+
+    fn path(&self) -> String {
+        self.bin.display().to_string()
+    }
+
+    fn home(&self) -> std::path::PathBuf {
+        self.dir.join("home")
+    }
+
+    fn err(&self) -> std::path::PathBuf {
+        self.dir.join("daemon.err")
+    }
+
+    /// `LANTERN_ADB` = the stub adb, `ANDROID_ADB_SERVER_PORT` = `P`.
+    fn adjust(&self, command: &mut Command) {
+        command
+            .env("LANTERN_ADB", &self.adb)
+            .env("ANDROID_ADB_SERVER_PORT", self.port.to_string());
+    }
+
+    fn start_server(&self) -> String {
+        format!("|-P {} start-server", self.port)
+    }
+
+    fn loopback(&self) -> String {
+        format!("tcp:127.0.0.1:{}|", self.port)
+    }
+
+    fn scope_line(&self) -> String {
+        format!(
+            "--user --scope --quiet --collect --description=adb server (started by Lantern) -- {} -P {} start-server",
+            self.adb.display(),
+            self.port
+        )
+    }
+}
+
+impl Drop for ServerCase {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// lanternd as its unit's main process finds no adb server on its port and starts one through
+/// `systemd-run --scope` (outside its own unit) before its first adb client, which names the
+/// loopback server so it cannot start one itself.
+#[test]
+fn unit_main_starts_the_adb_server_in_a_scope_before_tracking() {
+    let case = ServerCase::new("as1");
+    env_adb(&case.adb, &case.l, "0000");
+    systemd_run_stub(&case.bin, &case.r, true);
+    let mut daemon = spawn_unit_main(&case.dir, &case.path(), &case.home(), |c| case.adjust(c));
+    let l = wait_for_lines(&case.l, &case.err(), |l| l.len() >= 2);
+    daemon.stop();
+    let r = lines_of(&case.r);
+    let stderr = std::fs::read_to_string(case.err()).unwrap();
+    assert_eq!(r.first(), Some(&case.scope_line()), "R: {r:?}");
+    assert_eq!(l[0], case.start_server(), "L: {l:?}");
+    assert_eq!(
+        l[1],
+        format!("{}track-devices", case.loopback()),
+        "L: {l:?}"
+    );
+    assert!(
+        stderr.contains("adb server started outside lanternd's unit"),
+        "stderr: {stderr}"
+    );
+}
+
+/// A server already listening on the port is used as it is: no `systemd-run`, no start.
+#[test]
+fn unit_main_with_a_server_listening_starts_none() {
+    let case = ServerCase::new("as2");
+    let _server = std::net::TcpListener::bind(("127.0.0.1", case.port)).unwrap();
+    env_adb(&case.adb, &case.l, "0000");
+    systemd_run_stub(&case.bin, &case.r, true);
+    let mut daemon = spawn_unit_main(&case.dir, &case.path(), &case.home(), |c| case.adjust(c));
+    let l = wait_for_lines(&case.l, &case.err(), |l| !l.is_empty());
+    daemon.stop();
+    let l_after = lines_of(&case.l);
+    assert!(!case.r.exists(), "R: {:?}", lines_of(&case.r));
+    assert_eq!(
+        l[0],
+        format!("{}track-devices", case.loopback()),
+        "L: {l:?}"
+    );
+    assert!(
+        !l_after.iter().any(|line| line.contains("start-server")),
+        "L: {l_after:?}"
+    );
+}
+
+/// A `SYSTEMD_EXEC_PID` that is not lanternd's own pid (inherited from another service, or a
+/// test): nothing changes, no `systemd-run`, no server address on the adb calls.
+#[test]
+fn outside_a_unit_the_adb_calls_are_unchanged() {
+    let case = ServerCase::new("as3");
+    env_adb(&case.adb, &case.l, "0000");
+    systemd_run_stub(&case.bin, &case.r, true);
+    let mut daemon = spawn_daemon(&case.dir, &case.path(), &case.home(), |c| {
+        case.adjust(c);
+        c.env("SYSTEMD_EXEC_PID", "1");
+    });
+    let l = wait_for_lines(&case.l, &case.err(), |l| !l.is_empty());
+    daemon.stop();
+    assert!(!case.r.exists(), "R: {:?}", lines_of(&case.r));
+    assert_eq!(l[0], "|track-devices", "L: {l:?}");
+}
+
+/// `systemd-run` failing: lanternd starts the server itself (inside its unit) and says so once,
+/// and the phones still appear.
+#[test]
+fn a_failed_scope_start_falls_back_and_says_so() {
+    let case = ServerCase::new("as4");
+    env_adb(&case.adb, &case.l, "0000");
+    systemd_run_stub(&case.bin, &case.r, false);
+    let mut daemon = spawn_unit_main(&case.dir, &case.path(), &case.home(), |c| case.adjust(c));
+    let l = wait_for_lines(&case.l, &case.err(), |l| l.len() >= 2);
+    daemon.stop();
+    let r = lines_of(&case.r);
+    let stderr = std::fs::read_to_string(case.err()).unwrap();
+    assert_eq!(r.len(), 1, "R: {r:?}");
+    assert_eq!(l[0], case.start_server(), "L: {l:?}");
+    assert_eq!(
+        l[1],
+        format!("{}track-devices", case.loopback()),
+        "L: {l:?}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("adb server started inside lanternd's unit"))
+            .count(),
+        1,
+        "stderr: {stderr}"
+    );
+}
+
+/// An `ADB_SERVER_SOCKET` of his own is passed through untouched, and nothing is started.
+#[test]
+fn his_own_adb_server_socket_is_passed_through() {
+    let case = ServerCase::new("as5");
+    env_adb(&case.adb, &case.l, "0000");
+    systemd_run_stub(&case.bin, &case.r, true);
+    let mut daemon = spawn_unit_main(&case.dir, &case.path(), &case.home(), |c| {
+        case.adjust(c);
+        c.env("ADB_SERVER_SOCKET", format!("tcp:localhost:{}", case.port));
+    });
+    let l = wait_for_lines(&case.l, &case.err(), |l| !l.is_empty());
+    daemon.stop();
+    assert!(!case.r.exists(), "R: {:?}", lines_of(&case.r));
+    assert_eq!(
+        l[0],
+        format!("tcp:localhost:{}|track-devices", case.port),
+        "L: {l:?}"
+    );
+}
+
+/// The adb server dies while lanternd runs (its `track-devices` client ends): the next start
+/// is again the scoped one, before the next client.
+#[test]
+fn a_tracker_that_ends_gets_the_server_ensured_again() {
+    let case = ServerCase::new("as6");
+    // The first `track-devices` prints an empty list and exits (the server went away); later
+    // ones idle. The first is told by a file it creates (`set -C`: atomic, no PATH needed).
+    let first = case.dir.join("first");
+    write_stub(
+        &case.adb,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n\
+             printf '%s|%s\\n' \"$ADB_SERVER_SOCKET\" \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+             *track-devices*) if (set -C; : > '{}') 2>/dev/null; then printf 0000; exit 0; fi; exec /bin/sleep 30;;\n\
+             *start-server*) exit 0;;\n\
+             esac\nexit 1\n",
+            case.l.display(),
+            first.display(),
+        ),
+    );
+    systemd_run_stub(&case.bin, &case.r, true);
+    let mut daemon = spawn_unit_main(&case.dir, &case.path(), &case.home(), |c| case.adjust(c));
+    let l = wait_for_lines(&case.l, &case.err(), |l| {
+        l.iter()
+            .filter(|line| line.ends_with("|track-devices"))
+            .count()
+            >= 2
+    });
+    daemon.stop();
+    let r = lines_of(&case.r);
+    assert!(r.len() >= 2, "R: {r:?}");
+    // Each `track-devices` client has a start before it that no earlier client used.
+    let (mut starts, mut clients) = (0, 0);
+    for line in &l {
+        if line.ends_with("start-server") {
+            starts += 1;
+        } else if line.ends_with("track-devices") {
+            clients += 1;
+            assert!(clients <= starts, "a client before its start: {l:?}");
+        }
+    }
+}
+
+/// `lantern undo-setup` started as a unit's main process (a desktop launcher) manages nothing:
+/// its adb calls are the plain ones and no `systemd-run` runs.
+#[test]
+fn undo_setup_as_a_unit_main_leaves_its_adb_calls_alone() {
+    let case = ServerCase::new("as7");
+    env_adb(&case.adb, &case.l, "0000");
+    systemd_run_stub(&case.bin, &case.r, true);
+    let mut command = lantern();
+    command
+        .arg("undo-setup")
+        .env("XDG_RUNTIME_DIR", &case.dir)
+        .envs(scratch_xdg(&case.dir))
+        .env("DBUS_SESSION_BUS_ADDRESS", no_bus(&case.dir))
+        .env("PATH", case.path())
+        .env("HOME", case.home())
+        .env_remove("LANTERN_SERIAL");
+    case.adjust(&mut command);
+    let child = as_unit_main(&command)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = output_within(child, Duration::from_secs(10));
+    let l = lines_of(&case.l);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stderr: {stderr}");
+    assert!(!case.r.exists(), "R: {:?}", lines_of(&case.r));
+    assert_eq!(l.first().map(String::as_str), Some("|devices"), "L: {l:?}");
+}
+
+/// Every adb client of a managed lanternd (the device watch and a session's calls) names the
+/// loopback server, so none of them can start a server inside lanternd's unit.
+#[test]
+fn every_adb_client_of_a_unit_main_names_the_loopback_server() {
+    let case = ServerCase::new("as8");
+    env_adb(&case.adb, &case.l, "000bSER\tdevice\n");
+    systemd_run_stub(&case.bin, &case.r, true);
+    let settings = case.dir.join("config/lantern/settings.toml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "autoconnect = true\n").unwrap();
+    let mut daemon = spawn_unit_main(&case.dir, &case.path(), &case.home(), |c| {
+        case.adjust(c);
+        c.env("LANTERN_SERIAL", "SER");
+    });
+    wait_for_lines(&case.l, &case.err(), |l| {
+        l.iter().any(|line| line.contains("-s SER"))
+    });
+    daemon.stop();
+    let l = lines_of(&case.l);
+    assert!(case.r.exists(), "the systemd-run stub never ran");
+    for line in l.iter().filter(|line| !line.ends_with("start-server")) {
+        assert!(line.starts_with(&case.loopback()), "{line:?} in L: {l:?}");
+    }
 }
 
 /// lanternd started at boot, before the session PATH has `~/.local/bin`: it still finds

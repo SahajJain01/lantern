@@ -21,6 +21,14 @@ fn events(chunks: &[&[u8]]) -> Vec<DeviceEvent> {
     out
 }
 
+/// Every place adb.rs starts an adb gives it the client environment (four today).
+#[test]
+fn every_adb_spawn_site_applies_the_client_environment() {
+    let src = include_str!("adb.rs");
+    assert_eq!(src.matches("Command::new(").count(), 4);
+    assert_eq!(src.matches("adb_server::apply").count(), 4);
+}
+
 fn msg(payload: &str) -> Vec<u8> {
     format!("{:04x}{payload}", payload.len()).into_bytes()
 }

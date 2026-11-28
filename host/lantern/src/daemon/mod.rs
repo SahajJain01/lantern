@@ -1729,6 +1729,7 @@ fn plasma_pins() -> Option<String> {
 }
 
 pub async fn run() -> Result<()> {
+    crate::adb_server::manage(&crate::adb_server::Env::from_process());
     let configured = std::env::var("LANTERN_SERIAL")
         .ok()
         .filter(|s| !s.is_empty());
