@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.lantern.probe.audio">
+  <!-- S10 stand-in for "an app in a Lantern window that plays and records": a tone out, a tone detector in. Nothing is stored or leaves the phone. -->
+  <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  <application android:label="Lantern probe audio" android:allowBackup="false">
+    <service android:name=".ToneService" android:exported="true" android:permission="android.permission.DUMP"
+        android:foregroundServiceType="microphone|mediaPlayback"/>
+  </application>
+</manifest>

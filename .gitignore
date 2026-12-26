@@ -1,0 +1,12 @@
+.superpowers/
+.worktrees/
+__pycache__/
+*.pyc
+spikes/.local/
+spikes/out/
+spikes/baseline/
+spikes/raw/
+host/target/
+/build/
+host/lantern/assets/helper.jar
+host/lantern/assets/companion.apk
